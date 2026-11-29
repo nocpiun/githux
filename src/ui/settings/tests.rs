@@ -130,24 +130,45 @@ pub(super) fn put(binding: &Entity<SettingsBinding>, text: &str, cx: &mut Visual
 }
 
 #[test]
-fn authorization_distinguishes_missing_expired_and_connectivity() {
-    let missing = authorization(&AuthorizationState::MissingCredential).0;
+fn authorization_keeps_restored_pending_neutral_and_only_warns_on_actionable_states() {
+    use crate::ui::accounts::StatusTone;
+    assert_eq!(
+        authorization(&AuthorizationState::Verified),
+        ("Verified in this session", StatusTone::Success)
+    );
+    // A restored record with a readable credential is the normal state right after a restart.
+    // It is not proof of access either way, so it is neutral copy and never a warning colour.
+    assert_eq!(
+        authorization(&AuthorizationState::PendingVerification),
+        ("Not verified in this session", StatusTone::Info)
+    );
+    let missing = authorization(&AuthorizationState::MissingCredential);
     let expired = authorization(&AuthorizationState::VerificationFailed(
         GitHubError::Unauthorized,
-    ))
-    .0;
+    ));
     let network = authorization(&AuthorizationState::VerificationFailed(
         GitHubError::Network {
             message: "fixture".into(),
         },
-    ))
-    .0;
-    assert!(missing.contains("missing"));
-    assert!(expired.contains("expired"));
-    assert!(network.contains("connect"));
-    assert_ne!(missing, expired);
-    assert_eq!(
-        authorization(&AuthorizationState::PendingVerification).0,
-        "Verification pending · Revalidate to check"
-    );
+    ));
+    assert!(missing.0.contains("missing"));
+    assert!(expired.0.contains("expired"));
+    assert!(network.0.contains("connect"));
+    assert_ne!(missing.0, expired.0);
+    for state in [
+        &AuthorizationState::MissingCredential,
+        &AuthorizationState::CredentialUnavailable,
+        &AuthorizationState::VerificationFailed(GitHubError::Unauthorized),
+        &AuthorizationState::VerificationFailed(GitHubError::Network {
+            message: "fixture".into(),
+        }),
+        &AuthorizationState::VerificationFailed(GitHubError::Timeout { seconds: 30 }),
+        &AuthorizationState::VerificationFailed(GitHubError::UnexpectedStatus { status: 500 }),
+    ] {
+        assert_eq!(
+            authorization(state).1,
+            StatusTone::Warning,
+            "{state:?} is actionable and keeps its warning tone"
+        );
+    }
 }

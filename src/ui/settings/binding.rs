@@ -32,6 +32,9 @@ pub(crate) struct SettingsBinding {
     /// startup "restoring…" message without rewriting controller state.
     pub activity: bool,
     pub add_focus: FocusHandle,
+    /// The PAT-help disclosure owns a stable focus handle so Tab reaches it in a fixed order and
+    /// keyboard activation (Enter/Space) behaves like a press.
+    pub help_focus: FocusHandle,
     pub replace_focus: HashMap<AccountKey, FocusHandle>,
     origin: Option<FocusHandle>,
     before_submit: Vec<(AccountKey, AuthEpoch)>,
@@ -78,6 +81,7 @@ impl SettingsBinding {
             field_error: None,
             activity: false,
             add_focus: cx.focus_handle().tab_stop(true),
+            help_focus: cx.focus_handle().tab_stop(true),
             replace_focus: HashMap::new(),
             origin: None,
             before_submit: Vec::new(),

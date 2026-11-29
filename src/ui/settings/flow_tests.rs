@@ -1,4 +1,5 @@
 use super::tests::*;
+use crate::domain::{account::AuthorizationState, error::GitHubError};
 
 #[gpui::test]
 fn contextual_form_masks_clears_and_returns_focus(cx: &mut TestAppContext) {
@@ -533,4 +534,288 @@ fn narrow_tab_boxes_keep_their_geometry_when_the_category_changes_with_bundled_f
     draw(cx);
     let accounts_again = category_bounds(&view, 3, cx);
     assert_categories_kept_their_boxes(&accounts_active, &accounts_again);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Honest verification status and the cleaned-up Add account form.
+// ---------------------------------------------------------------------------------------------
+
+/// A restored account is not an actionable problem. Even after the automatic repository read
+/// succeeds with the stored credential, the row must not claim the credential is verified: a read
+/// (especially a cached or unrelated one) is not GET /user verification evidence.
+#[gpui::test]
+fn a_restored_account_stays_neutral_after_a_successful_repository_read(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Pending);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    let (preview, summaries) = binding.read_with(cx, |this, cx| {
+        let controller = this.controller.read(cx);
+        (
+            controller.snapshot().repositories.preview.clone(),
+            controller.snapshot().accounts.clone(),
+        )
+    });
+    assert!(
+        matches!(preview, crate::ui::accounts::RepositoryPreview::Ready(_)),
+        "the automatic read used the stored credential successfully: {preview:?}"
+    );
+    assert!(
+        summaries
+            .iter()
+            .all(|summary| summary.authorization == AuthorizationState::PendingVerification),
+        "a successful read must not be published as fresh authorization"
+    );
+    // Both rows still render their status line; the copy/tone mapping itself is unit-tested.
+    for selector in ["settings-account-status-1", "settings-account-status-2"] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} must stay visible"
+        );
+    }
+    assert!(
+        cx.debug_bounds("settings-status").is_none(),
+        "the restored informational line is not an alarm and stays suppressed until the page acts"
+    );
+}
+
+/// Denied and verified rows stay distinguishable, per account, without a live token.
+#[gpui::test]
+fn rejected_and_verified_accounts_keep_distinct_row_states(cx: &mut TestAppContext) {
+    use crate::ui::accounts::StatusTone;
+    let fixture = Fixture::open(Scenario::Expired);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    let summaries = binding.read_with(cx, |this, cx| {
+        this.controller.read(cx).snapshot().accounts.clone()
+    });
+    let rejected = summaries
+        .iter()
+        .find(|summary| summary.identity.key == key(1))
+        .expect("rejected account");
+    let verified = summaries
+        .iter()
+        .find(|summary| summary.identity.key == key(2))
+        .expect("verified account");
+    assert!(matches!(
+        rejected.authorization,
+        AuthorizationState::VerificationFailed(GitHubError::Unauthorized)
+    ));
+    assert_eq!(
+        authorization(&rejected.authorization).1,
+        StatusTone::Warning
+    );
+    assert_eq!(verified.authorization, AuthorizationState::Verified);
+    assert_eq!(
+        authorization(&verified.authorization).1,
+        StatusTone::Success
+    );
+    for selector in ["settings-account-status-1", "settings-account-status-2"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+}
+
+/// The open form is separated from the saved-account list by exactly one rule, and its PAT help is
+/// left-aligned with the form instead of being stretched and centred by the column layout.
+#[gpui::test]
+fn the_open_form_has_one_separator_and_left_aligned_help(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Normal);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    // Closed: rows are separated from each other, with no trailing rule and no form rule.
+    assert!(cx.debug_bounds("settings-account-rule-1").is_none());
+    assert!(cx.debug_bounds("settings-account-rule-2").is_some());
+    assert!(cx.debug_bounds("settings-form-rule").is_none());
+
+    open(&binding, FormMode::Add, cx);
+    let content = cx
+        .debug_bounds("settings-accounts-content")
+        .expect("accounts content");
+    let last_row = cx.debug_bounds("settings-account-2").expect("second row");
+    let rule = cx
+        .debug_bounds("settings-form-rule")
+        .expect("the form adds one separator");
+    let form = cx.debug_bounds("settings-pat-form").expect("form");
+    assert_eq!(rule.size.height, px(1.0));
+    assert!(
+        rule.top() >= last_row.bottom() && rule.bottom() <= form.top(),
+        "a single rule sits between the list and the form: rule={rule:?} row={last_row:?} form={form:?}"
+    );
+    assert!(
+        cx.debug_bounds("settings-account-rule-2").is_some(),
+        "the row rule between accounts is untouched"
+    );
+
+    let help = cx
+        .debug_bounds("settings-help-link")
+        .expect("PAT help link");
+    assert_eq!(
+        help.left(),
+        content.left(),
+        "PAT help starts at the form's left edge"
+    );
+    assert!(
+        help.size.width < content.size.width * 0.8,
+        "the link hugs its label instead of stretching across the form: {help:?}"
+    );
+
+    cx.simulate_click(help.center(), Modifiers::none());
+    draw(cx);
+    let create = cx
+        .debug_bounds("settings-create-pat-link")
+        .expect("disclosed PAT page link");
+    assert_eq!(create.left(), content.left());
+    assert!(create.size.width < content.size.width * 0.8);
+    cx.simulate_click(create.center(), Modifiers::none());
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some(crate::app::accounts::PAT_HELP),
+        "the link opens the documented Classic PAT page"
+    );
+}
+
+/// The PAT help link is a real tab stop with a stable handle, so Enter/Space works like a press.
+#[gpui::test]
+fn the_pat_help_link_activates_from_the_keyboard(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Normal);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    open(&binding, FormMode::Add, cx);
+    assert!(cx.debug_bounds("settings-create-pat-link").is_none());
+    cx.update_window_entity(&binding, |this, window, cx| {
+        window.focus(&this.help_focus, cx);
+    });
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-create-pat-link").is_some(),
+        "keyboard activation must reveal the same help a press does"
+    );
+}
+
+/// The empty submit is unavailable (not network-capable), keeps the existing validation gate, and
+/// becomes an ordinary primary submit as soon as the field holds a token.
+#[gpui::test]
+fn submit_states_are_readable_and_gated(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Normal);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    open(&binding, FormMode::Add, cx);
+    assert!(cx.debug_bounds("settings-submit-unavailable").is_some());
+    assert!(cx.debug_bounds("settings-submit-ready").is_none());
+    let before = fixture
+        .transport
+        .requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-field-error").is_some(),
+        "the empty-token gate explains what is missing"
+    );
+    assert_eq!(
+        fixture
+            .transport
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "an empty token never reaches the network"
+    );
+    put(&binding, "preview-jordan", cx);
+    assert!(cx.debug_bounds("settings-submit-ready").is_some());
+    assert!(cx.debug_bounds("settings-submit-unavailable").is_none());
+}
+
+/// While the PAT is being verified the submit is Ely's loading control (full-contrast spinner),
+/// not a 45%-opacity disabled fill, and a second press cannot start another request.
+#[gpui::test]
+fn a_busy_submit_is_a_loading_control_and_ignores_a_second_press(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Slow);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    open(&binding, FormMode::Add, cx);
+    put(&binding, "preview-jordan", cx);
+    cx.update_window_entity(&binding, |this, window, cx| this.submit(window, cx));
+    draw(cx);
+    assert!(binding.read_with(cx, |this, cx| this.controller.read(cx).busy()));
+    assert!(cx.debug_bounds("settings-submit-busy").is_some());
+    assert!(cx.debug_bounds("settings-submit-ready").is_none());
+    assert!(
+        binding.read_with(cx, |this, cx| this.input.read(cx).is_disabled()),
+        "the field is inert while the request runs"
+    );
+    let before = fixture
+        .transport
+        .requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        fixture
+            .transport
+            .requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "a second Enter must not submit again"
+    );
+    cx.update_window_entity(&binding, |this, window, cx| this.close(window, cx));
+    draw(cx);
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+}
+
+/// The unavailable submit and the pressable primary keep WCAG AA text contrast in both palettes.
+#[test]
+fn submit_text_keeps_aa_contrast_in_both_palettes() {
+    use crate::ui::work_item_chips::wcag_contrast_ratio;
+    use ely_core::theme::Palette;
+    for (name, palette) in [
+        ("light", Palette::light(false)),
+        ("dark", crate::app::theme::geek_neutral()),
+    ] {
+        let unavailable = wcag_contrast_ratio(palette.fg_muted, palette.sunken);
+        assert!(
+            unavailable >= 4.5,
+            "{name}: unavailable submit text measured {unavailable:.2}:1"
+        );
+        let ready = wcag_contrast_ratio(palette.on_accent, palette.accent);
+        assert!(
+            ready >= 4.5,
+            "{name}: ready primary submit text measured {ready:.2}:1"
+        );
+    }
+}
+
+/// The open form, its help links and its submit fit a narrow host without horizontal overflow.
+#[gpui::test]
+fn the_open_form_fits_a_narrow_host(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Normal);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    cx.simulate_resize(size(px(648.0), px(720.0)));
+    draw(cx);
+    open(&binding, FormMode::Add, cx);
+    let root = cx.debug_bounds("settings-root").expect("root");
+    for selector in [
+        "settings-accounts-content",
+        "settings-pat-form",
+        "settings-token-field",
+        "settings-help-link",
+        "settings-submit-unavailable",
+    ] {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} must be laid out"));
+        assert!(
+            bounds.right() <= root.right() + px(1.0),
+            "{selector} overflows the narrow host: {bounds:?} > {root:?}"
+        );
+    }
+    put(&binding, "preview-jordan", cx);
+    let form = cx.debug_bounds("settings-pat-form").expect("form");
+    let submit = cx
+        .debug_bounds("settings-submit-ready")
+        .expect("ready submit");
+    assert!(submit.right() <= form.right() + px(1.0));
 }

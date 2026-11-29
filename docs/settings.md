@@ -22,6 +22,24 @@
 
 PAT 表单默认收起。Add account 和账户行 Replace PAT 在列表下方打开表单，替换绑定被点击身份，允许目标为非当前账户。当前账户用 Current 标记，不生成 Switch 控件。账户状态来自服务权威目录，Verified、PendingVerification、MissingCredential、CredentialUnavailable、过期/拒绝与连接失败保持区别。
 
+### 状态语气与表单几何
+
+状态文案与颜色由 `src/ui/settings/accounts.rs::authorization` 一处映射，行和操作消息共用同一 tone：
+
+| 状态 | 文案 | tone | 含义 |
+| --- | --- | --- | --- |
+| `Verified` | Verified in this session | success | 本次运行 `GET /user` 成功核验了该身份 |
+| `PendingVerification` | Not verified in this session | info（muted） | 重启恢复的存档记录；不是可操作问题 |
+| `MissingCredential` / `CredentialUnavailable` | Credential missing / unavailable · Replace PAT 等 | warning | 访问实际缺失或不可读，需要替换或重验 |
+| `VerificationFailed(Unauthorized)` | Authorization expired or rejected · Replace PAT | warning | 凭据被拒绝，需要替换 |
+| 其他 `VerificationFailed`（含网络/超时） | Verification failed / Could not connect · … | warning | 本次核验失败，可重试 |
+
+`PendingVerification` 是重启后的普通状态，不再用 warning 颜色，也不显示“Revalidate to check”的命令式提示；每行保留显式 Revalidate 控件，作为取得当前访问证据的唯一入口。自动仓库读取（包括缓存或与账户无关的读取）即使成功也不推进为 `Verified`，行状态只反映服务权威目录。
+
+Add/Replace 表单与已保存列表之间只画一条 1px 分隔：行分隔只在账户之间绘制，表单自身不再叠加 `border_t`，因此收起时没有尾随分隔线，展开时也只有一条。表单外层间距（标题与说明 8px，内容区 20/16px，行内 10px/6px）比原先 24px 级间距更紧；标题、说明、输入标签与帮助链接左对齐，`About Classic PAT and permissions` 与 `Create a Classic PAT on GitHub` 只占标签宽度（列布局不再拉伸并居中链接）。
+
+表单提交控件的可读性：可提交时为 Ely primary；验证中为 `Button::loading(true)`（同宽占位 + 全对比 spinner，忽略按压）；字段为空时为本地绘制的不可用控件（`sunken` 背景、`border` 边框、全不透明 `fg_muted` 文本、role Button + aria 名称/原因、非 Tab stop）。Ely 的 disabled 样式会把整个控件压到 45% 不透明度，主按钮文字在浅色与深色下约 1.6:1，不可读；因此空字段不再使用 disabled primary。空字段的验证门槛不变：`SettingsBinding::submit` 与控制器仍拒绝空 token，网络请求不会发出。
+
 ## 宿主接口与状态归属
 
 源码在 [`src/ui/settings/`](../src/ui/settings/mod.rs)，已在 [`src/ui/mod.rs`](../src/ui/mod.rs) 注册为 `pub(crate) mod settings`，由正式 `Shell` 通过 `MountedPage::Settings`（[`src/app/pages/mod.rs`](../src/app/pages/mod.rs)）挂载，同时也由 [`examples/settings.rs`](../examples/settings.rs) 独立预览。
@@ -38,7 +56,7 @@ let settings = cx.new(|cx| SettingsView::new(binding, window, cx));
 - `Shell::island` 在 `MountedPage::Settings` 已挂载时不开启外层 `outer_scroll` 与 `page_bar`，由 `SettingsView` 独占页面纵向滚动条与窄态横向分类滚动。
 - `Shell::focus_accounts_form`（例如登出态点击侧栏账户行）在当前 `MountedPage::Settings` 上打开 `FormMode::Add` 并聚焦 masked PAT 输入框。
 - 切换离开标签页时 `MountedPage::suspend` 调用 `SettingsView::cancel_interactions` 清理滚动交互；关闭标签页时从 `Shell::pages` 移除并释放实体。`Shell::sidebar_keys` 持有弱引用，确保关闭窗口时 `Shell -> SettingsView -> SettingsBinding -> Accounts` 链路正常析构并关闭后台运行时。
-- Binding 只持有表单模式、目标、帮助显隐、输入实体与返回焦点。输入为 Ely masked TextInput + PasswordInput，视图展示数据不含 PAT。
+- Binding 只持有表单模式、目标、帮助显隐、输入实体、Add/Replace/帮助链接的焦点句柄与返回焦点。输入为 Ely masked TextInput + PasswordInput，视图展示数据不含 PAT。帮助链接持有稳定焦点句柄，Tab 顺序固定且 Enter/Space 与点击等效。
 - 提交把输入直接移交现有控制器 `submit`，立即重建输入实体以释放秘密与撤销历史。控制器负责验证、提交、in-flight、取消 generation、旧响应与权威对账，详见[现有账户契约](account-ui-preview.md)。关闭表单不宣称在途提交已回滚。
 - 成功收起根据权威账户目录的身份/授权代次变化判定，不依赖控制器最新状态；成功提交后的自动仓库读取失败属于独立消息，不会让已提交的表单保持打开或误报 PAT 未保存。控制器自身的失败与部分成功消息保留。完成/取消返回 Add account 或原行 Replace PAT；Enter/Esc 先检查 IME marked range，组合输入不被当作提交/取消。
 - 头像直接复用 `ui::avatar` 的圆形绘制与空 mask 防护。主题、字号、字体和公共滚动条均沿用当前 Ely/应用 token；不引入新的主题或 scrollbar 算法。
@@ -68,6 +86,6 @@ git diff --check
 
 ## 验证边界
 
-行为测试位于组件旁，使用现有 Cargo example 的聚焦测试命令 `node scripts/verify.mjs -- cargo test --locked --example settings settings::`，不新增 `tests/settings.rs` 整应用测试 target。测试检查真实服务回调、非当前替换目标、身份不匹配、取消/显隐/掩码/焦点、重复提交、授权状态和窄态布局。
+行为测试位于组件旁，使用现有 Cargo example 的聚焦测试命令 `node scripts/verify.mjs -- cargo test --locked --example settings settings::`，不新增 `tests/settings.rs` 整应用测试 target。测试检查真实服务回调、非当前替换目标、身份不匹配、取消/显隐/掩码/焦点、重复提交、授权状态和窄态布局；另覆盖恢复账户在仓库读取成功后仍保持中性状态、拒绝/已验证按账户区分、列表与表单只有一条分隔、帮助链接左对齐与键盘激活、空/忙碌提交状态与验证门槛，以及不可用提交和 primary 提交在 Ely 浅色与产品深色 palette 下的 WCAG AA 对比度。
 
 GPUI 测试平台不是 Windows 原生输入、IME 或真实绘制证据；HTML/PNG 仅作批准设计参考。实际执行结果、原生预览记录及未覆盖项维护在[本任务开发日志](devlog/2026-11-01-settings-accounts.md)。真实 PAT、正式 Shell 组合和非 Windows 产品验收不在本任务的证明范围。
