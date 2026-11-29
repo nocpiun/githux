@@ -14,10 +14,11 @@ use ely_core::{
     theme::{ActiveTheme, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, EmptyView,
+    AnyElement, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, CursorStyle, EmptyView,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    Styled, Task, TextAlign, Window, div, list, prelude::*, px, relative,
+    ListState, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Task, TextAlign, Window, div, list,
+    prelude::*, px, relative,
 };
 
 use super::{
@@ -61,6 +62,10 @@ struct NestedStyle<'a> {
     rhythm: Rhythm,
     mono: &'a SharedString,
     radius: gpui::Rems,
+    /// Code-fence text size at the top level.
+    sm: Pixels,
+    /// Language-label size.
+    xs: Pixels,
 }
 
 /// One pointer hit inside a paragraph.
@@ -147,6 +152,25 @@ pub struct MarkdownView {
     image_board: Option<Rc<RefCell<ImageBoard>>>,
     /// The fixed repository context relative pictures resolve against.
     resource_context: Option<crate::ui::reader::ResourceContext>,
+    /// Horizontal offsets of code fences, keyed by their document unit index.
+    /// A fence's bytes never wrap, so the owner can scroll the wide line.
+    code_scrolls: Rc<RefCell<std::collections::HashMap<usize, ScrollHandle>>>,
+    /// The one code-fence bar currently shown: a fence is hovered or its thumb
+    /// is being dragged. Only one fence's bar is built at a time, so the shared
+    /// bar identity stays unique without a second scrollbar implementation.
+    code_bars: crate::ui::scroll::Bars,
+    /// The fence whose bar is built this frame.
+    code_bar_block: Option<usize>,
+    /// The fence the pointer really rests on, so a stale leave event from a
+    /// fence the pointer already left cannot fade out the new owner's bar.
+    code_hovered: Option<usize>,
+    /// Latest pointer position in window coordinates. GPUI suppresses hover
+    /// listeners while a thumb drag is live, so a release needs this to find
+    /// the fence that is really under the pointer.
+    pointer: Point<Pixels>,
+    code_bar_opacity: f32,
+    /// Monotonic clock for the code-fence bar's fade and drag bookkeeping.
+    clock: super::super::ScrollClock,
     _focus_loss: Option<gpui::Subscription>,
 }
 
@@ -189,6 +213,13 @@ impl MarkdownView {
             visible_units: Default::default(),
             image_board: None,
             resource_context: None,
+            code_scrolls: Default::default(),
+            code_bars: crate::ui::scroll::Bars::new(),
+            code_bar_block: None,
+            code_hovered: None,
+            pointer: Point::default(),
+            code_bar_opacity: 0.0,
+            clock: super::super::ScrollClock::new(),
             _focus_loss: None,
         };
         // Losing focus ends the gesture: a later move must not keep extending
@@ -251,6 +282,7 @@ impl MarkdownView {
     /// background pool.
     pub fn reset(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.motion.cancel();
+        self.clear_code_scrolls();
         self.generation += 1;
         self.text = text.into();
         self.pending_top = true;
@@ -380,6 +412,7 @@ impl MarkdownView {
         self.paragraph_ranges.borrow_mut().clear();
         self.block_bounds.borrow_mut().clear();
         self.picture_hits.borrow_mut().clear();
+        self.clear_code_scrolls();
         let old = self.parsed.blocks.len();
         let new = read.blocks.len();
         if old == 0 && new > 0 {
@@ -402,6 +435,157 @@ impl MarkdownView {
 
     pub fn on_link(&mut self, handler: impl Fn(&str, &mut Window, &mut App) + 'static) {
         self.on_link = Some(std::rc::Rc::new(handler));
+    }
+
+    /// Milliseconds on this view's monotonic clock, for the shared bar's fade
+    /// and thumb-drag bookkeeping.
+    fn now_ms(&self) -> u64 {
+        self.clock.ms()
+    }
+
+    /// Freezes this document's code-bar clock for tests.
+    #[cfg(test)]
+    pub(crate) fn pin_code_clock(&mut self, ms: u64) {
+        self.clock.pin(ms);
+    }
+
+    /// The fence currently owning the code bar and the opacity last sampled.
+    #[cfg(test)]
+    pub(crate) fn code_bar(&self) -> (Option<usize>, f32) {
+        (self.code_bar_block, self.code_bar_opacity)
+    }
+
+    /// Whether a code-bar thumb drag is still recorded.
+    #[cfg(test)]
+    pub(crate) fn code_bar_dragging(&self) -> bool {
+        self.code_bars.dragging().is_some()
+    }
+
+    /// Drops per-fence horizontal offsets that belong to the replaced text.
+    fn clear_code_scrolls(&mut self) {
+        if let Some(block) = self.code_bar_block
+            && let Some(handle) = self.code_scrolls.borrow().get(&block).cloned()
+        {
+            self.code_bars.cancel(&handle);
+        }
+        self.code_bar_block = None;
+        self.code_hovered = None;
+        self.code_bar_opacity = 0.0;
+        self.code_scrolls.borrow_mut().clear();
+    }
+
+    fn reduced_motion(&self, cx: &App) -> bool {
+        cx.theme().reduced_motion || cx.reduce_motion()
+    }
+
+    /// Tracks which fence owns the one visible code scrollbar. Leaving a fence
+    /// keeps its block until the fade completes; entering another hands the bar
+    /// over immediately. A thumb drag keeps the bar on the fence it started
+    /// from, wherever the pointer travels.
+    fn hover_code(&mut self, unit: usize, hovered: bool, cx: &mut Context<Self>) {
+        // Keep the pointer's real hover current even during a thumb drag; only
+        // the displayed owner is pinned to the fence the drag started from.
+        if hovered {
+            self.code_hovered = Some(unit);
+        } else if self.code_hovered == Some(unit) {
+            // A leave from a fence the pointer already left (the new owner's
+            // enter can arrive first) must not fade out the new owner's bar.
+            self.code_hovered = None;
+        } else {
+            return;
+        }
+        if self.code_bars.dragging().is_none() {
+            let now = self.now_ms();
+            let reduced = self.reduced_motion(cx);
+            if hovered {
+                self.code_bar_block = Some(unit);
+            }
+            self.code_bars
+                .hover(self.code_hovered.is_some(), now, reduced);
+        }
+        cx.notify();
+    }
+
+    /// The innermost code fence rendered this frame whose scroll viewport
+    /// contains `at`.
+    ///
+    /// A virtualized list unmounts offscreen fences without clearing their
+    /// retained handles, so only units laid out in the current frame may take
+    /// part - the same rule [`Self::hit_in`] uses for paragraphs. Otherwise a
+    /// stale offscreen handle could claim a release over blank space.
+    fn code_fence_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let visible = self.visible_units.borrow();
+        let scrolls = self.code_scrolls.borrow();
+        let mut best: Option<(f32, usize)> = None;
+        for (unit, handle) in scrolls.iter() {
+            if !visible.contains(unit) {
+                continue;
+            }
+            let bounds = handle.bounds();
+            if bounds.size.width <= Pixels::ZERO || !bounds.contains(&at) {
+                continue;
+            }
+            let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+            if best.is_none_or(|(known, _)| area < known) {
+                best = Some((area, *unit));
+            }
+        }
+        best.map(|(_, unit)| unit)
+    }
+
+    /// Ends a code-bar thumb drag the platform released, including a release
+    /// outside the fence or the reader. The shared `Bar` only reports drag
+    /// starts, so without this the bar stays pinned to its first fence and
+    /// later hovers are ignored forever.
+    pub(crate) fn settle_code_bar(&mut self, cx: &App) -> bool {
+        if self.code_bars.dragging().is_none() || cx.has_active_drag() {
+            return false;
+        }
+        let Some(handle) = self
+            .code_bar_block
+            .and_then(|unit| self.code_scrolls.borrow().get(&unit).cloned())
+        else {
+            return false;
+        };
+        let settled = self
+            .code_bars
+            .settle(&handle, self.now_ms(), self.reduced_motion(cx));
+        if settled {
+            // A drag suppresses hover listeners, so the recorded pointer is the
+            // only evidence of what the pointer really rests on after release:
+            // reconcile both the fade's hover and the displayed owner from it.
+            self.code_hovered = self.code_fence_at(self.pointer);
+            if let Some(unit) = self.code_hovered {
+                self.code_bar_block = Some(unit);
+            }
+            self.code_bars.hover(
+                self.code_hovered.is_some(),
+                self.now_ms(),
+                self.reduced_motion(cx),
+            );
+        }
+        settled
+    }
+
+    /// Advances the code bar's fade once per frame and asks for another frame
+    /// only while it is still moving.
+    ///
+    /// The first sample of a fade-in can be exactly zero opacity, so the owner
+    /// is only forgotten once the fade has settled out; clearing it on
+    /// `opacity <= 0` would drop the fence mid-fade and lose the hover.
+    fn tick_code_bar(&mut self, window: &mut Window, cx: &App) {
+        self.settle_code_bar(cx);
+        let now = self.now_ms();
+        self.code_bar_opacity = self.code_bars.opacity(now);
+        if self.code_bars.is_animating() {
+            window.request_animation_frame();
+        }
+        if !self.code_bars.is_animating()
+            && self.code_bars.dragging().is_none()
+            && self.code_bar_opacity <= 0.0
+        {
+            self.code_bar_block = None;
+        }
     }
 
     /// The document-wide selection, in offsets of [`Self::selected_text`]'s
@@ -445,7 +629,22 @@ impl MarkdownView {
     /// Ends transient gestures while preserving the completed selection for later copy.
     pub(crate) fn cancel_gesture(&mut self, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.cancel_code_bar();
         self.end_drag(cx);
+    }
+
+    /// Drops the code bar's drag and fade without waiting for a frame: the
+    /// window lost focus or the document is being replaced.
+    fn cancel_code_bar(&mut self) {
+        if let Some(handle) = self
+            .code_bar_block
+            .and_then(|unit| self.code_scrolls.borrow().get(&unit).cloned())
+        {
+            self.code_bars.cancel(&handle);
+            self.code_bar_opacity = 0.0;
+        }
+        self.code_hovered = None;
+        self.code_bar_block = None;
     }
 
     /// Copies the selection; false when there is nothing to copy.
@@ -786,6 +985,8 @@ impl MarkdownView {
             rhythm,
             mono: &mono,
             radius,
+            sm: px(sm),
+            xs: px(xs),
         };
         if let Block::Image { alt, .. } = block
             && !alt.is_empty()
@@ -832,6 +1033,7 @@ impl MarkdownView {
                                         ("quote", format!("{ix}-{at}")),
                                         block,
                                         nested_style,
+                                        cx,
                                     )
                                 })
                                 .collect::<Vec<_>>(),
@@ -839,85 +1041,15 @@ impl MarkdownView {
                     )
                     .into_any_element()
             }
-            Block::Code { language, text } => {
-                let styles = match language.as_deref() {
-                    Some(name) => ely_core::forms::syntax_fenced(name)
-                        .map_or_else(Vec::new, |syntax| {
-                            ely_core::forms::code_highlights_with(text, syntax, cx)
-                        }),
-                    None => ely_core::forms::code_highlights(text, cx),
-                };
-                let highlights = styles.into_iter().map(|(range, highlight)| {
-                    let mut style = gpui::HighlightStyle {
-                        color: Some(highlight.color),
-                        font_weight: highlight.weight,
-                        font_style: highlight.italic.then_some(gpui::FontStyle::Italic),
-                        background_color: highlight.background,
-                        ..gpui::HighlightStyle::default()
-                    };
-                    if highlight.strike {
-                        style.strikethrough = Some(gpui::StrikethroughStyle {
-                            thickness: gpui::px(1.0),
-                            color: Some(highlight.color),
-                        });
-                    }
-                    (range, style)
-                });
-                // A code block is selectable like prose: its own unit range,
-                // real glyph layout, and the document's selection drawn over
-                // it. No padding is inserted into the copied bytes.
-                let unit = self.next_unit(ix, &unit_cursor);
-                let code_inline = Inline {
-                    text: text.clone(),
-                    styles: Vec::new(),
-                    links: Vec::new(),
-                    cell_images: Vec::new(),
-                };
-                // The language label is a real element above the code body.
-                // Shifting it up fixes the old centred gap without moving the
-                // code rows.
-                let (cell_x, _) = rhythm.cell_padding();
-                div()
-                    .debug_selector(move || format!("markdown-code-block-{ix}"))
-                    .flex()
-                    .flex_col()
-                    .rounded(radius)
-                    .bg(colors.sunken)
-                    .px(cell_x)
-                    .pb(rhythm.code_padding())
-                    .pt(px(body * 0.5))
-                    .font_family(mono.clone())
-                    .text_size(px(sm))
-                    .text_color(colors.syntax.variable)
-                    .when_some(language.clone(), |block, language| {
-                        block.child(
-                            div()
-                                .debug_selector(move || format!("markdown-code-language-{ix}"))
-                                .mb_1()
-                                .relative()
-                                .top(gpui::px(-6.0))
-                                .text_size(gpui::px(xs))
-                                .text_color(colors.fg_subtle)
-                                .child(language),
-                        )
-                    })
-                    .child(
-                        div()
-                            .debug_selector(move || format!("markdown-code-text-{ix}"))
-                            .child(
-                                // Syntax colours come from the same run
-                                // builder as prose, so selection coordinates
-                                // and glyph positions stay shared.
-                                self.paragraph_unit(
-                                    gpui::ElementId::Name(format!("reader-code-{ix}").into()),
-                                    &code_inline,
-                                    unit,
-                                )
-                                .code(highlights.collect()),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            Block::Code { language, text } => self.code_block(
+                ix,
+                self.next_unit(ix, &unit_cursor),
+                language.as_deref(),
+                text,
+                false,
+                nested_style,
+                cx,
+            ),
             Block::List {
                 start,
                 items,
@@ -961,6 +1093,7 @@ impl MarkdownView {
                                                     ("list", format!("{ix}-{at}-{sub}")),
                                                     block,
                                                     nested_style,
+                                                    cx,
                                                 )
                                             })
                                             .collect::<Vec<_>>(),
@@ -1061,6 +1194,7 @@ impl MarkdownView {
                         ("center", format!("{ix}-{at}")),
                         block,
                         nested_style,
+                        cx,
                     )
                 }))
                 .into_any_element(),
@@ -1092,6 +1226,7 @@ impl MarkdownView {
                                     ("footnote", format!("{ix}-{at}")),
                                     block,
                                     nested_style,
+                                    cx,
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1153,8 +1288,9 @@ impl MarkdownView {
         id: (&'static str, String),
         block: &Block,
         style: NestedStyle<'_>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.nested_keyed(ix, units, id, block, style)
+        self.nested_keyed(ix, units, id, block, style, cx)
     }
 
     fn nested_keyed(
@@ -1164,12 +1300,13 @@ impl MarkdownView {
         id: (&'static str, String),
         block: &Block,
         style: NestedStyle<'_>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let NestedStyle {
             colors,
             rhythm,
-            mono,
             radius,
+            ..
         } = style;
         let body = rhythm.body();
         let key = gpui::ElementId::Name(format!("reader-{}-{}", id.0, id.1).into());
@@ -1185,19 +1322,15 @@ impl MarkdownView {
                 .text_color(colors.fg)
                 .child(self.paragraph_unit(key, inline, self.next_unit(ix, units)))
                 .into_any_element(),
-            Block::Code { text, .. } => {
-                // The model registered this code block as a unit; consume it
-                // so the next paragraph maps to its own range.
-                let _ = self.next_unit(ix, units);
-                div()
-                    .px(rhythm.code_padding())
-                    .py(px(body * 0.4))
-                    .rounded(radius)
-                    .bg(colors.sunken)
-                    .font_family(mono.clone())
-                    .child(text.clone())
-                    .into_any_element()
-            }
+            Block::Code { language, text } => self.code_block(
+                ix,
+                self.next_unit(ix, units),
+                language.as_deref(),
+                text,
+                true,
+                style,
+                cx,
+            ),
             Block::List {
                 start,
                 items,
@@ -1240,6 +1373,7 @@ impl MarkdownView {
                                                             (id.0, format!("{}-{at}-{sub}", id.1)),
                                                             block,
                                                             style,
+                                                            cx,
                                                         )
                                                     })
                                                     .collect::<Vec<_>>(),
@@ -1269,6 +1403,7 @@ impl MarkdownView {
                                         (id.0, format!("{}-quote-{at}", id.1)),
                                         block,
                                         style,
+                                        cx,
                                     )
                                 })
                                 .collect::<Vec<_>>(),
@@ -1355,6 +1490,7 @@ impl MarkdownView {
                                     (id.0, format!("{}-fn-{at}", id.1)),
                                     block,
                                     style,
+                                    cx,
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1379,7 +1515,14 @@ impl MarkdownView {
                 .items_center()
                 .gap(rhythm.block())
                 .children(blocks.iter().enumerate().map(|(at, block)| {
-                    self.nested(ix, units, ("center", format!("{ix}-{at}")), block, style)
+                    self.nested(
+                        ix,
+                        units,
+                        ("center", format!("{ix}-{at}")),
+                        block,
+                        style,
+                        cx,
+                    )
                 }))
                 .into_any_element(),
             Block::Image { url, hints, .. } => self
@@ -1790,6 +1933,192 @@ impl MarkdownView {
             })
     }
 
+    /// One code fence, shared by the top level and nested containers.
+    ///
+    /// Only an explicitly supported language gets syntax colours; an unlabelled
+    /// or unknown fence stays plain preformatted text. Bytes, spaces and hard
+    /// line breaks are never rewritten, and a long row is not wrapped: the
+    /// fence scrolls horizontally through the shared bar instead.
+    #[allow(clippy::too_many_arguments)]
+    fn code_block(
+        &self,
+        ix: usize,
+        unit: (usize, std::ops::Range<usize>),
+        language: Option<&str>,
+        text: &str,
+        nested: bool,
+        style: NestedStyle<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let NestedStyle {
+            colors,
+            rhythm,
+            mono,
+            radius,
+            sm,
+            xs,
+        } = style;
+        let body = rhythm.body();
+        let unit_index = unit.0;
+        let styles = language
+            .and_then(ely_core::forms::syntax_fenced)
+            .map_or_else(Vec::new, |syntax| {
+                ely_core::forms::code_highlights_with(text, syntax, cx)
+            });
+        let highlights = styles.into_iter().map(|(range, highlight)| {
+            let mut style = gpui::HighlightStyle {
+                color: Some(highlight.color),
+                font_weight: highlight.weight,
+                font_style: highlight.italic.then_some(gpui::FontStyle::Italic),
+                background_color: highlight.background,
+                ..gpui::HighlightStyle::default()
+            };
+            if highlight.strike {
+                style.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: gpui::px(1.0),
+                    color: Some(highlight.color),
+                });
+            }
+            (range, style)
+        });
+        // A code block is selectable like prose: its own unit range, real glyph
+        // layout, and the document's selection drawn over it. No padding is
+        // inserted into the copied bytes.
+        let code_inline = Inline {
+            text: text.to_string(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            cell_images: Vec::new(),
+        };
+        let handle = self
+            .code_scrolls
+            .borrow_mut()
+            .entry(unit_index)
+            .or_default()
+            .clone();
+        let paragraph = self
+            .paragraph_unit(
+                gpui::ElementId::Name(format!("reader-code-{unit_index}").into()),
+                &code_inline,
+                unit,
+            )
+            .code(highlights.collect())
+            .nowrap();
+        let (block_selector, language_selector, text_selector, scroll_selector) = if nested {
+            (
+                format!("markdown-nested-code-block-{unit_index}"),
+                format!("markdown-nested-code-language-{unit_index}"),
+                format!("markdown-nested-code-text-{unit_index}"),
+                format!("markdown-nested-code-scroll-{unit_index}"),
+            )
+        } else {
+            (
+                format!("markdown-code-block-{ix}"),
+                format!("markdown-code-language-{ix}"),
+                format!("markdown-code-text-{ix}"),
+                format!("markdown-code-scroll-{ix}"),
+            )
+        };
+        let bar = if self.code_bar_block == Some(unit_index) {
+            let this = cx.entity().downgrade();
+            let owner = cx.entity_id();
+            let target = handle.clone();
+            let scrolls = self.code_scrolls.clone();
+            crate::ui::scroll::Bar {
+                target: &target,
+                id: crate::ui::scroll::BarId {
+                    owner,
+                    name: "markdown-code-scrollbar",
+                    axis: Axis::Horizontal,
+                },
+                placement: crate::ui::scroll::Placement::overlay(1.5, 8.0),
+                style: crate::ui::scroll::Style::DEFAULT,
+                opacity: self.code_bar_opacity,
+                on_drag: std::rc::Rc::new(move |axis, active, _window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        let handle = scrolls.borrow().get(&unit_index).cloned();
+                        if let Some(handle) = handle {
+                            view.code_bars.drag(
+                                &handle,
+                                axis,
+                                active,
+                                view.now_ms(),
+                                view.reduced_motion(cx),
+                            );
+                        }
+                        cx.notify();
+                    });
+                }),
+            }
+            .render(cx)
+        } else {
+            div().into_any_element()
+        };
+        let (cell_x, _) = rhythm.cell_padding();
+        let (pad_x, pad_top, pad_bottom) = if nested {
+            (rhythm.code_padding(), px(body * 0.4), px(body * 0.4))
+        } else {
+            (cell_x, px(body * 0.5), rhythm.code_padding())
+        };
+        div()
+            .id(gpui::ElementId::Name(
+                format!("reader-code-block-{unit_index}").into(),
+            ))
+            .debug_selector(move || block_selector)
+            .flex()
+            .flex_col()
+            .rounded(radius)
+            .bg(colors.sunken)
+            .px(pad_x)
+            .pt(pad_top)
+            .pb(pad_bottom)
+            .font_family(mono.clone())
+            .text_size(if nested { px(body) } else { sm })
+            .text_color(colors.syntax.variable)
+            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                view.hover_code(unit_index, *hovered, cx);
+            }))
+            .when_some(language.map(str::to_string), |block, language| {
+                block.child(
+                    div()
+                        .debug_selector(move || language_selector)
+                        .mb_1()
+                        .relative()
+                        .top(gpui::px(-6.0))
+                        .text_size(xs)
+                        .text_color(colors.fg_subtle)
+                        .child(language),
+                )
+            })
+            .child(
+                // The scroll viewport is exactly as wide as the fence. Only
+                // the preformatted content inside scrolls; the language label
+                // and the shared bar stay put.
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id(gpui::ElementId::Name(
+                                format!("reader-code-scroll-{unit_index}").into(),
+                            ))
+                            .debug_selector(move || scroll_selector)
+                            .w_full()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&handle)
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .child(div().debug_selector(move || text_selector).child(paragraph)),
+                    )
+                    .child(bar),
+            )
+            .into_any_element()
+    }
+
     /// Whether a Markdown address really navigates.
     ///
     /// The cursor uses the same resolution the press path uses, so a refused
@@ -1893,6 +2222,7 @@ impl MarkdownView {
     /// so selection units, links, code, tables and pictures behave exactly as in
     /// the virtualized viewport. Only the sizing differs.
     fn render_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.tick_code_bar(window, cx);
         let horizontal = window.rem_size() * 0.5;
         self.visible_units.borrow_mut().clear();
         self.picture_hits.borrow_mut().clear();
@@ -1918,6 +2248,7 @@ impl MarkdownView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.pointer = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     match view.hit_at_live(event.position) {
@@ -1952,6 +2283,7 @@ impl MarkdownView {
                 },
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                view.pointer = event.position;
                 view.hover(event.position, cx);
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
@@ -1961,14 +2293,22 @@ impl MarkdownView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |view, _, window, cx| {
+                cx.listener(move |view, event: &gpui::MouseUpEvent, window, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
+                    view.settle_code_bar(cx);
                     view.click(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.end_drag(cx)),
+                cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
+                    view.pointer = event.position;
+                    view.end_drag(cx);
+                    if view.settle_code_bar(cx) {
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
@@ -1993,6 +2333,7 @@ impl Render for MarkdownView {
         if self.layout.is_flow() {
             return self.render_flow(window, cx);
         }
+        self.tick_code_bar(window, cx);
         let colors = cx.theme().colors.clone();
         let repository_layout = self.layout == crate::ui::reader::MarkdownLayout::Repository;
         let horizontal = window.rem_size() * 0.5
@@ -2034,6 +2375,7 @@ impl Render for MarkdownView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.pointer = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     let hit = view.hit_at_live(event.position);
@@ -2075,6 +2417,7 @@ impl Render for MarkdownView {
                 },
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                view.pointer = event.position;
                 view.hover(event.position, cx);
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
@@ -2084,14 +2427,22 @@ impl Render for MarkdownView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |view, _, window, cx| {
+                cx.listener(move |view, event: &gpui::MouseUpEvent, window, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
+                    view.settle_code_bar(cx);
                     view.click(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.end_drag(cx)),
+                cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
+                    view.pointer = event.position;
+                    view.end_drag(cx);
+                    if view.settle_code_bar(cx) {
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;

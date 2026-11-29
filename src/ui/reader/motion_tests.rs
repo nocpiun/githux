@@ -24,6 +24,7 @@ fn pin(reader: &Entity<ReaderView>, ms: u64, cx: &mut VisualTestContext) {
     }
     reader.update(cx, |reader, cx| {
         reader.pin_scrollbar_clock(ms);
+        reader.pin_code_bar_clock(ms, cx);
         if let Some(source) = reader.source() {
             source.update(cx, |source, cx| {
                 source.pin_scrollbar_clock(ms);
@@ -529,4 +530,110 @@ fn two_readers_and_retained_hidden_reader_have_separate_motion(cx: &mut TestAppC
     );
     pin(&b, 200, cx);
     assert!(offset(&b, cx).y < px(0.0));
+}
+
+/// A fence's horizontal bar keeps its owner across the whole fade, including
+/// the first sample where the shared opacity is still exactly zero, and hands
+/// the bar over when the pointer moves to another fence.
+#[gpui::test]
+fn code_bar_owner_survives_first_zero_sample_and_follows_the_hover(cx: &mut TestAppContext) {
+    let fence = |label: &str| {
+        format!(
+            "```\n{label} {}\n```\n\n",
+            "very-long-unbroken-token-".repeat(12)
+        )
+    };
+    let text = format!(
+        "{}prose between the fences.\n\n{}",
+        fence("first"),
+        fence("second")
+    );
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text,
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(420.0), px(700.0)));
+    pin(&reader, 0, cx);
+    let first = cx.debug_bounds("markdown-code-scroll-0").unwrap();
+    let second = cx.debug_bounds("markdown-code-scroll-2").unwrap();
+
+    // Enter the first fence while the clock is pinned at the fade's start.
+    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, Some(0), "the first fade-in sample keeps its owner");
+    assert_eq!(opacity, 0.0, "the shared bar starts at zero opacity");
+
+    // A frame at that same instant must not drop the owner.
+    cx.update(|w, cx| w.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let (owner, _) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(
+        owner,
+        Some(0),
+        "a zero-opacity sample mid fade-in must not forget the hovered fence"
+    );
+
+    // Halfway through the fade the real bar is drawn.
+    pin(&reader, 70, cx);
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, Some(0));
+    assert!(
+        opacity > 0.0 && opacity < 1.0,
+        "the fade is still running: {opacity}"
+    );
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_some());
+
+    // Settled: still the first fence, fully visible.
+    pin(&reader, 200, cx);
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, Some(0));
+    assert_eq!(opacity, 1.0);
+
+    // Moving to the second fence hands the bar over in the same frame.
+    cx.simulate_mouse_move(second.center(), None, Modifiers::none());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, Some(2), "the new fence owns the one shared bar");
+    assert_eq!(opacity, 1.0, "handover keeps the painted opacity");
+
+    // Leaving the second fence fades out and forgets the owner only at rest.
+    let between = cx.debug_bounds("markdown-block-1").unwrap().center();
+    cx.simulate_mouse_move(between, None, Modifiers::none());
+    cx.run_until_parked();
+    pin(&reader, 260, cx);
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, Some(2), "a fading-out fence keeps its owner");
+    assert!(opacity > 0.0 && opacity < 1.0, "fading out: {opacity}");
+    pin(&reader, 500, cx);
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .unwrap();
+    assert_eq!(owner, None, "a settled fade-out releases the owner");
+    assert_eq!(opacity, 0.0);
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_none());
 }

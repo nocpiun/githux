@@ -196,7 +196,7 @@ scroll::cancel_region(&mut bars, &motion);
 
 PR #27 已合并。源码视图使用真实 `UniformListScrollHandle` 的 `base_handle`，Markdown 使用本地 `MarkdownView::list_state()` 的真实 `ListState`；两者通过 `Bar` / `Bars` 共用外观、几何、拖动与 Fade，没有额外自绘 scrollbar。源码视图保留双轴及右下角避让，Markdown 的 `ListState` 适配仅支持纵向。模块归属和验收边界见 [只读阅读器](content-reader.md#滚动条共享核心)。
 
-本轮 reader-motion 将 Source 的真实 `base_handle` 包装为持久 `Motion<ScrollHandle>`，MarkdownView 的真实列表包装为持久 `Motion<ListState>`。Bar 与 wheel 使用同一实例；reader 的已有时钟同时驱动 wheel tick 和独立 fade，仅未完成时请求后续帧。Source 的 Shift/原生 x 与 y 分别归属横纵轴，Markdown 只接纵轴。当前本地 Markdown 的 code/table 采用换行布局，没有内层横向 ScrollHandle；没有为迁移新增假目标或改变表格字号/代码样式。
+本轮 reader-motion 将 Source 的真实 `base_handle` 包装为持久 `Motion<ScrollHandle>`，MarkdownView 的真实列表包装为持久 `Motion<ListState>`。Bar 与 wheel 使用同一实例；reader 的已有时钟同时驱动 wheel tick 和独立 fade，仅未完成时请求后续帧。Source 的 Shift/原生 x 与 y 分别归属横纵轴，Markdown 文档列表只接纵轴。2026-11-29 起 Markdown 代码块另有内层横向 `ScrollHandle`（每个代码块一个，同一时刻只构建一条共享 `Bar`，`restrict_scroll_to_axis` 让原生横向输入只作用于该块）；表格仍是换行布局，没有新增内层横向目标，字号/样式未变。
 
 thumb hook、程序 set-offset、选择按下、reset/adopt、正文替换、Esc、窗口失活/隐藏以及 keyed 元素状态释放会清理旧目标；真实 ListState 测量与 drag hooks 保留。宿主失效账户上下文时可调用兼容新增的 `ReaderView::cancel_interactions(cx)`。保留实体但不再渲染的宿主由 GPUI keyed-state release 清理，dispose 另有 release hook。GPUI 受控事件测试与本机原生预览的证据边界见 [本轮日志](devlog/2026-10-28-reader-motion.md)，最终手感仍须负责人验收。
 

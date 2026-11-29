@@ -2298,6 +2298,18 @@ fn nested_code_before_a_linked_paragraph_keeps_their_own_text(cx: &mut TestAppCo
     );
     cx.simulate_resize(gpui::size(px(800.0), px(500.0)));
     frames(cx);
+    // The nested fence registers the same selectable preformatted layout as a
+    // top-level one instead of an inert plain child.
+    let code = inline_snapshot(cx, "abc");
+    assert_eq!(code.pieces.len(), 1);
+    assert!(
+        !code.code_fonts.is_empty(),
+        "nested fences use the code font"
+    );
+    assert_eq!(
+        code.syntax_runs, 0,
+        "an unlabelled nested fence stays plain"
+    );
     let layout = inline_snapshot(cx, "Guide");
     cx.simulate_click(layout.pieces[0].text_bounds.center(), Modifiers::none());
     cx.run_until_parked();
@@ -2448,6 +2460,264 @@ fn a_newly_scrolled_in_link_is_clickable(cx: &mut TestAppContext) {
         selection(&reader, cx).start == 0,
         "the press landed in the document, not on stale geometry"
     );
+}
+
+#[gpui::test]
+fn an_unlabelled_fence_is_plain_preformatted_text_that_scrolls(cx: &mut TestAppContext) {
+    let long = "java.lang.IllegalStateException: 很长的错误 🚀 at /very/long/path/that/keeps/going/build/output/classes/ApplicationControllerFactory.java:12345";
+    let trace =
+        format!("java.lang.RuntimeException: boom\n\tat {long}\n\tat app.Main.main(Main.java:10)");
+    let mut body = format!("```\n{trace}\n```\n\nRead this paragraph after the code.\n");
+    for _ in 0..30 {
+        body.push_str("\nFiller paragraph that makes the document taller than its viewport.\n");
+    }
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: body,
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(420.0), px(600.0)));
+    frames(cx);
+    let layout = inline_snapshot(cx, &trace);
+    assert_eq!(
+        layout.syntax_runs, 0,
+        "an unlabelled fence invents no syntax colours"
+    );
+    assert_eq!(
+        layout.pieces.len(),
+        3,
+        "preformatted rows break only at hard line breaks: {:?}",
+        layout.pieces
+    );
+    assert_eq!(
+        layout.bounds.size.height,
+        layout.line_height * 3,
+        "no synthetic wrapping rows"
+    );
+    let long_piece = &layout.pieces[1];
+    let scroll = cx
+        .debug_bounds("markdown-code-scroll-0")
+        .expect("fence drawn");
+    assert!(
+        long_piece.text_bounds.size.width > scroll.size.width + px(100.0),
+        "the long row keeps its literal width: text {} viewport {}",
+        long_piece.text_bounds.size.width,
+        scroll.size.width
+    );
+    let paragraph_before = cx
+        .debug_bounds("markdown-paragraph-1")
+        .expect("next unit drawn");
+    assert!(
+        paragraph_before.top() >= scroll.bottom(),
+        "the next paragraph unit stays below the single-row fence"
+    );
+    cx.simulate_mouse_move(scroll.center(), None, Modifiers::none());
+    frames(cx);
+    let (owner, opacity) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .expect("markdown document");
+    assert_eq!(
+        owner,
+        Some(0),
+        "the real hover keeps the fence as the sole bar owner"
+    );
+    // This suite runs with reduced motion, so the shared fade rests at full
+    // opacity instead of animating; a zero here would mean the owner was lost
+    // and the shared bar would not be built at all.
+    assert_eq!(
+        opacity, 1.0,
+        "the shared bar is drawn at the settled opacity"
+    );
+    assert!(
+        cx.debug_bounds("markdown-code-scrollbar-thumb").is_some(),
+        "hovering the fence exposes the shared horizontal bar"
+    );
+
+    // A native horizontal delta scrolls only this fence.
+    cx.simulate_event(ScrollEvent {
+        position: scroll.center(),
+        delta: ScrollDelta::Pixels(point(px(-120.0), px(0.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: Default::default(),
+        source: gpui::ScrollSource::Pointer,
+    });
+    frames(cx);
+    let shifted = inline_snapshot(cx, &trace);
+    let moved = long_piece.text_bounds.left() - shifted.pieces[1].text_bounds.left();
+    assert!(
+        moved > px(100.0) && moved < px(140.0),
+        "the horizontal wheel moves the fence by its real delta: {moved}"
+    );
+    assert_eq!(
+        cx.debug_bounds("markdown-paragraph-1").unwrap().top(),
+        paragraph_before.top(),
+        "horizontal scrolling does not move the document"
+    );
+
+    // A press maps through the scrolled glyphs: it lands inside the long row,
+    // past its first characters, not at the row start as stale geometry would.
+    let long_start = trace.find('\n').unwrap() + 1;
+    let viewport = cx.debug_bounds("markdown-code-scroll-0").unwrap();
+    let hit = point(
+        viewport.left() + px(8.0),
+        shifted.pieces[1].text_bounds.center().y,
+    );
+    cx.simulate_click(hit, Modifiers::none());
+    frames(cx);
+    let start = reader.read_with(cx, |reader, cx| {
+        reader.markdown().unwrap().read(cx).selection().start
+    });
+    assert!(
+        start > long_start + 3 && start < long_start + long.len(),
+        "the hit lands in the scrolled long row: {start} not in {}..{}",
+        long_start + 3,
+        long_start + long.len()
+    );
+
+    // A vertical wheel over the fence still scrolls the document and leaves
+    // the fence's horizontal offset alone.
+    let before_top = cx.debug_bounds("markdown-paragraph-1").unwrap().top();
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+        modifiers: Modifiers::none(),
+        touch_phase: Default::default(),
+        source: gpui::ScrollSource::Pointer,
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("markdown-paragraph-1").unwrap().top() < before_top,
+        "a vertical wheel over the fence still scrolls the document"
+    );
+    assert_eq!(
+        inline_snapshot(cx, &trace).pieces[1].text_bounds.left(),
+        shifted.pieces[1].text_bounds.left(),
+        "a vertical wheel does not move the fence horizontally"
+    );
+
+    // The copy model keeps every literal byte, spaces and all.
+    cx.simulate_keystrokes("secondary-a");
+    frames(cx);
+    let copied = copy_selection(&reader, cx);
+    assert!(copied.contains(&trace), "verbatim fence text: {copied:?}");
+}
+
+#[gpui::test]
+fn a_supported_labelled_fence_keeps_syntax_colours_without_wrapping(cx: &mut TestAppContext) {
+    let code = "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}";
+    let (_, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: format!("```rust\n{code}\n```"),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(360.0), px(500.0)));
+    frames(cx);
+    let layout = inline_snapshot(cx, code);
+    assert!(
+        layout.syntax_runs > 0,
+        "an explicitly supported language still gets syntax colours"
+    );
+    assert_eq!(layout.pieces.len(), 4, "one row per hard line break");
+    assert_eq!(layout.bounds.size.height, layout.line_height * 4);
+}
+
+#[gpui::test]
+fn a_released_code_bar_thumb_reconciles_the_hover(cx: &mut TestAppContext) {
+    let wide = "very-long-unbroken-token-".repeat(20);
+    let body = format!(
+        "```
+first {wide}
+```
+
+prose between.
+
+```
+second {wide}
+```"
+    );
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: body,
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(420.0), px(600.0)));
+    frames(cx);
+    let first = cx.debug_bounds("markdown-code-scroll-0").unwrap();
+    let second = cx.debug_bounds("markdown-code-scroll-2").unwrap();
+
+    let drag_thumb = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+        frames(cx);
+        let thumb = cx
+            .debug_bounds("markdown-code-scrollbar-thumb")
+            .expect("the hovered fence exposes its thumb");
+        let start = thumb.center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for step in 1..=5 {
+            cx.simulate_mouse_move(
+                start + point(px(6.0 * step as f32), px(0.0)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+        }
+        assert!(
+            reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+            "the thumb drag is owned by the fence bar"
+        );
+        start
+    };
+
+    // Release over blank reader space: the drag ends and the bar is no longer
+    // pinned to the fence it started from.
+    let start = drag_thumb(cx);
+    let reader_area = cx.debug_bounds("reader-markdown").unwrap();
+    cx.simulate_mouse_up(
+        point(start.x + px(40.0), reader_area.bottom() - px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    frames(cx);
+    assert!(
+        !reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+        "a released thumb drag is settled"
+    );
+    let (owner, _) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .expect("markdown document");
+    assert_eq!(
+        owner, None,
+        "releasing over blank space fades the bar out instead of pinning it"
+    );
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_none());
+
+    // Release directly over the second fence: it takes over the bar in the
+    // same frame instead of waiting for a fresh enter event.
+    drag_thumb(cx);
+    cx.simulate_mouse_move(second.center(), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(second.center(), MouseButton::Left, Modifiers::none());
+    frames(cx);
+    assert!(
+        !reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+        "the drag ended over the other fence"
+    );
+    let (owner, _) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .expect("markdown document");
+    assert_eq!(
+        owner,
+        Some(2),
+        "the fence under the release takes over the bar"
+    );
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_some());
 }
 
 #[gpui::test]
