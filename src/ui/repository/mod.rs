@@ -504,6 +504,7 @@ pub struct RepositoryPage {
     details_provenance: Option<RepositoryCacheProvenance>,
     /// Current activation's summary, branch-list and code-snapshot request failures.
     cache_failures: [bool; 3],
+    shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
     branches_error: Option<PageError>,
@@ -616,6 +617,7 @@ impl RepositoryPage {
             details: None,
             details_provenance: None,
             cache_failures: [false; 3],
+            shell_refresh: false,
             branches: None,
             branches_provenance: None,
             branches_error: None,
@@ -918,6 +920,10 @@ impl RepositoryPage {
             || self.extras.has_in_flight()
             || self.issues.busy()
             || self.pulls.busy()
+    }
+
+    pub(crate) fn use_shell_refresh(&mut self) {
+        self.shell_refresh = true;
     }
 
     /// Revalidates this repository page only when idle and authorized, coalescing duplicate

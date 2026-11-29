@@ -5,8 +5,8 @@ use crate::domain::repository_extras::{
     Contributor, ContributorKind, ContributorsState as DomainContributorsState, ExtrasCompleteness,
     LanguagesOutcome, Release, ReleaseSummary,
 };
-use crate::ui::badge::Badge;
 use crate::ui::tooltip::ui_tooltip;
+use crate::ui::{badge::Badge, compact_status};
 use ely_core::{
     data_display::Avatar,
     data_display::Tone,
@@ -127,17 +127,15 @@ impl<'a> From<&'a ReleaseSummary> for ReleaseLine<'a> {
 }
 
 impl RepositoryOverview {
-    fn retry(&self, section: OverviewSection, message: &str, cx: &App) -> AnyElement {
+    fn retry(&self, section: OverviewSection, message: &str) -> AnyElement {
         let binding = self.binding.clone();
-        let label = format!("Retry {}", section.title());
-        let reason = message.to_string();
         let this = self.owner.clone();
-        let id = format!("overview-retry-{}", section.id());
-        crate::ui::compact_status::failed(
-            gpui::ElementId::Name(id.clone().into()),
-            label,
-            reason,
-            Some(move |window: &mut gpui::Window, cx: &mut gpui::App| {
+        compact_status::retry(
+            format!("overview-retry-{}", section.id()),
+            section.title(),
+            message,
+            false,
+            move |window, cx| {
                 let _ = this.update(cx, |view, cx| {
                     view.emit(
                         OverviewAction::Refresh {
@@ -148,9 +146,7 @@ impl RepositoryOverview {
                         cx,
                     );
                 });
-            }),
-            Some(&id),
-            cx,
+            },
         )
     }
     /// A failure mark. A permanent size bound explains itself without a retry,
@@ -166,7 +162,7 @@ impl RepositoryOverview {
         cx: &App,
     ) -> AnyElement {
         if !unavailable && !denied {
-            return self.retry(section, message, cx);
+            return self.retry(section, message);
         }
         // Neither a permanent size bound nor a refused read is fixed by repeating the request.
         // A refusal names the authorization problem; the size bound names the next useful step.
@@ -248,12 +244,10 @@ impl RepositoryOverview {
             });
         let list_historical =
             self.releases.is_historical() || data.is_some_and(|data| data.historical);
-        let sync_label = self
-            .latest
-            .as_ref()
-            .and_then(SectionState::sync_label)
-            .or_else(|| self.releases.sync_label())
-            .or_else(|| data.and_then(|data| data.sync_label.as_deref()));
+        let retained_list = self.failures[0] && data.is_some();
+        let retained_latest = summary.is_none()
+            && self.failures[1]
+            && self.latest.as_ref().and_then(SectionState::value).is_some();
         let title = "Releases".into();
         // A summary answered the count and the latest release through one bounded request, so its
         // own latest selection wins and the separately read list/latest states are not consulted.
@@ -291,6 +285,7 @@ impl RepositoryOverview {
                         },
                     ),
                     None if self.releases.is_loading() => (None, "Loading…"),
+                    None if self.releases.failure().is_some() => (None, "Releases unavailable"),
                     None => (None, "Not loaded"),
                 },
             },
@@ -452,7 +447,7 @@ impl RepositoryOverview {
                 OverviewSection::Releases,
                 error,
                 latest_unavailable,
-                false,
+                self.latest.as_ref().is_some_and(SectionState::is_denied),
                 "overview-latest",
                 cx,
             ));
@@ -462,36 +457,36 @@ impl RepositoryOverview {
         {
             row = row.child(text("Partial", cx));
         }
-        if (self.failures[0] && data.is_some())
-            || (self.failures[1] && self.latest.as_ref().and_then(SectionState::value).is_some())
-        {
-            let tip = match sync_label {
-                Some(label) => {
-                    format!("Cached releases snapshot · synced {label}. Click to refresh.")
-                }
-                None => "Cached releases snapshot. Click to refresh.".to_string(),
+        let feedback = (retained_list || retained_latest).then(|| {
+            let cached_latest = retained_latest
+                && self
+                    .latest
+                    .as_ref()
+                    .is_some_and(SectionState::is_historical);
+            let age = if retained_list && list_historical {
+                Some(
+                    self.releases
+                        .sync_label()
+                        .or_else(|| data.and_then(|data| data.sync_label.as_deref())),
+                )
+            } else if cached_latest {
+                Some(self.latest.as_ref().and_then(SectionState::sync_label))
+            } else {
+                None
             };
-            row = row.child(
-                div()
-                    .id("overview-releases-cached")
-                    .debug_selector(|| "overview-releases-cached".into())
-                    .tooltip(ui_tooltip(tip))
-                    .child(Badge::new("Cached").outline()),
-            );
-            // A retained value plus a permanent size failure cannot be refreshed by repeating the
-            // same bounded read, so only genuinely retryable failures keep that entry.
-            if list_failed.is_none()
-                && latest_failed.is_none()
-                && !self.releases.is_unavailable()
-                && !latest_unavailable
-            {
-                row = row.child(self.retry(
-                    OverviewSection::Releases,
-                    "Cached snapshot · refresh when online",
-                    cx,
-                ));
-            }
-        }
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(age.map(|age| {
+                    compact_status::cached("overview-releases-cached", age.map(str::to_owned), cx)
+                }))
+                .children(
+                    (list_failed.is_none() && latest_failed.is_none())
+                        .then(|| self.retry(OverviewSection::Releases, "Releases refresh failed")),
+                )
+        });
         let count = data
             .filter(|_| !list_partial && !list_historical && !self.failures[0])
             .and_then(|data| data.release_count())
@@ -500,7 +495,13 @@ impl RepositoryOverview {
             "overview-releases",
             title,
             count,
-            row.into_any_element(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row)
+                .children(feedback)
+                .into_any_element(),
             cx,
         )
     }
@@ -576,28 +577,15 @@ impl RepositoryOverview {
             {
                 row = row.child(text("Partial", cx));
             }
-            if self.failures[2] {
-                let tip = match self.contributors.sync_label() {
-                    Some(label) => {
-                        format!("Cached contributors snapshot · synced {label}. Click to refresh.")
-                    }
-                    None => "Cached contributors snapshot. Click to refresh.".to_string(),
-                };
-                row = row.child(
-                    div()
-                        .id("overview-contributors-cached")
-                        .debug_selector(|| "overview-contributors-cached".into())
-                        .tooltip(ui_tooltip(tip))
-                        .child(Badge::new("Cached").outline()),
-                );
-                row = row.child(self.retry(
-                    OverviewSection::Contributors,
-                    "Cached snapshot · refresh when online",
-                    cx,
-                ));
-            }
-        } else if let Some(error) = self.contributors.error() {
-            row = row.child(self.retry(OverviewSection::Contributors, error, cx));
+        } else if let Some(error) = self.contributors.failure() {
+            row = row.child(self.failure_mark(
+                OverviewSection::Contributors,
+                error,
+                self.contributors.is_unavailable(),
+                self.contributors.is_denied(),
+                "overview-contributors",
+                cx,
+            ));
         } else if self.contributors.is_loading() {
             row = row.child(crate::ui::compact_status::loading(
                 "overview-contributors-loading",
@@ -607,10 +595,31 @@ impl RepositoryOverview {
         } else {
             row = row.child(text("Not loaded", cx));
         }
+        let feedback = (self.failures[2] && self.contributors.value().is_some()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(self.contributors.is_historical().then(|| {
+                    compact_status::cached(
+                        "overview-contributors-cached",
+                        self.contributors.sync_label().map(str::to_owned),
+                        cx,
+                    )
+                }))
+                .child(self.retry(OverviewSection::Contributors, "Contributors refresh failed"))
+        });
         group(
             "overview-contributors",
             "Contributors".into(),
-            row.into_any_element(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row)
+                .children(feedback)
+                .into_any_element(),
             cx,
         )
     }
@@ -618,79 +627,83 @@ impl RepositoryOverview {
     /// The host places this at the page bottom; no title, legend or text row.
     pub fn language_bar(&self, cx: &App) -> AnyElement {
         let Some(segments) = self.languages.value().and_then(language_segments) else {
-            return self.languages.error().map_or_else(
+            return self.languages.failure().map_or_else(
                 || div().into_any_element(),
-                |error| self.retry(OverviewSection::Languages, error, cx),
+                |error| {
+                    self.failure_mark(
+                        OverviewSection::Languages,
+                        error,
+                        self.languages.is_unavailable(),
+                        self.languages.is_denied(),
+                        "overview-languages",
+                        cx,
+                    )
+                },
             );
         };
-        if segments.is_empty() {
-            return div().into_any_element();
-        }
-        let historical = self.failures[3];
+        let failed = self.failures[3];
+        let historical = failed && self.languages.is_historical();
         let sync_label = self.languages.sync_label().map(str::to_string);
-        let bar = div()
-            .id("overview-language-bar")
-            .debug_selector(|| "overview-language-bar".into())
-            .flex()
-            .flex_none()
-            .w_full()
-            .h(px(4.0))
-            .overflow_hidden()
-            .children(segments.into_iter().enumerate().map(|(index, segment)| {
-                let label = match (historical, sync_label.as_deref()) {
-                    (true, Some(sync)) => {
-                        format!(
-                            "{} {} · cached ({sync})",
-                            segment.name,
-                            format_share(segment.share)
-                        )
-                    }
-                    (true, None) => {
-                        format!("{} {} · cached", segment.name, format_share(segment.share))
-                    }
-                    (false, _) => format!("{} {}", segment.name, format_share(segment.share)),
-                };
-                div()
-                    .id(("overview-language-segment", index))
-                    .debug_selector(move || format!("overview-language-segment-{index}"))
-                    .w(relative(segment.share as f32))
-                    .h_full()
-                    .flex_none()
-                    .bg(segment
-                        .color
-                        .unwrap_or_else(|| Rgba::from(cx.theme().colors.fg_subtle)))
-                    .aria_label(label.clone())
-                    .tooltip(Tooltip::rich(move |_, cx| {
-                        crate::ui::tooltip::ui_tooltip_content(label.clone(), cx)
-                            .debug_selector(|| "repository-language-tooltip".into())
-                            .into_any_element()
-                    }))
-            }))
-            .into_any_element();
+        let bar = (!segments.is_empty()).then(|| {
+            div()
+                .id("overview-language-bar")
+                .debug_selector(|| "overview-language-bar".into())
+                .flex()
+                .flex_none()
+                .w_full()
+                .h(px(4.0))
+                .overflow_hidden()
+                .children(segments.into_iter().enumerate().map(|(index, segment)| {
+                    let label = match (historical, sync_label.as_deref()) {
+                        (true, Some(sync)) => {
+                            format!(
+                                "{} {} · cached ({sync})",
+                                segment.name,
+                                format_share(segment.share)
+                            )
+                        }
+                        (true, None) => {
+                            format!("{} {} · cached", segment.name, format_share(segment.share))
+                        }
+                        (false, _) => format!("{} {}", segment.name, format_share(segment.share)),
+                    };
+                    div()
+                        .id(("overview-language-segment", index))
+                        .debug_selector(move || format!("overview-language-segment-{index}"))
+                        .w(relative(segment.share as f32))
+                        .h_full()
+                        .flex_none()
+                        .bg(segment
+                            .color
+                            .unwrap_or_else(|| Rgba::from(cx.theme().colors.fg_subtle)))
+                        .aria_label(label.clone())
+                        .tooltip(Tooltip::rich(move |_, cx| {
+                            crate::ui::tooltip::ui_tooltip_content(label.clone(), cx)
+                                .debug_selector(|| "repository-language-tooltip".into())
+                                .into_any_element()
+                        }))
+                }))
+                .into_any_element()
+        });
         div()
             .flex()
             .flex_col()
             .flex_none()
             .w_full()
-            .when(self.failures[3], |column| {
+            .when(failed, |column| {
                 column.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .debug_selector(|| "overview-languages-cached".into())
-                                .child(Badge::new("Cached").outline()),
-                        )
-                        .child(self.retry(
-                            OverviewSection::Languages,
-                            "Refresh failed; showing cached languages",
-                            cx,
-                        )),
+                        .children(historical.then(|| {
+                            compact_status::cached("overview-languages-cached", sync_label, cx)
+                        }))
+                        .child(self.retry(OverviewSection::Languages, "Languages refresh failed")),
                 )
             })
-            .child(bar)
+            .children(bar)
             .into_any_element()
     }
 }

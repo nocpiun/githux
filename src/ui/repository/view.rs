@@ -29,9 +29,10 @@ use super::navigation::{
     PageError, RowState, TreeRow, TreeRowKind, incompleteness_note, tree_incomplete,
 };
 use super::{ReaderStatus, RepositoryPage, RepositoryTab, Selection, TREE_ROW_HEIGHT, TREE_WIDTH};
+use crate::data::repository_cache::{RepositoryCacheOrigin, RepositoryCacheProvenance};
 use crate::domain::repo::RepoVisibility;
 use crate::domain::repository::Completeness;
-use crate::ui::{badge::Badge, interaction, scroll};
+use crate::ui::{badge::Badge, compact_status, interaction, scroll};
 
 const INDENT: f32 = 14.0;
 /// Room for the disclosure chevron, so file rows line up with directory names.
@@ -202,8 +203,8 @@ fn header(
                 )
                 .children(facts),
         )
-        .children(description);
-    let cached = cached_marker(page, cx);
+        .children(description)
+        .children(summary_feedback(page, cx));
     let actions = repository_actions(page, window, cx);
     div()
         .debug_selector(|| "repository-header".to_string())
@@ -216,111 +217,93 @@ fn header(
         .pt_4()
         .pb_2()
         .child(summary)
-        .child(cached)
         .child(actions)
         .into_any_element()
 }
 
-/// A failed summary request retaining a usable observation. Cache previews are silent.
-fn cached_marker(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
+/// Failed summary revalidation can leave a usable observation in the header.
+fn summary_feedback(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> Option<AnyElement> {
     if !page.cache_failures[0] || page.details().is_none() {
-        return div().into_any_element();
+        return None;
     }
-    // Only sources that really came from the cache contribute their age; a page
-    // whose summary is fresh but whose branch list or revision fell back to a
-    // snapshot must not claim it was cached "just now". With several cached
-    // sources the oldest one is reported.
-    let synced = page
-        .details_provenance()
-        .map(|p| p.verified_at_ms)
-        .map(super::format_sync_age)
-        .unwrap_or_else(|| "an earlier sync".to_string());
-    let theme = cx.theme();
-    let colors = theme.colors.clone();
-    let entity = cx.weak_entity();
-    div()
-        .debug_selector(|| "repository-cached-snapshot".to_string())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .id("repository-cached-badge")
-                .debug_selector(|| "repository-cached-badge".to_string())
-                .tooltip(ui_tooltip(format!(
-                    "Showing a cached snapshot from {synced}. Not a live GitHub read."
-                )))
-                .child(Badge::new("Cached").tone(Tone::Warning).outline()),
-        )
-        .child(
-            // A plain bordered control rather than a nested Button: the whole
-            // element is the single hit target, so the debug selector and the
-            // click cannot land on different boxes.
-            div()
-                .id("repository-refresh")
-                .debug_selector(|| "repository-refresh".to_string())
-                .role(gpui::Role::Button)
-                .aria_label("Refresh")
-                .tab_index(0)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(theme.control_height(ControlSize::Sm))
-                .px(theme.control_padding(ControlSize::Sm))
-                .rounded(theme.radius(Radius::Sm))
-                .border_1()
-                .border_color(colors.border_strong)
-                .bg(colors.surface)
-                .text_size(theme.text_size(TextSize::Xs))
-                .text_color(colors.fg)
-                .cursor_pointer()
-                .hover(|style| style.bg(colors.hover))
-                .on_key_down({
-                    let entity = entity.clone();
-                    move |event: &gpui::KeyDownEvent, _, cx| {
-                        if !event.is_held
-                            && !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            cx.stop_propagation();
-                            let _ = entity.update(cx, |page, cx| page.refresh_repository(cx));
-                        }
-                    }
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |page, cx| page.refresh_repository(cx));
-                })
-                .child("Refresh"),
-        )
-        .into_any_element()
+    let owner = cx.weak_entity();
+    Some(
+        div()
+            .debug_selector(|| "repository-cached-snapshot".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .children(snapshot_label(
+                "repository-cached-badge",
+                page.details_provenance(),
+                cx,
+            ))
+            .child(compact_status::retry(
+                "repository-refresh",
+                "repository",
+                page.error()
+                    .map_or("Repository refresh failed", |error| error.title.as_str()),
+                false,
+                move |_, cx| {
+                    let _ = owner.update(cx, |page, cx| page.refresh_repository(cx));
+                },
+            ))
+            .into_any_element(),
+    )
+}
+
+fn snapshot_label(
+    selector: &'static str,
+    provenance: Option<&RepositoryCacheProvenance>,
+    cx: &App,
+) -> Option<AnyElement> {
+    provenance
+        .filter(|provenance| provenance.origin == RepositoryCacheOrigin::Snapshot)
+        .map(|provenance| {
+            compact_status::cached(
+                selector,
+                Some(super::format_sync_age(provenance.verified_at_ms)),
+                cx,
+            )
+        })
 }
 
 /// Failure status for independently retained branch-list or fixed-code observations.
 fn cached_region(
-    _page: &RepositoryPage,
+    page: &RepositoryPage,
     scope: usize,
     selector: &'static str,
     cx: &mut Context<RepositoryPage>,
 ) -> AnyElement {
     let owner = cx.weak_entity();
-    let retry = if scope == 1 {
-        "repository-refresh-branches"
+    let (retry, subject, provenance, error) = if scope == 1 {
+        (
+            "repository-refresh-branches",
+            "branches",
+            page.branches_provenance(),
+            page.branches_error(),
+        )
     } else {
-        "repository-refresh-code"
+        (
+            "repository-refresh-code",
+            "code",
+            page.revision_provenance(),
+            page.error(),
+        )
     };
     div()
-        .debug_selector(move || selector.into())
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
-        .child(Badge::new("Cached").outline())
-        .child(crate::ui::compact_status::failed(
+        .children(snapshot_label(selector, provenance, cx))
+        .child(compact_status::retry(
             retry,
-            "Refresh",
-            "Refresh failed; showing cached data",
-            Some(move |_: &mut Window, cx: &mut App| {
+            subject,
+            error.map_or("Refresh failed", |error| error.title.as_str()),
+            false,
+            move |_, cx| {
                 let _ = owner.update(cx, |page, cx| {
                     if scope == 1 {
                         page.retry_branches(cx);
@@ -328,9 +311,7 @@ fn cached_region(
                         page.retry_code_snapshot(cx);
                     }
                 });
-            }),
-            Some(retry),
-            cx,
+            },
         ))
         .into_any_element()
 }
@@ -501,22 +482,24 @@ fn repository_actions(
         .items_center()
         .children(buttons)
         .children(
-            (!page.cache_failures[0] || page.details().is_none()).then(|| {
-                div()
-                    .debug_selector(|| "repository-refresh-all".into())
-                    .child(
-                        IconButton::new("repository-refresh-all", IconName::RotateCw)
-                            .tooltip("Refresh repository")
-                            .size(ControlSize::Sm)
-                            .on_click({
-                                let owner = cx.weak_entity();
-                                move |_, _, cx| {
-                                    let _ =
-                                        owner.update(cx, |page, cx| page.refresh_repository(cx));
-                                }
-                            }),
-                    )
-            }),
+            (!page.shell_refresh && (!page.cache_failures[0] || page.details().is_none())).then(
+                || {
+                    div()
+                        .debug_selector(|| "repository-refresh-all".into())
+                        .child(
+                            IconButton::new("repository-refresh-all", IconName::RotateCw)
+                                .tooltip("Refresh repository")
+                                .size(ControlSize::Sm)
+                                .on_click({
+                                    let owner = cx.weak_entity();
+                                    move |_, _, cx| {
+                                        let _ = owner
+                                            .update(cx, |page, cx| page.refresh_repository(cx));
+                                    }
+                                }),
+                        )
+                },
+            ),
         )
         .children(star_failure.map(|message| {
             let owner = cx.weak_entity();
