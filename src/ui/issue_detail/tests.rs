@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{Entity, TestAppContext, VisualContext, VisualTestContext, px, size};
 use serde_json::json;
 
-use super::controller::CommentsRequestMode;
+use super::controller::{CommentsRequestMode, IssueOrigin};
 use super::*;
 use crate::auth::{InMemoryCredentialStore, token::Pat};
 use crate::data::AccountService;
@@ -198,6 +198,28 @@ impl Harness {
                 .advance_clock(std::time::Duration::from_millis(20));
             cx.run_until_parked();
         }
+    }
+
+    /// Runs frames until `done` observes the view's settled and painted state, within a bounded
+    /// number of iterations. The cache read runs on a separate Tokio worker and its drain is
+    /// scheduled by GPUI, so a fixed count of wall-clock sleeps is not a settle condition under
+    /// load, and entity state alone can settle a frame before the selector is painted.
+    fn settle_until(
+        &self,
+        view: &Entity<IssueDetailView>,
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext, &Entity<IssueDetailView>) -> bool,
+    ) {
+        for _ in 0..900 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+            if done(cx, view) {
+                return;
+            }
+        }
+        panic!("the issue view did not reach its settled state");
     }
 }
 
@@ -438,7 +460,23 @@ fn cached_snapshot_survives_transient_error_but_clears_on_missing_or_account_swi
 
     // Open view when online refresh fails with 503: cached body stays visible with Cached badge!
     let (view, cx) = harness.mount(locator.clone(), cx);
-    harness.settle(cx);
+    // Wait on the observable settlement instead of a fixed sleep: the seed above is already in the
+    // cache, and the view settles when the cached snapshot is showing, the historical issue is
+    // marked Cached and the 503 has finished rather than the read still being in flight.
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller
+                .issue
+                .as_ref()
+                .is_some_and(|issue| issue.title == "Cached issue")
+                && matches!(view.controller.issue_origin, IssueOrigin::Cached { .. })
+                && view.controller.issue_error.is_some()
+                && !view.controller.issue_busy
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-detail-cached-badge").is_some()
+    });
     assert!(
         cx.debug_bounds("issue-detail-body").is_some(),
         "transient 503 must retain cached issue body"
@@ -449,7 +487,16 @@ fn cached_snapshot_survives_transient_error_but_clears_on_missing_or_account_swi
     view.update(cx, |view, cx| {
         assert!(view.refresh(cx));
     });
-    harness.settle(cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue.is_none()
+                && view.controller.issue_error.is_some()
+                && !view.controller.issue_busy
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_none()
+            && cx.debug_bounds("issue-detail-error-missing").is_some()
+    });
     assert!(cx.debug_bounds("issue-detail-body").is_none());
     assert!(cx.debug_bounds("issue-detail-error-missing").is_some());
 
