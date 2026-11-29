@@ -1702,15 +1702,7 @@ impl Shell {
         };
         ely_core::theme::Theme::set_mode(next, cx);
         #[cfg(target_os = "windows")]
-        {
-            let colors = cx.theme().colors.clone();
-            crate::platform::caption::set_theme(
-                window,
-                colors.bg,
-                colors.fg,
-                next == ely_core::theme::Mode::Dark,
-            );
-        }
+        crate::platform::caption::set_theme(window, cx.theme());
         cx.notify();
     }
 

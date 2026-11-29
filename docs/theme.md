@@ -9,7 +9,9 @@
 - `Theme::set_palette(Mode::Dark, Some(geek_neutral()), cx)` 设置深色目标；
 - `Theme::set_mode_now(Mode::Dark, cx)` 停止启动淡入，使窗口**首次绘制**就是最终颜色。
 
-侧栏的 Theme 入口仍走现有 `Shell::toggle_theme` / `Theme::set_mode`：切到浅色使用 Ely 的 `Palette::light(false)`，切回深色重新解析同一份 Geek Neutral。字体（Noto Sans / Google Sans Code）、焦点/选区行为、页面状态、Windows 原生标题栏配色同步和既有主题淡入都不变。启动默认仍是深色。
+侧栏的 Theme 入口通过 `Shell::toggle_theme` 调用 `Theme::set_mode`。浅色使用 Ely 的 palette，切回深色重新解析已安装的 Geek Neutral。客户端沿用 Ely 淡入，启动默认仍是深色。
+
+Windows 原生标题栏在每次切换时立即从 `Theme::palette()` 读取目标背景与前景。该 API 会解析当前模式的自定义 palette 或 Ely 的高对比度变体。客户端的 `Theme::colors` 在首个动画帧前仍保留原色。Tall AppWindow 和 DWM 回退都接收同一个目标配色与窗口模式，系统继续管理窗口按钮的命中、悬停和按下行为。
 
 ## 取代与继承
 
