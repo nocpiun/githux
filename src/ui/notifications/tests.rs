@@ -11,6 +11,30 @@ mod fixture;
 
 const FIXED_NOW_SECS: u64 = 1793534400;
 
+fn hover_settle(at: gpui::Point<gpui::Pixels>, cx: &mut gpui::VisualTestContext) {
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
+fn relative_luminance(color: gpui::Hsla) -> f32 {
+    let rgba = gpui::Rgba::from(color);
+    let channel = |value: f32| {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgba.r) + 0.7152 * channel(rgba.g) + 0.0722 * channel(rgba.b)
+}
+
+fn contrast_ratio(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 fn setup(
     cx: &mut TestAppContext,
 ) -> (
@@ -65,6 +89,230 @@ fn setup_targets(
         controller
     });
     (accounts, controller, executor, fixture)
+}
+
+/// The full title must survive truncation in the tooltip; only a verified
+/// Issue/PR adds its number, and an unreliable subject keeps plain text.
+#[test]
+fn title_tooltip_keeps_the_full_title_and_only_a_verified_number() {
+    use crate::domain::repository::{RepositoryIdentity, RepositoryLocator};
+
+    let repository = RepositoryIdentity {
+        id: 100,
+        locator: RepositoryLocator::new("synthetic-owner", "desktop-client").unwrap(),
+    };
+    let target = NotificationTarget::PullRequest {
+        repository,
+        number: 77,
+    };
+    let long = "A long notification title · 中英文 mixed text · preserved in the tooltip";
+    assert_eq!(
+        title_tooltip(long, Some(&target)),
+        format!("{long} · pull request #77")
+    );
+    assert_eq!(title_tooltip(long, None), long);
+}
+
+/// The visible title text, not the flex slot, owns the title action. Hovering
+/// the trailing blank must not show the title tooltip, while the truncated text
+/// still exposes the full title.
+#[gpui::test]
+fn title_hit_area_and_tooltip_cover_the_text_only(cx: &mut TestAppContext) {
+    let (_accounts, controller, executor, _fixture) = setup_targets(cx);
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    let sink = targets.clone();
+    let on_subject: OnSubject = Rc::new(move |nav, _, _| sink.borrow_mut().push(nav.target));
+    let (_view, cx) = cx.add_window_view(|window, cx| {
+        let mut view =
+            NotificationsView::new(controller, executor, Rc::new(|_, _, _| {}), window, cx);
+        view.sync(cx);
+        view.on_subject(on_subject, Rc::new(|_| true));
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    for dimensions in [size(px(960.0), px(740.0)), size(px(420.0), px(620.0))] {
+        cx.simulate_resize(dimensions);
+        cx.run_until_parked();
+        let slot = cx.debug_bounds("notification-title-slot-0").unwrap();
+        let title = cx.debug_bounds("notification-title-0").unwrap();
+        assert!(title.right() <= slot.right() + px(1.0));
+        assert!(
+            title.size.width >= slot.size.width - px(1.0),
+            "the long title truncates at the slot edge"
+        );
+        hover_settle(title.center(), cx);
+        assert!(
+            cx.debug_bounds("notification-title-0-tooltip").is_some(),
+            "the truncated title must expose its full-title tooltip"
+        );
+        if dimensions.width > px(420.0) {
+            // Row 1 has a short title: its text box must not take the slot's
+            // trailing blank space, while the blank still belongs to the row.
+            let short_row = cx.debug_bounds("notification-row-1").unwrap();
+            let short_slot = cx.debug_bounds("notification-title-slot-1").unwrap();
+            let short = cx.debug_bounds("notification-title-1").unwrap();
+            assert!(
+                short.size.width < short_row.size.width / 2.0,
+                "a short title must not stretch over the rest of the line"
+            );
+            let blank = gpui::point(short.right() + px(20.0), short.center().y);
+            assert!(blank.x < short_slot.right());
+            hover_settle(blank, cx);
+            assert!(
+                cx.debug_bounds("notification-title-1-tooltip").is_none(),
+                "the title tooltip must not cover trailing blank space"
+            );
+            // The blank belongs to the row's primary action, not to the title
+            // link; the title link still opens exactly one target.
+            cx.simulate_click(blank, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(targets.borrow().len(), 1);
+            cx.simulate_click(short.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                targets.borrow().len(),
+                2,
+                "the title text remains its own independent action"
+            );
+        }
+    }
+}
+
+/// Enter and a blank-row click follow the same primary target: the verified
+/// Issue/PR when supported, otherwise the known repository. The repository
+/// link and the row actions stay separate and never double-activate.
+#[gpui::test]
+fn row_background_and_enter_open_the_verified_primary_target(cx: &mut TestAppContext) {
+    let (_accounts, controller, executor, _fixture) = setup_targets(cx);
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    let sink = targets.clone();
+    let on_subject: OnSubject = Rc::new(move |nav, _, _| sink.borrow_mut().push(nav.target));
+    let repositories = Rc::new(RefCell::new(0usize));
+    let sink = repositories.clone();
+    let on_repository: OnRepository = Rc::new(move |_, _, _| *sink.borrow_mut() += 1);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view = NotificationsView::new(
+            controller.clone(),
+            executor.clone(),
+            on_repository,
+            window,
+            cx,
+        );
+        view.sync(cx);
+        view.on_subject(on_subject, Rc::new(|_| true));
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.0), px(740.0)));
+    cx.run_until_parked();
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
+
+    // Row 0 is a verified Issue, row 1 a verified Pull Request, row 2 an
+    // unreliable subject that falls back to its known repository.
+    cx.simulate_keystrokes("home enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        targets.borrow().as_slice(),
+        [NotificationTarget::Issue { number: 123, .. }]
+    ));
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        targets.borrow().last(),
+        Some(NotificationTarget::PullRequest { number: 77, .. })
+    ));
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(targets.borrow().len(), 2, "row 2 must not guess a target");
+    assert_eq!(
+        *repositories.borrow(),
+        1,
+        "row 2 falls back to the repository"
+    );
+
+    // A blank click on the title line uses the same primary target. Row 1 has
+    // a short title, so its trailing blank really is outside the text box.
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    let slot = cx.debug_bounds("notification-title-slot-1").unwrap();
+    let title = cx.debug_bounds("notification-title-1").unwrap();
+    let blank = gpui::point(title.right() + px(8.0), title.center().y);
+    assert!(blank.x < slot.right());
+    cx.simulate_click(blank, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(targets.borrow().len(), 3);
+    assert_eq!(*repositories.borrow(), 1);
+
+    // The repository link stays an independent destination.
+    let link = cx.debug_bounds("notification-repository-0").unwrap();
+    hover_settle(link.center(), cx);
+    assert!(
+        cx.debug_bounds("notification-repository-0-tooltip")
+            .is_some(),
+        "the repository name keeps its own tooltip"
+    );
+    cx.simulate_click(link.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(*repositories.borrow(), 2);
+    assert_eq!(targets.borrow().len(), 3);
+
+    // The title text opens only the subject; Done opens neither.
+    cx.simulate_click(title.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(targets.borrow().len(), 4);
+    assert_eq!(*repositories.borrow(), 2);
+    let done = cx
+        .debug_bounds("notification-action-done-0")
+        .unwrap()
+        .center();
+    cx.simulate_click(done, Modifiers::none());
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if view.read_with(cx, |view, _| view.snapshot.items.len()) == 7 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(targets.borrow().len(), 4, "Done must not open the subject");
+    assert_eq!(
+        *repositories.borrow(),
+        2,
+        "Done must not open the repository"
+    );
+}
+
+/// Read state must stay visible in both palettes. The dot and the row tint now
+/// share the semantic `info` hue instead of pairing an accent dot with an info
+/// background.
+#[test]
+fn unread_feedback_is_legible_in_dark_and_light_palettes() {
+    use ely_core::theme::Palette;
+
+    for palette in [crate::app::theme::geek_neutral(), Palette::light(false)] {
+        let dot = unread_dot_color(&palette);
+        assert_eq!(dot, palette.info);
+        assert_eq!(
+            read_state_background(true, false, false, &palette),
+            palette.info_subtle
+        );
+        assert!(
+            contrast_ratio(dot, palette.info_subtle) >= 3.0,
+            "the unread dot must stand out from its row tint"
+        );
+        assert!(
+            contrast_ratio(palette.info_subtle, palette.surface) >= 1.08,
+            "the unread row must remain distinguishable from the read surface"
+        );
+        for selected in [false, true] {
+            for hovered in [false, true] {
+                assert_ne!(
+                    read_state_background(true, selected, hovered, &palette),
+                    read_state_background(false, selected, hovered, &palette),
+                    "selection/hover must keep the unread tint (selected={selected}, hovered={hovered})"
+                );
+            }
+        }
+    }
 }
 
 /// Home's panel header adds an 8px inset inside the 16px page gutter (`home-header` px_2), so its
@@ -302,8 +550,10 @@ fn only_verified_subject_targets_navigate_and_stale_account_events_are_ignored(
     cx.simulate_resize(size(px(960.0), px(740.0)));
     cx.run_until_parked();
 
-    // Unreliable rows keep the non-navigating title: wrong repository, wrong
-    // path/type, missing URL, foreign host, zero and leading-zero numbers.
+    // Unreliable subject targets never become detail links: wrong repository,
+    // wrong path/type, missing URL, foreign host, zero and leading-zero numbers.
+    // The title text stays inert; only the row background has a repository
+    // fallback, so pressing an unreliable title must not become a repo click.
     for selector in [
         "notification-title-2",
         "notification-title-3",
@@ -317,8 +567,16 @@ fn only_verified_subject_targets_navigate_and_stale_account_events_are_ignored(
             .unwrap_or_else(|| panic!("{selector}"));
         cx.simulate_click(title.center(), Modifiers::none());
         cx.run_until_parked();
-        assert!(targets.borrow().is_empty(), "{selector} must not navigate");
+        assert!(
+            targets.borrow().is_empty(),
+            "{selector} must not open a detail"
+        );
     }
+    assert_eq!(
+        *repository_clicks.borrow(),
+        0,
+        "an unreliable subject title stays inert"
+    );
 
     let title = cx.debug_bounds("notification-title-0").unwrap();
     cx.simulate_click(title.center(), Modifiers::none());
@@ -463,16 +721,31 @@ fn the_repository_link_covers_the_name_and_not_the_row_blank_space(cx: &mut Test
         blank.x < row.right() - px(140.0),
         "the probe stays inside the row and left of its action column"
     );
-    cx.simulate_click(blank, Modifiers::none());
+    // The blank belongs to the row, not to the repository link: no repository
+    // tooltip appears there, and the click uses the row's primary fallback once.
+    hover_settle(blank, cx);
     assert!(
-        captured.borrow().is_empty(),
-        "a press on the row's blank space must not open the repository"
+        cx.debug_bounds("notification-repository-0-tooltip")
+            .is_none(),
+        "the repository tooltip must not cover the row's blank space"
+    );
+    cx.simulate_click(blank, Modifiers::none());
+    assert_eq!(
+        captured.borrow().len(),
+        1,
+        "the row's blank space is one row-level navigation, not the repository link"
+    );
+    hover_settle(link.center(), cx);
+    assert!(
+        cx.debug_bounds("notification-repository-0-tooltip")
+            .is_some(),
+        "the repository name itself still exposes its tooltip"
     );
     cx.simulate_click(link.center(), Modifiers::none());
     assert_eq!(
         captured.borrow().len(),
-        1,
-        "the name itself still navigates"
+        2,
+        "the name itself still navigates independently"
     );
 }
 
@@ -682,8 +955,8 @@ fn reactivating_a_loaded_inbox_does_not_re_read(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn three_actions_stay_inside_the_row_and_do_not_navigate(cx: &mut TestAppContext) {
-    let (controller, executor, fixture) = setup(cx);
+fn done_and_unsubscribe_stay_inside_the_row_and_do_not_navigate(cx: &mut TestAppContext) {
+    let (controller, executor, _fixture) = setup(cx);
     let captured = Rc::new(RefCell::new(0usize));
     let sink = captured.clone();
     let on_repository: OnRepository = Rc::new(move |_, _, _| *sink.borrow_mut() += 1);
@@ -707,34 +980,42 @@ fn three_actions_stay_inside_the_row_and_do_not_navigate(cx: &mut TestAppContext
         let unsub = cx
             .debug_bounds("notification-action-unsubscribe-0")
             .unwrap();
-        let save = cx.debug_bounds("notification-action-save-0").unwrap();
         assert!(actions.right() <= row.right());
         assert!(
             title.right() <= actions.left(),
             "title must shrink before the actions"
         );
-        assert!(done.left() < unsub.left() && unsub.left() < save.left());
-        assert!(save.right() <= row.right());
+        assert!(done.left() < unsub.left());
+        assert!(unsub.right() <= row.right());
+        assert!(
+            cx.debug_bounds("notification-action-save-0").is_none(),
+            "an unavailable Save action must not render as permanent disabled noise"
+        );
     }
-    let before = fixture
-        .requests()
-        .into_iter()
-        .filter(|request| request.method != crate::network::transport::HttpMethod::Get)
-        .count();
-    // The unavailable Save button must never send a request or fake a local save.
-    let save = cx
-        .debug_bounds("notification-action-save-0")
+    // A disabled action still owns its hit area: it must neither fire nor fall
+    // through to the row's primary navigation.
+    view.update(cx, |view, cx| {
+        view.action_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let done = cx
+        .debug_bounds("notification-action-done-0")
         .unwrap()
         .center();
-    cx.simulate_click(save, Modifiers::none());
+    cx.simulate_click(done, Modifiers::none());
     cx.run_until_parked();
-    let after = fixture
-        .requests()
-        .into_iter()
-        .filter(|request| request.method != crate::network::transport::HttpMethod::Get)
-        .count();
-    assert_eq!(before, after, "Save for later stays a no-op");
-    // Done removes exactly one row and never triggers repository navigation.
+    assert_eq!(
+        *captured.borrow(),
+        0,
+        "a disabled action must not fall through to the row"
+    );
+    view.update(cx, |view, cx| {
+        view.action_cooldown_until = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Done removes exactly one row and never triggers navigation.
     let done = cx
         .debug_bounds("notification-action-done-0")
         .unwrap()

@@ -1,14 +1,14 @@
 # Notifications 只读收件箱
 
-本任务交付独立的数据适配、账户控制器、列表、三项条目动作和原生 example。正式 Shell 的 Notifications 路由与动作由 `app::pages::NotificationsPage` 挂载，离线读取复用应用级账户缓存。
+本任务交付独立的数据适配、账户控制器、列表、条目动作和原生 example。正式 Shell 的 Notifications 路由与动作由 `app::pages::NotificationsPage` 挂载，离线读取复用应用级账户缓存。
 
-条目动作是 GitHub 收件箱语义：**Done（完成）**、**Unsubscribe（取消订阅）**、**Save for later（稍后处理）**。Done 不是 mark read；三者都不代表订阅/取消订阅之外的写能力扩张。
+条目动作是 GitHub 收件箱语义：**Done（完成）**、**Unsubscribe（取消订阅）**。Save for later 当前没有公开接口，因此不渲染常驻禁用按钮；Done 不是 mark read，已有动作都不代表订阅/取消订阅之外的写能力扩张。
 
 ## 已确认范围
 
-默认 `GET /notifications?all=false&participating=false&per_page=50&page=1`，不加 `since/before`，包含 watched 与 participating 来源的未读通知。第一次进入先尝试读取缓存并刷新一次，之后仅显式刷新和加载更多，无后台轮询。首版只提供单条 Done、单条 Unsubscribe 与禁用的 Save for later：不做 mark read、全部已读、Done-all、按仓库通知页或其它 Watch/Ignore/订阅管理动作。
+默认 `GET /notifications?all=false&participating=false&per_page=50&page=1`，不加 `since/before`，包含 watched 与 participating 来源的未读通知。第一次进入先尝试读取缓存并刷新一次，之后仅显式刷新和加载更多，无后台轮询。首版只提供单条 Done 与单条 Unsubscribe：不渲染当前不可用的 Save for later，也不做 mark read、全部已读、Done-all、按仓库通知页或其它 Watch/Ignore/订阅管理动作。
 
-行展示真实字符串 thread ID 对应的标题、仓库、reason、更新时间、unread，以及右下角常显的 Done、Unsubscribe、Save for later 三个紧凑图标按钮（Check、EyeOff、Bookmark）。时间在上、按钮在下，不依赖 hover 才可发现；窄屏时右列固定宽度、标题真实收缩，按钮不挤出条目或覆盖文本。thread ID 不作为 Issue/PR ID。列表保持服务端顺序，跨页按 ID 去重；标题和未知类型不猜详情地址，不跳浏览器。仓库名独立输出 typed `RepositoryNavigation`（真实 repository ID、owner/name、`RepositoryReadContext`），供宿主核验当前账户及 tab/incarnation 后打开应用内 Repository。
+行展示真实字符串 thread ID 对应的标题、仓库、reason、更新时间、unread，以及右下角常显的 Done、Unsubscribe 两个紧凑图标按钮（Check、EyeOff）。时间在上、按钮在下，不依赖 hover 才可发现；窄屏时右列固定宽度、标题真实收缩，按钮不挤出条目或覆盖文本。thread ID 不作为 Issue/PR ID。列表保持服务端顺序，跨页按 ID 去重；标题和未知类型不猜详情地址，不跳浏览器。仓库名独立输出 typed `RepositoryNavigation`（真实 repository ID、owner/name、`RepositoryReadContext`），供宿主核验当前账户及 tab/incarnation 后打开应用内 Repository。行背景与列表焦点下的 Enter 打开该行 primary target：已验证且宿主支持的 Issue/PR，否则该行已知仓库；仓库 link 与动作按钮各自停止传播，不重复导航。
 
 ## 重启后的离线阅读
 
@@ -24,9 +24,11 @@
 
 - 左侧固定窄槽依次放 unread 圆点（6px）与 subject 类型图标；图标用 `control_height(Sm)` 固定槽位且竖直居中，不用 `pt_1` 这类手工补偿。
 - 内容块两行：第一行是较小的弱化 owner/repo 元数据，右侧是相对时间（有主次、不挤压正文）；第二行是主要标题，标题与仓库文本同左起点。
-- 读状态只用背景 + unread 圆点 + 标题字重区分：未读用 `info_subtle` 背景、accent 圆点、`FontWeight::MEDIUM`，已读用 `bg`、无圆点、`FontWeight::NORMAL`；hover/selected 用 `hover`/`active`。不渲染 Read/Unread 字样或 badge。无障碍名称仍表达读状态。
+- 读状态只用背景 + unread 圆点 + 标题字重区分：未读用 `info_subtle` 背景、`info` 圆点、`FontWeight::MEDIUM`，已读用 `surface`、无圆点、`FontWeight::NORMAL`；hover/selected 用 `hover`/`active` 混合后仍保留未读底色。不渲染 Read/Unread 字样或 badge。无障碍名称仍表达读状态。圆点与底色共用 semantic `info` 色系；不再用 accent 圆点配 info 背景，避免深色下近白/浅色下近黑与底色脱节。`unread_feedback_is_legible_in_dark_and_light_palettes` 对 dark `geek_neutral` 与 Ely light 分别断言圆点对行底对比度 >= 3:1、未读行对已读 surface 有可测差异，以及 hover/selected 两个状态都保持未读区分。
 - reason（Watching/Mentioned/Review requested…）不另占行，放在 subject 图标 tooltip。
-- 标题用 GPUI 原生 `.truncate()`（`min_w_0` + `flex_1`），不再使用 Ely `Ellipsis`：后者的隐藏全量测量 div 在虚拟列表 item 的 `MaxContent` 测量下会把行撑到整段文本宽度（#57 描述的现象），与本任务行内布局叠加后会扩大列表宽度。
+- 标题的 pointer、hover 下划线、tooltip 与点击都只在标题文字本身：`flex_1` 属于外层非交互 slot，文字自身按 intrinsic/受限宽度排版并原生 truncate，不再覆盖标题行剩余空白。`notification-title-slot-N` 是可测的空白范围；`notification-title-N-tooltip` 只在文字上出现。旧实现把 `flex_1` 直接放在标题上，悬停标题右侧空白仍显示标题 tooltip。
+- 标题 tooltip 始终给出完整标题（长标题被 truncate 时仍可读）；已验证的 Issue/PR 额外显示 `issue #N` / `pull request #N`。不可识别或宿主未声明的类型保持普通文本，但仍有完整标题 tooltip，不制造详情链接。
+- 行背景（包括标题行剩余空白、元数据空白）和列表焦点的 Enter 都打开 primary target；标题文字 link、仓库 link、Done/Unsubscribe 各自 `stop_propagation`，一次点击只产生一个导航或动作。不可识别/未声明类型的标题文字本身保持 inert，不会因为整行可点而变成仓库点击。动作列即使按钮禁用也有自己的 stop 区域，避免回落到行导航。`row_background_and_enter_open_the_verified_primary_target` 与 `title_hit_area_and_tooltip_cover_the_text_only` 覆盖 Enter、空白点击、文字点击、仓库 link、禁用按钮和 Done 的计数。
 - 仓库 link 的 pointer、hover 下划线、tooltip 与点击都只在仓库名本身的文字盒上：`flex_1` 属于外层非交互 slot，链接自身不 grow。此前 `flex_1` 直接在被链接元素上，链接在 960px 窗口实测宽 740px，点到名字右侧空白仍会打开仓库；回归 `the_repository_link_covers_the_name_and_not_the_row_blank_space` 断言短名字不占半行、点空白不导航、点名字仍导航。
 - 时间复用 Home 已验收的 `relative`（抽取到 `src/ui/relative_time.rs`），显示 Just now / N minutes ago / N hours ago / Yesterday / N days ago，绝对时间只放 tooltip；无效为 Time unavailable、未来为 In the future，不伪装成功 ago。可见时一个 30 秒低频本地时钟刷新，隐藏/释放/失活不留下计时任务，且不触发任何 GitHub 请求。
 - 顶部只显示已加载行数 `N`（无 `loaded` 字样），tooltip/无障碍说明它只是当前视图已加载数量，不是远端未读总数。
@@ -40,11 +42,11 @@
 - subject 类型与路径一致：Issue 只接受 `issues`，PullRequest 只接受 `pulls`；其它类型（Release/Commit/Discussion/Unknown）一律不匹配；
 - 编号是正的十进制整数，拒绝 `0`、符号、空白、前导零和溢出。
 
-缺 URL、错 host、错仓库、错路径/类型或编号不合法时返回 `None`，标题仍是不可点击的普通文本，不跳 GitHub、不请求 URL、不猜测详情地址。匹配成功且宿主声明支持该类型时，标题才是独立 link（tooltip/无障碍名称标明目标），点击只发出 typed `SubjectNavigation(context, target)`；宿主未声明的类型保持普通文本，不制造无效链接。仓库链接和 Done/Unsubscribe/Save for later 三个按钮保持各自动作，click 都会停止向父级传播。
+缺 URL、错 host、错仓库、错路径/类型或编号不合法时返回 `None`，标题仍是不可点击的普通文本，不跳 GitHub、不请求 URL、不猜测详情地址；标题文字点击不会冒泡成仓库动作，只有该行背景按 primary target 回退到已知仓库。匹配成功且宿主声明支持该类型时，标题才是独立 link（完整标题 tooltip 额外带已验证编号，无障碍名称标明目标），点击只发出 typed `SubjectNavigation(context, target)`；宿主未声明的类型保持普通文本，不制造无效链接，行级 Enter/背景也不猜测详情目标。仓库链接和 Done/Unsubscribe 两个按钮保持各自动作，click 都会停止向父级传播。
 
 宿主 `src/app/pages/notifications.rs` 通过 `on_subject(callback, can_open)` 声明能力，并在打开路由前重新核验 `RepoService::is_current(context)`；组件自身也先用 `controller.verify()` 拒绝账户切换后的旧行。Issue 与 PullRequest 都路由到各自的 typed 详情页：Issue 用 `Route::Issue`（#106），PullRequest 用 `Route::PullRequest`（#109 的对话页）。二者即便同仓库同编号也是不同路由与不同 tab。两者都已落 main，Shell 回归同时断言通知 Issue #42 的正文/评论与通知 PR #42 的对话正文/评论。
 
-回归覆盖 domain 的 host/owner/repo/type/number 正反例，UI 的“可靠且已声明支持的行打开、不可靠或未声明支持的行保持普通文本、仓库链接与按钮独立、切账号旧行无效”，以及正式 Shell 中通知 Issue #42 真正渲染 issue 正文与评论、同通知复用同一 tab、同仓库同编号的 PR 走另一条路由、另一个仓库的同号 Issue 另开 tab、`github.com` HTML subject 保持原位、仓库链接与 Done 独立。
+回归覆盖 domain 的 host/owner/repo/type/number 正反例，UI 的“可靠且已声明支持的行打开、不可靠或未声明支持的行保持普通文本、仓库链接与按钮独立、切账号旧行无效”，以及正式 Shell 中通知 Issue #42 真正渲染 issue 正文与评论、同通知复用同一 tab、同仓库同编号的 PR 走另一条路由、另一个仓库的同号 Issue 另开 tab、`github.com` HTML subject 保持原位、仓库链接与 Done 独立。2026-11-29 的交互回归另覆盖标题文字命中范围与完整标题 tooltip、行背景/Enter 的 primary target、未知类型的仓库回退、仓库 link/Done 不重复导航、Save 不渲染，以及深浅主题下的未读反馈对比度。
 
 ### 无真实未读通知时的验收方式
 
@@ -65,7 +67,7 @@
 - 已确认 `ignored=true` 的 thread 单独记录：之后重试 Done 再失败仍是“已取消订阅、待完成 Done”，不会重新提供 Unsubscribe。
 - 账户切换、移除、换 PAT 或旧响应到达时，动作成功/失败都按 `RepositorySession` 的 context 与动作 generation 丢弃；已确认 Done 的 thread ID 记入 tombstone，之后到达的旧列表页或刷新不会把它复活。
 - 写请求结果不明（超时/断连）不自动重放，也不把 401/403/404 当成功；`X-Poll-Interval` 与限流冷却沿用读取路径的语义，写失败同样进入冷却。
-- **Save for later**：当前公开 REST 列表与公开 GraphQL 均无 save/read-saved 接口。按已确认 G2「暂不支持先放着，不做 GitHub 跳转」保留按钮但禁用，tooltip `Save for later (unavailable)`；不伪造成功、不本地收藏、不读 cookie、不使用未公开接口、点击零网络请求。若未来出现正式支持，先带一手证据报告协调者再改边界。
+- **Save for later**：当前公开 REST 列表与公开 GraphQL 均无 save/read-saved 接口。2026-11-29 交互审查后不再渲染一个永久禁用、点击无效的按钮，避免它看起来像可用功能；不伪造成功、不本地收藏、不读 cookie、不使用未公开接口。若未来出现正式支持，先带一手证据报告协调者，再在同一改动接入真实动作和可用状态。
 
 这些写操作建立在 `src/github/client.rs` 与 `src/network/transport.rs` 的通用 PUT/DELETE 基础上；该基础从 `feature/repository-star` 的固定提交 `a707021db4bef6945b27653a75988de8820f81ab`（相对 base `9c405942654237b95cceb10c0f8543ee1a6f06a5`）按协调者授权精确引入，保持与 Star 任务一致的形态以便后续归并；没有复制 Star 的其他文件，也没有另造 mutation 框架。
 
@@ -79,7 +81,7 @@
 
 ## 页面背景、标题与内边距（2026-11-04 返工，2026-11-05 二次修正）
 
-页面内容 surface 使用与 Home/Settings/全局 Issues-PR 相同的 `colors.surface`；此前用 `colors.bg` 会与顶部 tab bar 形成两条不同底色。标题复用其它正式页面的标题体系（`TextSize::Lg` + `SEMIBOLD`，行高 40），正文 gutter/top/bottom 来自共享的 `src/ui/page_layout.rs`（与 Home 现有 `px_4 / pt_4 / pb_2` 一致），不再由 header 自带 `px_3/py_2` 叠加出双重留白。已读行底色改为 `colors.surface`，未读行仍是 `info_subtle` + 圆点 + 字重；通知行排版、右下角三个动作与相对时间不变。
+页面内容 surface 使用与 Home/Settings/全局 Issues-PR 相同的 `colors.surface`；此前用 `colors.bg` 会与顶部 tab bar 形成两条不同底色。标题复用其它正式页面的标题体系（`TextSize::Lg` + `SEMIBOLD`，行高 40），正文 gutter/top/bottom 来自共享的 `src/ui/page_layout.rs`（与 Home 现有 `px_4 / pt_4 / pb_2` 一致），不再由 header 自带 `px_3/py_2` 叠加出双重留白。已读行底色改为 `colors.surface`，未读行仍是 `info_subtle` + 圆点 + 字重；通知行排版、右下角动作与相对时间不变。
 
 **2026-11-05 二次修正（负责人截图否决后）**：只统一 gutter 不等于标题对齐。Home 的列头在 16px gutter 内又加了 `px_2`（8px）内缩，所以 Home 的标题起点是 gutter + 8，而行起点才是 gutter。Notifications 的 header 此前只有 gutter，标题因此比 Home 更靠左。现在 header 额外使用 `page_layout::PAGE_HEADER_INSET = 8`（与 Home 的 `home-header` `px_2` 一致），**只有标题行**加这层内缩：列表与空状态仍只占 gutter，左右内容边缘与 Home 相同，不能跟着标题一起右移。空收件箱与有条目两种状态共用同一 header/列表容器，几何一致；不新增占位文案。回归 `notifications_heading_and_content_edges_match_home_in_empty_and_populated_states` 在 Empty 与 Mixed、宽/窄两种尺寸下分别断言列表左右边缘等于 gutter、标题文本起点等于 gutter + inset（`debug_bounds` 返回的是边框盒，内缩体现在标题内容盒上，不能拿 header 盒去比 inset）。
 
@@ -89,7 +91,7 @@
 
 `src/ui/notifications/mod.rs` 的 `NotificationsView::new(controller, executor, on_repository, window, cx)` 在构造时开始 first load，通过共享后台 executor 和 oneshot 发布完成。render 不请求；实际列表用 GPUI ListState 虚拟化，公共 `scroll::Motion` / `Bars` / `Bar` 驱动 wheel 与 thumb。每个页面自己的列表焦点、选择、scroll/fade 状态不共享。相对时间复用 `src/ui/relative_time.rs`（由 Home 的 `time.rs` 抽取而来，Home、Notifications 与其它已存在消费者共用同一实现；`src/ui/home/time.rs` 保留为仅转发的兼容 shim，避免其它 `#[path]` 消费者出现第二份解析器；Home 的行为与回归测试原样保留）。
 
-Arrow/Home/End/PageUp/PageDown 移动选择并 reveal；列表焦点下 Enter 明确打开当前 repository。仓库 link 可单独 Tab/Enter 激活，父列表不重复处理 link 键盘事件。通知标题无动作。刷新/加载更多有 in-flight 限制，加载以紧凑 spinner 表示；错误图标 tooltip 包含恢复建议，点击重试对应请求。窗口失活取消交互动画；页面隐藏（keyed state release）或宿主调用 `leave` 时取消在途读取，返回保留实体不会重新首载。宿主仍须在 callback 执行时核验自己的 tab/incarnation。
+Arrow/Home/End/PageUp/PageDown 移动选择并 reveal；列表焦点下 Enter 打开当前行 primary target（已验证且宿主支持的 Issue/PR，否则仓库）。仓库 link 与已知标题 link 可单独 Tab/Enter 激活，父列表不重复处理它们的键盘事件。不可识别标题保持普通文本。刷新/加载更多有 in-flight 限制，加载以紧凑 spinner 表示；错误图标 tooltip 包含恢复建议，点击重试对应请求。窗口失活取消交互动画；页面隐藏（keyed state release）或宿主调用 `leave` 时取消在途读取，返回保留实体不会重新首载。宿主仍须在 callback 执行时核验自己的 tab/incarnation。
 
 正式 Shell 宿主见 [`src/app/pages/notifications.rs`](../src/app/pages/notifications.rs)：`AccountServices.repositories().notifications()` 建控制器，`on_repository` 经 `RepoService::is_current` 复核后转 `Route::Repository` 应用内导航；无账户/控制器不可用时显示明确的 unavailable 占位而非空白或 fixture。
 
