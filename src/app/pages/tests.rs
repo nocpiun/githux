@@ -12,6 +12,8 @@ mod pr_conversation_offline_tests;
 mod pr_files_integration_tests;
 #[path = "reading_baseline_tests.rs"]
 mod reading_baseline_tests;
+#[path = "reading_detail_tests.rs"]
+mod reading_detail_tests;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

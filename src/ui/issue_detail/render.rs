@@ -11,20 +11,22 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
 use crate::domain::error::GitHubError;
-use crate::domain::issue_detail::{
-    IssueComment, IssueDetail, IssueDetailError, IssueState, IssueStateReason,
-};
+use crate::domain::issue_detail::{IssueComment, IssueDetail, IssueDetailError};
 use crate::ui::avatar::AvatarSlot;
 use crate::ui::badge::Badge;
 use crate::ui::page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP};
 use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
 use crate::ui::tooltip::ui_tooltip;
+use crate::ui::work_item_chips::{
+    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_comment_card, render_label_chip,
+    render_markdown_card, render_state_chip, render_text_link,
+};
 
 use super::controller::CommentsRequestMode;
 use super::{IssueDetailAction, IssueDetailView};
@@ -158,7 +160,7 @@ impl IssueDetailView {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(920.0))
+                            .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
                             .mx_auto()
                             .px(px(PAGE_GUTTER + 8.0))
                             .pt(px(PAGE_TOP))
@@ -188,36 +190,38 @@ impl IssueDetailView {
 
     fn render_loaded_issue(&self, issue: &IssueDetail, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let radius = cx.theme().radius(Radius::Md);
         let mono = cx.theme().mono_family.clone();
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let text_xl = cx.theme().text_size(TextSize::Xl);
         let context = self.controller.context().clone();
 
-        // Top bar: repository link + #number + state badge + refresh/provenance controls.
+        // Top bar: repository link + #number + state badge + provenance controls.
         let repo_label = format!("{}/{}", issue.repository.owner(), issue.repository.name());
         let repo_locator = issue.repository.clone();
         let repo_context = context.clone();
-        let repo_link = div()
-            .id("issue-detail-repo-link")
-            .debug_selector(|| "issue-detail-repo-link".into())
-            .role(Role::Link)
-            .tab_index(0)
-            .cursor_pointer()
-            .text_size(text_sm)
-            .text_color(colors.fg_muted)
-            .hover(|style| style.underline().text_color(colors.fg))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.emit(
-                    IssueDetailAction::Repository {
-                        context: repo_context.clone(),
-                        repository: repo_locator.clone(),
-                    },
-                    window,
-                    cx,
-                );
-            }))
-            .child(repo_label);
+        let weak_repo = cx.entity().downgrade();
+        let repo_link = div().text_size(text_sm).child(render_text_link(
+            "issue-detail-repo-link",
+            "issue-detail-repo-link",
+            repo_label.clone(),
+            format!("Open repository {repo_label}"),
+            colors.fg_muted,
+            colors.fg,
+            FontWeight::NORMAL,
+            Rc::new(move |window, cx| {
+                let _ = weak_repo.update(cx, |view, cx| {
+                    view.emit(
+                        IssueDetailAction::Repository {
+                            context: repo_context.clone(),
+                            repository: repo_locator.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }),
+            cx,
+        ));
 
         let number_badge = div()
             .debug_selector(|| "issue-detail-number".into())
@@ -226,48 +230,10 @@ impl IssueDetailView {
             .text_color(colors.fg_subtle)
             .child(format!("#{}", issue.number));
 
-        let (state_tone, state_label) = match (&issue.state, &issue.state_reason) {
-            (IssueState::Open, _) => (Tone::Success, "Open".to_string()),
-            (IssueState::Closed, Some(IssueStateReason::NotPlanned)) => {
-                (Tone::Neutral, "Closed · Not planned".to_string())
-            }
-            (IssueState::Closed, Some(IssueStateReason::Duplicate)) => {
-                (Tone::Neutral, "Closed · Duplicate".to_string())
-            }
-            (IssueState::Closed, _) => (Tone::Danger, "Closed".to_string()),
-            (IssueState::Unknown(raw), _) => (
-                Tone::Neutral,
-                if raw.is_empty() {
-                    "Unknown".to_string()
-                } else {
-                    raw.clone()
-                },
-            ),
-        };
-
-        let state_badge = div()
-            .debug_selector(|| "issue-detail-state".into())
-            .child(Badge::new(state_label).tone(state_tone));
+        let state_spec = issue_state_chip(&issue.state, issue.state_reason.as_ref());
+        let state_badge = render_state_chip(&state_spec, "issue-detail-state", cx);
 
         let busy = self.controller.is_busy();
-        let refresh_control: AnyElement = if busy {
-            div()
-                .debug_selector(|| "issue-detail-refreshing".into())
-                .size(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Spinner::new("issue-detail-refresh-spinner").size(IconSize::Sm))
-                .into_any_element()
-        } else {
-            IconButton::new("issue-detail-refresh", IconName::RotateCw)
-                .size(ControlSize::Sm)
-                .tooltip("Refresh issue")
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.refresh(cx);
-                }))
-                .into_any_element()
-        };
 
         let mut meta_row = div().flex().items_center().justify_between().gap_2().child(
             div()
@@ -281,7 +247,17 @@ impl IssueDetailView {
         );
 
         let mut right_controls = div().flex().items_center().gap_2();
-        if self.controller.issue_origin.revalidation_failed() {
+        if busy {
+            right_controls = right_controls.child(
+                div()
+                    .debug_selector(|| "issue-detail-refreshing".into())
+                    .size(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new("issue-detail-refresh-spinner").size(IconSize::Sm)),
+            );
+        } else if self.controller.issue_origin.revalidation_failed() {
             let label = self
                 .controller
                 .issue_origin
@@ -339,7 +315,6 @@ impl IssueDetailView {
                     ),
             );
         }
-        right_controls = right_controls.child(refresh_control);
         meta_row = meta_row.child(right_controls);
 
         // Title
@@ -368,38 +343,26 @@ impl IssueDetailView {
                 .items_center()
                 .flex_wrap()
                 .gap_1p5();
-            for label in &issue.labels {
-                row = row.child(Badge::new(label.name.clone()).tone(Tone::Neutral));
+            for (ix, label) in issue.labels.iter().enumerate() {
+                row = row.child(render_label_chip(
+                    SharedString::from(format!("issue-detail-label-{ix}")),
+                    &label.name,
+                    label.color.as_deref(),
+                    label.description.as_deref(),
+                    cx,
+                ));
             }
             row
         });
 
         // Issue Body (Markdown Flow or explicit "No description provided.")
-        let body_section: AnyElement = if let Some(reader) = &self.body_reader {
-            div()
-                .debug_selector(|| "issue-detail-body".into())
-                .w_full()
-                .p_4()
-                .rounded(radius)
-                .border_1()
-                .border_color(colors.border)
-                .child(reader.view.clone())
-                .into_any_element()
-        } else {
-            div()
-                .debug_selector(|| "issue-detail-empty-body".into())
-                .w_full()
-                .px_4()
-                .py_3()
-                .rounded(radius)
-                .border_1()
-                .border_color(colors.border)
-                .text_size(text_sm)
-                .text_color(colors.fg_subtle)
-                .italic()
-                .child("No description provided.")
-                .into_any_element()
-        };
+        let body_section = render_markdown_card(
+            "issue-detail-body",
+            "issue-detail-empty-body",
+            self.body_reader.as_ref().map(|reader| reader.view.clone()),
+            "No description provided.",
+            cx,
+        );
 
         // Comments section (independent from issue body)
         let comments_section = self.render_comments_section(issue, cx);
@@ -463,26 +426,29 @@ impl IssueDetailView {
             let login_text = author.login.clone();
             let context = self.controller.context().clone();
             let selector = format!("{id_prefix}-login");
-            let author_link = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .role(Role::Link)
-                .tab_index(0)
-                .cursor_pointer()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.fg)
-                .hover(|style| style.underline())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.emit(
-                        IssueDetailAction::Author {
-                            context: context.clone(),
-                            login: login.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                }))
-                .child(login_text);
+            let weak_author = cx.entity().downgrade();
+            let author_link = render_text_link(
+                SharedString::from(selector.clone()),
+                selector,
+                login_text.clone(),
+                format!("Open profile {login_text}"),
+                colors.fg,
+                colors.fg,
+                FontWeight::MEDIUM,
+                Rc::new(move |window, cx| {
+                    let _ = weak_author.update(cx, |view, cx| {
+                        view.emit(
+                            IssueDetailAction::Author {
+                                context: context.clone(),
+                                login: login.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            );
             row = row.child(avatar_el).child(author_link);
         } else {
             row = row.child(
@@ -761,61 +727,26 @@ impl IssueDetailView {
     }
 
     fn render_comment_card(&self, comment: &IssueComment, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let radius = cx.theme().radius(Radius::Md);
-        let text_sm = cx.theme().text_size(TextSize::Sm);
         let id = comment.id;
-
-        let mut header = div()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(colors.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(self.render_author_line(
-                &format!("issue-comment-{id}"),
-                comment.author.as_ref(),
-                "commented",
-                &comment.created_at,
-                None,
-                cx,
-            ));
-
-        if let Some(assoc) = &comment.author_association {
-            header = header.child(Badge::new(format_association(assoc)).tone(Tone::Neutral));
-        }
-
-        let body: AnyElement = if let Some(reader) = self.comment_readers.get(&id) {
-            div()
-                .px_4()
-                .py_3()
-                .child(reader.view.clone())
-                .into_any_element()
-        } else {
-            div()
-                .px_4()
-                .py_3()
-                .text_size(text_sm)
-                .text_color(colors.fg_subtle)
-                .italic()
-                .child("Empty comment.")
-                .into_any_element()
-        };
-
-        div()
-            .debug_selector(move || format!("issue-comment-{id}"))
-            .w_full()
-            .rounded(radius)
-            .border_1()
-            .border_color(colors.border)
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(body)
-            .into_any_element()
+        let author_line = self.render_author_line(
+            &format!("issue-comment-{id}"),
+            comment.author.as_ref(),
+            "commented",
+            &comment.created_at,
+            None,
+            cx,
+        );
+        render_comment_card(
+            id,
+            "issue-comment",
+            author_line,
+            comment.author_association.as_deref(),
+            self.comment_readers
+                .get(&id)
+                .map(|reader| reader.view.clone()),
+            "Empty comment.",
+            cx,
+        )
     }
 
     fn render_issue_error(&self, error: &IssueDetailError, cx: &mut Context<Self>) -> AnyElement {
@@ -882,19 +813,6 @@ impl IssueDetailView {
                 )
             })
             .into_any_element()
-    }
-}
-
-fn format_association(raw: &str) -> String {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "OWNER" => "Owner".into(),
-        "MEMBER" => "Member".into(),
-        "COLLABORATOR" => "Collaborator".into(),
-        "CONTRIBUTOR" => "Contributor".into(),
-        "FIRST_TIME_CONTRIBUTOR" => "First-time contributor".into(),
-        "FIRST_TIMER" => "First-timer".into(),
-        "MANNEQUIN" => "Mannequin".into(),
-        other => other.to_string(),
     }
 }
 
