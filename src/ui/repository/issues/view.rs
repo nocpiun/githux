@@ -64,10 +64,14 @@ impl RepositoryPage {
             );
             if !busy {
                 header = header.child(
-                    Button::new("repository-issues-retry", "Retry")
-                        .size(ControlSize::Sm)
-                        .on_click(
-                            cx.listener(move |page, _, _, cx| page.request_issues(first, cx)),
+                    div()
+                        .debug_selector(|| "repository-issues-retry".into())
+                        .child(
+                            Button::new("repository-issues-retry", "Retry")
+                                .size(ControlSize::Sm)
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    page.request_issues(first, cx)
+                                })),
                         ),
                 );
             }

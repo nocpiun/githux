@@ -26,7 +26,7 @@ type ReadResult = Result<IssuePage, PageCacheError<RepositoryError>>;
 struct IssueRequest {
     authorization: Option<CacheAuthorization>,
     cancel: CancellationTokenSource,
-    first: bool,
+    page: usize,
     collection: CollectionGeneration,
     cache: Option<Receiver<Option<Vec<IssuePage>>>>,
     network: Receiver<ReadResult>,
@@ -109,11 +109,11 @@ impl Issues {
     fn apply(
         &mut self,
         page: IssuePage,
-        first: bool,
+        number: usize,
         historical: bool,
         authorization: Option<CacheAuthorization>,
     ) {
-        if first {
+        if number == 1 {
             self.rows.clear();
             self.history = PageHistory::default();
             self.offsets.clear();
@@ -125,7 +125,7 @@ impl Issues {
             self.rows.iter().map(|row| row.number).collect();
         self.rows
             .extend(page.rows.into_iter().filter(|row| seen.insert(row.number)));
-        self.history.append(self.rows.len());
+        self.history.insert(number, self.rows.len());
         self.offsets.push(gpui::px(0.0));
         self.partial = page.partial;
         self.total_count = page.total_count;
@@ -207,6 +207,7 @@ impl RepositoryPage {
         } else {
             return;
         };
+        let page = cursor.as_ref().map_or(1, IssueCursor::page);
         let filter = self.issues.filter;
         let authorization = self.current_authorization(repository.id());
         if self.cache_binding.is_some() && authorization.is_none() {
@@ -261,7 +262,7 @@ impl RepositoryPage {
         self.issues.request = Some(IssueRequest {
             authorization,
             cancel,
-            first,
+            page,
             collection,
             cache,
             network,
@@ -300,12 +301,8 @@ impl RepositoryPage {
                     request.cache = None;
                     if let Some(pages) = page {
                         for (index, page) in pages.into_iter().enumerate() {
-                            self.issues.apply(
-                                page,
-                                index == 0,
-                                true,
-                                request.authorization.clone(),
-                            );
+                            self.issues
+                                .apply(page, index + 1, true, request.authorization.clone());
                         }
                         self.issues.history.select(1);
                         cx.notify();
@@ -323,13 +320,13 @@ impl RepositoryPage {
             Some(Ok(page)) => {
                 self.issues.collection = Some(request.collection);
                 self.issues
-                    .apply(page, request.first, false, request.authorization.clone());
+                    .apply(page, request.page, false, request.authorization.clone());
                 cx.notify();
             }
             Some(Err(error)) => {
                 let message = issue_error(&error);
                 let denied = access_failure(&error);
-                let retry_first = request.first || denied;
+                let retry_first = request.page == 1 || denied;
                 if denied {
                     let filter = self.issues.filter;
                     self.issues.clear();

@@ -87,11 +87,13 @@ pub enum Scene {
     NoPulls,
     /// The first read of the second pull request page fails; a retry succeeds.
     PullPageFailure,
+    /// The third issue page temporarily fails after two pages have loaded.
+    IssuePageFailure,
 }
 
 impl Scene {
     /// Every scene the preview toolbar offers, in display order.
-    pub const ALL: [Scene; 33] = [
+    pub const ALL: [Scene; 34] = [
         Scene::Normal,
         Scene::EmptyRepository,
         Scene::ReadmeUncertain,
@@ -125,6 +127,7 @@ impl Scene {
         Scene::StarSummaryFailure,
         Scene::NoPulls,
         Scene::PullPageFailure,
+        Scene::IssuePageFailure,
     ];
 
     pub fn label(self) -> &'static str {
@@ -149,6 +152,7 @@ impl Scene {
             Scene::StarSummaryFailure => "Star · summary retry",
             Scene::NoPulls => "Pull requests · none",
             Scene::PullPageFailure => "Pull requests · page retry",
+            Scene::IssuePageFailure => "Issues · page retry",
             Scene::Normal => "Normal",
             Scene::EmptyRepository => "Empty repository",
             Scene::ReadmeUncertain => "README uncertain",
@@ -216,6 +220,9 @@ impl Scene {
             Scene::NoPulls => "The Pull requests tab has a confirmed, complete empty list.",
             Scene::PullPageFailure => {
                 "The second pull request page fails once; Retry continues without losing page one."
+            }
+            Scene::IssuePageFailure => {
+                "The third issue page fails once. Retry can be used from any visited page."
             }
             Scene::StarSummaryFailure => {
                 "The write succeeds but its first count refresh fails. Retry re-reads status and summary with GET only; the warning remains until the count recovers."
@@ -406,6 +413,7 @@ enum ArmedFailure {
     File,
     StarSummary,
     PullPage,
+    IssuePage,
 }
 
 /// A deterministic, request-addressed repository.
@@ -625,13 +633,23 @@ impl FixtureTransport {
                 "state": state, "updatedAt": "2026-11-01T12:00:00Z"
             })
         };
+        let needs_retry = self.scene() == Scene::IssuePageFailure;
         let (nodes, end, total) = match (state, &variables["after"]) {
             (Some("OPEN"), after) if after.is_null() => (
                 (71..=100).rev().map(|n| row(n, "OPEN")).collect::<Vec<_>>(),
                 Some("fixture:end:71"),
-                31,
+                if needs_retry { 32 } else { 31 },
             ),
+            (Some("OPEN"), after) if after == "fixture:end:71" && needs_retry => {
+                (vec![row(69, "OPEN")], Some("fixture:end:69"), 32)
+            }
             (Some("OPEN"), after) if after == "fixture:end:71" => (vec![row(69, "OPEN")], None, 31),
+            (Some("OPEN"), after) if after == "fixture:end:69" && needs_retry => {
+                if self.take_armed(ArmedFailure::IssuePage) {
+                    return json_response(503, "{}");
+                }
+                (vec![row(68, "OPEN")], None, 32)
+            }
             (Some("CLOSED"), after) if after.is_null() => (vec![row(42, "CLOSED")], None, 1),
             _ => return self.mismatch(url),
         };
@@ -1101,6 +1119,7 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
         Scene::FileFailure => Some(ArmedFailure::File),
         Scene::StarSummaryFailure => Some(ArmedFailure::StarSummary),
         Scene::PullPageFailure => Some(ArmedFailure::PullPage),
+        Scene::IssuePageFailure => Some(ArmedFailure::IssuePage),
         _ => None,
     }
 }

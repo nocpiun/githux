@@ -21,3 +21,4 @@
 - 仓库 PR 的离线索引记录同首屏代次已访问的页号，支持跨过未读页直接打开已缓存页。当前恢复预算仍为 4 页和 200 行。此前没有索引的快照保留连续页恢复路径。
 - Windows 定向测试 `9b76011f` 通过 105 项（等待构建槽不足 1 秒，执行 66 秒）。其中真实分页控件分别打开页 3 和末页，断言没有页 2 请求，磁盘重开恢复仓库 PR 页 1、3、16。格式检查 `8b1d250f` 和 Windows all-target Clippy `e79371a8` 通过（Clippy 等待 124 秒，执行 170 秒）。
 - Linux CI 发现从空 Assigned 结果点击 Created 后，Tokio worker 会在 GPUI 测试退场时唤醒严格的测试调度器。测试使用 GPUI 的外部 I/O 调度模式，保留真实点击并等待 Created 查询成功发表，再核对 `author:` 请求和渲染出的 PR。直达页点击测试也使用该调度模式。Windows 两项点击测试 `6795d813` 通过，Created 用例独立重复运行 12 次（`8d3e27c3`）。 [Linux CI 日志](https://github.com/nocpiun/githux/actions/runs/46267934536/job/141362258359)
+- 仓库 Issues 续页请求保存目标页码。回归从页 2 请求页 3 并触发一次失败，再从页 1 点击 Retry，验证 #68 仍属于页 3、页 2 的 #69 保持可达，且访问两页均复用已读结果。Windows 定向测试 `f1f01751` 通过 11 项（构建槽等待不足 1 秒，执行 68 秒），同一测试二进制上的 Created 用例再通过 12 次。 [审查线程](https://github.com/nocpiun/githux/pull/124#discussion_r4731639531)

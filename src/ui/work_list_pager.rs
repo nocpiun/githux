@@ -22,10 +22,6 @@ pub(crate) struct PageHistory {
 }
 
 impl PageHistory {
-    pub(crate) fn append(&mut self, end: usize) {
-        self.insert(self.current + 1, end);
-    }
-
     pub(crate) fn insert(&mut self, page: usize, end: usize) {
         self.ranges.insert(page, self.buffer_end..end);
         self.buffer_end = end;

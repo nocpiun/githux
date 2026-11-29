@@ -80,6 +80,52 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
 }
 
 #[gpui::test]
+fn retrying_issue_page_three_from_page_one_keeps_both_visited_pages(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::IssuePageFailure);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    let click = |cx: &mut gpui::VisualTestContext, selector| {
+        let control = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(control.center(), Modifiers::none());
+    };
+    click(cx, "pager-next");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-69").is_some());
+    click(cx, "pager-next");
+    settle(&page, cx, |page| {
+        page.issues.failure.is_some() && !page.issues.busy()
+    });
+    click(cx, "pager-page-1");
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.issues.history.current()),
+        1
+    );
+    click(cx, "repository-issues-retry");
+    settle(&page, cx, |page| {
+        !page.issues.busy() && page.issues.failure.is_none()
+    });
+    assert_eq!(
+        page.read_with(cx, |page, _| page.issues.history.current()),
+        3
+    );
+    assert!(cx.debug_bounds("repository-issue-title-68").is_some());
+    click(cx, "pager-page-2");
+    frames(cx);
+    assert!(cx.debug_bounds("repository-issue-title-69").is_some());
+    assert!(cx.debug_bounds("repository-issue-title-68").is_none());
+    click(cx, "pager-page-3");
+    frames(cx);
+    assert!(cx.debug_bounds("repository-issue-title-68").is_some());
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 4);
+}
+
+#[gpui::test]
 fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure(
     cx: &mut TestAppContext,
 ) {
