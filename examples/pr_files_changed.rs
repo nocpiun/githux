@@ -1,5 +1,7 @@
 //! Offline preview of the Files changed pane with the real account-bound reader.
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+#[path = "../src/app/theme.rs"]
+mod app_theme;
 #[path = "../src/auth/mod.rs"]
 mod auth;
 #[path = "../src/content/mod.rs"]
@@ -29,24 +31,28 @@ mod ui;
 use ely_core::{
     Assets,
     buttons::Button,
-    theme::{ControlSize, Mode, Theme},
+    primitives::FocusScope,
+    theme::{ActiveTheme, ControlSize, Mode, Theme},
 };
 use fixture::{EMPTY, FIRST, Fixture};
 use gpui::{
-    App, Bounds, Context, Entity, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    size,
+    App, Bounds, Context, Entity, FocusHandle, Render, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, size,
 };
 use ui::pr_files::FilesView;
 
 struct Preview {
     fixture: Fixture,
     files: Entity<FilesView>,
+    focus: FocusHandle,
 }
 
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        FocusScope::new(&self.focus)
+            .root()
             .size_full()
+            .bg(cx.theme().colors.surface)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -87,6 +93,25 @@ impl Render for Preview {
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.files.update(cx, |files, cx| files.refresh(cx));
                             })),
+                    )
+                    .child(
+                        Button::new(
+                            "preview-theme",
+                            if cx.theme().is_dark() {
+                                "Light theme"
+                            } else {
+                                "Dark theme"
+                            },
+                        )
+                        .size(ControlSize::Sm)
+                        .on_click(|_, _, cx| {
+                            let mode = if cx.theme().is_dark() {
+                                Mode::Light
+                            } else {
+                                Mode::Dark
+                            };
+                            Theme::set_mode_now(mode, cx);
+                        }),
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.files.clone()))
@@ -104,7 +129,7 @@ fn main() {
         .run(move |cx: &mut App| {
             ely_core::init(cx).unwrap();
             fonts::register(cx).unwrap();
-            Theme::set_mode_now(Mode::Dark, cx);
+            app_theme::install(cx);
             Theme::update(cx, |theme| {
                 theme.font_family = fonts::UI_FAMILY.into();
                 theme.mono_family = fonts::CODE_FAMILY.into();
@@ -124,7 +149,11 @@ fn main() {
             cx.open_window(options, move |_, cx| {
                 let files =
                     cx.new(|_| FilesView::new(fixture.session(FIRST), fixture.executor.clone()));
-                cx.new(|_| Preview { fixture, files })
+                cx.new(|cx| Preview {
+                    fixture,
+                    files,
+                    focus: cx.focus_handle(),
+                })
             })
             .unwrap();
             cx.on_window_closed(|cx, _| {

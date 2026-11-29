@@ -34,6 +34,8 @@ fn files_changed_decodes_paths_hunks_missing_patch_and_both_forms_of_truncation(
         assert_eq!((rows[6].old, rows[6].new), (None, Some(90)));
         assert_eq!(page.files[3].patch, Patch::Unavailable);
         assert_eq!(page.files[5].patch, Patch::Unavailable);
+        assert_eq!(page.files[7].patch, Patch::Unavailable);
+        assert!(matches!(&page.files[8].patch, Patch::Text { rows, partial: false } if rows.len() == fixture::LARGE_CONTEXT_LINES + 3));
         for index in [4, 6] {
             assert!(matches!(&page.files[index].patch, Patch::Text { rows, partial: true } if rows.len() > 2));
         }
@@ -111,7 +113,13 @@ fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
         );
         let handle = view.diff_scroll.0.borrow();
         let reach = handle.base_handle.max_offset().x;
-        assert!(reach > px(0.));
+        assert!(
+            reach > px(0.),
+            "viewport {:?}, content {:?}, measured {}",
+            handle.base_handle.bounds(),
+            handle.last_item_size,
+            view.widest_text
+        );
         assert!(reach + handle.base_handle.bounds().size.width >= view.widest_text);
     });
     let requests = fixture.transport.paths.lock().unwrap().clone();
@@ -149,4 +157,197 @@ fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
         view.finish(&first, &token, 1, old_account_page, cx);
         assert!(view.page.is_none());
     });
+}
+
+fn paint(cx: &mut gpui::VisualTestContext) {
+    for _ in 0..3 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+}
+
+fn click(cx: &mut gpui::VisualTestContext, name: &'static str) {
+    let bounds = cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    paint(cx);
+}
+
+fn clipboard(cx: &gpui::VisualTestContext) -> String {
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default()
+}
+
+struct FilesHarness {
+    files: gpui::Entity<FilesView>,
+    focus: gpui::FocusHandle,
+}
+
+impl gpui::Render for FilesHarness {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        ely_core::primitives::FocusScope::new(&self.focus)
+            .root()
+            .size_full()
+            .child(self.files.clone())
+    }
+}
+
+#[gpui::test]
+fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppContext) {
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let page = runtime.block_on(session.page(1, CancellationToken::default()));
+    cx.update(ely_core::init_for_tests);
+    let (harness, cx) = cx.add_window_view(|_, cx| FilesHarness {
+        files: cx.new(|_| FilesView::new(session.clone(), fixture.executor.clone())),
+        focus: cx.focus_handle(),
+    });
+    let view = harness.read_with(cx, |harness, _| harness.files.clone());
+    cx.simulate_resize(gpui::size(px(1000.), px(720.)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, page, cx);
+    });
+    paint(cx);
+
+    let sash = cx.debug_bounds("pr-files-sash").unwrap().center();
+    let before = cx.debug_bounds("pr-files-navigator").unwrap().size.width;
+    let after = sash + gpui::point(px(65.), px(0.));
+    cx.simulate_mouse_down(sash, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(
+        sash + gpui::point(px(12.), px(0.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_move(after, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(after, gpui::MouseButton::Left, gpui::Modifiers::none());
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-navigator").unwrap().size.width > before + px(40.));
+
+    let navigator = cx.debug_bounds("pr-files-navigator");
+    let tree = cx.debug_bounds("pr-files-tree");
+    let viewport = cx.debug_bounds("pr-files-viewport");
+    assert!(
+        cx.debug_bounds("pr-dir-assets").is_some(),
+        "navigator {navigator:?}, tree {tree:?}, viewport {viewport:?}"
+    );
+    click(cx, "pr-dir-assets");
+    assert!(cx.debug_bounds("pr-file-3").is_none());
+    cx.simulate_keystrokes("enter down enter");
+    paint(cx);
+    assert!(cx.debug_bounds("pr-text-diff-unavailable").is_some());
+    assert_eq!(view.read_with(cx, |view, _| view.selected), 3);
+
+    click(cx, "pr-files-filter");
+    cx.simulate_input("old name.rs");
+    paint(cx);
+    assert!(cx.debug_bounds("pr-file-2").is_some());
+    assert!(cx.debug_bounds("pr-file-3").is_none());
+    cx.simulate_keystrokes("tab enter");
+    paint(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.selected), 2);
+    click(cx, "pr-copy-old-path");
+    assert_eq!(clipboard(cx), "src/old name.rs");
+    click(cx, "pr-diff-file-path-text");
+    cx.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(clipboard(cx), "src/new name.rs");
+
+    let old = cx.debug_bounds("pr-diff-code-1").unwrap();
+    let end = cx.debug_bounds("pr-diff-code-3").unwrap();
+    let left =
+        |bounds: gpui::Bounds<Pixels>| gpui::point(bounds.left() + px(1.), bounds.center().y);
+    cx.simulate_mouse_down(left(old), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_move(left(end), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(left(end), gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_keystrokes("secondary-c");
+    assert_eq!(clipboard(cx), "    let n = 1;\n    let n = 2;\n");
+}
+
+#[gpui::test]
+fn files_changed_wraps_long_lines_and_keeps_large_patch_selection_on_scroll(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, point};
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let page = runtime.block_on(session.page(1, CancellationToken::default()));
+    let _failed = runtime.block_on(session.page(2, CancellationToken::default()));
+    let second = runtime.block_on(session.page(2, CancellationToken::default()));
+    cx.update(|cx| {
+        ely_core::init_for_tests(cx);
+        ely_core::theme::Theme::set_mode_now(ely_core::theme::Mode::Dark, cx);
+    });
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(490.), px(640.)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, page, cx);
+        view.select_file(8);
+        cx.notify();
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-sash").is_none());
+    let nav = cx.debug_bounds("pr-files-navigator").unwrap();
+    let viewport = cx.debug_bounds("pr-diff-viewport").unwrap();
+    assert!(viewport.top() > nav.bottom());
+    assert!(cx.debug_bounds("pr-diff-row-1").is_some());
+    assert!(cx.debug_bounds("pr-diff-row-900").is_none());
+
+    click(cx, "pr-diff-code-2");
+    cx.simulate_keystrokes("secondary-a");
+    let scroll = |cx: &mut gpui::VisualTestContext, y| {
+        let position = cx.debug_bounds("pr-diff-viewport").unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+            modifiers: Modifiers::none(),
+            touch_phase: Default::default(),
+            source: ScrollSource::Pointer,
+        });
+        paint(cx);
+    };
+    scroll(cx, -20_000.);
+    assert!(cx.debug_bounds("pr-diff-row-1").is_none());
+    cx.simulate_keystrokes("secondary-c");
+    let text = clipboard(cx);
+    assert!(text.starts_with("let label = \"older α\";\n\tlet label = \"newer β\";\n"));
+    assert!(text.ends_with("const VALUE_5499: u32 = 5499;"));
+    assert_eq!(text.lines().count(), fixture::LARGE_CONTEXT_LINES + 2);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.file().unwrap().filename.clone()),
+        fixture::LARGE_FILE
+    );
+
+    click(cx, "pr-diff-wrap");
+    scroll(cx, -1_000_000.);
+    assert!(cx.debug_bounds("pr-diff-row-5502").is_some());
+    assert_eq!(view.read_with(cx, |view, _| view.selected), 8);
+    click(cx, "pr-diff-wrap");
+
+    cx.update(|_, cx| ely_core::theme::Theme::set_mode_now(ely_core::theme::Mode::Light, cx));
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 2, second, cx)
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| view.diff_motion.max_offset().x) > px(0.));
+    let original = cx.debug_bounds("pr-diff-row-1").unwrap().size.height;
+    click(cx, "pr-diff-wrap");
+    assert!(cx.debug_bounds("pr-diff-row-1").unwrap().size.height > original * 2.);
+    click(cx, "pr-diff-code-1");
+    cx.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        clipboard(cx),
+        format!(
+            "{}\n{} {}",
+            "a".repeat(500),
+            "\u{202e}".repeat(100),
+            fixture::LONG_LINE_SUFFIX
+        )
+    );
 }
