@@ -1,6 +1,6 @@
 # 账户验证状态与 Add account 表单（ux-account-status）
 
-2026-11-29 · `ux-account-status` · 基线 `3f8cd4e`（main，含 #124）。目标：Settings › Accounts 的状态文案与语气诚实，并清理 Add account 表单的间距、重复分隔、帮助链接对齐与禁用提交可读性。状态：实现完成，本地 GPUI 测试通过，待 PR 审查/CI 与集成 `main` 验收。
+2026-11-29 · `ux-account-status` · 初始基线 `3f8cd4e`（main，含 #124），最终集成基线 `d7e8f2e`（main，含 #127/#128/#129）。目标：Settings › Accounts 的状态文案与语气诚实，并清理 Add account 表单的间距、重复分隔、帮助链接对齐与禁用提交可读性。状态：实现完成，本地 GPUI 测试通过，待 PR 审查/CI 与集成 `main` 验收。
 
 ## 基线与复现（改动前行为）
 
@@ -27,9 +27,14 @@ Windows 定向测试 `node scripts/verify.mjs -- cargo test --locked --example s
 - 帮助链接可获得焦点并由 Enter 激活（GPUI 键盘 click 合成）。
 - 空字段提交显示字段错误且请求数为 0；输入 token 后切换为可提交主按钮。忙碌时提交变为 loading 控件、输入框禁用，第二次 Enter 不产生新请求。
 - 窄宿主（648×720）内表单、token 字段、帮助链接和不可用提交不超出根宽度；输入 token 后主提交仍在表单内。
-- 不可用提交文字与 primary 提交文字在 Ely 浅色与产品 Geek Neutral 深色 palette 下均 ≥ 4.5:1（复用 `ui::work_item_chips::wcag_contrast_ratio`）。
+- 不可用提交文字与 primary 提交文字在 Ely 浅色与产品 Geek Neutral 深色 palette 下均 ≥ 4.5:1（复用 `ui::work_item_visuals::wcag_contrast_ratio`）。
 
 `cargo check --locked --all-targets`（runner `c3342073-573e-4e69-b8b3-3f35571aae60`）通过；格式由 `cargo fmt --all` 应用（runner `1bc0ab48-29ef-4925-9e3f-9bfbf561f19f`）。
+
+## 回归修复（全量检查暴露）
+
+- Windows `cargo test --locked --bins --tests` 在 `ui::repository::pulls::pull_offline_tests::a_second_page_pull_request_is_reachable_after_reopening_offline` 失败：点击 Retry 后先 `settle` 到 `page.pulls.busy()`，而该标志由点击同步设置，独立 transport worker 记录新 URL 发生在之后，随后的“retry 发出新读取”断言会抢跑。修复只在该测试内：保持 page-one 网关仍然 held，把 settle 条件改为同时满足 `busy` 与“相对重试前基线新增了 page=1 请求”，原有旧行仍可见、Cached/Retry 隐藏、重试请求、替换发布等断言不变。定点回归 `2c193609-02dd-4e1d-83b0-e10edbdcd48e` 通过，随后全量 `c23ceffb-1fce-452e-8703-6de13e2efe08` 通过（1723 passed / 9 ignored）。
+- 集成 `main` 时 `wcag_contrast_ratio` 已从 `ui::work_item_chips` 移到 `ui::work_item_visuals`，测试随之改用新路径；对比度断言本身不变。
 
 ## 未覆盖与边界
 

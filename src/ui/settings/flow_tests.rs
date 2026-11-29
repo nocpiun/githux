@@ -768,7 +768,7 @@ fn a_busy_submit_is_a_loading_control_and_ignores_a_second_press(cx: &mut TestAp
 /// The unavailable submit and the pressable primary keep WCAG AA text contrast in both palettes.
 #[test]
 fn submit_text_keeps_aa_contrast_in_both_palettes() {
-    use crate::ui::work_item_chips::wcag_contrast_ratio;
+    use crate::ui::work_item_visuals::wcag_contrast_ratio;
     use ely_core::theme::Palette;
     for (name, palette) in [
         ("light", Palette::light(false)),
