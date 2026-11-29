@@ -56,6 +56,12 @@ Codex 在首轮审查指出 P2：共享 `Bar` 只在拖动开始时调用 `on_dr
 
 修复：新增 `MarkdownView::settle_code_bar`，在 `MarkdownView` 根的 mouse-up / mouse-up-out、每帧 tick（平台已结束拖动时）以及 `ReaderView::settle_bars`（覆盖 reader 根上的释放）对当前 owner 的句柄调用 `Bars::settle`；`cancel_gesture`（失活、隐藏、Esc、换文）调用 `cancel_code_bar` 结束拖动并清掉 fade。回归 `a_released_code_bar_thumb_hands_the_bar_to_the_next_fence`：拖动第一个代码块 thumb、在围栏外释放后断言 `code_bar_dragging == false`，随后悬停第二个代码块断言 owner 变为 `Some(2)` 且 thumb 可见。修复前该断言会失败。
 
+### 第 2 轮
+
+Codex 指出：拖出围栏时 `hover_code` 的早退丢弃了 leave/enter，`settle` 只清 `dragging` 不改 hover，于是空白处释放会留下常驻的条，直接在另一代码块上释放也不会把条交给它。
+
+修复：拖拽期间仍更新 `code_hovered`（真实 hover），只固定显示 owner；`settle_code_bar` 在拖动结束后用最新的指针位置（`on_mouse_move` 与 mouse-up 记录）命中已渲染代码块的 scroll viewport，重新设置 `code_hovered`/`code_bar_block` 和 `Bars::hover`：空白处松开走淡出，另一代码块上松开同帧移交。回归 `a_released_code_bar_thumb_reconciles_the_hover` 覆盖两种释放位置：空白处释放后断言 `dragging == false`、owner 清空且 thumb 消失；在第二个代码块上释放后断言 owner 变为 `Some(2)` 且 thumb 可见。修复前两条断言都会失败（bar 被固定）。
+
 ## 未覆盖
 
 - 真实 Windows 窗口中的鼠标横向拖动、触控板双向手势、DPI 缩放下的 3px 条外观与手感未在本轮原生窗口核验；测试平台不经过原生输入分发。

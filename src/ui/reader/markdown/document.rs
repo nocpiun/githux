@@ -164,6 +164,10 @@ pub struct MarkdownView {
     /// The fence the pointer really rests on, so a stale leave event from a
     /// fence the pointer already left cannot fade out the new owner's bar.
     code_hovered: Option<usize>,
+    /// Latest pointer position in window coordinates. GPUI suppresses hover
+    /// listeners while a thumb drag is live, so a release needs this to find
+    /// the fence that is really under the pointer.
+    pointer: Point<Pixels>,
     code_bar_opacity: f32,
     /// Monotonic clock for the code-fence bar's fade and drag bookkeeping.
     clock: super::super::ScrollClock,
@@ -213,6 +217,7 @@ impl MarkdownView {
             code_bars: crate::ui::scroll::Bars::new(),
             code_bar_block: None,
             code_hovered: None,
+            pointer: Point::default(),
             code_bar_opacity: 0.0,
             clock: super::super::ScrollClock::new(),
             _focus_loss: None,
@@ -478,24 +483,43 @@ impl MarkdownView {
     /// over immediately. A thumb drag keeps the bar on the fence it started
     /// from, wherever the pointer travels.
     fn hover_code(&mut self, unit: usize, hovered: bool, cx: &mut Context<Self>) {
-        if self.code_bars.dragging().is_some() {
-            return;
-        }
-        let now = self.now_ms();
-        let reduced = self.reduced_motion(cx);
+        // Keep the pointer's real hover current even during a thumb drag; only
+        // the displayed owner is pinned to the fence the drag started from.
         if hovered {
             self.code_hovered = Some(unit);
-            self.code_bar_block = Some(unit);
-            self.code_bars.hover(true, now, reduced);
         } else if self.code_hovered == Some(unit) {
             // A leave from a fence the pointer already left (the new owner's
             // enter can arrive first) must not fade out the new owner's bar.
             self.code_hovered = None;
-            self.code_bars.hover(false, now, reduced);
         } else {
             return;
         }
+        if self.code_bars.dragging().is_none() {
+            let now = self.now_ms();
+            let reduced = self.reduced_motion(cx);
+            if hovered {
+                self.code_bar_block = Some(unit);
+            }
+            self.code_bars
+                .hover(self.code_hovered.is_some(), now, reduced);
+        }
         cx.notify();
+    }
+
+    /// The innermost rendered code fence whose scroll viewport contains `at`.
+    fn code_fence_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let mut best: Option<(f32, usize)> = None;
+        for (unit, handle) in self.code_scrolls.borrow().iter() {
+            let bounds = handle.bounds();
+            if bounds.size.width <= Pixels::ZERO || !bounds.contains(&at) {
+                continue;
+            }
+            let area = f32::from(bounds.size.width) * f32::from(bounds.size.height);
+            if best.is_none_or(|(known, _)| area < known) {
+                best = Some((area, *unit));
+            }
+        }
+        best.map(|(_, unit)| unit)
     }
 
     /// Ends a code-bar thumb drag the platform released, including a release
@@ -512,8 +536,24 @@ impl MarkdownView {
         else {
             return false;
         };
-        self.code_bars
-            .settle(&handle, self.now_ms(), self.reduced_motion(cx))
+        let settled = self
+            .code_bars
+            .settle(&handle, self.now_ms(), self.reduced_motion(cx));
+        if settled {
+            // A drag suppresses hover listeners, so the recorded pointer is the
+            // only evidence of what the pointer really rests on after release:
+            // reconcile both the fade's hover and the displayed owner from it.
+            self.code_hovered = self.code_fence_at(self.pointer);
+            if let Some(unit) = self.code_hovered {
+                self.code_bar_block = Some(unit);
+            }
+            self.code_bars.hover(
+                self.code_hovered.is_some(),
+                self.now_ms(),
+                self.reduced_motion(cx),
+            );
+        }
+        settled
     }
 
     /// Advances the code bar's fade once per frame and asks for another frame
@@ -2197,6 +2237,7 @@ impl MarkdownView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.pointer = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     match view.hit_at_live(event.position) {
@@ -2231,6 +2272,7 @@ impl MarkdownView {
                 },
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                view.pointer = event.position;
                 view.hover(event.position, cx);
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
@@ -2240,7 +2282,8 @@ impl MarkdownView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |view, _, window, cx| {
+                cx.listener(move |view, event: &gpui::MouseUpEvent, window, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
                     view.settle_code_bar(cx);
                     view.click(window, cx);
@@ -2248,7 +2291,8 @@ impl MarkdownView {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
+                cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
                     if view.settle_code_bar(cx) {
                         cx.notify();
@@ -2320,6 +2364,7 @@ impl Render for MarkdownView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    view.pointer = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     let hit = view.hit_at_live(event.position);
@@ -2361,6 +2406,7 @@ impl Render for MarkdownView {
                 },
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                view.pointer = event.position;
                 view.hover(event.position, cx);
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
@@ -2370,7 +2416,8 @@ impl Render for MarkdownView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |view, _, window, cx| {
+                cx.listener(move |view, event: &gpui::MouseUpEvent, window, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
                     view.settle_code_bar(cx);
                     view.click(window, cx);
@@ -2378,7 +2425,8 @@ impl Render for MarkdownView {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
+                cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
+                    view.pointer = event.position;
                     view.end_drag(cx);
                     if view.settle_code_bar(cx) {
                         cx.notify();

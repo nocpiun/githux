@@ -2628,7 +2628,7 @@ fn a_supported_labelled_fence_keeps_syntax_colours_without_wrapping(cx: &mut Tes
 }
 
 #[gpui::test]
-fn a_released_code_bar_thumb_hands_the_bar_to_the_next_fence(cx: &mut TestAppContext) {
+fn a_released_code_bar_thumb_reconciles_the_hover(cx: &mut TestAppContext) {
     let wide = "very-long-unbroken-token-".repeat(20);
     let body = format!(
         "```
@@ -2652,26 +2652,33 @@ second {wide}
     cx.simulate_resize(gpui::size(px(420.0), px(600.0)));
     frames(cx);
     let first = cx.debug_bounds("markdown-code-scroll-0").unwrap();
-    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
-    frames(cx);
-    let thumb = cx
-        .debug_bounds("markdown-code-scrollbar-thumb")
-        .expect("the hovered fence exposes its thumb");
-    let start = thumb.center();
-    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-    for step in 1..=5 {
-        cx.simulate_mouse_move(
-            start + point(px(6.0 * step as f32), px(0.0)),
-            MouseButton::Left,
-            Modifiers::none(),
+    let second = cx.debug_bounds("markdown-code-scroll-2").unwrap();
+
+    let drag_thumb = |cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+        frames(cx);
+        let thumb = cx
+            .debug_bounds("markdown-code-scrollbar-thumb")
+            .expect("the hovered fence exposes its thumb");
+        let start = thumb.center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for step in 1..=5 {
+            cx.simulate_mouse_move(
+                start + point(px(6.0 * step as f32), px(0.0)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+        }
+        assert!(
+            reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+            "the thumb drag is owned by the fence bar"
         );
-    }
-    assert!(
-        reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
-        "the thumb drag is owned by the fence bar"
-    );
-    // Release outside the fence: the bar must not stay pinned to it, or every
-    // later hover (and every other fence's thumb) would be ignored.
+        start
+    };
+
+    // Release over blank reader space: the drag ends and the bar is no longer
+    // pinned to the fence it started from.
+    let start = drag_thumb(cx);
     let reader_area = cx.debug_bounds("reader-markdown").unwrap();
     cx.simulate_mouse_up(
         point(start.x + px(40.0), reader_area.bottom() - px(8.0)),
@@ -2683,16 +2690,32 @@ second {wide}
         !reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
         "a released thumb drag is settled"
     );
-    let second = cx.debug_bounds("markdown-code-scroll-2").unwrap();
-    cx.simulate_mouse_move(second.center(), None, Modifiers::none());
+    let (owner, _) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .expect("markdown document");
+    assert_eq!(
+        owner, None,
+        "releasing over blank space fades the bar out instead of pinning it"
+    );
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_none());
+
+    // Release directly over the second fence: it takes over the bar in the
+    // same frame instead of waiting for a fresh enter event.
+    drag_thumb(cx);
+    cx.simulate_mouse_move(second.center(), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(second.center(), MouseButton::Left, Modifiers::none());
     frames(cx);
+    assert!(
+        !reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+        "the drag ended over the other fence"
+    );
     let (owner, _) = reader
         .read_with(cx, |reader, cx| reader.code_bar(cx))
         .expect("markdown document");
     assert_eq!(
         owner,
         Some(2),
-        "another fence exposes its bar after the drag ended"
+        "the fence under the release takes over the bar"
     );
     assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_some());
 }
