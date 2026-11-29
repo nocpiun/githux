@@ -105,6 +105,13 @@ pub struct WorkItemCursor {
     pub(crate) origin: String,
 }
 impl WorkItemCursor {
+    pub(crate) fn for_page(&self, page: u32) -> Self {
+        Self {
+            page,
+            ..self.clone()
+        }
+    }
+
     pub fn query(&self) -> &WorkItemQuery {
         &self.query
     }
@@ -119,5 +126,6 @@ pub struct WorkItemPage {
     pub items: Vec<WorkItem>,
     pub total_count: u64,
     pub next: Option<WorkItemCursor>,
+    pub last: Option<WorkItemCursor>,
     pub partial: Vec<PartialReason>,
 }

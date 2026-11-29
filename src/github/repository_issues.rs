@@ -1,24 +1,36 @@
-//! Bounded repository Issues reads. GitHub includes pull requests in this endpoint.
-use reqwest::Url;
+//! One bounded issue-only connection page, in creation order.
+mod legacy;
+pub(crate) use legacy::replay as replay_legacy;
+
+use std::collections::HashSet;
+
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::auth::token::Pat;
 use crate::domain::{
-    error::GitHubError,
+    error::{GitHubError, RateLimitKind, RetryAfter},
+    profile::{GraphqlErrorKind, ProfileError},
     repository::{RepositoryError, RepositoryIdentity},
 };
 use crate::github::{
     client::GitHubClient,
-    error::classify_transport,
-    headers::parse_link_next,
-    repository::{check_single, endpoint, invalid_response},
+    profile::graphql::{ProfileLimits, run_query},
+    repository::invalid_response,
 };
 use crate::network::cancel::CancellationToken;
 
-const PER_PAGE: &str = "30";
-const RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-// Bound the cost of one request and one cached response set even if every source page is all PRs.
-const PAGES_PER_BATCH: usize = 4;
+const PER_PAGE: usize = 30;
+const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, first: $first, after: $after) {
+      nodes { number title state updatedAt }
+      pageInfo { hasNextPage endCursor }
+      totalCount
+    }
+  }
+}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IssueFilter {
@@ -34,20 +46,39 @@ impl IssueFilter {
             Self::Closed => "closed",
         }
     }
+
+    fn state(self) -> &'static str {
+        match self {
+            Self::Open => "OPEN",
+            Self::Closed => "CLOSED",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct IssueCursor {
-    repository_id: u64,
-    source: Url,
-    next: Url,
-    page: u64,
+    repository: RepositoryIdentity,
+    filter: IssueFilter,
+    endpoint: String,
+    after: String,
+    page: usize,
+}
+
+impl IssueCursor {
+    pub(crate) fn page(&self) -> usize {
+        self.page
+    }
+
+    pub(crate) fn after(&self) -> &str {
+        &self.after
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct IssueRow {
     pub number: u64,
     pub title: String,
+    #[serde(alias = "updatedAt")]
     pub updated_at: String,
 }
 
@@ -55,21 +86,42 @@ pub(crate) struct IssueRow {
 pub(crate) struct IssuePage {
     pub rows: Vec<IssueRow>,
     pub next: Option<IssueCursor>,
+    pub partial: bool,
+    pub total_count: Option<u64>,
 }
 
-// Untagged decoding discards a PR without requiring any issue display fields on it.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum RawRow {
-    PullRequest {
-        #[serde(rename = "pull_request")]
-        _marker: serde::de::IgnoredAny,
-    },
-    Issue {
-        state: String,
-        #[serde(flatten)]
-        row: IssueRow,
-    },
+struct Response {
+    repository: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Repository {
+    full_database_id: String,
+    issues: Connection,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Connection {
+    nodes: Vec<Node>,
+    page_info: PageInfo,
+    total_count: u64,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    state: String,
+    #[serde(flatten)]
+    row: IssueRow,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
 }
 
 pub(crate) async fn fetch(
@@ -80,136 +132,129 @@ pub(crate) async fn fetch(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
-    let mut source = endpoint(client, repository.locator(), &["issues"])?;
-    let parameters = [
-        ("state", filter.value()),
-        ("sort", "created"),
-        ("direction", "desc"),
-        ("per_page", PER_PAGE),
-    ];
-    source
-        .query_pairs_mut()
-        .extend_pairs(parameters)
-        .append_pair("page", "1");
-    let (mut url, mut page) = match cursor {
-        Some(cursor) if cursor.source == source && cursor.repository_id == repository.id() => {
-            (cursor.next.clone(), cursor.page)
+    let endpoint = &client.config().base_url;
+    if cursor.is_some_and(|cursor| {
+        cursor.repository != *repository || cursor.filter != filter || cursor.endpoint != *endpoint
+    }) {
+        return Err(RepositoryError::InvalidInput {
+            field: "issue cursor identity",
+        });
+    }
+    let after = cursor.map(IssueCursor::after);
+    let outcome = run_query(
+        client,
+        token,
+        QUERY,
+        &json!({
+            "owner": repository.locator().owner(),
+            "name": repository.locator().name(),
+            "states": [filter.state()],
+            "first": PER_PAGE,
+            "after": after,
+        }),
+        &ProfileLimits {
+            response_bytes: 256 * 1024,
+            ..Default::default()
+        },
+        cancel,
+    )
+    .await
+    .map_err(|error| match error {
+        ProfileError::GitHub(error) => error.into(),
+        ProfileError::LimitExceeded { limit, .. } => GitHubError::ResponseTooLarge { limit }.into(),
+        ProfileError::RedirectNotFollowed { status } => {
+            GitHubError::UnexpectedStatus { status }.into()
         }
-        Some(_) => {
-            return Err(RepositoryError::InvalidInput {
-                field: "issue cursor identity",
-            });
-        }
-        None => (source.clone(), 1),
-    };
-    // GitHub commonly switches the continuation to /repositories/{id}/issues.
-    let base =
-        Url::parse(&client.config().base_url).map_err(|_| RepositoryError::InvalidInput {
-            field: "API base URL",
-        })?;
-    let by_id = format!(
-        "{}/repositories/{}/issues",
-        base.path().trim_end_matches('/'),
-        repository.id()
-    );
-    for index in 0..PAGES_PER_BATCH {
-        if cancel.is_cancelled() {
-            return Err(GitHubError::Cancelled.into());
-        }
-        let response = client
-            .transport()
-            .execute_bounded(
-                client.build_get(url.as_str(), token),
-                cancel.clone(),
-                RESPONSE_BYTES,
-            )
-            .await
-            .map_err(classify_transport)?;
-        if cancel.is_cancelled() {
-            return Err(GitHubError::Cancelled.into());
-        }
-        check_single(&response)?;
-        if response.body.len() > RESPONSE_BYTES {
-            return Err(GitHubError::ResponseTooLarge {
-                limit: RESPONSE_BYTES,
+        _ => invalid_response("invalid issues connection response"),
+    })?;
+    if let Some(first) = outcome.errors.first() {
+        let error = outcome
+            .errors
+            .iter()
+            .find(|error| {
+                matches!(
+                    error.kind,
+                    GraphqlErrorKind::Unauthorized
+                        | GraphqlErrorKind::Forbidden
+                        | GraphqlErrorKind::NotFound
+                        | GraphqlErrorKind::SsoRequired { .. }
+                )
+            })
+            .unwrap_or(first);
+        return Err(match &error.kind {
+            GraphqlErrorKind::Unauthorized => GitHubError::Unauthorized.into(),
+            GraphqlErrorKind::Forbidden => GitHubError::Forbidden.into(),
+            GraphqlErrorKind::NotFound => GitHubError::NotFound.into(),
+            GraphqlErrorKind::SsoRequired { authorization_url } => GitHubError::SsoRequired {
+                authorization_url: authorization_url.clone(),
             }
-            .into());
-        }
-        let rows: Vec<RawRow> =
-            serde_json::from_str(&response.body).map_err(|error| GitHubError::Parse {
-                message: error.to_string(),
-            })?;
-        let mut issues = Vec::new();
-        for raw in rows {
-            if let RawRow::Issue { state, row } = raw {
-                if row.number == 0 || state != filter.value() {
-                    return Err(invalid_response("invalid repository issue number or state"));
+            .into(),
+            GraphqlErrorKind::RateLimitPrimary | GraphqlErrorKind::RateLimitSecondary => {
+                GitHubError::RateLimited {
+                    retry: RetryAfter {
+                        kind: if error.kind == GraphqlErrorKind::RateLimitPrimary {
+                            RateLimitKind::Primary
+                        } else {
+                            RateLimitKind::Secondary
+                        },
+                        seconds: None,
+                    },
                 }
-                issues.push(row);
+                .into()
             }
+            GraphqlErrorKind::Unknown => invalid_response("incomplete issues connection response"),
+        });
+    }
+    let Response { repository: result } = serde_json::from_value(outcome.data.unwrap_or_default())
+        .map_err(|_| invalid_response("invalid issues connection response"))?;
+    let result = result.ok_or(GitHubError::NotFound)?;
+    if result.full_database_id.parse::<u64>() != Ok(repository.id())
+        || result.issues.nodes.len() > PER_PAGE
+    {
+        return Err(invalid_response(
+            "invalid issues connection identity or size",
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for node in result.issues.nodes {
+        if node.row.number == 0 || node.state != filter.state() {
+            return Err(invalid_response("invalid repository issue number or state"));
         }
-        let link = response.header("link");
-        let next = match parse_link_next(link) {
-            Some(link) => {
-                let target = Url::parse(&link)
-                    .map_err(|_| invalid_response("invalid issue pagination URL"))?;
-                let next_page = page
-                    .checked_add(1)
-                    .ok_or_else(|| invalid_response("issue pagination overflow"))?;
-                let next_number = next_page.to_string();
-                let pairs = target.query_pairs().collect::<Vec<_>>();
-                let mut after = pairs.iter().filter(|(key, _)| key == "after");
-                let invalid_after = after.next().is_some_and(|(_, value)| value.is_empty())
-                    || after.next().is_some();
-                if !client.url_is_trusted(target.as_str())
-                    || invalid_after
-                    || pairs.iter().any(|(key, _)| {
-                        !matches!(
-                            key.as_ref(),
-                            "state" | "sort" | "direction" | "per_page" | "page" | "after"
-                        )
-                    })
-                    || (target.path() != source.path() && target.path() != by_id)
-                    || !target.username().is_empty()
-                    || target.password().is_some()
-                    || target.fragment().is_some()
-                    || parameters
-                        .into_iter()
-                        .chain([("page", next_number.as_str())])
-                        .any(|(key, value)| {
-                            let mut matches = pairs.iter().filter(|(name, _)| name == key);
-                            matches.next().is_none_or(|(_, actual)| actual != value)
-                                || matches.next().is_some()
-                        })
-                {
-                    return Err(invalid_response(
-                        "issue continuation differs from the current repository or filter",
-                    ));
-                }
-                Some(IssueCursor {
-                    repository_id: repository.id(),
-                    source: source.clone(),
-                    next: target,
-                    page: next_page,
-                })
-            }
-            None if link.is_some_and(|header| {
-                header.contains("rel=\"next\"") || header.contains("rel=next")
-            }) =>
-            {
-                return Err(invalid_response("invalid issue pagination link"));
-            }
-            None => None,
-        };
-        match next {
-            Some(cursor) if issues.is_empty() && index + 1 < PAGES_PER_BATCH => {
-                url = cursor.next;
-                page = cursor.page;
-            }
-            next => return Ok(IssuePage { rows: issues, next }),
+        if seen.insert(node.row.number) {
+            rows.push(node.row);
         }
     }
-    unreachable!("the final iteration returns the continuation")
+    if result.issues.total_count < rows.len() as u64
+        || (cursor.is_none() && rows.is_empty() && result.issues.total_count != 0)
+    {
+        return Err(invalid_response("inconsistent issues connection count"));
+    }
+    let info = result.issues.page_info;
+    let next = if info.has_next_page {
+        let after = info
+            .end_cursor
+            .filter(|value| !value.is_empty() && Some(value.as_str()) != after && !rows.is_empty())
+            .ok_or_else(|| invalid_response("invalid issues connection continuation"))?;
+        Some(IssueCursor {
+            repository: repository.clone(),
+            filter,
+            endpoint: endpoint.clone(),
+            after,
+            page: cursor
+                .map_or(1, IssueCursor::page)
+                .checked_add(1)
+                .ok_or_else(|| invalid_response("issue pagination overflow"))?,
+        })
+    } else {
+        None
+    };
+    Ok(IssuePage {
+        rows,
+        next,
+        partial: false,
+        total_count: Some(result.issues.total_count),
+    })
 }
 
 #[cfg(test)]

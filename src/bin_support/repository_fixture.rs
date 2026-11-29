@@ -87,11 +87,13 @@ pub enum Scene {
     NoPulls,
     /// The first read of the second pull request page fails; a retry succeeds.
     PullPageFailure,
+    /// The third issue page temporarily fails after two pages have loaded.
+    IssuePageFailure,
 }
 
 impl Scene {
     /// Every scene the preview toolbar offers, in display order.
-    pub const ALL: [Scene; 33] = [
+    pub const ALL: [Scene; 34] = [
         Scene::Normal,
         Scene::EmptyRepository,
         Scene::ReadmeUncertain,
@@ -125,6 +127,7 @@ impl Scene {
         Scene::StarSummaryFailure,
         Scene::NoPulls,
         Scene::PullPageFailure,
+        Scene::IssuePageFailure,
     ];
 
     pub fn label(self) -> &'static str {
@@ -149,6 +152,7 @@ impl Scene {
             Scene::StarSummaryFailure => "Star · summary retry",
             Scene::NoPulls => "Pull requests · none",
             Scene::PullPageFailure => "Pull requests · page retry",
+            Scene::IssuePageFailure => "Issues · page retry",
             Scene::Normal => "Normal",
             Scene::EmptyRepository => "Empty repository",
             Scene::ReadmeUncertain => "README uncertain",
@@ -216,6 +220,9 @@ impl Scene {
             Scene::NoPulls => "The Pull requests tab has a confirmed, complete empty list.",
             Scene::PullPageFailure => {
                 "The second pull request page fails once; Retry continues without losing page one."
+            }
+            Scene::IssuePageFailure => {
+                "The third issue page fails once. Retry can be used from any visited page."
             }
             Scene::StarSummaryFailure => {
                 "The write succeeds but its first count refresh fails. Retry re-reads status and summary with GET only; the warning remains until the count recovers."
@@ -406,6 +413,7 @@ enum ArmedFailure {
     File,
     StarSummary,
     PullPage,
+    IssuePage,
 }
 
 /// A deterministic, request-addressed repository.
@@ -526,6 +534,13 @@ impl FixtureTransport {
         {
             let body: serde_json::Value =
                 serde_json::from_str(request.body.as_deref().unwrap_or("")).unwrap_or_default();
+            if body["query"]
+                .as_str()
+                .is_some_and(|query| query.starts_with("query RepositoryIssueList"))
+            {
+                self.record("RepositoryIssueList");
+                return Ok(self.issues(&body["variables"], url));
+            }
             if body["variables"]["owner"] != OWNER
                 || body["variables"]["name"] != NAME
                 || !body["query"].as_str().is_some_and(|query| {
@@ -585,7 +600,6 @@ impl FixtureTransport {
             }
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
             "/branches" => Ok(self.branches(scene, url)),
-            "/issues" => Ok(self.issues(query.unwrap_or_default(), url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
             "/releases" | "/releases/latest" | "/contributors" | "/languages" => {
                 Ok(self.extras(rest, query, scene, url))
@@ -608,50 +622,42 @@ impl FixtureTransport {
         }
     }
 
-    fn issues(&self, query: &str, url: &str) -> HttpResponse {
-        let params = reqwest::Url::parse(url).expect("fixture URL");
-        let params: BTreeMap<_, _> = params.query_pairs().collect();
-        let state = params.get("state").map(|value| value.as_ref());
-        let page = params.get("page").map(|value| value.as_ref());
-        let issue = |number, state| {
+    fn issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
+        if variables["owner"] != OWNER || variables["name"] != NAME || variables["first"] != 30 {
+            return self.mismatch(url);
+        }
+        let state = variables["states"][0].as_str();
+        let row = |number, state| {
             serde_json::json!({
                 "number": number, "title": format!("Fixture issue {number}"),
-                "state": state, "updated_at": "2026-11-01T12:00:00Z"
+                "state": state, "updatedAt": "2026-11-01T12:00:00Z"
             })
         };
-        let (rows, next) = match (state, page) {
-            (Some("open"), Some("1")) => (
-                (71..=100)
-                    .rev()
-                    .map(|number| issue(number, "open"))
-                    .collect(),
-                Some(2),
+        let needs_retry = self.scene() == Scene::IssuePageFailure;
+        let (nodes, end, total) = match (state, &variables["after"]) {
+            (Some("OPEN"), after) if after.is_null() => (
+                (71..=100).rev().map(|n| row(n, "OPEN")).collect::<Vec<_>>(),
+                Some("fixture:end:71"),
+                if needs_retry { 32 } else { 31 },
             ),
-            (Some("open"), Some("2")) => (
-                vec![serde_json::json!({"number": 70, "pull_request": {}})],
-                Some(3),
-            ),
-            (Some("open"), Some("3")) => (vec![issue(69, "open")], None),
-            (Some("closed"), Some("1")) => (vec![issue(42, "closed")], None),
+            (Some("OPEN"), after) if after == "fixture:end:71" && needs_retry => {
+                (vec![row(69, "OPEN")], Some("fixture:end:69"), 32)
+            }
+            (Some("OPEN"), after) if after == "fixture:end:71" => (vec![row(69, "OPEN")], None, 31),
+            (Some("OPEN"), after) if after == "fixture:end:69" && needs_retry => {
+                if self.take_armed(ArmedFailure::IssuePage) {
+                    return json_response(503, "{}");
+                }
+                (vec![row(68, "OPEN")], None, 32)
+            }
+            (Some("CLOSED"), after) if after.is_null() => (vec![row(42, "CLOSED")], None, 1),
             _ => return self.mismatch(url),
         };
-        let mut response = json_response(200, &serde_json::json!(rows).to_string());
-        if let Some(next) = next {
-            let query = query.replace(&format!("page={}", next - 1), &format!("page={next}"));
-            response.headers.push((
-                "link".into(),
-                format!(
-                    "<https://api.github.com{}/issues?{query}>; rel=\"next\"",
-                    locator_path()
-                ),
-            ));
-        }
-        response
+        json_response(200, &serde_json::json!({"data":{"repository":{"fullDatabaseId":"42","issues":{
+            "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": total
+        }}}}).to_string())
     }
 
-    /// Repository-scoped pull requests. GitHub answers the continuation by repository
-    /// id and drops `sort`/`direction`, so the fixture reproduces that shape instead of
-    /// echoing the request back.
     fn pulls(&self, _query: &str, url: &str, scene: Scene) -> HttpResponse {
         let params = reqwest::Url::parse(url).expect("fixture URL");
         let params: BTreeMap<_, _> = params.query_pairs().collect();
@@ -1113,6 +1119,7 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
         Scene::FileFailure => Some(ArmedFailure::File),
         Scene::StarSummaryFailure => Some(ArmedFailure::StarSummary),
         Scene::PullPageFailure => Some(ArmedFailure::PullPage),
+        Scene::IssuePageFailure => Some(ArmedFailure::IssuePage),
         _ => None,
     }
 }

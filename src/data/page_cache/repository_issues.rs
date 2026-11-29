@@ -1,10 +1,10 @@
-use super::{CachedPageReadSession, PageCacheError, PageReadMode, PageValue};
+use super::{
+    CachedPageReadSession, CollectionGeneration, PageCacheError, PageReadMode, PageValue,
+    metadata_feed_collection,
+};
 use crate::data::Scoped;
 use crate::domain::error::GitHubError;
-use crate::domain::{
-    cache::CacheCompleteness,
-    repository::{RepositoryError, RepositoryIdentity},
-};
+use crate::domain::repository::{RepositoryError, RepositoryIdentity};
 use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage};
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{AccessEvent, CacheError};
@@ -18,25 +18,38 @@ impl CachedPageReadSession {
         repository: &RepositoryIdentity,
         filter: IssueFilter,
         cursor: Option<&IssueCursor>,
+        collection: CollectionGeneration,
         cancel: CancellationToken,
     ) -> Result<IssuePage, PageCacheError<RepositoryError>> {
-        if cursor.is_none() {
-            match self
-                .repository_issues(PageReadMode::Online, repository, filter, cancel.clone())
-                .await
-            {
-                Ok(Scoped {
-                    value: PageValue::Value { value, .. },
-                    ..
-                }) => return Ok(value),
-                Ok(Scoped {
-                    value: PageValue::Miss(_),
-                    ..
-                }) => {}
-                Err(PageCacheError::Cache(error))
-                    if !matches!(error, CacheError::AccessDenied | CacheError::Stale) => {}
-                Err(error) => return Err(error),
+        match self
+            .repository_issue_page(
+                PageReadMode::Online,
+                repository,
+                filter,
+                cursor,
+                Some(collection),
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(Scoped {
+                value: PageValue::Value { value, .. },
+                ..
+            }) => return Ok(value),
+            Ok(Scoped {
+                value: PageValue::Miss(_),
+                ..
+            }) => {}
+            Err(PageCacheError::Cache(error))
+                if !matches!(error, CacheError::AccessDenied | CacheError::Stale) => {}
+            Err(PageCacheError::Read(RepositoryError::GitHub(GitHubError::Unauthorized))) => {
+                self.blocking(|store, scope| {
+                    store.access_event(&scope, AccessEvent::CredentialRejected)
+                })
+                .await?;
+                return Err(PageCacheError::Context(GitHubError::Unauthorized));
             }
+            Err(error) => return Err(error),
         }
         self.guard(&cancel)?;
         let result = self
@@ -57,33 +70,114 @@ impl CachedPageReadSession {
             .map_err(PageCacheError::Read)
     }
 
-    // Persist the first batch for each filter. Continuations belong to the live list and are
-    // retained in memory with its workspace tab and scroll position.
-    pub(crate) async fn repository_issues(
+    pub(crate) async fn repository_issues_restore(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: IssueFilter,
+        cancel: CancellationToken,
+    ) -> Option<Vec<IssuePage>> {
+        let first = self
+            .repository_issue_page(
+                PageReadMode::Offline,
+                repository,
+                filter,
+                None,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .ok()?;
+        let PageValue::Value {
+            value, metadata, ..
+        } = first.value
+        else {
+            return None;
+        };
+        let mut pages = vec![value];
+        let collection = metadata_feed_collection(&metadata);
+        // One fixed-size issue page has at most 30 rows. Match the PR restore page budget.
+        while pages.len() < 4 {
+            let (Some(cursor), Some(collection)) =
+                (pages.last().and_then(|page| page.next.as_ref()), collection)
+            else {
+                break;
+            };
+            let Ok(Scoped {
+                value: PageValue::Value { value, .. },
+                ..
+            }) = self
+                .repository_issue_page(
+                    PageReadMode::Offline,
+                    repository,
+                    filter,
+                    Some(cursor),
+                    Some(collection),
+                    cancel.clone(),
+                )
+                .await
+            else {
+                break;
+            };
+            pages.push(value);
+        }
+        Some(pages)
+    }
+
+    async fn repository_issue_page(
         &self,
         mode: PageReadMode,
         repository: &RepositoryIdentity,
         filter: IssueFilter,
+        cursor: Option<&IssueCursor>,
+        collection: Option<CollectionGeneration>,
         cancel: CancellationToken,
     ) -> Result<Scoped<PageValue<IssuePage>>, PageCacheError<RepositoryError>> {
         let request_cancel = cancel.clone();
+        let mut parameters = serde_json::json!([
+            repository.locator().owner(),
+            repository.locator().name(),
+            filter.value()
+        ]);
+        let resource = if let Some(cursor) = cursor {
+            let generation = collection.expect("stored continuations have a collection");
+            parameters
+                .as_array_mut()
+                .expect("array parameters")
+                .extend([
+                    serde_json::json!(cursor.page()),
+                    serde_json::json!(cursor.after()),
+                    serde_json::json!(generation.suffix()),
+                ]);
+            "repository-issues-page"
+        } else {
+            // Keep the first-page key so a GraphQL no-store response also invalidates older REST snapshots.
+            "repository-issues"
+        };
         self.read(
             mode,
             Some(repository.id()),
-            "repository-issues",
-            serde_json::json!([
-                repository.locator().owner(),
-                repository.locator().name(),
-                filter.value()
-            ]),
+            resource,
+            parameters,
             cancel,
             |session| async move {
-                session
-                    .repository_issues(repository, filter, None, request_cancel)
-                    .await
+                let result = session
+                    .repository_issues(repository, filter, cursor, request_cancel.clone())
+                    .await;
+                if matches!(mode, PageReadMode::Offline)
+                    && cursor.is_none()
+                    && matches!(
+                        &result,
+                        Err(RepositoryError::GitHub(GitHubError::Network { .. }))
+                    )
+                {
+                    return session
+                        .replay_legacy_repository_issues(repository, filter, request_cancel)
+                        .await;
+                }
+                result
             },
-            |_| CacheCompleteness::Complete,
-            None,
+            |page| super::partial(!page.partial, "Stored repository issue prefix"),
+            collection,
         )
         .await
     }

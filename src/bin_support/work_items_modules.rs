@@ -18,3 +18,5 @@ pub mod scroll;
 pub mod tooltip;
 #[path = "../ui/work_item_row.rs"]
 pub mod work_item_row;
+#[path = "../ui/work_list_pager.rs"]
+pub(crate) mod work_list_pager;

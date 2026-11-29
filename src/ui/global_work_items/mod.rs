@@ -15,6 +15,7 @@ mod tests;
 mod time;
 
 use crate::ui::scroll::{self, Bars, Motion};
+use crate::ui::work_list_pager::{self, PagerOptions};
 use crate::{
     data::RepoService, domain::work_item::*, github::work_items::WorkItemLimits,
     network::executor::BackgroundExecutor,
@@ -62,7 +63,7 @@ pub struct WorkItemsView {
     executor: Arc<BackgroundExecutor>,
     limits: WorkItemLimits,
     receiver: Option<Task<()>>,
-    row_count: usize,
+    offsets: std::collections::HashMap<usize, gpui::ListOffset>,
     content_insets: scroll::ListInsets,
     focus: FocusHandle,
     list: ListState,
@@ -107,7 +108,7 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
-            row_count: 0,
+            offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
             motion: Motion::new(scroll::InsetListTarget::new(list.clone(), content_insets)),
@@ -138,7 +139,7 @@ impl WorkItemsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let count = controller.rows.len();
+        let count = controller.history.range().len();
         let content_insets = scroll::ListInsets::default();
         let list = ListState::new(count, ListAlignment::Top, px(rows::ROW_HEIGHT));
         let activation = cx.observe_window_activation(window, |view, _, cx| {
@@ -157,7 +158,7 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
-            row_count: count,
+            offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
             motion: Motion::new(scroll::InsetListTarget::new(list.clone(), content_insets)),
@@ -278,7 +279,8 @@ impl WorkItemsView {
         self.controller.cancel();
         self.receiver = None;
         self.controller.rows.clear();
-        self.controller.next = None;
+        self.controller.clear_pages();
+        self.offsets.clear();
         self.controller.loaded = false;
         self.controller.partial.clear();
         self.controller.error = None;
@@ -305,6 +307,7 @@ impl WorkItemsView {
             return;
         }
         if let Some(request) = self.controller.filter(kind, relation, state) {
+            self.offsets.clear();
             self.reset_list();
             self.dispatch(request, cx);
         }
@@ -313,7 +316,6 @@ impl WorkItemsView {
         scroll::cancel_region(&mut self.bars, &self.motion);
         self.selected = None;
         self.pending_reveal = None;
-        self.row_count = 0;
         self.list = ListState::new(0, ListAlignment::Top, px(rows::ROW_HEIGHT));
         self.content_insets = scroll::ListInsets::default();
         self.motion = Motion::new(scroll::InsetListTarget::new(
@@ -368,23 +370,43 @@ impl WorkItemsView {
         result: Result<WorkItemPage, WorkItemError>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let previous = self.controller.history.current();
         if !self.controller.finish(request, result) {
             return false;
         }
-        if request.mode == RequestMode::Replace && self.controller.error.is_none() {
-            self.reset_list();
+        if self.controller.error.is_none() {
+            if request.mode == RequestMode::Replace {
+                self.offsets.clear();
+            } else {
+                self.offsets
+                    .insert(previous, self.list.logical_scroll_top());
+            }
+            self.show_page(None);
         }
-        let count = self.controller.rows.len();
-        if request.mode == RequestMode::Append && self.controller.error.is_none() {
-            self.list
-                .splice(self.row_count..self.row_count, count - self.row_count);
-        } else if self.controller.error.is_none() {
-            self.list
-                .reset_with_uniform_height(count, px(rows::ROW_HEIGHT));
-        }
-        self.row_count = count;
         cx.notify();
         true
+    }
+    fn show_page(&mut self, offset: Option<gpui::ListOffset>) {
+        self.reset_list();
+        self.list
+            .reset_with_uniform_height(self.controller.history.range().len(), px(rows::ROW_HEIGHT));
+        if let Some(offset) = offset {
+            self.list.scroll_to(offset);
+        }
+    }
+    fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if !self.active || !self.controller.current() || self.controller.busy.is_some() {
+            return;
+        }
+        let previous = self.controller.history.current();
+        if self.controller.select_known(page) {
+            self.offsets
+                .insert(previous, self.list.logical_scroll_top());
+            self.show_page(self.offsets.get(&page).copied());
+            cx.notify();
+        } else if let Some(request) = self.controller.begin_page(page) {
+            self.dispatch(request, cx);
+        }
     }
     fn navigate(&self, navigation: RepositoryNavigation, window: &mut Window, cx: &mut App) {
         if self.active
@@ -406,10 +428,11 @@ impl WorkItemsView {
         if !self.focus.is_focused(window) || !self.controller.current() {
             return;
         }
-        let len = self.controller.rows.len();
+        let visible = &self.controller.rows[self.controller.history.range()];
+        let len = visible.len();
         let selected = self
             .selected
-            .and_then(|id| self.controller.rows.iter().position(|row| row.id == id));
+            .and_then(|id| visible.iter().position(|row| row.id == id));
         let target = match event.keystroke.key.as_str() {
             "down" => Some(selected.map_or(0, |index| (index + 1).min(len.saturating_sub(1)))),
             "up" => Some(selected.unwrap_or(0).saturating_sub(1)),
@@ -422,7 +445,7 @@ impl WorkItemsView {
         if len > 0
             && let Some(index) = target
         {
-            self.selected = Some(self.controller.rows[index].id);
+            self.selected = Some(visible[index].id);
             self.motion.cancel();
             self.pending_reveal = Some(index);
             cx.stop_propagation();
@@ -621,7 +644,7 @@ impl Render for WorkItemsView {
         );
         insets.sync(
             &self.list,
-            self.controller.rows.len(),
+            self.controller.history.range().len(),
             &mut self.content_insets,
         );
         let body = if !current {
@@ -632,21 +655,101 @@ impl Render for WorkItemsView {
                 .child("Account changed")
                 .into_any_element()
         } else if self.controller.is_empty() {
+            let query = &self.controller.query;
+            let assigned_prs =
+                query.kind == WorkItemKind::PullRequest && query.relation == Relation::Assigned;
+            let (kind, state) = (query.kind, query.state);
             div()
                 .debug_selector(|| "work-empty".into())
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_2()
                 .pt(insets.top)
                 .pb(insets.bottom)
                 .text_color(colors.fg_subtle)
-                .child("No results")
+                .child(if assigned_prs {
+                    "No assigned pull requests match these filters"
+                } else {
+                    "No results"
+                })
+                .when(assigned_prs, |empty| {
+                    empty.child(
+                        div().debug_selector(|| "work-show-created".into()).child(
+                            Button::new("work-show-created", "Show created pull requests")
+                                .size(ControlSize::Sm)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.filter(kind, Relation::Created, state, cx)
+                                })),
+                        ),
+                    )
+                })
+                .into_any_element()
+        } else if self.controller.loaded && self.controller.history.range().is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(colors.fg_subtle)
+                .child(if self.controller.partial.is_empty() {
+                    "No results on this page"
+                } else {
+                    "No results could be confirmed on this page"
+                })
                 .into_any_element()
         } else {
             self.render_list(opacity, cx)
         };
-        let more = self.controller.next.is_some() && current;
+        let capped = self
+            .controller
+            .partial
+            .contains(&PartialReason::ResultLimit);
+        let partial = self
+            .controller
+            .partial
+            .iter()
+            .any(|reason| *reason != PartialReason::ResultLimit);
+        let summary = if partial {
+            capped.then(|| "First 1,000 matches only".into())
+        } else {
+            self.controller
+                .total_count
+                .filter(|total| *total > 0)
+                .map(|total| {
+                    if capped {
+                        format!("{total} matches · First 1,000 available")
+                    } else {
+                        format!("{total} matches")
+                    }
+                })
+        };
+        let navigation = cx.weak_entity();
+        let pager = current
+            .then(|| {
+                work_list_pager::pager(
+                    &self.controller.history,
+                    PagerOptions {
+                        next: self.controller.next.is_some() && self.controller.error.is_none(),
+                        last: self
+                            .controller
+                            .last
+                            .as_ref()
+                            .filter(|_| self.controller.error.is_none())
+                            .map(|last| last.page() as usize),
+                        partial,
+                        busy,
+                        summary,
+                    },
+                    cx,
+                    move |page, _, cx| {
+                        let _ = navigation.update(cx, |view, cx| view.go_to_page(page, cx));
+                    },
+                )
+            })
+            .flatten();
         let weak = cx.entity().downgrade();
         let lease_key = format!("work-items-visible-{}", cx.entity_id().as_u64());
         let lease = gpui::canvas(
@@ -685,35 +788,22 @@ impl Render for WorkItemsView {
             .child(fixed_header)
             .child(body)
             .child(lease)
-            .when(more, |view| {
-                view.child(
-                    div()
-                        .debug_selector(|| "work-more-footer".into())
-                        .flex_none()
-                        .pb(px(crate::ui::page_layout::PAGE_BOTTOM))
-                        .child(
-                            Button::new("work-more", "Load more")
-                                .size(ControlSize::Sm)
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.request(RequestMode::Append, cx)
-                                })),
-                        ),
-                )
-            })
+            .children(pager)
     }
 }
 impl WorkItemsView {
     fn render_list(&self, opacity: f32, cx: &mut Context<Self>) -> AnyElement {
         let insets = self.content_insets.get();
-        let count = self.controller.rows.len();
+        let visible = self.controller.history.range();
+        let first = visible.start;
+        let count = visible.len();
         let list = gpui::list(
             self.list.clone(),
             cx.processor(move |view: &mut WorkItemsView, index: usize, _, cx| {
                 if !view.controller.current() {
                     return div().into_any_element();
                 }
-                let item = view.controller.rows[index].clone();
+                let item = view.controller.rows[first + index].clone();
                 let context = Some(view.controller.context().clone());
                 let kind = view.controller.query.kind;
                 insets.item(

@@ -164,6 +164,13 @@ impl PullPageCursor {
 
     /// The numeric repository identity this continuation belongs to. Names are
     /// renameable, so an id is what keeps two repositories apart.
+    pub(crate) fn for_page(&self, page: u32) -> Self {
+        Self {
+            page,
+            ..self.clone()
+        }
+    }
+
     pub fn repository_id(&self) -> u64 {
         self.repository_id
     }
@@ -190,6 +197,7 @@ pub struct PullListPage {
     pub page: u32,
     pub pulls: Vec<PullSummary>,
     pub next: Option<PullPageCursor>,
+    pub last: Option<PullPageCursor>,
     /// SSO partial results and rejected pagination links are completeness
     /// problems, not row failures.
     pub completeness: Completeness,

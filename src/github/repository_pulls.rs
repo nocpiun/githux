@@ -25,7 +25,7 @@ use crate::domain::repository_pulls::{
 };
 use crate::github::client::GitHubClient;
 use crate::github::error::{classify_status, classify_transport};
-use crate::github::headers::{parse_link_next, parse_sso_header};
+use crate::github::headers::{parse_link_next, parse_link_relation, parse_sso_header};
 use crate::github::repository::endpoint;
 use crate::network::cancel::CancellationToken;
 use reqwest::Url;
@@ -131,17 +131,16 @@ fn by_id(url: &Url) -> Option<&str> {
 /// The link is never taken as a URL to fetch. It has to prove it still describes
 /// this list: trusted origin, a pull collection for *this* repository (named or
 /// by the matching id), no unexpected query parameter, any identity parameter it
-/// keeps agreeing with the request, and exactly the next page. The next request
+/// keeps agreeing with the request. The caller verifies each relation. The request
 /// is rebuilt by [`endpoint_url`], so a link cannot change the filter, sort,
 /// page size or repository.
-fn next_page(
+fn linked_page(
     client: &GitHubClient,
     target: &str,
     source: &Url,
     repository: &RepositoryIdentity,
     query: &PullListQuery,
     limits: &PullListLimits,
-    page: u32,
 ) -> Result<u32, IncompleteReason> {
     if !client.url_is_trusted(target) {
         return Err(IncompleteReason::UntrustedPagination);
@@ -166,12 +165,13 @@ fn next_page(
         return Err(IncompleteReason::InvalidPagination);
     }
     let mut next = None;
+    let mut seen = HashSet::new();
     for (key, value) in parsed.query_pairs() {
+        if !seen.insert(key.clone()) {
+            return Err(IncompleteReason::InvalidPagination);
+        }
         match key.as_ref() {
             "page" => {
-                if next.is_some() {
-                    return Err(IncompleteReason::InvalidPagination);
-                }
                 next = value.parse::<u32>().ok();
             }
             // A parameter the continuation keeps must still describe this request.
@@ -191,16 +191,8 @@ fn next_page(
             _ => return Err(IncompleteReason::InvalidPagination),
         }
     }
-    let Some(next) = next else {
-        return Err(IncompleteReason::InvalidPagination);
-    };
-    if next <= page {
-        return Err(IncompleteReason::PaginationCycle);
-    }
-    if next != page + 1 {
-        return Err(IncompleteReason::InvalidPagination);
-    }
-    Ok(next)
+    next.filter(|page| *page > 0)
+        .ok_or(IncompleteReason::InvalidPagination)
 }
 
 fn summary(raw: PullResponse) -> Result<PullSummary, RepositoryError> {
@@ -306,25 +298,44 @@ pub async fn fetch_page(
     if let Some(organizations) = parse_sso_header(response.header("x-github-sso")) {
         reasons.push(IncompleteReason::SsoPartial { organizations });
     }
-    let mut next = None;
-    if let Some(target) = parse_link_next(response.header("link")) {
-        match next_page(client, &target, &url, repository, &query, limits, page) {
-            Ok(next_page) => {
-                next = Some(PullPageCursor::new(
-                    repository.id(),
-                    query.clone(),
-                    next_page,
-                    limits.per_page,
-                ));
+    let link = response.header("link");
+    let cursor = |page| PullPageCursor::new(repository.id(), query.clone(), page, limits.per_page);
+    let parse = |target: &str| linked_page(client, target, &url, repository, &query, limits);
+    let next = match parse_link_next(link) {
+        Some(target) => match parse(&target) {
+            Ok(next) if Some(next) == page.checked_add(1) => Some(cursor(next)),
+            Ok(next) if next <= page => {
+                reasons.push(IncompleteReason::PaginationCycle);
+                None
             }
-            Err(reason) => reasons.push(reason),
+            Ok(_) => {
+                reasons.push(IncompleteReason::InvalidPagination);
+                None
+            }
+            Err(reason) => {
+                reasons.push(reason);
+                None
+            }
+        },
+        None => {
+            if link.is_some_and(|header| header.contains("next")) {
+                reasons.push(IncompleteReason::InvalidPagination);
+            }
+            None
         }
-    } else if response
-        .header("link")
-        .is_some_and(|link| link.contains("next"))
-    {
-        reasons.push(IncompleteReason::InvalidPagination);
-    }
+    };
+    let last = parse_link_relation(link, "last").and_then(|target| match parse(&target) {
+        Ok(last) if next.as_ref().is_some_and(|next| last >= next.page()) => Some(cursor(last)),
+        Ok(_) => {
+            reasons.push(IncompleteReason::InvalidPagination);
+            None
+        }
+        Err(reason) => {
+            reasons.push(reason);
+            None
+        }
+    });
+    let last = last.filter(|_| reasons.is_empty());
     let mut seen = HashSet::new();
     let mut pulls = Vec::with_capacity(raw.len());
     for raw in raw {
@@ -341,6 +352,7 @@ pub async fn fetch_page(
         page,
         pulls,
         next,
+        last,
         completeness: Completeness::from_reasons(reasons),
     })
 }

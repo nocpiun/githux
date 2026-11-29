@@ -1,56 +1,110 @@
 use super::*;
 use crate::data::page_cache::{
-    PageOrigin,
+    PageOrigin, new_collection_generation,
     tests::{Fixture, temp, value},
 };
 use crate::domain::repository::RepositoryLocator;
 use crate::network::transport::json_response;
+use serde_json::json;
+
+fn repository(id: u64, name: &str) -> RepositoryIdentity {
+    RepositoryIdentity {
+        id,
+        locator: RepositoryLocator::new("octo", name).unwrap(),
+    }
+}
+
+fn issue_page(number: u64, next: Option<&str>) -> String {
+    json!({"data":{"repository":{"fullDatabaseId":"12","issues":{
+        "nodes":[{"number":number,"title":format!("Issue {number}"),"state":"OPEN","updatedAt":"2026-11-01T12:00:00Z"}],
+        "pageInfo":{"hasNextPage":next.is_some(),"endCursor":next},"totalCount":2
+    }}}}).to_string()
+}
 
 #[tokio::test]
-async fn repository_issue_cache_is_scoped_and_survives_transient_refresh_failure() {
+async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_generation() {
     let fixture = Fixture::new().await;
-    let (_temp, store) = temp();
+    let (directory, store) = temp();
     let cached = fixture.cached(&store);
-    let first = RepositoryIdentity {
-        id: 12,
-        locator: RepositoryLocator::new("octo", "first").unwrap(),
-    };
-    let second = RepositoryIdentity {
-        id: 13,
-        locator: RepositoryLocator::new("octo", "second").unwrap(),
-    };
-    let read = |mode, repository, filter| {
-        cached.repository_issues(mode, repository, filter, CancellationToken::default())
-    };
-    fixture.enqueue(r#"[{"number":42,"title":"First repo","state":"open","updated_at":"2026-11-01T12:00:00Z"}]"#).await;
-    let (_, origin, _) = value(
-        read(PageReadMode::Online, &first, IssueFilter::Open)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(origin, PageOrigin::Network);
+    let first = repository(12, "first");
+    let second = repository(13, "second");
+    let cancel = CancellationToken::default();
+    let filter = IssueFilter::Open;
+    let generation = new_collection_generation();
+    fixture.enqueue(&issue_page(42, Some("page:2"))).await;
+    let first_page = cached
+        .repository_issues_online(&first, filter, None, generation, cancel.clone())
+        .await
+        .unwrap();
+    fixture.enqueue(&issue_page(29, Some("page:3"))).await;
+    cached
+        .repository_issues_online(
+            &first,
+            filter,
+            first_page.next.as_ref(),
+            generation,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
     fixture.mock.enqueue(Ok(json_response(503, "{}"))).await;
     assert!(
-        read(PageReadMode::Online, &first, IssueFilter::Open)
+        cached
+            .repository_issues_online(
+                &first,
+                filter,
+                None,
+                new_collection_generation(),
+                cancel.clone()
+            )
             .await
             .is_err()
     );
-    let (offline, origin, _) = value(
-        read(PageReadMode::Offline, &first, IssueFilter::Open)
-            .await
-            .unwrap(),
+    drop(cached);
+    drop(store);
+    let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(
+        directory.path().to_path_buf(),
+    ))
+    .unwrap();
+    let cached = fixture.cached(&store);
+    let offline = cached
+        .repository_issues_restore(&first, filter, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        offline
+            .iter()
+            .map(|page| page.rows[0].number)
+            .collect::<Vec<_>>(),
+        [42, 29]
     );
-    assert_eq!(origin, PageOrigin::HistoricalSnapshot);
-    assert_eq!(offline.rows[0].title, "First repo");
-    for (repository, filter) in [(&second, IssueFilter::Open), (&first, IssueFilter::Closed)] {
-        assert!(matches!(
-            read(PageReadMode::Offline, repository, filter)
+    assert!(offline[1].next.is_some());
+    for (repository, filter) in [(&second, filter), (&first, IssueFilter::Closed)] {
+        assert!(
+            cached
+                .repository_issues_restore(repository, filter, cancel.clone())
                 .await
-                .unwrap()
-                .value,
-            PageValue::Miss(_)
-        ));
+                .is_none()
+        );
     }
+    // A fresh first page can reuse the same cursor text, but cannot reuse an older generation.
+    fixture.enqueue(&issue_page(48, Some("page:2"))).await;
+    cached
+        .repository_issues_online(
+            &first,
+            filter,
+            None,
+            new_collection_generation(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let offline = cached
+        .repository_issues_restore(&first, filter, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(offline.len(), 1);
+    assert_eq!(offline[0].rows[0].number, 48);
     fixture
         .mock
         .enqueue(Ok(json_response(200, r#"{"id":2,"login":"other"}"#)))
@@ -62,19 +116,55 @@ async fn repository_issue_cache_is_scoped_and_survives_transient_refresh_failure
         ))
         .await
         .unwrap();
-    let other = fixture.cached(&store);
-    assert!(matches!(
-        other
-            .repository_issues(
-                PageReadMode::Offline,
-                &first,
-                IssueFilter::Open,
-                CancellationToken::default()
+    assert!(
+        fixture
+            .cached(&store)
+            .repository_issues_restore(&first, filter, cancel)
+            .await
+            .is_none()
+    );
+    assert!(!cached.verify());
+}
+
+#[tokio::test]
+async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
+    let fixture = Fixture::new().await;
+    let (_temp, store) = temp();
+    let cached = fixture.cached(&store);
+    let first = repository(12, "first");
+    fixture.enqueue(r#"[{"number":42,"title":"Old snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z"}]"#).await;
+    let cancel = CancellationToken::default();
+    let request_cancel = cancel.clone();
+    let repository = &first;
+    let (_, origin, _) = value(
+        cached
+            .read(
+                PageReadMode::Online,
+                Some(first.id()),
+                "repository-issues",
+                json!(["octo", "first", "open"]),
+                cancel.clone(),
+                |session| async move {
+                    session
+                        .replay_legacy_repository_issues(
+                            repository,
+                            IssueFilter::Open,
+                            request_cancel,
+                        )
+                        .await
+                },
+                |_| crate::domain::cache::CacheCompleteness::Complete,
+                None,
             )
             .await
-            .unwrap()
-            .value,
-        PageValue::Miss(_)
-    ));
-    assert!(!cached.verify());
+            .unwrap(),
+    );
+    assert_eq!(origin, PageOrigin::Network);
+    let pages = cached
+        .repository_issues_restore(&first, IssueFilter::Open, cancel)
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].rows[0].title, "Old snapshot");
+    assert_eq!(pages[0].total_count, None);
 }

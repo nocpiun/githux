@@ -19,12 +19,6 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
     settle(&page, cx, |page| {
         page.issues.rows.len() == 30 && !page.issues.busy()
     });
-    page.update(cx, |page, cx| page.request_issues(false, cx));
-    settle(&page, cx, |page| {
-        page.issues.rows.len() == 31 && !page.issues.busy()
-    });
-    assert_eq!(fixture.transport.count("/issues?"), 3);
-    assert!(cx.debug_bounds("repository-issue-70").is_none());
     page.update_in(cx, |page, window, cx| page.issues.focus.focus(window, cx));
     cx.simulate_keystrokes("end");
     frames(cx);
@@ -32,6 +26,37 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
         page.issues.list_scroll.0.borrow().base_handle.offset()
     });
     assert!(offset.y < gpui::px(0.0));
+    let next = cx.debug_bounds("pager-next").expect("next issue page");
+    cx.simulate_click(next.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy()
+    });
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 2);
+    assert!(cx.debug_bounds("repository-issue-70").is_none());
+    let first = cx.debug_bounds("pager-page-1").unwrap();
+    cx.simulate_click(first.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.issues.history.current()),
+        1
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page
+            .issues
+            .list_scroll
+            .0
+            .borrow()
+            .base_handle
+            .offset()),
+        offset
+    );
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    cx.simulate_click(second.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 2);
+    let offset = page.read_with(cx, |page, _| {
+        page.issues.list_scroll.0.borrow().base_handle.offset()
+    });
     let last = cx
         .debug_bounds("repository-issue-title-69")
         .expect("last issue is reachable");
@@ -44,6 +69,7 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
     page.read_with(cx, |page, _| {
         assert_eq!(page.issues.filter, IssueFilter::Open);
         assert_eq!(page.issues.rows.len(), 31);
+        assert_eq!(page.issues.history.current(), 2);
         assert_eq!(
             page.issues.list_scroll.0.borrow().base_handle.offset(),
             offset
@@ -51,6 +77,52 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
     });
     cx.simulate_keystrokes("enter");
     assert_eq!(actions.borrow().len(), 2);
+}
+
+#[gpui::test]
+fn retrying_issue_page_three_from_page_one_keeps_both_visited_pages(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::IssuePageFailure);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    let click = |cx: &mut gpui::VisualTestContext, selector| {
+        let control = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(control.center(), Modifiers::none());
+    };
+    click(cx, "pager-next");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-69").is_some());
+    click(cx, "pager-next");
+    settle(&page, cx, |page| {
+        page.issues.failure.is_some() && !page.issues.busy()
+    });
+    click(cx, "pager-page-1");
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.issues.history.current()),
+        1
+    );
+    click(cx, "repository-issues-retry");
+    settle(&page, cx, |page| {
+        !page.issues.busy() && page.issues.failure.is_none()
+    });
+    assert_eq!(
+        page.read_with(cx, |page, _| page.issues.history.current()),
+        3
+    );
+    assert!(cx.debug_bounds("repository-issue-title-68").is_some());
+    click(cx, "pager-page-2");
+    frames(cx);
+    assert!(cx.debug_bounds("repository-issue-title-69").is_some());
+    assert!(cx.debug_bounds("repository-issue-title-68").is_none());
+    click(cx, "pager-page-3");
+    frames(cx);
+    assert!(cx.debug_bounds("repository-issue-title-68").is_some());
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 4);
 }
 
 #[gpui::test]
@@ -67,14 +139,16 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
         request.network = network;
         (disk, online)
     });
-    disk.send(Some(IssuePage {
+    disk.send(Some(vec![IssuePage {
         rows: vec![IssueRow {
             number: 42,
             title: "Cached issue".into(),
             updated_at: "2026-11-01T12:00:00Z".into(),
         }],
         next: None,
-    }))
+        total_count: None,
+        partial: false,
+    }]))
     .unwrap();
     page.update(cx, |page, cx| page.drain_issues(cx));
     frames(cx);
@@ -111,7 +185,9 @@ fn repository_issue_filter_and_account_changes_retire_previous_delivery(cx: &mut
     assert!(
         open.send(Ok(IssuePage {
             rows: vec![],
-            next: None
+            next: None,
+            total_count: None,
+            partial: false,
         }))
         .is_err()
     );
@@ -130,7 +206,9 @@ fn repository_issue_filter_and_account_changes_retire_previous_delivery(cx: &mut
         closed
             .send(Ok(IssuePage {
                 rows: vec![],
-                next: None
+                next: None,
+                total_count: None,
+                partial: false,
             }))
             .is_err()
     );

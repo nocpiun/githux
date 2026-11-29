@@ -12,16 +12,20 @@
 ///
 /// Example: `<https://api.github.com/user/repos?page=2>; rel="next"; ...`
 pub fn parse_link_next(link_header: Option<&str>) -> Option<String> {
-    let header = link_header?;
-    for entry in split_link_entries(header) {
-        let Some(target) = link_target(entry) else {
-            continue;
-        };
-        if link_params(entry).any(is_rel_next) {
-            return Some(target.to_string());
-        }
-    }
-    None
+    link_targets(link_header?, "next").next().map(str::to_owned)
+}
+
+pub(crate) fn parse_link_relation(link_header: Option<&str>, relation: &str) -> Option<String> {
+    let mut targets = link_targets(link_header?, relation);
+    let first = targets.next()?;
+    targets.next().is_none().then(|| first.to_owned())
+}
+
+fn link_targets<'a>(header: &'a str, relation: &'a str) -> impl Iterator<Item = &'a str> {
+    split_link_entries(header)
+        .into_iter()
+        .filter(move |entry| link_params(entry).any(|param| has_relation(param, relation)))
+        .filter_map(link_target)
 }
 
 /// Split a `Link` header into entries at commas that are **outside** `<...>`
@@ -62,12 +66,11 @@ fn link_target(entry: &str) -> Option<&str> {
     Some(&rest[..close])
 }
 
-/// Whether one `key=value` link parameter declares `rel="next"`.
+/// Whether a `key=value` parameter declares the requested link relation.
 ///
 /// Accepts both the quoted (`rel="next"`) and unquoted (`rel=next`) forms; the
-/// `rel` value may itself be a space-separated list, in which case any `next`
-/// token counts.
-fn is_rel_next(param: &str) -> bool {
+/// `rel` value may itself be a space-separated list.
+fn has_relation(param: &str, relation: &str) -> bool {
     let Some((key, value)) = param.split_once('=') else {
         return false;
     };
@@ -77,7 +80,7 @@ fn is_rel_next(param: &str) -> bool {
     let value = value.trim().trim_matches('"');
     value
         .split_ascii_whitespace()
-        .any(|token| token.eq_ignore_ascii_case("next"))
+        .any(|token| token.eq_ignore_ascii_case(relation))
 }
 
 /// Parameter tokens after the `>` of a link entry, split on `;`.

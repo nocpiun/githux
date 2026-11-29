@@ -11,13 +11,12 @@ use std::{
 };
 
 use ely_core::{
-    buttons::{Button, ButtonVariant},
-    forms::{Choice, Select},
+    buttons::{Button, SegmentedControl},
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
     AnyElement, App, Axis, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 
 use super::super::RepositoryPage;
@@ -25,6 +24,7 @@ use crate::domain::repository_pulls::{PullFilter, PullState, PullSummary};
 use crate::ui::{
     compact_status, page_layout, scroll,
     work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
+    work_list_pager::{self, PagerOptions},
 };
 
 impl RepositoryPage {
@@ -35,33 +35,28 @@ impl RepositoryPage {
     ) -> AnyElement {
         let filter = self.pulls.filter();
         let busy = self.pulls.busy();
-        let controls = Select::new(
-            "repository-pull-state",
-            [
-                Choice::new("open", PullFilter::Open.label()),
-                Choice::new("closed", PullFilter::Closed.label()),
-            ],
-        )
-        .selected(filter.api_state())
-        .size(ControlSize::Sm)
-        .on_change({
-            let page = cx.weak_entity();
-            move |value, _, cx| {
-                let filter = if value == "closed" {
-                    PullFilter::Closed
-                } else {
-                    PullFilter::Open
-                };
-                let _ = page.update(cx, |page, cx| page.filter_pulls(filter, cx));
-            }
-        });
+        let controls = SegmentedControl::new("repository-pull-state", filter.api_state())
+            .segment("open", PullFilter::Open.label(), None)
+            .segment("closed", PullFilter::Closed.label(), None)
+            .size(ControlSize::Sm)
+            .on_change({
+                let page = cx.weak_entity();
+                move |value, _, cx| {
+                    let filter = if value == "closed" {
+                        PullFilter::Closed
+                    } else {
+                        PullFilter::Open
+                    };
+                    let _ = page.update(cx, |page, cx| page.filter_pulls(filter, cx));
+                }
+            });
         let mut header = div()
             .flex_none()
             .flex()
             .items_center()
             .gap_2()
             .pb_2()
-            .child(div().w(px(104.0)).child(controls));
+            .child(div().w(px(140.0)).child(controls));
 
         let failed = self.pulls_failed();
         let failed_now = failed.is_some();
@@ -99,9 +94,6 @@ impl RepositoryPage {
                         ),
                 );
             }
-        }
-        if self.pulls_partial_label().is_some() && !busy {
-            header = header.child(crate::ui::badge::Badge::new("Partial").outline());
         }
         if busy
             || (self.pulls_model().is_none() && self.details().is_none() && self.error().is_none())
@@ -146,64 +138,76 @@ impl RepositoryPage {
                 );
         }
 
-        let rows = self.pulls_model().map_or(0, |model| model.rows().len());
-        if rows == 0 {
-            // Only a confirmed complete and empty network result is drawn as "No pull
-            // requests". A stored empty prefix, a failure, a partial page and a page still
-            // loading each keep their own honest state.
-            if let Some(model) = self.pulls_model()
-                && (model.is_empty_result() || model.is_partial() || model.is_cached_empty())
-            {
-                let message = if model.is_cached_empty() && !model.is_partial() {
-                    "No cached pull requests"
-                } else if model.is_partial() {
-                    "No pull requests could be confirmed"
-                } else {
-                    "No pull requests"
-                };
-                body = body.child(
-                    div()
-                        .debug_selector(|| "repository-pulls-empty".into())
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(cx.theme().colors.fg_subtle)
-                        .child(message),
-                );
-            }
+        let Some(model) = self.pulls_model() else {
+            return body.into_any_element();
+        };
+        let visible = model.history.range();
+        let historical = model.is_historical();
+        let next = model.next().is_some();
+        let partial = model.is_partial();
+        if visible.is_empty() {
+            let message = if model.is_empty_result() {
+                Some(match filter {
+                    PullFilter::Open => "No open pull requests",
+                    PullFilter::Closed => "No closed pull requests",
+                })
+            } else if partial {
+                Some("No pull requests could be confirmed on this page")
+            } else if model.is_cached_empty() && model.history.len() == 1 {
+                Some(match filter {
+                    PullFilter::Open => "No cached open pull requests",
+                    PullFilter::Closed => "No cached closed pull requests",
+                })
+            } else if model.history.len() > 1 || next {
+                Some("No pull requests on this page")
+            } else {
+                None
+            };
+            body = body.child(
+                div()
+                    .when(message.is_some(), |empty| {
+                        empty.debug_selector(|| "repository-pulls-empty".into())
+                    })
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().colors.fg_subtle)
+                    .children(message),
+            );
         } else {
             body = body.child(self.pull_list(window, cx));
         }
-
-        // A stored first page has a bounded prefix: its real continuation is not cached, so
-        // "Load more" would silently start a page from a different first-page generation.
-        let more = self
+        let weak = cx.weak_entity();
+        let model = self
             .pulls_model()
-            .is_some_and(|model| model.next().is_some() && !model.is_historical())
-            && !busy
-            && !failed_now;
-        if more {
-            body = body.child(
-                div()
-                    .debug_selector(|| "repository-pulls-more".into())
-                    .flex()
-                    .flex_none()
-                    .justify_center()
-                    .pb_2()
-                    .child(
-                        Button::new("repository-pulls-more", "Load more")
-                            .variant(ButtonVariant::Secondary)
-                            .size(ControlSize::Sm)
-                            .on_click(cx.listener(|page, _, _, cx| page.request_pulls(false, cx))),
-                    ),
-            );
-        }
-        body.into_any_element()
+            .expect("the model is retained during render");
+        body.children(work_list_pager::pager(
+            &model.history,
+            PagerOptions {
+                next: next && !historical && !failed_now,
+                last: model
+                    .last()
+                    .filter(|_| !historical && !failed_now)
+                    .map(|last| last.page() as usize),
+                partial,
+                busy: busy && !historical,
+                summary: None,
+            },
+            cx,
+            move |target, _, cx| {
+                let _ = weak.update(cx, |page, cx| page.go_to_pull_page(target, cx));
+            },
+        ))
+        .into_any_element()
     }
 
     fn pull_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let last = self.pulls_model().map_or(0, |model| model.rows().len());
+        let visible = self
+            .pulls_model()
+            .map_or(0..0, |model| model.history.range());
+        let first = visible.start;
+        let last = visible.len();
         let filter = self.pulls.filter();
         let selected = self.pulls.selected;
         let now = SystemTime::now();
@@ -221,18 +225,24 @@ impl RepositoryPage {
                                     .as_ref()
                                     .expect("the list is drawn only with a model")
                                     .rows()
-                                    .get(index)
+                                    .get(first + index)
                                     .expect("a visible index is a loaded row"),
                                 filter,
-                                selected == Some(index),
+                                selected == Some(first + index),
                                 now,
                                 cx,
                             );
                             let trailing = (index + 1 == end && end < last).then(|| {
                                 pull_row(
-                                    page.pulls.model.as_ref().unwrap().rows().get(end).unwrap(),
+                                    page.pulls
+                                        .model
+                                        .as_ref()
+                                        .unwrap()
+                                        .rows()
+                                        .get(first + end)
+                                        .unwrap(),
                                     filter,
-                                    selected == Some(end),
+                                    selected == Some(first + end),
                                     now,
                                     cx,
                                 )
@@ -256,6 +266,10 @@ impl RepositoryPage {
         let opacity = self.pulls.bars.opacity(timestamp);
         if motion.tick(Instant::now(), cx.reduce_motion()) || self.pulls.bars.is_animating() {
             window.request_animation_frame();
+        }
+        // The tick uses the previous page's scroll range. Restore against the new layout.
+        if let Some(offset) = self.pulls.pending_offset.take() {
+            motion.set_axis_offset(Axis::Vertical, offset);
         }
         let weak = cx.weak_entity();
         let bar = scroll::Bar {
@@ -314,27 +328,25 @@ impl RepositoryPage {
         if !self.pulls.focus.is_focused(window) || event.keystroke.modifiers.modified() {
             return;
         }
-        let Some(last) = self
+        let visible = self
             .pulls_model()
-            .map(|model| model.rows().len())
-            .filter(|len| *len > 0)
-            .map(|len| len - 1)
-        else {
+            .map_or(0..0, |model| model.history.range());
+        if visible.is_empty() {
             return;
-        };
-        // The stored index may predate a shorter result set (a filter change or a refresh).
-        // Navigation clamps a stale index into the current rows; Enter rejects it instead of
-        // opening whatever row now sits at that index.
-        let clamped = self.pulls.selected.map(|index| index.min(last));
+        }
+        let first = visible.start;
+        let last = visible.end - 1;
+        let clamped = self.pulls.selected.map(|index| index.clamp(first, last));
         let index = match event.keystroke.key.as_str() {
-            "up" => clamped.unwrap_or(0).saturating_sub(1),
-            "down" => clamped.map_or(0, |index| (index + 1).min(last)),
-            "home" => 0,
+            "up" => clamped.unwrap_or(first).saturating_sub(1).max(first),
+            "down" => clamped.map_or(first, |index| (index + 1).min(last)),
+            "home" => first,
             "end" => last,
             "enter" if !event.is_held => {
                 // Enter needs the stored index itself: a clamped one would silently open
                 // whatever row now sits at the end of a shorter list.
-                let Some(index) = self.pulls.selected.filter(|index| *index <= last) else {
+                let Some(index) = self.pulls.selected.filter(|index| visible.contains(index))
+                else {
                     self.pulls.selected = None;
                     cx.stop_propagation();
                     cx.notify();
@@ -359,7 +371,7 @@ impl RepositoryPage {
         self.pulls.motion.cancel();
         self.pulls
             .list_scroll
-            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+            .scroll_to_item(index - first, gpui::ScrollStrategy::Nearest);
         cx.notify();
     }
 }

@@ -68,6 +68,7 @@ fn page(
         page,
         pulls,
         next: next.map(|next| PullPageCursor::new(1024, query.clone(), next, 30)),
+        last: None,
         completeness: Completeness::Complete,
     }
 }

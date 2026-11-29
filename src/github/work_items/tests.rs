@@ -198,6 +198,37 @@ async fn one_page_cursor_rebuilds_own_query_and_rejects_filter_origin_size_chang
     );
 }
 #[tokio::test]
+async fn a_search_last_link_respects_the_result_window_and_query_identity() {
+    let q = query(WorkItemKind::Issue);
+    let limits = WorkItemLimits::default();
+    for (incomplete, last_query, expected) in [
+        (false, None, Some(34)),
+        (true, None, None),
+        (false, Some("author:other"), None),
+    ] {
+        let mut response = json_response(200, &json!({"total_count":1200,"incomplete_results":incomplete,"items":[item(1,false,false)]}).to_string());
+        let mut last = Url::parse("https://api.github.com/search/issues?page=40").unwrap();
+        if let Some(last_query) = last_query {
+            last.query_pairs_mut().append_pair("q", last_query);
+        }
+        response.headers.push(("link".into(), format!("<https://api.github.com/search/issues?page=2>; rel=\"next\", <{last}>; rel=\"last\"")));
+        let transport = mock(vec![response]).await;
+        let client = GitHubClient::new(GitHubConfig::default(), transport);
+        let page = fetch_page(
+            &client,
+            &Pat::from_str("synthetic"),
+            &q,
+            None,
+            &limits,
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.last.as_ref().map(WorkItemCursor::page), expected);
+    }
+}
+
+#[tokio::test]
 async fn partial_empty_is_unknown_and_pagination_is_bounded() {
     for (link, reason) in [
         (

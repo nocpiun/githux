@@ -513,31 +513,6 @@ impl Transport for BaselineTransport {
             if url.contains("/notifications") {
                 return Ok(json(200, self.fixture.notifications_json.clone()));
             }
-            if url.contains("/repos/alice/demo/issues?") {
-                let page2 = url.contains("page=2");
-                let range = if page2 { 26..=50 } else { 1..=25 };
-                let rows: Vec<_> = range
-                    .map(|number| {
-                        serde_json::json!({
-                            "number": number,
-                            "title": format!("Issue #{number}: Deterministic baseline item"),
-                            "state": "open",
-                            "updated_at": "2026-11-27T10:00:00Z",
-                            "user": { "login": "alice", "id": 1, "avatar_url": null },
-                            "labels": [{ "name": "baseline", "color": "0e8a16" }],
-                            "comments": 3
-                        })
-                    })
-                    .collect();
-                let mut response = json(200, serde_json::json!(rows));
-                if !page2 {
-                    response.headers.push((
-                        "link".into(),
-                        "<https://api.github.com/repos/alice/demo/issues?state=open&sort=created&direction=desc&per_page=30&page=2>; rel=\"next\"".into(),
-                    ));
-                }
-                return Ok(response);
-            }
             if url.contains("/search/issues") {
                 if url.contains("repo%3Aalice%2Fdemo") && url.contains("is%3Apr") {
                     let page2 = url.contains("page=2");
@@ -733,6 +708,31 @@ impl Transport for BaselineTransport {
                 ));
             }
             if url.ends_with("/graphql") {
+                if body_str.contains("query RepositoryIssueList") {
+                    let payload: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                    let variables = &payload["variables"];
+                    assert_eq!(variables["first"], 30);
+                    assert_eq!(variables["states"], serde_json::json!(["OPEN"]));
+                    let (range, end) = match &variables["after"] {
+                        after if after.is_null() => (1..=30, Some("baseline:30")),
+                        after if after == "baseline:30" => (31..=50, None),
+                        _ => return Ok(json(599, serde_json::json!({}))),
+                    };
+                    let nodes: Vec<_> = range
+                        .map(|number| {
+                            serde_json::json!({
+                                "number": number,
+                                "title": format!("Issue #{number}: Deterministic baseline item"),
+                                "state": "OPEN", "updatedAt": "2026-11-27T10:00:00Z"
+                            })
+                        })
+                        .collect();
+                    return Ok(graphql_ok(
+                        serde_json::json!({"repository":{"fullDatabaseId":"100","issues":{
+                            "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": 50
+                        }}}),
+                    ));
+                }
                 if body_str.contains("query PRConversation") {
                     return Ok(graphql_ok(serde_json::json!({
                         "repository": {
@@ -1045,7 +1045,7 @@ fn windows_reading_baseline_harness() {
         }
         readme_scroll_ms.push(scroll_t0.elapsed().as_secs_f64() * 1000.0);
 
-        // --- Phase 3: Repository Issues List (50 items) + Load More ---
+        // --- Phase 3: Repository Issues List (50 items) + Next page ---
         if let Some(tab) = vcx.debug_bounds("repository-tab-issues") {
             vcx.simulate_click(tab.center(), gpui::Modifiers::none());
         }
@@ -1056,16 +1056,20 @@ fn windows_reading_baseline_harness() {
             &controller,
             vcx,
             &cold_transport,
-            "repository-issues-more",
+            "pager-next",
             Duration::from_secs(15),
             |_, _| true,
         );
+        assert!(vcx.debug_bounds("repository-issue-title-50").is_none());
+        let next = vcx
+            .debug_bounds("pager-next")
+            .expect("Issues page one has a continuation");
         let p2_t0 = Instant::now();
-        if let Some(more) = vcx.debug_bounds("repository-issues-more") {
-            vcx.simulate_click(more.center(), gpui::Modifiers::none());
-        }
+        vcx.simulate_click(next.center(), gpui::Modifiers::none());
         wait_until(&shell, &controller, vcx, Duration::from_secs(15), |cx| {
-            cx.debug_bounds("repository-issues-more").is_none() && cold_transport.in_flight() == 0
+            cx.debug_bounds("pager-page-2").is_some()
+                && cx.debug_bounds("repository-issue-title-31").is_some()
+                && cold_transport.in_flight() == 0
         });
         if let Some(viewport) = vcx.debug_bounds("repository-issues-viewport") {
             vcx.simulate_event(gpui::ScrollEvent {

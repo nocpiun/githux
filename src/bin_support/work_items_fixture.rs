@@ -137,15 +137,19 @@ impl FixtureTransport {
             state.armed = false;
             return (json_response(503, "{}"), false);
         }
+        let pr = q.starts_with("is:pr");
+        let created = q.contains("author:");
         let total: u32 = match scene {
-            Scene::Empty => 0,
+            Scene::Empty if !pr || !created => 0,
             Scene::Long => 1200,
             _ => 123,
         };
-        let pr = q.starts_with("is:pr");
-        let created = q.contains("author:");
         let start = (page - 1) * per_page;
-        let count = per_page.min(total.saturating_sub(start));
+        let count = if scene == Scene::Partial {
+            0
+        } else {
+            per_page.min(total.saturating_sub(start))
+        };
         let items: Vec<_> = (start..start + count).map(|index| {
             // Repeat the previous page's last id to exercise real dedup.
             let identity = if index > 0 && index.is_multiple_of(per_page) { index - 1 } else { index };
@@ -157,12 +161,12 @@ impl FixtureTransport {
             item
         }).collect();
         let mut response = json_response(200, &json!({"total_count":total,"incomplete_results":scene == Scene::Partial,"items":items}).to_string());
-        if start + count < total.min(1000) {
+        if count > 0 && start + count < total.min(1000) {
             response.headers.push((
                 "link".into(),
                 format!(
-                    "<https://api.github.com/search/issues?page={}>; rel=\"next\"",
-                    page + 1
+                    "<https://api.github.com/search/issues?page={}>; rel=\"next\", <https://api.github.com/search/issues?page={}>; rel=\"last\"",
+                    page + 1, total.min(1000).div_ceil(per_page)
                 ),
             ));
         }

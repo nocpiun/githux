@@ -8,7 +8,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use gpui::{Context, FocusHandle, UniformListScrollHandle, Window};
 
 use super::{PageAction, RepositoryPage, RepositoryTab};
-use crate::data::page_cache::{CachedPageReadSession, PageCacheError, PageReadMode, PageValue};
+use crate::data::page_cache::{
+    CachedPageReadSession, CollectionGeneration, PageCacheError, new_collection_generation,
+};
 use crate::domain::{
     error::GitHubError,
     repository::{RepositoryError, RepositoryIdentity},
@@ -17,14 +19,16 @@ use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage, Issu
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::storage::cache::{CacheAuthorization, CacheError};
 use crate::ui::scroll;
+use crate::ui::work_list_pager::PageHistory;
 
 type ReadResult = Result<IssuePage, PageCacheError<RepositoryError>>;
 
 struct IssueRequest {
     authorization: Option<CacheAuthorization>,
     cancel: CancellationTokenSource,
-    first: bool,
-    cache: Option<Receiver<Option<IssuePage>>>,
+    page: usize,
+    collection: CollectionGeneration,
+    cache: Option<Receiver<Option<Vec<IssuePage>>>>,
     network: Receiver<ReadResult>,
 }
 
@@ -38,6 +42,12 @@ pub(super) struct Issues {
     repository: Option<RepositoryIdentity>,
     filter: IssueFilter,
     rows: Vec<IssueRow>,
+    history: PageHistory,
+    offsets: Vec<gpui::Pixels>,
+    pending_offset: Option<gpui::Pixels>,
+    collection: Option<CollectionGeneration>,
+    partial: bool,
+    total_count: Option<u64>,
     selected: Option<usize>,
     next: Option<IssueCursor>,
     loaded: bool,
@@ -59,6 +69,12 @@ impl Issues {
             repository: None,
             filter: IssueFilter::Open,
             rows: Vec::new(),
+            history: PageHistory::default(),
+            offsets: Vec::new(),
+            pending_offset: None,
+            collection: None,
+            partial: false,
+            total_count: None,
             selected: None,
             next: None,
             loaded: false,
@@ -93,28 +109,63 @@ impl Issues {
     fn apply(
         &mut self,
         page: IssuePage,
-        first: bool,
+        number: usize,
         historical: bool,
         authorization: Option<CacheAuthorization>,
     ) {
-        if first {
+        if number == 1 {
             self.rows.clear();
-            self.selected = None;
-            self.motion
-                .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            self.history = PageHistory::default();
+            self.offsets.clear();
+        } else {
+            self.remember_offset();
         }
+        self.reset_position(gpui::px(0.0));
         let mut seen: std::collections::HashSet<_> =
             self.rows.iter().map(|row| row.number).collect();
         self.rows
             .extend(page.rows.into_iter().filter(|row| seen.insert(row.number)));
+        self.history.insert(number, self.rows.len());
+        self.offsets.push(gpui::px(0.0));
+        self.partial = page.partial;
+        self.total_count = page.total_count;
         self.next = page.next;
         self.loaded = true;
         self.historical = historical;
         self.authorization = authorization;
     }
+
+    fn remember_offset(&mut self) {
+        if let Some(index) = self.history.current().checked_sub(1) {
+            self.offsets[index] = self.list_scroll.0.borrow().base_handle.offset().y;
+        }
+    }
+
+    fn reset_position(&mut self, offset: gpui::Pixels) {
+        self.selected = None;
+        self.cancel_scroll();
+        self.motion
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.pending_offset = Some(offset);
+    }
 }
 
 impl RepositoryPage {
+    fn go_to_issue_page(&mut self, target: usize, cx: &mut Context<Self>) {
+        if self.tab != RepositoryTab::Issues
+            || (self.issues.busy() && !self.issues.historical)
+            || !self.issues.current()
+        {
+            return;
+        }
+        self.issues.remember_offset();
+        if self.issues.history.select(target) {
+            self.issues.reset_position(self.issues.offsets[target - 1]);
+            cx.notify();
+        } else if target == self.issues.history.len() + 1 {
+            self.request_issues(false, cx);
+        }
+    }
     pub(super) fn sync_issues(&mut self, cx: &mut Context<Self>) {
         let repository = self.details().map(|details| &details.identity);
         if self
@@ -127,16 +178,12 @@ impl RepositoryPage {
             self.issues.clear();
             self.issues.filter = filter;
         }
-        if self.tab == RepositoryTab::Issues && !self.issues.busy() && self.issues.failure.is_none()
+        if self.tab == RepositoryTab::Issues
+            && !self.issues.busy()
+            && self.issues.failure.is_none()
+            && !self.issues.loaded
         {
-            if !self.issues.loaded {
-                self.request_issues(true, cx);
-            } else if self.issues.rows.is_empty()
-                && self.issues.next.is_some()
-                && !self.issues.historical
-            {
-                self.request_issues(false, cx);
-            }
+            self.request_issues(true, cx);
         }
     }
 
@@ -160,6 +207,7 @@ impl RepositoryPage {
         } else {
             return;
         };
+        let page = cursor.as_ref().map_or(1, IssueCursor::page);
         let filter = self.issues.filter;
         let authorization = self.current_authorization(repository.id());
         if self.cache_binding.is_some() && authorization.is_none() {
@@ -170,6 +218,14 @@ impl RepositoryPage {
             CachedPageReadSession::new(session.clone(), store, scope).ok()
         });
         let (token, cancel) = CancellationToken::new();
+        let collection = if first {
+            new_collection_generation()
+        } else {
+            let Some(collection) = self.issues.collection else {
+                return;
+            };
+            collection
+        };
         let cache = cached
             .as_ref()
             .filter(|_| first && !self.issues.loaded)
@@ -179,14 +235,10 @@ impl RepositoryPage {
                 let repository = repository.clone();
                 let token = token.clone();
                 let _ = self.services.executor.handle().spawn(async move {
-                    let value = cached
-                        .repository_issues(PageReadMode::Offline, &repository, filter, token)
+                    let pages = cached
+                        .repository_issues_restore(&repository, filter, token)
                         .await;
-                    let page = match value.map(|result| result.value) {
-                        Ok(PageValue::Value { value, .. }) => Some(value),
-                        _ => None,
-                    };
-                    let _ = send.send(page);
+                    let _ = send.send(pages);
                 });
                 receive
             });
@@ -199,6 +251,7 @@ impl RepositoryPage {
                 &worker_repository,
                 filter,
                 cursor.as_ref(),
+                collection,
                 token,
             )
             .await;
@@ -209,7 +262,8 @@ impl RepositoryPage {
         self.issues.request = Some(IssueRequest {
             authorization,
             cancel,
-            first,
+            page,
+            collection,
             cache,
             network,
         });
@@ -245,9 +299,12 @@ impl RepositoryPage {
             match cache.try_recv() {
                 Ok(page) => {
                     request.cache = None;
-                    if let Some(page) = page {
-                        self.issues
-                            .apply(page, true, true, request.authorization.clone());
+                    if let Some(pages) = page {
+                        for (index, page) in pages.into_iter().enumerate() {
+                            self.issues
+                                .apply(page, index + 1, true, request.authorization.clone());
+                        }
+                        self.issues.history.select(1);
                         cx.notify();
                     }
                 }
@@ -261,18 +318,15 @@ impl RepositoryPage {
             }
             None => cx.notify(),
             Some(Ok(page)) => {
-                let skip = page.rows.is_empty() && page.next.is_some();
+                self.issues.collection = Some(request.collection);
                 self.issues
-                    .apply(page, request.first, false, request.authorization.clone());
-                if skip {
-                    self.request_issues(false, cx);
-                }
+                    .apply(page, request.page, false, request.authorization.clone());
                 cx.notify();
             }
             Some(Err(error)) => {
                 let message = issue_error(&error);
                 let denied = access_failure(&error);
-                let retry_first = request.first || denied;
+                let retry_first = request.page == 1 || denied;
                 if denied {
                     let filter = self.issues.filter;
                     self.issues.clear();
@@ -311,12 +365,12 @@ impl RepositoryPage {
         {
             return;
         }
-        let Some((repository, index)) = self
-            .issues
-            .repository
-            .as_ref()
-            .zip(self.issues.rows.iter().position(|row| row.number == number))
-        else {
+        let Some((repository, index)) = self.issues.repository.as_ref().zip(
+            self.issues
+                .history
+                .range()
+                .find(|&index| self.issues.rows[index].number == number),
+        ) else {
             return;
         };
         if self
@@ -350,11 +404,12 @@ async fn read_online(
     repository: &RepositoryIdentity,
     filter: IssueFilter,
     cursor: Option<&IssueCursor>,
+    collection: CollectionGeneration,
     token: CancellationToken,
 ) -> ReadResult {
     if let Some(cached) = cached {
         return cached
-            .repository_issues_online(repository, filter, cursor, token)
+            .repository_issues_online(repository, filter, cursor, collection, token)
             .await;
     }
     session

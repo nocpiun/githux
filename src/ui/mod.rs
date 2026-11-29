@@ -73,6 +73,7 @@ pub(crate) mod tooltip;
 // own data model and typed navigation.
 pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
+pub(crate) mod work_list_pager;
 
 #[cfg(test)]
 mod sidebar_tests;

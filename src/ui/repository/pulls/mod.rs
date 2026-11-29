@@ -66,6 +66,8 @@ pub(super) struct Pulls {
     /// it, and no cached row may stay visible after that.
     authorization: Option<CacheAuthorization>,
     /// The list offset the tab was left at, restored when it becomes active again.
+    offsets: std::collections::HashMap<usize, gpui::Pixels>,
+    pending_offset: Option<gpui::Pixels>,
     offset: f32,
     focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
@@ -84,6 +86,8 @@ impl Pulls {
             selected: None,
             request: None,
             authorization: None,
+            offsets: Default::default(),
+            pending_offset: None,
             offset: 0.0,
             focus,
             list_scroll,
@@ -133,22 +137,48 @@ impl Pulls {
         self.selected = None;
         self.authorization = None;
         self.offset = 0.0;
-        self.reset_position();
+        self.offsets.clear();
+        self.reset_position(gpui::px(0.0));
     }
 
     /// Put the real virtual list back at the top. The scroll handle and its easing outlive
     /// any one model, so a replaced list must not inherit the previous list's offset.
-    fn reset_position(&mut self) {
-        self.motion.cancel();
-        self.list_scroll
-            .0
-            .borrow()
-            .base_handle
+    fn reset_position(&mut self, offset: gpui::Pixels) {
+        self.selected = None;
+        self.cancel_scroll();
+        self.motion
             .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.pending_offset = Some(offset);
     }
 }
 
 impl RepositoryPage {
+    fn go_to_pull_page(&mut self, target: usize, cx: &mut Context<Self>) {
+        if self.tab != RepositoryTab::PullRequests
+            || (self.pulls.busy() && !self.pulls.historical())
+            || !self.pulls.current()
+        {
+            return;
+        }
+        let Some(model) = self.pulls.model.as_mut() else {
+            return;
+        };
+        let current = model.history.current();
+        if model.select_known(target) {
+            let offset = self.pulls.list_scroll.0.borrow().base_handle.offset().y;
+            self.pulls.offsets.insert(current, offset);
+            self.pulls.reset_position(
+                self.pulls
+                    .offsets
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(gpui::px(0.0)),
+            );
+            cx.notify();
+        } else if let Some(request) = model.begin_page(target) {
+            self.spawn_pulls(request, false, cx);
+        }
+    }
     pub(super) fn pulls_model(&self) -> Option<&PullListModel> {
         self.pulls.model.as_ref()
     }
@@ -167,14 +197,6 @@ impl RepositoryPage {
     /// Whether the displayed rows are a bounded stored prefix rather than a verified read.
     pub(super) fn pulls_historical(&self) -> bool {
         self.pulls.historical()
-    }
-
-    /// A short completeness note when the server could only return part of the list.
-    pub(super) fn pulls_partial_label(&self) -> Option<&'static str> {
-        let model = self.pulls.model.as_ref()?;
-        model
-            .is_partial()
-            .then_some("Some pull requests may be missing")
     }
 
     /// Reconcile the tab with the repository this page is displaying.
@@ -382,12 +404,23 @@ impl RepositoryPage {
                 let Some(model) = self.pulls.model.as_mut() else {
                     return;
                 };
+                let success = result.is_ok();
+                let previous = model.history.current();
                 let applied = model.finish(&request, result);
                 if applied == PullFinish::Rejected && !model.verify() {
                     let filter = model.filter();
                     self.pulls.clear();
                     self.pulls.filter = filter;
                     return;
+                }
+                if applied == PullFinish::Applied && success {
+                    if request.page() == 1 {
+                        self.pulls.offsets.clear();
+                    } else {
+                        let offset = self.pulls.list_scroll.0.borrow().base_handle.offset().y;
+                        self.pulls.offsets.insert(previous, offset);
+                    }
+                    self.pulls.reset_position(gpui::px(0.0));
                 }
                 cx.notify();
             }
@@ -452,7 +485,11 @@ impl RepositoryPage {
         if model.filter() != filter || !model.verify() {
             return;
         }
-        let Some(index) = model.rows().iter().position(|row| row.number == number) else {
+        let Some(index) = model
+            .history
+            .range()
+            .find(|&index| model.rows()[index].number == number)
+        else {
             return;
         };
         let identity = model.identity().clone();
@@ -485,9 +522,10 @@ impl RepositoryPage {
         let Some(model) = self.pulls.model.as_mut() else {
             return;
         };
-        let Some(last) = model.rows().len().checked_sub(1) else {
+        let visible = model.history.range();
+        if visible.is_empty() {
             return;
-        };
+        }
         let offset: f32 = self
             .pulls
             .list_scroll
@@ -498,8 +536,8 @@ impl RepositoryPage {
             .y
             .into();
         self.pulls.offset = offset;
-        let index = ((-offset / WORK_ITEM_ROW_HEIGHT).max(0.0) as usize).min(last);
-        let pull_id = model.rows()[index].id;
+        let index = ((-offset / WORK_ITEM_ROW_HEIGHT).max(0.0) as usize).min(visible.len() - 1);
+        let pull_id = model.rows()[visible.start + index].id;
         model.remember_scroll(PullScrollAnchor { pull_id, offset });
     }
 
