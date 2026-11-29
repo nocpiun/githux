@@ -547,23 +547,37 @@ fn bounded_virtual_list_keyboard_end_and_no_render_requests(cx: &mut TestAppCont
     );
 }
 
+fn wait_for_work_list_page(
+    view: &Entity<WorkItemsView>,
+    cx: &mut VisualTestContext,
+    expected: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(cx, |view, _| {
+            assert!(
+                view.controller.error.is_none(),
+                "{:?}",
+                view.controller.error
+            );
+            view.controller.loaded
+                && view.controller.history.current() == expected
+                && view.controller.busy.is_none()
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "page {expected} did not settle");
+        std::thread::yield_now();
+    }
+}
+
 #[gpui::test]
 fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut TestAppContext) {
+    // The real click dispatches to the Tokio worker, which wakes GPUI through a oneshot.
+    cx.executor().allow_parking();
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
         let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
-        let wait_for_page = |window: &mut VisualTestContext, expected: usize| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                window.run_until_parked();
-                if view.read_with(window, |view, _| {
-                    view.controller.history.current() == expected && view.controller.busy.is_none()
-                }) {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "page {expected} did not settle");
-                std::thread::yield_now();
-            }
-        };
         window.run_until_parked();
         assert!(window.debug_bounds("pager-gap").is_some());
         for (selector, page) in [
@@ -573,7 +587,7 @@ fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut Tes
         ] {
             let control = window.debug_bounds(selector).unwrap();
             window.simulate_click(control.center(), Modifiers::none());
-            wait_for_page(window, page);
+            wait_for_work_list_page(&view, window, page);
         }
         let requests = fixture.transport.requests();
         let pages: Vec<_> = requests
@@ -597,6 +611,8 @@ fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut Tes
 
 #[gpui::test]
 fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAppContext) {
+    // Exercise the production worker and wait for the UI to apply its reply.
+    cx.executor().allow_parking();
     let (fixture, view, cx) = open_kind(cx, Scene::Empty, WorkItemKind::PullRequest);
     cx.run_until_parked();
     let button = cx.debug_bounds("work-show-created").unwrap();
@@ -612,7 +628,7 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
             .any(|url| url.contains("author%3A"))
     );
     cx.simulate_click(button.center(), Modifiers::none());
-    cx.run_until_parked();
+    wait_for_work_list_page(&view, cx, 1);
     assert_eq!(
         view.read_with(cx, |view, _| (
             view.controller.query.relation,
@@ -620,6 +636,26 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
         )),
         (Relation::Created, StateFilter::Open)
     );
+    let queries: Vec<_> = fixture
+        .transport
+        .requests()
+        .iter()
+        .filter_map(|request| {
+            reqwest::Url::parse(request)
+                .ok()?
+                .query_pairs()
+                .find(|(key, _)| key == "q")
+                .map(|(_, query)| query.into_owned())
+        })
+        .collect();
+    assert_eq!(
+        queries,
+        [
+            "is:pr assignee:test-user is:open",
+            "is:pr author:test-user is:open"
+        ]
+    );
+    assert!(cx.debug_bounds("work-item-25000").is_some());
 }
 
 struct ConstrainedPane {
