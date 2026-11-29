@@ -95,7 +95,7 @@ pub(crate) struct ConversationView {
     repository: Option<u64>,
     cache_scope: Option<ReadingScope>,
     cache_authorization: Option<CacheAuthorization>,
-    cached_body: bool,
+    cached_body_at_ms: Option<i64>,
     cached_comments_partial: Option<bool>,
     comment_collection: Option<CommentCollection>,
     comments: Controller,
@@ -153,7 +153,7 @@ impl ConversationView {
             repository: None,
             cache_scope: None,
             cache_authorization: None,
-            cached_body: false,
+            cached_body_at_ms: None,
             cached_comments_partial: None,
             comment_collection: None,
             comments,
@@ -188,8 +188,8 @@ impl ConversationView {
         self.error.as_ref()
     }
 
-    pub fn cached_body(&self) -> bool {
-        self.cached_body
+    pub fn cached_body_at_ms(&self) -> Option<i64> {
+        self.cached_body_at_ms
     }
 
     /// Returns the exact total comment count only when the comments collection is proven
@@ -344,7 +344,7 @@ impl ConversationView {
         self.repository = Some(snapshot.scope.repository);
         self.cache_scope = Some(snapshot.scope);
         self.cache_authorization = Some(snapshot.authorization);
-        self.cached_body = true;
+        self.cached_body_at_ms = Some(snapshot.verified_at_ms);
         self.set_summary(
             Conversation {
                 target: self.target.clone(),
@@ -399,7 +399,7 @@ impl ConversationView {
                 }
                 self.repository = live.repository;
                 self.cache_scope = live.cache_scope;
-                self.cached_body = false;
+                self.cached_body_at_ms = None;
                 if self.cached_comments_partial.is_none() {
                     self.cache_authorization = None;
                 }
@@ -407,7 +407,7 @@ impl ConversationView {
             }
             Err(error) => {
                 if access_denied(&error)
-                    || (self.cached_body
+                    || (self.cached_body_at_ms.is_some()
                         && (refresh.no_store
                             || !IssueDetailError::from(error.clone()).is_transient()))
                 {
@@ -428,7 +428,7 @@ impl ConversationView {
         self.repository = None;
         self.cache_scope = None;
         self.cache_authorization = None;
-        self.cached_body = false;
+        self.cached_body_at_ms = None;
         self.clear_comments();
     }
 

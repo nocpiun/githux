@@ -129,6 +129,8 @@ Home、Profile、Repository、Notifications、Issue 详情与全局 Issues/PR �
 | `Route::PullRequest` | 适用（需有效账户会话） | 重读 PR 摘要与正文，随后重读评论第一页；瞬态失败保留仍授权的内容 |
 | 任一路由未登录 / 未挂载 / 授权失效 | 禁用（无操作） | 保持禁用，点击零请求 |
 
+正式 Shell 的 Home/Feed、Notifications 和全局 Issues/Pull requests 使用标签栏 Refresh 进行常规刷新。独立组件预览保留页内刷新。读取失败后，内容旁的 `Retry` 标出恢复范围。Home/Feed 和 Profile 的分区重试只读相应分区。Issue 与 PR 的评论首屏重试保留正文，追加重试继续原游标。PR 摘要的失败反馈固定在正文上方。
+
 - **跨页签与生命周期隔离**：`Shell` 按 `TabId` 订阅已挂载页面实体，仅当活动 tab 状态变化时通知 `Shell` 重绘工具栏。切换到相邻 tab、关闭刷新中的 tab 或切换账户时，每个 tab 呈现自身真实状态；旧 tab 或旧账户的异步晚到回复不会影响新活动页面。
 - **预览入口**：正式程序 `cargo run --locked` 在真实账户下可用；离线交互预览 `cargo run --locked --example shell_refresh` 使用临时目录、内存凭据与 650ms 延迟 fixture 驱动真实 `Shell`，可在不配置真实 PAT 的情况下验证全路由刷新动画与禁用语义。
 

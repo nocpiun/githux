@@ -18,6 +18,12 @@ pub(crate) fn relative_days(value: Option<&str>, now: SystemTime) -> String {
     format_relative(value, now, false)
 }
 
+pub(crate) fn snapshot_time(stamp_ms: i64, now: SystemTime) -> Option<String> {
+    let stamp = chrono::DateTime::from_timestamp_millis(stamp_ms)?;
+    let elapsed = now.duration_since(SystemTime::from(stamp)).ok()?;
+    Some(elapsed_label(elapsed.as_secs().into(), true))
+}
+
 fn format_relative(value: Option<&str>, now: SystemTime, yesterday: bool) -> String {
     let Some(timestamp) = value.and_then(parse) else {
         return "Time unavailable".to_string();
@@ -29,7 +35,10 @@ fn format_relative(value: Option<&str>, now: SystemTime, yesterday: bool) -> Str
     if timestamp > now {
         return "In the future".to_string();
     }
-    let seconds = ((now - timestamp) / 1_000_000_000) as u128;
+    elapsed_label(((now - timestamp) / 1_000_000_000) as u128, yesterday)
+}
+
+fn elapsed_label(seconds: u128, yesterday: bool) -> String {
     match seconds {
         0..60 => "Just now".to_string(),
         60..3600 => quantity(seconds / 60, "minute"),

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use ely_core::{
     data_display::Tone,
-    motion::Spinner,
     primitives::{FocusRing, Icon, IconName},
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
@@ -267,7 +266,7 @@ impl PullRequestPage {
             summary,
             target,
             error_text,
-            cached_body,
+            cached_body_at_ms,
             is_refreshing,
             proven_complete_comments_count,
             now,
@@ -279,7 +278,7 @@ impl PullRequestPage {
                 v.summary().cloned(),
                 v.target().clone(),
                 v.error().map(ToString::to_string),
-                v.cached_body(),
+                v.cached_body_at_ms(),
                 v.is_refreshing(),
                 v.proven_complete_comments_count(),
                 v.now(),
@@ -329,62 +328,51 @@ impl PullRequestPage {
         }
         meta_left = meta_left.child(repo_link).child(number_badge);
 
-        let mut meta_right = div().flex().items_center().gap_2();
-        if summary.is_some() {
-            if let Some(error_detail) = error_text {
-                let label = if cached_body {
-                    "Cached · Pull request refresh failed"
+        let feedback = if summary.is_some()
+            && let Some(error_detail) = error_text
+        {
+            let retry_view = view_entity.downgrade();
+            let cached = cached_body_at_ms.map(|stamp| {
+                compact_status::cached(
+                    "pr-conversation-cached",
+                    crate::ui::relative_time::snapshot_time(stamp, now),
+                    cx,
+                )
+            });
+            let retry = compact_status::retry(
+                if cached.is_some() {
+                    "compact-failed-Cached · Pull request refresh failed"
                 } else {
-                    "Pull request refresh failed"
-                };
-                let retry_view = view_entity.downgrade();
-                meta_right = meta_right.child(
-                    div()
-                        .debug_selector(|| "pr-conversation-cached-failure".into())
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_size(text_xs)
-                        .text_color(colors.fg_subtle)
-                        .child(compact_status::failed(
-                            "pr-conversation-error",
-                            label,
-                            error_detail,
-                            Some(move |window: &mut Window, cx: &mut App| {
-                                let _ = retry_view.update(cx, |view, cx| view.refresh(window, cx));
-                            }),
-                            None,
-                            cx,
-                        ))
-                        .child(
-                            Badge::new(if cached_body {
-                                "Cached"
-                            } else {
-                                "Refresh failed"
-                            })
-                            .tone(Tone::Neutral),
-                        ),
-                );
-            } else if is_refreshing {
-                meta_right = meta_right.child(
-                    div()
-                        .debug_selector(|| "pr-conversation-refreshing".into())
-                        .size(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Spinner::new("pr-conversation-refresh-spinner").size(IconSize::Sm)),
-                );
-            }
-        }
+                    "pr-conversation-retry"
+                },
+                "pull request",
+                error_detail,
+                is_refreshing,
+                move |window, cx| {
+                    let _ = retry_view.update(cx, |view, cx| view.refresh(window, cx));
+                },
+            );
+            Some(
+                div()
+                    .debug_selector(|| "pr-conversation-cached-failure".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(cached)
+                    .child(retry),
+            )
+        } else {
+            None
+        };
 
         let meta_row = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .justify_between()
             .gap_2()
             .child(meta_left)
-            .child(meta_right);
+            .children(feedback);
 
         let mut header_col = div()
             .w_full()

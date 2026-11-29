@@ -40,43 +40,33 @@ impl ProfileView {
         };
         let mut badges = Vec::new();
         if prov.revalidation_failed {
-            let label = prov
-                .relative_time(self.now)
-                .map(|rel| format!("Cached · {rel}"))
-                .unwrap_or_else(|| "Cached".to_string());
-            let selector = format!("{id_prefix}-provenance-historical");
-            badges.push(
-                div()
-                    .id(gpui::ElementId::Name(selector.clone().into()))
-                    .debug_selector(move || selector.clone())
-                    .tooltip(ui_tooltip("Historical snapshot loaded from local cache."))
-                    .child(
-                        crate::ui::badge::Badge::new(label)
-                            .tone(ely_core::data_display::Tone::Neutral),
-                    )
-                    .into_any_element(),
-            );
+            badges.push(crate::ui::compact_status::cached(
+                format!("{id_prefix}-provenance-historical"),
+                prov.relative_time(self.now),
+                cx,
+            ));
             if self.on_action.is_some() {
+                let scope = match retry_action {
+                    ProfileActionKind::RetryBasic => "profile summary",
+                    ProfileActionKind::RetryRepositories => "repositories",
+                    ProfileActionKind::RetryContributions => "contributions",
+                    ProfileActionKind::RetryReadme => "profile README",
+                    _ => "profile section",
+                };
                 let request = self.request();
                 let weak = cx.weak_entity();
-                badges.push(crate::ui::compact_status::failed(
+                badges.push(crate::ui::compact_status::retry(
                     format!("{id_prefix}-cache-retry"),
-                    "Retry",
+                    scope,
                     "Refresh failed. Showing cached content.",
-                    Some(move |window: &mut Window, cx: &mut App| {
+                    false,
+                    move |window, cx| {
                         let _ = weak.update(cx, |view, cx| {
                             if view.accepts(&request) {
                                 view.emit(retry_action.clone(), window, cx);
                             }
                         });
-                    }),
-                    Some(match id_prefix {
-                        "profile-basic" => "profile-basic-cache-retry",
-                        "profile-repositories" => "profile-repositories-cache-retry",
-                        "profile-contributions" => "profile-contributions-cache-retry",
-                        _ => "profile-readme-cache-retry",
-                    }),
-                    cx,
+                    },
                 ));
             }
         }

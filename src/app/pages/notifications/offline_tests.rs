@@ -239,6 +239,7 @@ fn notifications_offline_reading_mount_reopens_all_unread_threads_and_retry_repl
     });
     assert!(cx.debug_bounds("notifications-saved").is_none());
     assert!(cx.debug_bounds("notifications-error").is_none());
+    assert!(cx.debug_bounds("notifications-refresh-slot").is_none());
     assert!(cx.debug_bounds("notification-row-2").is_some());
     for selector in ["notification-title-0", "notification-title-1"] {
         let title = cx.debug_bounds(selector).unwrap();
@@ -296,7 +297,12 @@ fn notifications_offline_reading_mount_reopens_all_unread_threads_and_retry_repl
             && cx.debug_bounds("notification-row-0").is_none()
             && cx.debug_bounds("notification-row-1").is_none()
     });
-    assert_eq!(transport.requests.lock().unwrap().len(), 2);
+    {
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, requests[1].url);
+        assert_eq!(requests[1].method, HttpMethod::Get);
+    }
     *transport.reply.lock().unwrap() = offline();
     assert!(
         read_first(&runtime.accounts, &runtime.executor())

@@ -439,7 +439,11 @@ impl HomePage {
         cx: &mut Context<Self>,
     ) -> Self {
         let binding = RequestBinding::new(format!("home:{}:{incarnation}", tab.get()));
-        let view = cx.new(|cx| HomeView::new(binding.clone(), 0, window, cx));
+        let view = cx.new(|cx| {
+            let mut view = HomeView::new(binding.clone(), 0, window, cx);
+            view.use_shell_refresh();
+            view
+        });
         // Feed images resolve through the same controller-owned loader as the sidebar. The view
         // receives decoded images only; it never sees a URL or performs a request. The renderer
         // is installed exactly once and receives the credited activity subject, which for a merged

@@ -5,9 +5,10 @@
 //! state uses Ely's own animated spinner; true empty and partial outcomes keep their own wording.
 
 use ely_core::{
+    buttons::Button,
     motion::Spinner,
     primitives::{Icon, IconName},
-    theme::{ActiveTheme, IconSize},
+    theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
     AnyElement, App, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
@@ -110,6 +111,52 @@ pub fn failed(
         }
         None => base.into_any_element(),
     }
+}
+
+/// Shows the provenance of content kept after a failed revalidation.
+pub fn cached(selector: impl Into<String>, relative: Option<String>, cx: &App) -> AnyElement {
+    let selector = selector.into();
+    let label = relative.map_or_else(
+        || "Cached".into(),
+        |relative| format!("Cached · {relative}"),
+    );
+    div()
+        .id(gpui::ElementId::Name(selector.clone().into()))
+        .debug_selector(move || selector.clone())
+        .tooltip(ui_tooltip("Refresh failed. Showing cached content."))
+        .aria_label(label.clone())
+        .flex_none()
+        .text_size(cx.theme().text_size(TextSize::Xs))
+        .text_color(cx.theme().colors.fg_subtle)
+        .child(label)
+        .into_any_element()
+}
+
+/// A visible retry with a scoped accessible name and optional error detail.
+pub fn retry(
+    selector: impl Into<String>,
+    scope: &str,
+    reason: impl Into<String>,
+    disabled: bool,
+    retry: impl Fn(&mut gpui::Window, &mut App) + 'static,
+) -> AnyElement {
+    let selector = selector.into();
+    let label = format!("Retry {scope}");
+    div()
+        .id(gpui::ElementId::Name(selector.clone().into()))
+        .debug_selector(move || selector.clone())
+        .tooltip(ui_tooltip(format!("{label}: {}", reason.into())))
+        .flex_none()
+        .child(
+            Button::new("retry", label)
+                .size(ControlSize::Sm)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    retry(window, cx);
+                }),
+        )
+        .into_any_element()
 }
 
 /// A true, successfully observed empty state belongs to the data, not to an error icon. Callers

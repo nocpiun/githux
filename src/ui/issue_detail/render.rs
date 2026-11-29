@@ -1,11 +1,10 @@
 //! Presentation helpers for [`IssueDetailView`].
 
 use std::rc::Rc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use ely_core::{
-    buttons::{Button, IconButton},
-    data_display::Tone,
+    buttons::Button,
     motion::Spinner,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
@@ -18,7 +17,7 @@ use gpui::{
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{IssueComment, IssueDetail, IssueDetailError};
 use crate::ui::avatar::AvatarSlot;
-use crate::ui::badge::Badge;
+use crate::ui::compact_status;
 use crate::ui::page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP};
 use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
@@ -235,16 +234,22 @@ impl IssueDetailView {
 
         let busy = self.controller.is_busy();
 
-        let mut meta_row = div().flex().items_center().justify_between().gap_2().child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(state_badge)
-                .child(repo_link)
-                .child(number_badge),
-        );
+        let mut meta_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(state_badge)
+                    .child(repo_link)
+                    .child(number_badge),
+            );
 
         let mut right_controls = div().flex().items_center().gap_2();
         if busy {
@@ -257,63 +262,27 @@ impl IssueDetailView {
                     .justify_center()
                     .child(Spinner::new("issue-detail-refresh-spinner").size(IconSize::Sm)),
             );
-        } else if self.controller.issue_origin.revalidation_failed() {
-            let label = self
-                .controller
-                .issue_origin
-                .verified_at_ms()
-                .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64)))
-                .and_then(|verified| self.now.duration_since(verified).ok())
-                .map(|elapsed| {
-                    let secs = elapsed.as_secs();
-                    let rel = if secs < 60 {
-                        "Just now".to_string()
-                    } else if secs < 3600 {
-                        let m = secs / 60;
-                        format!("{m} minute{} ago", if m == 1 { "" } else { "s" })
-                    } else if secs < 86400 {
-                        let h = secs / 3600;
-                        format!("{h} hour{} ago", if h == 1 { "" } else { "s" })
-                    } else {
-                        let d = secs / 86400;
-                        format!("{d} day{} ago", if d == 1 { "" } else { "s" })
-                    };
-                    format!("Cached · {rel}")
-                })
-                .unwrap_or_else(|| "Cached".to_string());
-            right_controls = right_controls
-                .child(
-                    div()
-                        .id("issue-detail-cached-badge")
-                        .debug_selector(|| "issue-detail-cached-badge".into())
-                        .tooltip(ui_tooltip(
-                            "Showing cached snapshot because online refresh failed.",
-                        ))
-                        .child(Badge::new(label).tone(Tone::Neutral)),
-                )
-                .child(
-                    IconButton::new("issue-detail-cache-retry", IconName::RotateCw)
-                        .size(ControlSize::Sm)
-                        .tooltip("Retry refresh")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.request_issue(false, cx);
-                        })),
-                );
         } else if let Some(error) = &self.controller.issue_error {
-            right_controls = right_controls.child(
-                div()
-                    .id("issue-detail-inline-error")
-                    .debug_selector(|| "issue-detail-inline-error".into())
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .tooltip(ui_tooltip(error_summary(error)))
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(IconSize::Sm)
-                            .color(colors.warning),
-                    ),
-            );
+            if self.controller.issue_origin.revalidation_failed() {
+                right_controls = right_controls.child(compact_status::cached(
+                    "issue-detail-cached-badge",
+                    self.controller
+                        .issue_origin
+                        .verified_at_ms()
+                        .and_then(|stamp| crate::ui::relative_time::snapshot_time(stamp, self.now)),
+                    cx,
+                ));
+            }
+            let weak = cx.weak_entity();
+            right_controls = right_controls.child(compact_status::retry(
+                "issue-detail-cache-retry",
+                "issue",
+                error_summary(error),
+                false,
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| view.refresh(cx));
+                },
+            ));
         }
         meta_row = meta_row.child(right_controls);
 
@@ -509,7 +478,7 @@ impl IssueDetailView {
             format!("Comments ({})", issue.comments_count)
         };
 
-        let mut heading = div().flex().items_center().gap_2().child(
+        let mut heading = div().flex().items_center().flex_wrap().gap_2().child(
             div()
                 .debug_selector(|| "issue-detail-comments-heading".into())
                 .text_size(text_base)
@@ -517,12 +486,40 @@ impl IssueDetailView {
                 .text_color(colors.fg)
                 .child(heading_text),
         );
-        if self.controller.comments_origin.revalidation_failed() {
-            heading = heading.child(
-                div()
-                    .debug_selector(|| "issue-detail-comments-cached".into())
-                    .child(Badge::new("Cached").tone(Tone::Neutral)),
-            );
+        let comments_mode = self
+            .controller
+            .comments_error
+            .as_ref()
+            .and(self.controller.comments_failed_mode);
+        if self.controller.comments_origin.revalidation_failed()
+            && comments_mode == Some(CommentsRequestMode::Replace)
+            && !self.controller.issue_busy
+        {
+            heading = heading.child(compact_status::cached(
+                "issue-detail-comments-cached",
+                self.controller
+                    .comments_origin
+                    .verified_at_ms()
+                    .and_then(|stamp| crate::ui::relative_time::snapshot_time(stamp, self.now)),
+                cx,
+            ));
+        }
+        if comments_mode == Some(CommentsRequestMode::Replace)
+            && !self.controller.issue_busy
+            && let Some(error) = &self.controller.comments_error
+        {
+            let weak = cx.weak_entity();
+            heading = heading.child(compact_status::retry(
+                "issue-detail-comments-retry",
+                "comments",
+                error_summary(error),
+                false,
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.request_comments(CommentsRequestMode::Replace, cx)
+                    });
+                },
+            ));
         }
         if self.controller.cached_comments_partial == Some(true) {
             heading = heading.child(
@@ -544,54 +541,6 @@ impl IssueDetailView {
             .gap_3()
             .pt_2()
             .child(heading);
-
-        // First-page error when no comments are currently displayed.
-        if self.controller.comments.is_empty()
-            && let Some(error) = &self.controller.comments_error
-        {
-            let retry_mode = self
-                .controller
-                .comments_failed_mode
-                .unwrap_or(CommentsRequestMode::Replace);
-            section = section.child(
-                div()
-                    .debug_selector(|| "issue-detail-comments-error".into())
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                Icon::new(IconName::CircleAlert)
-                                    .size(IconSize::Sm)
-                                    .color(colors.danger),
-                            )
-                            .child(div().text_size(text_sm).text_color(colors.fg_muted).child(
-                                format!("Failed to load comments: {}", error_summary(error)),
-                            )),
-                    )
-                    .child(
-                        Button::new("issue-detail-comments-retry", "Retry")
-                            .size(ControlSize::Sm)
-                            .disabled(self.controller.comments_busy.is_some())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.request_comments(retry_mode, cx);
-                            })),
-                    ),
-            );
-            return section.into_any_element();
-        }
 
         // Initial loading state (no cached comments yet).
         if !self.controller.comments_loaded
@@ -631,62 +580,34 @@ impl IssueDetailView {
             section = section.child(self.render_comment_card(comment, cx));
         }
 
-        // Append/refresh error while keeping already-loaded comments visible.
-        if let Some(error) = &self.controller.comments_error {
-            let retry_mode = self
-                .controller
-                .comments_failed_mode
-                .unwrap_or(CommentsRequestMode::Append);
+        // A failed append is retried at the same cursor, beside the loaded comments.
+        if comments_mode == Some(CommentsRequestMode::Append)
+            && !self.controller.issue_busy
+            && let Some(error) = &self.controller.comments_error
+        {
+            let weak = cx.weak_entity();
             section = section.child(
                 div()
                     .debug_selector(|| "issue-detail-comments-append-error".into())
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                Icon::new(IconName::CircleAlert)
-                                    .size(IconSize::Sm)
-                                    .color(colors.danger),
-                            )
-                            .child(div().text_size(text_sm).text_color(colors.fg_muted).child(
-                                format!(
-                                    "{}: {}",
-                                    match retry_mode {
-                                        CommentsRequestMode::Replace =>
-                                            "Failed to refresh comments",
-                                        CommentsRequestMode::Append =>
-                                            "Failed to load more comments",
-                                    },
-                                    error_summary(error)
-                                ),
-                            )),
-                    )
-                    .child(
-                        Button::new("issue-detail-comments-append-retry", "Retry")
-                            .size(ControlSize::Sm)
-                            .disabled(self.controller.comments_busy.is_some())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.request_comments(retry_mode, cx);
-                            })),
-                    ),
+                    .child(compact_status::retry(
+                        "issue-detail-comments-append-retry",
+                        "loading more comments",
+                        error_summary(error),
+                        false,
+                        move |_, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.request_comments(CommentsRequestMode::Append, cx)
+                            });
+                        },
+                    )),
             );
         }
 
-        // Load more button when a next page cursor exists.
-        if self.controller.comments_next.is_some() {
+        // Load more button when a next page cursor exists and there is no failed append to retry.
+        if self.controller.comments_next.is_some()
+            && comments_mode != Some(CommentsRequestMode::Append)
+        {
             let appending = self.controller.comments_busy == Some(CommentsRequestMode::Append);
             section = section.child(
                 div()

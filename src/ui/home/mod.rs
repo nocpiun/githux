@@ -477,6 +477,7 @@ pub struct HomeView {
     now: SystemTime,
     fixed_now: bool,
     active: bool,
+    shell_refresh: bool,
     time_task: Option<Task<()>>,
     _activation: Subscription,
     _visibility: Subscription,
@@ -522,6 +523,7 @@ impl HomeView {
             now: SystemTime::now(),
             fixed_now: false,
             active: true,
+            shell_refresh: false,
             time_task: None,
             // Observers only cancel. A retained but unmounted view must not
             // restart its timer on window reactivation; startup belongs to render.
@@ -550,6 +552,10 @@ impl HomeView {
 
     /// A retained page's host calls this when switching tabs. No elapsed-time
     /// timer or scroll animation runs for an inactive page.
+    pub(crate) fn use_shell_refresh(&mut self) {
+        self.shell_refresh = true;
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if !active {
@@ -1477,7 +1483,15 @@ impl Render for HomeView {
         let feed_append_binding = self.binding.clone();
         let feed_append_generation = self.generation;
         let feed_append_state = self.feed_append.clone();
-        let home = render_panel(Column::Home, &self.home, home_opacity, &home_handles, cx);
+        let header_state = (self.shell_refresh, self.now);
+        let home = render_panel(
+            Column::Home,
+            &self.home,
+            home_opacity,
+            &home_handles,
+            header_state,
+            cx,
+        );
         let feed = render_panel_with(
             Column::Feed,
             &self.feed,
@@ -1486,6 +1500,7 @@ impl Render for HomeView {
             Some(&feed_append_state),
             feed_append_binding,
             feed_append_generation,
+            header_state,
             cx,
         );
         let columns = div()
@@ -1526,6 +1541,7 @@ fn render_panel<T: PanelRows + 'static>(
     model: &PanelModel<T>,
     opacity: f32,
     handles: &PanelHandles,
+    header_state: (bool, SystemTime),
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
     render_panel_with(
@@ -1536,6 +1552,7 @@ fn render_panel<T: PanelRows + 'static>(
         None,
         RequestBinding::new(""),
         0,
+        header_state,
         cx,
     )
 }
@@ -1549,6 +1566,7 @@ fn render_panel_with<T: PanelRows + 'static>(
     append_state: Option<&FeedAppendState>,
     append_binding: RequestBinding,
     append_generation: u64,
+    (shell_refresh, now): (bool, SystemTime),
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
     let (heading_size, side, icon_size) = {
@@ -1574,21 +1592,45 @@ fn render_panel_with<T: PanelRows + 'static>(
         cx,
     );
     let busy = model.state.is_busy();
+    let view = cx.entity();
     let historical = model
         .provenance
         .as_ref()
-        .filter(|_| {
-            model.cache_revalidation_failed
-                && !busy
-                && matches!(
-                    model.state,
-                    PanelState::Ready {
-                        content: PanelContent::Ready(_),
-                        ..
-                    }
-                )
-        })
-        .map(|provenance| historical_mark(column, provenance, cx));
+        .filter(|_| model.cache_revalidation_failed && !busy && model.state.data().is_some())
+        .map(|provenance| {
+            crate::ui::compact_status::cached(
+                format!("{}-historical", column_name(column)),
+                crate::ui::relative_time::snapshot_time(
+                    provenance.verified_at_ms.max(provenance.fetched_at_ms),
+                    now,
+                ),
+                cx,
+            )
+        });
+    let failure = match &model.state {
+        PanelState::Ready {
+            content: PanelContent::Error(error),
+            ..
+        } => Some(presentation::error_message(error)),
+        PanelState::Ready {
+            content: PanelContent::Unavailable { message },
+            ..
+        } if model.refresh.available => Some(message.clone()),
+        _ if historical.is_some() => Some("Refresh failed. Showing cached content.".into()),
+        _ => None,
+    };
+    let retry = failure.map(|reason| {
+        let panel = view.downgrade();
+        crate::ui::compact_status::retry(
+            format!("{}-retry", column_name(column)),
+            title,
+            reason,
+            !model.refresh.available,
+            move |window, cx| {
+                let _ = panel.update(cx, |view, cx| view.refresh(column, window, cx));
+            },
+        )
+    });
     let disabled = !model.refresh.available || busy;
     let tooltip = if busy {
         format!("Refreshing {title}")
@@ -1664,13 +1706,16 @@ fn render_panel_with<T: PanelRows + 'static>(
                         .child(title),
                 )
                 .children(historical)
-                .child(
-                    div()
-                        .debug_selector(move || format!("{}-refresh-slot", column_name(column)))
-                        .flex_none()
-                        .size(side)
-                        .child(control),
-                ),
+                .when(!shell_refresh, |header| {
+                    header.child(
+                        div()
+                            .debug_selector(move || format!("{}-refresh-slot", column_name(column)))
+                            .flex_none()
+                            .size(side)
+                            .child(control),
+                    )
+                })
+                .when(shell_refresh, |header| header.children(retry)),
         )
         .child(body)
         .into_any_element()
@@ -1947,56 +1992,6 @@ fn column_name(column: Column) -> &'static str {
         Column::Home => "home",
         Column::Feed => "feed",
     }
-}
-
-fn historical_mark(
-    column: Column,
-    provenance: &PageProvenance,
-    cx: &mut Context<HomeView>,
-) -> AnyElement {
-    let colors = cx.theme().colors.clone();
-    let at = std::time::UNIX_EPOCH + Duration::from_millis(provenance.fetched_at_ms.max(0) as u64);
-    let when = crate::ui::relative_time::relative(Some(&format_rfc3339(at)), SystemTime::now());
-    let tip = format!("Refresh failed. Showing a snapshot saved {when}.");
-    div()
-        .id(format!("{}-historical", column_name(column)))
-        .debug_selector(move || format!("{}-historical", column_name(column)))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_size(cx.theme().text_size(TextSize::Xs))
-        .text_color(colors.fg_subtle)
-        .tooltip(ui_tooltip(tip))
-        .child(Icon::new(IconName::Clock).size(IconSize::Xs))
-        .child("Cached")
-        .into_any_element()
-}
-
-/// Millisecond cache timestamps are converted only for the shared relative
-/// formatter. Invalid/future times retain the formatter's honest fallback.
-fn format_rfc3339(at: SystemTime) -> String {
-    let duration = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let seconds = duration.as_secs() as i64;
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    // Howard Hinnant's civil-from-days conversion, independent of host locale.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        day_seconds / 3_600,
-        day_seconds % 3_600 / 60,
-        day_seconds % 60
-    )
 }
 
 /// Compact end-of-scroll append indicator for the Feed column. Loading is an

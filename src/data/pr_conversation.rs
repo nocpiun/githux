@@ -45,6 +45,7 @@ struct CommentsSnapshot {
 
 pub(crate) struct CachedConversation {
     pub reading: ConversationReading,
+    pub verified_at_ms: i64,
     pub scope: ReadingScope,
     pub authorization: CacheAuthorization,
     pub comments: Option<CachedComments>,
@@ -167,7 +168,8 @@ impl ConversationSession {
             let authorization = cache
                 .store()
                 .authorization(cache.scope(), Some(scope.repository))?;
-            let reading = load(&cache, &session.body_key(&scope)?)?;
+            let body = load_snapshot(&cache, &session.body_key(&scope)?)?;
+            let reading = serde_json::from_slice(&body.bytes).ok()?;
             let mut cached_comments = None;
             let mut collection = None;
             let mut seen = HashSet::new();
@@ -201,6 +203,7 @@ impl ConversationSession {
             }
             route_auth.is_current().then_some(CachedConversation {
                 reading,
+                verified_at_ms: body.metadata.verified_at_ms,
                 scope,
                 authorization,
                 comments: cached_comments,
@@ -597,10 +600,17 @@ impl ConversationSession {
 }
 
 fn load<T: DeserializeOwned>(cache: &AccountCache, key: &CacheKey) -> Option<T> {
+    serde_json::from_slice(&load_snapshot(cache, key)?.bytes).ok()
+}
+
+fn load_snapshot(
+    cache: &AccountCache,
+    key: &CacheKey,
+) -> Option<crate::domain::cache::CacheSnapshot> {
     let CacheRead::Hit(lease) = cache.store().read(cache.scope(), key).ok()? else {
         return None;
     };
-    serde_json::from_slice(&lease.snapshot().ok().flatten()?.bytes).ok()
+    lease.snapshot().ok().flatten()
 }
 
 fn metadata(completeness: CacheCompleteness, no_store: bool) -> CacheMetadata {

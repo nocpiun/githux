@@ -42,6 +42,7 @@ impl WorkItemsPage {
                 .expect("the account session was verified before construction")
         });
         view.update(cx, |view, _| {
+            view.use_shell_refresh();
             let repo_nav = navigation.clone();
             let repo_service = repos.clone();
             let on_repository: crate::ui::global_work_items::OnRepository =
@@ -122,19 +123,19 @@ impl WorkItemsPage {
             crate::ui::shell_refresh::RefreshState::disabled(if is_issues {
                 "Sign in to refresh Issues"
             } else {
-                "Sign in to refresh Pull Requests"
+                "Sign in to refresh Pull requests"
             })
         } else if view.is_refreshing() {
             crate::ui::shell_refresh::RefreshState::refreshing(if is_issues {
                 "Refreshing Issues"
             } else {
-                "Refreshing Pull Requests"
+                "Refreshing Pull requests"
             })
         } else {
             crate::ui::shell_refresh::RefreshState::ready(if is_issues {
                 "Refresh Issues"
             } else {
-                "Refresh Pull Requests"
+                "Refresh Pull requests"
             })
         }
     }

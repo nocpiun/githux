@@ -363,7 +363,7 @@ fn distinguishes_empty_body_empty_comments_and_comments_error(cx: &mut TestAppCo
 
     assert!(cx.debug_bounds("issue-detail-empty-body").is_some());
     assert!(
-        cx.debug_bounds("issue-detail-comments-error").is_some(),
+        cx.debug_bounds("issue-detail-comments-retry").is_some(),
         "failed comments read must not appear as 'No comments yet.'"
     );
     assert!(cx.debug_bounds("issue-detail-empty-comments").is_none());
@@ -375,7 +375,7 @@ fn distinguishes_empty_body_empty_comments_and_comments_error(cx: &mut TestAppCo
     harness.settle(cx);
 
     assert!(cx.debug_bounds("issue-detail-empty-body").is_some());
-    assert!(cx.debug_bounds("issue-detail-comments-error").is_none());
+    assert!(cx.debug_bounds("issue-detail-comments-retry").is_none());
     assert!(cx.debug_bounds("issue-detail-empty-comments").is_some());
 }
 

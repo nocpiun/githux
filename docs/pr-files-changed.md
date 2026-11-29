@@ -2,7 +2,7 @@
 
 ## 独立组件
 
-`src/github/pr_files` 读取 `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`。使用现有 GitHub 客户端、资源定位器及错误分类。每页 30 个文件，单次响应上限为 8 MiB。响应 `Link` 只提供下一页信号。校验 API 源、端点形状、PR 编号和相邻页码后，始终以原 PR 的仓库/编号重建请求。到达 3,000 项时显示 GitHub 文件上限提示，即使响应已省略 `next`。文件列表可翻回上一页，失败时保留当前页，重试原页码。分页反映每次独立读取时 GitHub 的列表，PR 在两次读取之间更新时，刷新会从第一页重新读取。[GitHub REST 文件列表](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
+`src/github/pr_files` 读取 `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`。使用现有 GitHub 客户端、资源定位器及错误分类。每页 30 个文件，单次响应上限为 8 MiB。响应 `Link` 只提供下一页信号。校验 API 源、端点形状、PR 编号和相邻页码后，始终以原 PR 的仓库/编号重建请求。到达 3,000 项时显示 GitHub 文件上限提示，即使响应已省略 `next`。文件列表可翻回上一页。工具栏显示已加载页的 `Page N` 与文件区间，翻页失败后仍显示当前页，重试原请求页码。分页反映每次独立读取时 GitHub 的列表，PR 在两次读取之间更新时，刷新会从第一页重新读取。[GitHub REST 文件列表](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
 
 文件导航按目录分组，每行以文件名开头，并显示状态及文件增删行数。展开的目录可收起。筛选只匹配当前已载入页的现路径及原路径，筛选期间以平面结果显示。导航获得焦点后，方向键与 Home/End 移动高亮，Enter 或 Space 打开文件或切换目录。宽布局可拖动分隔线，窄布局在 diff 上方放置导航。可隐藏导航以留出更多阅读空间。
 

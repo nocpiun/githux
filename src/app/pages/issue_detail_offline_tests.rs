@@ -177,11 +177,20 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     wait_for_bounds(view, "issue-detail-comments-cached");
     assert!(view.debug_bounds("issue-comment-302").is_some());
 
+    for width in [760.0, 1200.0] {
+        view.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        wait_for_bounds(view, "tab-refresh");
+        let summary_retry = view.debug_bounds("issue-detail-cache-retry").unwrap();
+        let comments_retry = view.debug_bounds("issue-detail-comments-retry").unwrap();
+        assert!(summary_retry.right() <= gpui::px(width));
+        assert!(comments_retry.right() <= gpui::px(width));
+        assert!(view.debug_bounds("issue-detail-load-more").is_none());
+    }
+
     transport.refreshed.store(true, Ordering::Release);
     transport.offline.store(false, Ordering::Release);
-    assert!(view.update_window_entity(&shell, |shell, window, cx| {
-        shell.refresh_active_page(window, cx)
-    }));
+    let retry = view.debug_bounds("issue-detail-cache-retry").unwrap();
+    view.simulate_click(retry.center(), gpui::Modifiers::none());
     wait_for_bounds(view, "issue-detail-refreshing");
     assert!(view.debug_bounds("issue-detail-body").is_some());
     assert!(view.debug_bounds("issue-comment-302").is_some());

@@ -808,11 +808,33 @@ fn online_cache_reopens_and_offline_reads_the_same_home_feed_and_older_page(
     });
     let (page, cx) = open_page(&mut fixture, cx);
     settle(&page, cx);
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    assert!(cx.debug_bounds("home-historical").is_some());
-    assert!(cx.debug_bounds("feed-historical").is_some());
+    for width in [720.0, 1200.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        for (panel, historical, retry, slot) in [
+            (
+                "home-panel",
+                "home-historical",
+                "home-retry",
+                "home-refresh-slot",
+            ),
+            (
+                "feed-panel",
+                "feed-historical",
+                "feed-retry",
+                "feed-refresh-slot",
+            ),
+        ] {
+            let panel = cx.debug_bounds(panel).unwrap();
+            let historical = cx.debug_bounds(historical).unwrap();
+            let retry = cx.debug_bounds(retry).unwrap();
+            assert!(panel.contains(&historical.center()));
+            assert!(panel.contains(&retry.center()));
+            assert!(cx.debug_bounds(slot).is_none());
+        }
+    }
     assert_eq!(
         home_title(&page, cx).as_deref(),
         Some("cached home"),
@@ -878,17 +900,23 @@ fn offline_miss_partial_and_refresh_replacement_are_distinct(cx: &mut TestAppCon
             .clone())
     );
     runtime.block_on(async {
-        mock.enqueue(Ok(response(200, &home("fresh home")))).await;
         mock.enqueue(Ok(events("fresh", None))).await;
         mock.enqueue(Ok(response(200, r#"[{"id":7,"login":"bob"}]"#)))
             .await;
     });
-    cx.update_window_entity(&page, |page, window, cx| {
-        page.refresh_for_test(Column::Home, window, cx);
-        page.expire_feed_cooldown_for_test(cx);
-        page.refresh_for_test(Column::Feed, window, cx);
+    cx.update_window_entity(&page, |page, _, cx| page.expire_feed_cooldown_for_test(cx));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
     });
-    cx.run_until_parked();
+    let retry_feed = cx.debug_bounds("feed-retry").unwrap();
+    cx.simulate_click(retry_feed.center(), gpui::Modifiers::none());
+    settle(&page, cx);
+    assert_eq!(home_title(&page, cx).as_deref(), Some("cached home"));
+    assert_eq!(feed_ids(&page, cx), ["fresh"]);
+
+    runtime.block_on(mock.enqueue(Ok(response(200, &home("fresh home")))));
+    let retry_home = cx.debug_bounds("home-retry").unwrap();
+    cx.simulate_click(retry_home.center(), gpui::Modifiers::none());
     settle(&page, cx);
     assert_eq!(home_title(&page, cx).as_deref(), Some("fresh home"));
     assert_eq!(feed_ids(&page, cx), ["fresh"]);

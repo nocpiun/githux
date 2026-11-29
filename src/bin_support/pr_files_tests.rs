@@ -95,16 +95,25 @@ fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
     view.update(cx, |view, cx| {
         view.active = true;
         view.finish(&first, &token, 1, page_one, cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    view.update(cx, |view, cx| {
         view.finish(&first, &token, 2, failed, cx);
         assert_eq!(view.page.as_ref().unwrap().number, 1);
         assert_eq!(view.failure.as_ref().unwrap().0, 2);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_none());
+    view.update(cx, |view, cx| {
         view.failure = None;
         view.finish(&first, &token, 2, retry, cx);
         assert_eq!(view.file().unwrap().filename, "docs/page-two.md");
     });
-    cx.run_until_parked();
-    cx.update(|window, cx| window.simulate_next_frame(cx));
-    cx.run_until_parked();
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_none());
     view.read_with(cx, |view, _| {
         assert_eq!(
             view.widest_row,

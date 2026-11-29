@@ -63,6 +63,7 @@ struct PageTransport {
     writes: Mutex<Vec<String>>,
     starred: Mutex<bool>,
     long_pr_body: bool,
+    empty_home: std::sync::atomic::AtomicBool,
     pr_comments_status: std::sync::atomic::AtomicU16,
 }
 
@@ -494,6 +495,14 @@ impl Transport for PageTransport {
                         }),
                     ));
                 }
+                if self.empty_home.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(json(
+                        200,
+                        serde_json::json!({
+                            "total_count": 0, "incomplete_results": false, "items": []
+                        }),
+                    ));
+                }
                 // One open item and one closed item: the confirmed Home rule must
                 // return only the open one even if a non-conforming page leaks a
                 // closed row.
@@ -832,24 +841,51 @@ fn home_refresh_and_navigation_actions_do_not_reenter_the_host(cx: &mut TestAppC
     cx.update_window_entity(&view, |shell, window, cx| {
         shell.home_mount_for_test(window, cx)
     });
-    cx.run_until_parked();
-    for _ in 0..400 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !view.read_with(cx, |shell, cx| shell.home_is_ready_for_test(cx)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the initial Home read did not settle"
+        );
+        view.update(cx, |shell, cx| shell.drain_home_for_test(cx));
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        view.update(cx, |shell, cx| shell.drain_home_for_test(cx));
-        if view.read_with(cx, |shell, cx| shell.home_is_ready_for_test(cx)) {
-            break;
-        }
+        std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(view.read_with(cx, |shell, cx| shell.home_is_ready_for_test(cx)));
-    // A real refresh action goes HomeView -> HomePage through a deferred dispatch. It must not
-    // panic, and it must start exactly one new request for that column.
+    wait_for_bounds(cx, "home-item-row-0");
+
+    // The action is deferred out of the HomeView update, then the transport runs on Tokio.
+    // Wait for both the request and publication of the replacement before counting requests.
     let before = transport.seen("/search/issues");
+    let feed_first_page = "/received_events?per_page=100&page=1";
+    let feed_before = transport.seen(feed_first_page);
+    assert!(feed_before > 0);
+    transport
+        .empty_home
+        .store(true, std::sync::atomic::Ordering::Release);
     cx.update_window_entity(&view, |shell, window, cx| {
         shell.refresh_home_for_test(crate::ui::home::Column::Home, window, cx)
     });
-    cx.run_until_parked();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        view.update(cx, |shell, cx| shell.drain_home_for_test(cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        if transport.seen("/search/issues") > before
+            && view.read_with(cx, |shell, cx| shell.home_is_ready_for_test(cx))
+            && cx.debug_bounds("home-empty").is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Home replacement did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(transport.seen("/search/issues"), before + 1);
+    assert_eq!(transport.seen(feed_first_page), feed_before);
+    assert!(cx.debug_bounds("feed-event-row-0").is_some());
 }
 
 #[gpui::test]
@@ -2238,6 +2274,21 @@ fn global_pull_request_title_opens_reuses_and_returns_from_the_list(cx: &mut Tes
     });
     cx.run_until_parked();
     wait_for_bounds(cx, "work-title-20001");
+    for width in [760.0, 1200.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        wait_for_bounds(cx, "tab-refresh");
+        assert!(cx.debug_bounds("work-refresh-slot").is_none());
+    }
+    let before = transport.seen("/search/issues");
+    let refresh = cx.debug_bounds("tab-refresh").unwrap();
+    cx.simulate_click(refresh.center(), gpui::Modifiers::none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while transport.seen("/search/issues") == before {
+        assert!(std::time::Instant::now() < deadline);
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(transport.seen("/search/issues"), before + 1);
     let pr_tab = view.read_with(cx, |shell, _| shell.active_tab_id());
 
     // 2. The title is the row's detail target and keeps the row's repository and number.
