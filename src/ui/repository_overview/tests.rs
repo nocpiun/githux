@@ -963,3 +963,103 @@ fn permanent_release_size_failure_explains_itself_without_a_retry(cx: &mut TestA
     assert!(cx.debug_bounds("overview-releases-unavailable").is_none());
     assert!(cx.debug_bounds("overview-retry-releases").is_some());
 }
+
+#[gpui::test]
+fn a_replayed_summary_is_not_presented_as_the_current_latest(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    let sync_label = Some("5 minutes ago".to_string());
+    // A cached summary still names a version, but it was verified earlier, so it must not wear
+    // the green Latest badge the same way an online read does.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Historical {
+            value: fixtures::summary_releases(66, Some("v2.2.12")).with_provenance(
+                true,
+                true,
+                sync_label.clone(),
+            ),
+            sync_label,
+            reason: None,
+        },
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+    assert!(
+        cx.debug_bounds("overview-latest-badge").is_none(),
+        "an unverified cached version is not the current Latest"
+    );
+
+    // The same summary read online is trusted again.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(66, Some("v2.2.12"))),
+        cx,
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-latest-badge").is_some());
+
+    // A failed refresh of the displayed summary also withholds the badge.
+    overview(&h, cx).update(cx, |view, cx| {
+        view.apply_result(
+            &b,
+            OverviewUpdate::Releases(SectionState::Error {
+                message: "network unreachable".into(),
+            }),
+            true,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases-cached").is_some());
+    assert!(
+        cx.debug_bounds("overview-latest-badge").is_none(),
+        "a failed refresh leaves the version unverified"
+    );
+}
+
+#[gpui::test]
+fn a_permanent_failure_replaces_a_retained_summary_instead_of_offering_retry(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(66, Some("v2.2.12"))),
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-retry-releases").is_none());
+
+    // A later read that exceeds the fixed bound cannot be fixed by repeating it: the retained
+    // value must not hide that classification behind a Cached mark and a useless Retry.
+    overview(&h, cx).update(cx, |view, cx| {
+        view.apply_result(
+            &b,
+            OverviewUpdate::Releases(SectionState::Unavailable {
+                message: "response is larger than the read limit".into(),
+            }),
+            true,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("overview-releases-unavailable").is_some(),
+        "the permanent classification stays visible"
+    );
+    assert!(cx.debug_bounds("overview-retry-releases").is_none());
+    assert!(cx.debug_bounds("overview-releases-cached").is_none());
+    assert!(cx.debug_bounds("overview-release-version").is_none());
+    assert!(
+        overview(&h, cx).read_with(cx, |view, _| view.releases().value().is_none()),
+        "a permanent failure is the current state, not a retained value"
+    );
+}

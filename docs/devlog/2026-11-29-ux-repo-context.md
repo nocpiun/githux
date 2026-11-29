@@ -56,9 +56,19 @@
 | `node scripts/verify.mjs -- cargo test --locked --bins ui::repository_overview` | 24 passed（新增计数+latest、零 vs 未知、固定上限无 Retry） |
 | `node scripts/verify.mjs -- cargo test --locked --bins ui::repository` | 209+ passed（含重复打开只读一次摘要、legacy REST 离线快照、拒绝 vs 503、窄窗 Tabs/选择器归属） |
 | 定向拒绝矩阵 | `summary_failure_classifies_refusals_limits_and_retryable_failures` 与 `denied_release_summary_replaces_prior_data_while_5xx_keeps_it`（HTTP 403 与服务器级 GraphQL FORBIDDEN 都替换旧值，503 保留历史值并给 Retry） |
-| `node scripts/verify.mjs -- cargo test --locked --bins --tests` | 1714 passed, 0 failed, 9 ignored |
+| `node scripts/verify.mjs -- cargo test --locked --bins --tests` | 1742 passed, 0 failed, 9 ignored |
 | `node scripts/verify.mjs -- cargo clippy --locked --all-targets -- -D warnings` | passed |
 | `cargo fmt --all` | passed |
+
+审查返回两条 P2，均已修复并补回归（去掉修复后两条用例各自失败）：
+
+- **缓存的摘要仍是 `Latest`**：`summary_state` 会把重放/失败后的摘要标为历史，但渲染仍无条件信任
+  summary 的 latest，于是旧缓存版本戴上绿色 `Latest`。现在只有非历史、且本次读取未失败的摘要才显示
+  该徽章；`a_replayed_summary_is_not_presented_as_the_current_latest` 覆盖历史、在线、失败三种状态。
+- **保留值掩盖永久失败**：`apply_result` 在已有值且新结果为错误时只置一个失败布尔，导致后续
+  `Unavailable` 丢失分类，UI 又给回注定失败的 Retry。现在只有可重试/拒绝以外且确实可重试的失败才
+  保留旧值；`Unavailable` 直接替换并保留说明。`a_permanent_failure_replaces_a_retained_summary_instead_of_offering_retry`
+  覆盖“先 Ready、再超限”的热缓存路径。
 
 未覆盖/边界：
 

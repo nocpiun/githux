@@ -320,6 +320,15 @@ impl OverviewUpdate {
             Self::Languages(s) => s.failure().is_some(),
         }
     }
+    /// A failure that repeating the same request cannot resolve.
+    pub(crate) fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Releases(s) => s.is_unavailable(),
+            Self::LatestRelease(s) => s.is_unavailable(),
+            Self::Contributors(s) => s.is_unavailable(),
+            Self::Languages(s) => s.is_unavailable(),
+        }
+    }
     pub(crate) fn is_denied(&self) -> bool {
         match self {
             Self::Releases(s) => s.is_denied(),

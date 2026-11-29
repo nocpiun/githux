@@ -238,9 +238,12 @@ impl RepositoryOverview {
             2 => self.contributors.value().is_some(),
             _ => self.languages.value().is_some(),
         };
-        // An authoritative refusal replaces the retained value: keeping it would show content the
-        // account was just denied. A transient failure keeps the usable value and flags it.
-        if error && has_value && !update.is_denied() {
+        // A retained value is only honest when the failure may still heal. An authoritative
+        // refusal replaces it, because keeping it would show content the account was just denied;
+        // a permanent failure replaces it too, because the retained value would otherwise hide the
+        // classification and offer a retry that cannot work.
+        let retains_value = error && has_value && !update.is_denied() && !update.is_unavailable();
+        if retains_value {
             self.failures[index] = true;
             cx.notify();
             return true;

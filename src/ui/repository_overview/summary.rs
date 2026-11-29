@@ -364,10 +364,12 @@ impl RepositoryOverview {
                 version.into_any_element()
             });
             // Historical snapshots are never promoted to a current verified Latest badge. A
-            // metadata-only summary carries GitHub's own latest selection, so it is trusted
-            // without re-deriving it from list order.
+            // metadata-only summary carries GitHub's own latest selection, so its value is not
+            // re-derived from list order — but freshness still matters: a summary replayed from
+            // cache, or one whose current read failed, describes an earlier observation and must
+            // not present that version as the current Latest.
             let trusted_latest = if summary.is_some() {
-                true
+                !self.releases.is_historical() && !list_historical && !self.failures[0]
             } else {
                 !self.failures[1]
                     && match self.latest.as_ref() {
