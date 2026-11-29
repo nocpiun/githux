@@ -194,6 +194,20 @@ impl IssueDetailView {
         self.controller.current()
     }
 
+    /// The loaded Issue title, for the shell's tab tooltip and palette. It is only returned while
+    /// the read is current and authorized, so a replaced account or a revoked cache can never
+    /// surface an old title, and it never starts a request.
+    pub fn known_title(&self) -> Option<String> {
+        if !self.controller.current() || !self.controller.reading_is_authorized() {
+            return None;
+        }
+        self.controller
+            .issue
+            .as_ref()
+            .map(|issue| issue.title.clone())
+            .filter(|title| !title.trim().is_empty())
+    }
+
     pub fn is_refreshing(&self) -> bool {
         self.controller.is_busy()
     }

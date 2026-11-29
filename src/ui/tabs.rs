@@ -47,8 +47,8 @@ use gpui::{
 use crate::workspace::{Route, TabId};
 
 use super::geometry::{
-    TAB_CLOSE_SIZE, TAB_GAP, TAB_HEIGHT, TAB_ICON_GAP, TAB_SCROLLBAR_BAND, TAB_STRIP_HEIGHT,
-    TAB_STRIP_INSET, TAB_TOOLBAR_WIDTH, TAB_WIDTH,
+    TAB_CLOSE_SIZE, TAB_GAP, TAB_HEIGHT, TAB_ICON_GAP, TAB_LABEL_GAP, TAB_SCROLLBAR_BAND,
+    TAB_STRIP_HEIGHT, TAB_STRIP_INSET, TAB_TOOLBAR_WIDTH, TAB_WIDTH,
 };
 use super::interaction;
 
@@ -67,7 +67,14 @@ pub(super) type OnTabAt =
 pub(super) struct Entry {
     pub id: TabId,
     pub index: usize,
-    pub title: String,
+    /// The repository/page text. It is the only part of the label the strip ellipsizes.
+    pub subject: String,
+    /// The item number of an Issue/pull-request tab. It is drawn after `subject` and never
+    /// truncates, so two tabs of one repository stay distinguishable in a narrow strip.
+    pub number: Option<u64>,
+    /// Full identity for the tooltip and the accessible name: kind, repository, number and the
+    /// page title when it is already known.
+    pub description: String,
     pub icon: IconName,
     pub active: bool,
     pub focus: FocusHandle,
@@ -86,7 +93,8 @@ pub(super) struct TabDrag {
     /// The icon and label the lifted tab must draw, independent of the strip's own (still visible)
     /// entry. Copied when the drag starts because a mid-drag route title change must not alter
     /// the ghost the pointer is already carrying.
-    pub title: String,
+    pub subject: String,
+    pub number: Option<u64>,
     pub icon: IconName,
 }
 
@@ -119,7 +127,8 @@ pub(super) fn cancel_platform_drag(
 /// [`crate::ui::tooltip`], it is prepainted outside the shell's `FocusScope`, so it carries the
 /// theme's UI family itself instead of falling back to the system face.
 struct TabGhost {
-    title: String,
+    subject: String,
+    number: Option<u64>,
     icon: IconName,
 }
 
@@ -134,7 +143,11 @@ impl Render for TabGhost {
         let radius = theme.radius(Radius::Md);
         let text = theme.text_size(TextSize::Sm);
         let font_family = theme.font_family.clone();
-        let title = self.title.clone();
+        let label = label_row(
+            self.subject.clone(),
+            self.number,
+            "tab-drag-ghost".to_string(),
+        );
         // A carried tab is drawn over the strip it came from, so it takes the theme's floating
         // layer through the shared elevation seam: one place decides offsets, blur and the
         // mode-aware color, and the light window no longer borrows the dark mode's dense black.
@@ -157,18 +170,40 @@ impl Render for TabGhost {
             .text_color(colors.fg)
             .font_weight(FontWeight::MEDIUM)
             .child(Icon::new(self.icon).size(IconSize::Xs).color(colors.fg))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(Ellipsis::new(title)),
-            )
+            .child(label)
             // The close slot is reserved so the label occupies exactly the same width as the
             // still-visible source tab; the button itself is not part of the ghost.
             .child(div().flex().flex_none().size(px(TAB_CLOSE_SIZE)))
             .into_any_element()
     }
+}
+
+/// The label row shared by a tab and its drag ghost: the repository/page text yields width, the
+/// Issue/pull-request number never does. `debug` prefixes the two parts' selectors so a test can
+/// prove the number keeps its own box while the repository text is cut.
+fn label_row(subject: String, number: Option<u64>, debug: String) -> gpui::Div {
+    let number = number.map(|number| format!("#{number}"));
+    let number_debug = format!("{debug}-number");
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(TAB_LABEL_GAP))
+        .child(
+            div()
+                .debug_selector(move || format!("{debug}-label"))
+                .flex_1()
+                .min_w_0()
+                .child(Ellipsis::new(subject)),
+        )
+        .children(number.map(|number| {
+            div()
+                .debug_selector(move || number_debug.clone())
+                .flex_none()
+                .whitespace_nowrap()
+                .child(number)
+        }))
 }
 
 /// Everything the strip needs for one frame.
@@ -437,11 +472,11 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
     let (radius, text) = (theme.radius(Radius::Md), theme.text_size(TextSize::Sm));
     let active = entry.active;
     let dragging = view.dragging == Some(entry.id);
-    let title = entry.title.clone();
-    let tooltip = entry.title.clone();
+    let description = entry.description.clone();
     let id = entry.id;
     let index = entry.index;
-    let close_label = format!("Close {title}");
+    let close_label = format!("Close {description}");
+    let label = label_row(entry.subject.clone(), entry.number, format!("tab-{index}"));
     let icon_color = if active { fg } else { muted };
     let element_id: ElementId = ("workspace-tab", id.get()).into();
     let group: gpui::SharedString = format!("workspace-tab-{index}").into();
@@ -451,13 +486,15 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
     let middle_close = entry.close.clone();
     let start = view.on_drag_start.clone();
     let moved = view.on_drag_move.clone();
-    let drag_title = title.clone();
+    let drag_subject = entry.subject.clone();
+    let drag_number = entry.number;
     let drag_icon = entry.icon;
     let payload = TabDrag {
         id,
         owner,
         alive: Rc::new(Cell::new(true)),
-        title: drag_title,
+        subject: drag_subject,
+        number: drag_number,
         icon: drag_icon,
     };
 
@@ -466,7 +503,7 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
         .debug_selector(move || format!("tab-{index}"))
         .role(Role::Tab)
         .aria_selected(active)
-        .aria_label(title.clone())
+        .aria_label(description.clone())
         .group(group.clone())
         .flex()
         .flex_none()
@@ -517,7 +554,8 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
                 cx.set_active_drag_cursor_style(CursorStyle::Arrow, window);
             });
             cx.new(|_| TabGhost {
-                title: drag.title.clone(),
+                subject: drag.subject.clone(),
+                number: drag.number,
                 icon: drag.icon,
             })
         })
@@ -529,15 +567,9 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
             // position. The drag's own flag, not a forced hover, keeps the scrollbar visible.
             moved(event.drag(cx).id, event.event.position, window, cx);
         })
-        .tooltip(ui_tooltip(tooltip))
+        .tooltip(ui_tooltip(description))
         .child(Icon::new(entry.icon).size(IconSize::Xs).color(icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(Ellipsis::new(title)),
-        )
+        .child(label)
         .child(
             // The slot is always present and keeps its width, so showing or hiding the button
             // never moves the label or the neighbouring tabs. Only the button itself is hidden.

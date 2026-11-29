@@ -395,6 +395,281 @@ fn the_palette_reaches_a_fixture_repository(cx: &mut TestAppContext) {
     assert_eq!(route(&view, cx), Route::repository(&expected));
 }
 
+/// Navigates the shell exactly like a page link or a sidebar row would.
+fn open_route(view: &gpui::Entity<Shell>, route: Route, cx: &mut VisualTestContext) {
+    cx.update_window_entity(view, |shell, window, cx| {
+        shell.navigate(route, window, cx);
+    });
+    cx.run_until_parked();
+}
+
+/// The horizontal inset of `inner`'s left edge inside `outer`, in logical pixels.
+fn inset(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> f32 {
+    (inner.left() - outer.left()).into()
+}
+
+/// How wide `text` sets at the tab's own text size, so a test can show the label box really cuts a
+/// long repository name instead of trusting the shared ellipsis by habit.
+fn shaped_width(text: &str, cx: &mut VisualTestContext) -> Pixels {
+    cx.update(|window, cx| {
+        use ely_core::theme::{ActiveTheme, TextSize};
+        let size = cx
+            .theme()
+            .text_size(TextSize::Sm)
+            .to_pixels(window.rem_size());
+        let style = window.text_style();
+        let run = gpui::TextRun {
+            len: text.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(
+                gpui::SharedString::from(text.to_string()),
+                size,
+                &[run],
+                None,
+            )
+            .width
+    })
+}
+
+/// Two similarly long repository names and several items: the tab keeps `#number` readable while
+/// the repository text is the part that gets cut. The drag ghost carries the same identity.
+#[gpui::test]
+fn issue_and_pull_request_tabs_keep_the_number_when_the_repository_name_is_cut(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = shell(cx);
+    cx.simulate_resize(size(px(880.0), px(560.0)));
+    cx.run_until_parked();
+    let long = "a-very-long-generated-repository-name-for-truncation-checks-0000";
+    open_route(
+        &view,
+        Route::Issue {
+            namespace: "northstar".into(),
+            name: long.into(),
+            number: 41,
+        },
+        cx,
+    );
+    open_route(
+        &view,
+        Route::Issue {
+            namespace: "studio".into(),
+            name: long.into(),
+            number: 41,
+        },
+        cx,
+    );
+    open_route(
+        &view,
+        Route::PullRequest {
+            namespace: "northstar".into(),
+            name: long.into(),
+            number: 41,
+        },
+        cx,
+    );
+    // A short repository of the same number proves the number's box does not depend on the
+    // repository text at all.
+    open_route(
+        &view,
+        Route::Issue {
+            namespace: "northstar".into(),
+            name: "short".into(),
+            number: 41,
+        },
+        cx,
+    );
+    assert_eq!(view.read_with(cx, |shell, _| shell.tab_count()), 5);
+    let full_width = shaped_width(&format!("northstar/{long}"), cx);
+
+    for index in [1, 2, 3] {
+        let label = bounds(selector(format!("tab-{index}-label")), cx);
+        let number = bounds(selector(format!("tab-{index}-number")), cx);
+        let close = bounds(selector(format!("tab-close-{index}")), cx);
+        assert!(number.size.width > px(0.0), "tab {index} draws its number");
+        assert!(
+            number.right() <= close.left() + px(1.0),
+            "tab {index}'s number stays inside the label area: {number:?} vs {close:?}"
+        );
+        assert!(
+            label.right() <= number.left() + px(1.0),
+            "tab {index}'s repository text yields the number its own box: {label:?} vs {number:?}"
+        );
+        assert!(
+            label.size.width < full_width,
+            "tab {index} cuts the long repository text: label {} vs full {full_width}",
+            label.size.width
+        );
+    }
+    // The number's position is the same for a long and a short repository, which is what makes it
+    // readable under truncation instead of being pushed out by the name.
+    let long_number = bounds("tab-1-number", cx);
+    let long_tab = bounds("tab-1", cx);
+    let short_number = bounds("tab-4-number", cx);
+    let short_tab = bounds("tab-4", cx);
+    assert_eq!(inset(long_number, long_tab), inset(short_number, short_tab));
+    assert_eq!(long_number.size.width, short_number.size.width);
+
+    // Opening the last tab scrolled the strip; bring the first tabs back so the pointer and the
+    // drag coordinates below land on the tabs they name.
+    view.update(cx, |shell, _| {
+        let offset = shell.tab_scroll_offset();
+        shell.scroll_tabs_by(-offset.x);
+    });
+    pump(cx);
+
+    // Hovering keeps the close affordance in its reserved slot and the number still visible.
+    hover("tab-1", cx);
+    assert!(
+        cx.debug_bounds(selector("tab-1-number".to_string()))
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(selector("tab-close-1".to_string()))
+            .is_some()
+    );
+    click("tab-1", cx);
+    assert_eq!(
+        route(&view, cx),
+        Route::Issue {
+            namespace: "northstar".into(),
+            name: long.into(),
+            number: 41,
+        }
+    );
+
+    // The lifted tab draws the same number, not a flattened title that loses it.
+    let grab = bounds("tab-1", cx).center();
+    cx.simulate_mouse_down(grab, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        grab + gpui::point(px(12.0), px(0.0)),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tab-drag-ghost").is_some());
+    assert!(
+        cx.debug_bounds(selector("tab-drag-ghost-number".to_string()))
+            .is_some(),
+        "the carried tab keeps the item number"
+    );
+    cx.simulate_mouse_up(grab, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_palette_switches_to_an_open_item_without_opening_a_duplicate(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    let alpha = Route::Issue {
+        namespace: "northstar".into(),
+        name: "long-alpha".into(),
+        number: 41,
+    };
+    let beta = Route::Issue {
+        namespace: "studio".into(),
+        name: "long-beta".into(),
+        number: 41,
+    };
+    open_route(&view, alpha, cx);
+    let first = view.read_with(cx, |shell, _| shell.active_tab_id());
+    open_route(&view, beta.clone(), cx);
+    let beta_tab = view.read_with(cx, |shell, _| shell.active_tab_id());
+    open_route(
+        &view,
+        Route::PullRequest {
+            namespace: "northstar".into(),
+            name: "long-alpha".into(),
+            number: 41,
+        },
+        cx,
+    );
+    open_route(&view, Route::Home, cx);
+    let before = view.read_with(cx, |shell, _| shell.tab_count());
+    assert_eq!(before, 4);
+
+    click("search-entry", cx);
+    // The number, the repository and the item kind are all matchable; only the beta issue fits.
+    cx.simulate_input("#41 long-beta");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+        1
+    );
+    press("enter", cx);
+
+    assert_eq!(route(&view, cx), beta);
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_count()),
+        before,
+        "picking an open item must focus its tab, not open a new one"
+    );
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.active_tab_id()),
+        beta_tab
+    );
+    assert_ne!(beta_tab, first);
+}
+
+#[gpui::test]
+fn the_palette_does_not_offer_another_accounts_open_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    let issue = Route::Issue {
+        namespace: "northstar".into(),
+        name: "long-alpha".into(),
+        number: 41,
+    };
+    open_route(&view, issue, cx);
+    let other = AccountKey::new(202, HostId::github());
+    view.update(cx, |shell, cx| {
+        shell.workspace().show(Some(other), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_count()),
+        1,
+        "the other account starts on Home only"
+    );
+
+    click("search-entry", cx);
+    cx.simulate_input("#41");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+        0,
+        "the previous account's tabs are not palette results"
+    );
+    press("escape", cx);
+    // Even a value that names the old tab must not open it in this workspace.
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.run_command("open:issue:northstar/long-alpha#41", window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(route(&view, cx), Route::Home);
+    assert_eq!(view.read_with(cx, |shell, _| shell.tab_count()), 1);
+}
+
+#[gpui::test]
+fn the_palette_footer_has_no_stray_separator_before_its_hints(cx: &mut TestAppContext) {
+    let (_, cx) = shell(cx);
+    click("search-entry", cx);
+    let card = bounds("palette-card", cx);
+    let hint = bounds("palette-footer-hint", cx);
+    let offset = inset(hint, card);
+    // Only the footer's own horizontal padding separates the hint from the card edge; the removed
+    // accent marker used to add a further 2px bar plus an 8px gap in front of the text.
+    assert!(
+        offset < 20.0,
+        "the footer hint starts {offset}px inside the card"
+    );
+}
+
 #[gpui::test]
 fn closing_the_palette_leaves_a_live_focus_target(cx: &mut TestAppContext) {
     let (_, cx) = shell(cx);

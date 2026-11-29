@@ -24,6 +24,7 @@ use gpui::{
 };
 
 use crate::domain::RepoSummary;
+use crate::workspace::Route;
 
 pub(super) type Run = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub(super) type Move = Rc<dyn Fn(isize, &mut Window, &mut App) + 'static>;
@@ -38,9 +39,105 @@ pub(super) struct Command {
     pub icon: IconName,
 }
 
-/// Every command this round offers: the shell's pages, then the active account's repository rows.
-/// The palette never fetches on its own, so it can only offer what the sidebar already shows.
-pub(super) fn commands(repositories: &[RepoSummary]) -> Vec<Command> {
+/// One Issue or pull-request session that is already open in the current account's workspace, as
+/// the palette offers it to switch back to. `known_title` is the title the page has already read;
+/// the palette never fetches, so it is only extra match text and display detail.
+#[derive(Clone)]
+pub(super) struct OpenTab {
+    pub route: Route,
+    pub known_title: Option<String>,
+}
+
+/// The value that makes a palette row target an already-open session rather than open a new tab.
+/// The kind, repository and number are all encoded so the same number in another repository or as
+/// another item kind stays a distinct target.
+fn open_value(route: &Route) -> Option<String> {
+    match route {
+        Route::Issue {
+            namespace,
+            name,
+            number,
+        } => Some(format!("open:issue:{namespace}/{name}#{number}")),
+        Route::PullRequest {
+            namespace,
+            name,
+            number,
+        } => Some(format!("open:pull-request:{namespace}/{name}#{number}")),
+        _ => None,
+    }
+}
+
+/// Resolves an `open:` command value back to its route. Unknown or malformed values are ignored
+/// rather than guessed, so the palette can never invent a target.
+pub(super) fn open_route(value: &str) -> Option<Route> {
+    let (kind, target) = value.strip_prefix("open:")?.split_once(':')?;
+    let (repository, number) = target.rsplit_once('#')?;
+    let number = number.parse().ok()?;
+    let (namespace, name) = repository.split_once('/')?;
+    if namespace.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let (namespace, name) = (namespace.to_string(), name.to_string());
+    match kind {
+        "issue" => Some(Route::Issue {
+            namespace,
+            name,
+            number,
+        }),
+        "pull-request" => Some(Route::PullRequest {
+            namespace,
+            name,
+            number,
+        }),
+        _ => None,
+    }
+}
+
+/// An open Issue/pull-request row's visible text: the item number first, so a narrow row never
+/// loses it, then the repository and finally the known title when there is one.
+fn open_label(
+    route: &Route,
+    known_title: Option<&str>,
+) -> Option<(String, &'static str, IconName)> {
+    let (kind, group, number, namespace, name, icon) = match route {
+        Route::Issue {
+            namespace,
+            name,
+            number,
+        } => (
+            "Issue",
+            "Open issues",
+            *number,
+            namespace,
+            name,
+            IconName::CircleDot,
+        ),
+        Route::PullRequest {
+            namespace,
+            name,
+            number,
+        } => (
+            "Pull request",
+            "Open pull requests",
+            *number,
+            namespace,
+            name,
+            IconName::GitPullRequest,
+        ),
+        _ => return None,
+    };
+    let mut label = format!("{kind} #{number} {namespace}/{name}");
+    if let Some(title) = known_title.map(str::trim).filter(|title| !title.is_empty()) {
+        label.push_str(" · ");
+        label.push_str(title);
+    }
+    Some((label, group, icon))
+}
+
+/// Every command this round offers: the shell's pages, the current account's already-open Issue
+/// and pull-request tabs, then the active account's repository rows. The palette never fetches on
+/// its own, so it can only offer what the sidebar or the workspace already holds.
+pub(super) fn commands(repositories: &[RepoSummary], open: &[OpenTab]) -> Vec<Command> {
     let pages = [
         ("nav:home", "Go to Home", IconName::House),
         ("nav:settings", "Go to Settings", IconName::Settings),
@@ -62,6 +159,27 @@ pub(super) fn commands(repositories: &[RepoSummary]) -> Vec<Command> {
             icon,
         })
         .collect();
+    // One row per open session. The workspace already keeps one session per resource, and the
+    // value repeats that identity, so a repeated or malformed entry can never claim another tab.
+    let mut seen: Vec<String> = Vec::new();
+    for tab in open {
+        let Some(value) = open_value(&tab.route) else {
+            continue;
+        };
+        if seen.contains(&value) {
+            continue;
+        }
+        let Some((label, group, icon)) = open_label(&tab.route, tab.known_title.as_deref()) else {
+            continue;
+        };
+        seen.push(value.clone());
+        all.push(Command {
+            value,
+            label,
+            group,
+            icon,
+        });
+    }
     all.extend(repositories.iter().map(|repo| Command {
         value: format!("repo:{}", repo.full_name),
         label: repo.full_name.clone(),
@@ -207,8 +325,9 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn new(window: &mut Window, cx: &mut App, commands: Vec<Command>) -> Self {
         let input = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .placeholder(SharedString::from("Search pages and repositories"))
+            TextInput::new(window, cx).placeholder(SharedString::from(
+                "Search pages, open issues and pull requests, and repositories",
+            ))
         });
         let focus = cx.focus_handle();
         let field = input.read(cx).focus_handle(cx);
@@ -289,14 +408,13 @@ pub(super) struct View {
 pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
     let theme = cx.theme();
     let colors = &theme.colors;
-    let (surface, border, fg, subtle, hover, active, accent) = (
+    let (surface, border, fg, subtle, hover, active) = (
         colors.overlay,
         colors.border,
         colors.fg,
         colors.fg_subtle,
         colors.hover,
         colors.active,
-        colors.accent,
     );
     let (radius, text, tiny, row_height) = (
         theme.radius(Radius::Xl),
@@ -464,8 +582,14 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .border_color(border)
                 .text_size(tiny)
                 .text_color(subtle)
-                .child(div().w(px(2.0)).h(px(10.0)).rounded_full().bg(accent))
-                .child("↑ ↓ move · Enter opens · Esc closes"),
+                // The footer is the shortcut legend only: it starts at the card's own padding,
+                // with no decorative marker or second separator in front of it.
+                .child(
+                    div()
+                        .debug_selector(|| "palette-footer-hint".to_string())
+                        .whitespace_nowrap()
+                        .child("↑ ↓ move · Enter opens · Esc closes"),
+                ),
         );
 
     let scope = view.focus;
@@ -479,32 +603,45 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
 mod tests {
     use super::*;
 
-    fn fixture() -> Vec<Command> {
+    fn fixture_repositories() -> Vec<RepoSummary> {
         let repos = [
             ("alpha", "alpha-tools"),
             ("beta", "beta"),
             ("gamma", "gamma-shell"),
         ];
-        commands(
-            &repos
-                .iter()
-                .map(|(owner, name)| RepoSummary {
+        repos
+            .iter()
+            .map(|(owner, name)| RepoSummary {
+                id: 1,
+                full_name: format!("{owner}/{name}"),
+                name: name.to_string(),
+                owner: crate::domain::RepoOwner {
                     id: 1,
-                    full_name: format!("{owner}/{name}"),
-                    name: name.to_string(),
-                    owner: crate::domain::RepoOwner {
-                        id: 1,
-                        login: owner.to_string(),
-                        avatar_url: None,
-                    },
-                    visibility: crate::domain::RepoVisibility::Public,
-                    fork: false,
-                    archived: false,
-                    description: None,
-                    default_branch: Some("main".to_string()),
-                })
-                .collect::<Vec<_>>(),
-        )
+                    login: owner.to_string(),
+                    avatar_url: None,
+                },
+                visibility: crate::domain::RepoVisibility::Public,
+                fork: false,
+                archived: false,
+                description: None,
+                default_branch: Some("main".to_string()),
+            })
+            .collect()
+    }
+
+    fn fixture() -> Vec<Command> {
+        commands(&fixture_repositories(), &[])
+    }
+
+    fn open_tab(owner: &str, name: &str, number: u64, title: Option<&str>) -> OpenTab {
+        OpenTab {
+            route: Route::Issue {
+                namespace: owner.to_string(),
+                name: name.to_string(),
+                number,
+            },
+            known_title: title.map(str::to_string),
+        }
     }
 
     #[test]
@@ -580,5 +717,112 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), all.len());
+    }
+
+    #[test]
+    fn open_items_are_offered_once_with_number_repository_and_known_title() {
+        let repositories = fixture_repositories();
+        let open = [
+            open_tab(
+                "northstar",
+                "long-name-0000",
+                41,
+                Some("Fix the flickering row"),
+            ),
+            // A repeated description of the same session must not add a second row.
+            open_tab(
+                "northstar",
+                "long-name-0000",
+                41,
+                Some("Fix the flickering row"),
+            ),
+            // The same number in another repository and as the other kind stays distinct.
+            open_tab("studio", "long-name-0000", 41, None),
+        ];
+        let pull_request = OpenTab {
+            route: Route::PullRequest {
+                namespace: "northstar".into(),
+                name: "long-name-0000".into(),
+                number: 41,
+            },
+            known_title: None,
+        };
+        let mut open = open.to_vec();
+        open.push(pull_request);
+        let all = commands(&repositories, &open);
+
+        let open_rows: Vec<&Command> = all
+            .iter()
+            .filter(|command| command.value.starts_with("open:"))
+            .collect();
+        assert_eq!(open_rows.len(), 3, "one row per distinct open target");
+
+        let issue = open_rows
+            .iter()
+            .find(|command| command.value == "open:issue:northstar/long-name-0000#41")
+            .expect("the titled issue is offered");
+        assert_eq!(issue.group, "Open issues");
+        assert_eq!(
+            issue.label,
+            "Issue #41 northstar/long-name-0000 · Fix the flickering row"
+        );
+        // The row is found by number, by repository and by a word from the known title.
+        for query in ["41", "northstar", "flickering"] {
+            let shown = results(&all, query);
+            assert!(
+                shown.iter().any(|index| all[*index].value == issue.value),
+                "query {query:?} did not reach the open issue"
+            );
+        }
+        // A PR with the same number and repository is a different target.
+        let pull_request = open_rows
+            .iter()
+            .find(|command| command.value == "open:pull-request:northstar/long-name-0000#41")
+            .expect("the pull request is offered");
+        assert_eq!(pull_request.group, "Open pull requests");
+        assert_ne!(pull_request.value, issue.value);
+        // The other repository keeps its own row rather than sharing the number-only identity.
+        assert!(
+            open_rows
+                .iter()
+                .any(|command| command.value == "open:issue:studio/long-name-0000#41")
+        );
+    }
+
+    #[test]
+    fn open_values_round_trip_and_reject_unknown_targets() {
+        let issue = Route::Issue {
+            namespace: "Owner".into(),
+            name: "Repo.name".into(),
+            number: 7,
+        };
+        let value = open_value(&issue).expect("an issue has an open value");
+        assert_eq!(value, "open:issue:Owner/Repo.name#7");
+        assert_eq!(open_route(&value), Some(issue.clone()));
+
+        let pull_request = Route::PullRequest {
+            namespace: "Owner".into(),
+            name: "Repo.name".into(),
+            number: 7,
+        };
+        let value = open_value(&pull_request).expect("a pull request has an open value");
+        assert_eq!(open_route(&value), Some(pull_request));
+        assert_eq!(open_value(&Route::Home), None);
+
+        // Anything the palette did not itself encode resolves to nothing.
+        for value in [
+            "open:issue:no-repository#1",
+            "open:issue:owner/repo",
+            "open:issue:owner/repo#not-a-number",
+            "open:issue:owner/extra/repo#1",
+            "open:commit:owner/repo#1",
+            "open:",
+        ] {
+            assert_eq!(
+                open_route(value),
+                None,
+                "accepted malformed value {value:?}"
+            );
+        }
     }
 }

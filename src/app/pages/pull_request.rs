@@ -184,6 +184,18 @@ impl PullRequestPage {
         self.view.clone()
     }
 
+    /// The conversation title this page has already read, for the shell's tab tooltip and the
+    /// command palette. Reading it starts no request; it is `None` until the conversation settles
+    /// and whenever the held read is no longer current for this account.
+    pub(crate) fn known_title(&self, cx: &App) -> Option<String> {
+        self.view
+            .as_ref()?
+            .read(cx)
+            .summary()
+            .map(|conversation| conversation.title.clone())
+            .filter(|title| !title.trim().is_empty())
+    }
+
     fn select_files(&mut self, selected: bool, cx: &mut Context<Self>) {
         if selected == self.files_selected {
             return;

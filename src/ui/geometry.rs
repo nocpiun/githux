@@ -107,6 +107,9 @@ pub const TAB_CLOSE_SIZE: f32 = 16.0;
 /// keeps most of the width.
 pub const TAB_ICON_GAP: f32 = 7.0;
 
+/// Gap between the truncatable repository text and the pinned item number of an Issue/PR tab.
+pub const TAB_LABEL_GAP: f32 = 4.0;
+
 /// The gap between two tabs in the strip.
 pub const TAB_GAP: f32 = 4.0;
 
