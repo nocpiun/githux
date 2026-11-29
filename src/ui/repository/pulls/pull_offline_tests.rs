@@ -503,7 +503,20 @@ fn a_second_page_pull_request_is_reachable_after_reopening_offline() {
         let reads = profile.transport.pull_requests().len();
         vcx.simulate_click(retry.center(), gpui::Modifiers::none());
         frames(vcx);
-        settle(&page, vcx, |page| page.pulls.busy());
+        // `busy` is set synchronously by the click, while the transport request is recorded by an
+        // independent worker. Waiting only for `busy` would assert below before that worker has
+        // appended the new URL, so the settle predicate also waits for the real page-one read that
+        // this retry issued above the pre-retry baseline. The gate is still held here, so the read
+        // can be recorded without the answer publishing a new list.
+        settle(&page, vcx, |page| {
+            page.pulls.busy()
+                && profile
+                    .transport
+                    .pull_requests()
+                    .iter()
+                    .skip(reads)
+                    .any(|url| url.contains("page=1"))
+        });
         assert_eq!(
             page.read_with(vcx, |page, _| numbers(page)),
             vec![12, 11, 10],
