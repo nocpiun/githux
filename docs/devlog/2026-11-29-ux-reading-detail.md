@@ -31,3 +31,9 @@ Brought Issue detail (`IssueDetailView`) and PR Conversation (`ConversationView`
   - Offline cached PR refresh failure renders near the top above `pr-conversation-body`.
   - Unit tests verify WCAG AA (>= 4.5:1) label contrast across 14 GitHub hex colors in light and dark palettes, distinct state chips, unknown state preservation, and legacy v1 cache deserialization.
 - **Limitations**: GPUI test-platform checks do not exercise native Windows DWM/font rasterization or signed-in live GitHub traffic; final visual acceptance on integrated `main` remains with the owner.
+
+## Review & CI follow-up
+
+- Restored `island-page` `.overflow_y_scroll()` / `.track_scroll(&scroll)` for non-PR routes (`!pull_request_route` instead of `outer_scroll`) after CI caught `ui::tests::repositories_and_profile_keep_separate_scroll_focus_and_selection` losing outer scroll on mounted signed-out Home.
+- Replaced the unqualified `comments_loaded_count` fallback on the PR Conversation tab with `proven_complete_comments_count()` (and qualified the partial comments heading as `Comments (N loaded)` when no authoritative total is present) so legacy partial cached replays never advertise a loaded prefix as a total. Added `legacy_partial_cached_pr_omits_unqualified_count_badge_while_known_zero_shows_it` to verify both legacy partial omission and genuine known zero.
+- Re-verified with `cargo fmt --all -- --check` (`ed9635ef-a2ba-4ab0-a52b-4162186eb7a7`), `cargo clippy --locked --all-targets -- -D warnings` (`5d80e015-1c3b-40e4-9066-9a453774c464`), and focused tests including `repositories_and_profile_keep_separate_scroll_focus_and_selection` (`e9d32c4e-f548-4879-83f9-9c3f9d3c7f29`, 36 passed).

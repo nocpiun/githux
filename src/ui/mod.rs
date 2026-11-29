@@ -2426,6 +2426,7 @@ impl Shell {
         let strip = self.tab_strip(window, cx);
         let settings_route = self.workspace.route() == &Route::Settings;
         let session_id = self.workspace.active_id();
+        let pull_request_route = matches!(self.workspace.route(), Route::PullRequest { .. });
         let mounted = self.mounted_page(session_id, window, cx);
         let outer_scroll = mounted.is_none();
         let page_bar = settings_route && mounted.is_none();
@@ -2501,11 +2502,11 @@ impl Shell {
                             .id(("island-page", session_id_value))
                             .debug_selector(|| "island-page".to_string())
                             .size_full()
-                            .when(outer_scroll, |page| page.overflow_y_scroll())
+                            .when(!pull_request_route, |page| page.overflow_y_scroll())
                             // Content never paints past the island's right edge; wide text is
                             // cut inside.
                             .overflow_x_hidden()
-                            .when(outer_scroll, |page| page.track_scroll(&scroll))
+                            .when(!pull_request_route, |page| page.track_scroll(&scroll))
                             .track_focus(&focus)
                             .when(page_bar, |page| {
                                 // The account page region owns one `Bars`: its bar only shows while

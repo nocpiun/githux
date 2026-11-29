@@ -192,10 +192,14 @@ impl ConversationView {
         self.cached_body
     }
 
-    pub fn comments_loaded_count(&self) -> Option<usize> {
-        self.comments
-            .comments_loaded
-            .then_some(self.comments.comments.len())
+    /// Returns the exact total comment count only when the comments collection is proven
+    /// complete (loaded, no next-page cursor, not a partial cached replay, and no error).
+    pub fn proven_complete_comments_count(&self) -> Option<u64> {
+        (self.comments.comments_loaded
+            && self.comments.comments_next.is_none()
+            && self.cached_comments_partial != Some(true)
+            && self.comments.comments_error.is_none())
+        .then_some(self.comments.comments.len() as u64)
     }
 
     pub fn now(&self) -> SystemTime {

@@ -84,14 +84,37 @@ impl Transport for ReadingDetailTransport {
                     .is_some_and(|q| q.starts_with("query PRConversation"))
             {
                 let number = payload["variables"]["number"].as_u64().unwrap_or(5);
-                let (title, state, draft, body) = if number == 22 {
-                    ("Empty body draft PR", "OPEN", true, "   ".to_string())
+                if number == 23 {
+                    // Legacy GraphQL payload without `comments { totalCount }` (simulating a
+                    // pre-upgrade cached summary that has no authoritative comment total).
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "nameWithOwner": "alice/demo",
+                            "databaseId": 10,
+                            "pullRequest": {
+                                "number": 23,
+                                "title": "Legacy cached PR without comments_count",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "author": { "login": "bob" },
+                                "body": "Legacy body text.",
+                                "baseRefName": "main",
+                                "headRefName": "legacy-branch",
+                                "headRef": null,
+                                "headRepository": null
+                            }
+                        }
+                    })));
+                }
+                let (title, state, draft, body, comments_total) = if number == 22 {
+                    ("Empty body draft PR", "OPEN", true, "   ".to_string(), 0)
                 } else {
                     (
                         "Unify Issue and PR reading layout",
                         "MERGED",
                         false,
                         long_pr_markdown(),
+                        2,
                     )
                 };
                 return Ok(graphql_ok(serde_json::json!({
@@ -121,7 +144,7 @@ impl Transport for ReadingDetailTransport {
                                     { "name": "bug", "color": "d73a4a", "description": "Something is not working" }
                                 ]
                             },
-                            "comments": { "totalCount": 2 },
+                            "comments": { "totalCount": comments_total },
                             "changedFiles": 12,
                             "additions": 340,
                             "deletions": 85
@@ -154,6 +177,26 @@ impl Transport for ReadingDetailTransport {
             }
             if request.url.contains("/repos/alice/demo/issues/22/comments") {
                 return Ok(json(200, serde_json::json!([])));
+            }
+            if request.url.contains("/repos/alice/demo/issues/23/comments") {
+                let mut response = json(
+                    200,
+                    serde_json::json!([
+                        {
+                            "id": 801,
+                            "user": { "id": 22, "login": "carol" },
+                            "body": "First page comment on legacy partial PR.",
+                            "created_at": "2026-11-21T10:00:00Z",
+                            "updated_at": "2026-11-21T10:00:00Z"
+                        }
+                    ]),
+                );
+                response.headers.push((
+                    "link".into(),
+                    "<https://api.github.com/repos/alice/demo/issues/23/comments?per_page=30&page=2>; rel=\"next\""
+                        .into(),
+                ));
+                return Ok(response);
             }
             self.base.execute(request, cancel).await
         })
@@ -494,6 +537,125 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
         assert!(
             failure.bottom() <= body.top(),
             "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
+        );
+    }
+    clock.block_on(second.accounts.close()).unwrap();
+}
+
+#[gpui::test]
+fn legacy_partial_cached_pr_omits_unqualified_count_badge_while_known_zero_shows_it(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let clock = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = CacheStore::open(CacheConfig::at(temp.path().join("cache"))).unwrap();
+    let credentials = Arc::new(InMemoryCredentialStore::new());
+    let transport = Arc::new(ReadingDetailTransport::new());
+
+    let make_runtime = || {
+        let executor = Arc::new(BackgroundExecutor::new(4));
+        let service = clock
+            .block_on(open_accounts_with_cache(
+                AccountDatabaseConfig::at(temp.path().join("accounts.sqlite3")),
+                credentials.clone(),
+                Arc::new(GitHubClient::new(
+                    GitHubConfig::default(),
+                    transport.clone(),
+                )),
+                executor.clone(),
+                Ok(store.clone()),
+            ))
+            .unwrap();
+        Arc::new(AccountRuntime::new(service, executor))
+    };
+
+    // 1. Online read of legacy PR #23 (no comments_count, paginated page 1 with rel=next)
+    //    omits the unqualified count badge while partial, and caches the partial replay.
+    let first = make_runtime();
+    clock
+        .block_on(
+            first
+                .accounts
+                .login(Pat::from_str("synthetic-alice-partial")),
+        )
+        .unwrap();
+    {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let controller = cx.new(|cx| Accounts::new(Some(first.clone()), window, cx));
+            cx.set_global(AccountsHandle(controller));
+            Shell::new(window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(800.0)));
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 23,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-comment-801");
+        wait_for_bounds(cx, "pr-comments-load-more");
+        assert!(
+            cx.debug_bounds("pr-tab-conversation-count").is_none(),
+            "paginated legacy PR without authoritative total must omit unqualified count badge"
+        );
+    }
+    clock.block_on(first.accounts.close()).unwrap();
+
+    // 2. Offline reopen of legacy partial PR #23 still omits the unqualified count badge.
+    transport.offline.store(true, Ordering::Release);
+    let second = make_runtime();
+    {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let controller = cx.new(|cx| Accounts::new(Some(second.clone()), window, cx));
+            cx.set_global(AccountsHandle(controller));
+            Shell::new(window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(800.0)));
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 23,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-comment-801");
+        wait_for_bounds(cx, "pr-comments-partial");
+        assert!(
+            cx.debug_bounds("pr-tab-conversation-count").is_none(),
+            "offline partial legacy replay must not advertise loaded prefix as total"
+        );
+
+        // 3. Genuine known zero (PR #22 with comments.totalCount == 0 and empty list) DOES show badge.
+        transport.offline.store(false, Ordering::Release);
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 22,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-conversation-empty-body");
+        wait_for_bounds(cx, "pr-comments-empty");
+        assert!(
+            cx.debug_bounds("pr-tab-conversation-count").is_some(),
+            "genuine known zero comments must display the count badge"
         );
     }
     clock.block_on(second.accounts.close()).unwrap();

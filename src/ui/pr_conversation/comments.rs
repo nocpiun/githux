@@ -233,7 +233,12 @@ impl ConversationView {
                 format!("Comments ({loaded_count} of {total})")
             }
             Some(total) => format!("Comments ({total})"),
-            None if self.comments.comments_loaded => format!("Comments ({loaded_count})"),
+            None if self.proven_complete_comments_count().is_some() => {
+                format!("Comments ({loaded_count})")
+            }
+            None if self.comments.comments_loaded && loaded_count > 0 => {
+                format!("Comments ({loaded_count} loaded)")
+            }
             None => "Comments".to_string(),
         };
 

@@ -257,7 +257,7 @@ impl PullRequestPage {
             error_text,
             cached_body,
             is_refreshing,
-            comments_loaded_count,
+            proven_complete_comments_count,
             now,
             avatars,
             context,
@@ -269,7 +269,7 @@ impl PullRequestPage {
                 v.error().map(ToString::to_string),
                 v.cached_body(),
                 v.is_refreshing(),
-                v.comments_loaded_count(),
+                v.proven_complete_comments_count(),
                 v.now(),
                 v.avatars().clone(),
                 v.context().clone(),
@@ -558,10 +558,13 @@ impl PullRequestPage {
         }
 
         // Shared PR tabs below context/header, pinned while scrolling either subview.
+        // Prefer the authoritative total from the PR read; fall back only when the comments
+        // collection is proven complete so a partial or legacy replay never advertises its
+        // loaded prefix as an unqualified total.
         let conversation_count = summary
             .as_ref()
             .and_then(|s| s.comments_count)
-            .or_else(|| comments_loaded_count.map(|n| n as u64));
+            .or(proven_complete_comments_count);
         let changed_files = summary.as_ref().and_then(|s| s.changed_files);
         let additions = summary.as_ref().and_then(|s| s.additions);
         let deletions = summary.as_ref().and_then(|s| s.deletions);
@@ -631,7 +634,11 @@ impl PullRequestPage {
             .items_center()
             .gap_1p5()
             .child("Conversation")
-            .children(conversation_count.map(|n| Badge::new(n.to_string()).tone(Tone::Neutral)))
+            .children(conversation_count.map(|n| {
+                div()
+                    .debug_selector(|| "pr-tab-conversation-count".into())
+                    .child(Badge::new(n.to_string()).tone(Tone::Neutral))
+            }))
             .into_any_element();
 
         let files_content =
