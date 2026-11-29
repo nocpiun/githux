@@ -446,6 +446,36 @@ impl NotificationsView {
         .detach();
     }
 
+    /// Row background and keyboard Enter activate the row's primary target: the
+    /// verified Issue/PR when the host supports it, otherwise the row's known
+    /// repository. It never guesses a detail target for other subject kinds.
+    fn open_primary(&self, index: usize, window: &mut Window, cx: &mut App) {
+        if !self.controller.verify() || !self.snapshot.display_is_current() {
+            return;
+        }
+        let Some(item) = self.snapshot.items.get(index) else {
+            return;
+        };
+        let context = self.controller.context().clone();
+        if let Some(target) = item
+            .target()
+            .filter(|target| self.subject_is_supported(target))
+        {
+            if let Some(callback) = &self.on_subject {
+                callback(SubjectNavigation { context, target }, window, cx);
+            }
+        } else {
+            (self.on_repository)(
+                RepositoryNavigation {
+                    context,
+                    repository: item.repository.clone(),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn navigate(&self, index: usize, window: &mut Window, cx: &mut App) {
         if self.controller.verify()
             && self.snapshot.display_is_current()
@@ -509,10 +539,10 @@ impl NotificationsView {
             "end" => Some(len - 1),
             "pagedown" => Some((current + 6).min(len - 1)),
             "pageup" => Some(current.saturating_sub(6)),
-            // Enter activates only the selected repository, explicitly labelled
-            // by the list's accessibility description. No subject action exists.
+            // Enter follows the same primary target as the row background: a
+            // verified Issue/PR when supported, otherwise the repository.
             "enter" => {
-                self.navigate(current, window, cx);
+                self.open_primary(current, window, cx);
                 cx.stop_propagation();
                 None
             }
@@ -584,7 +614,10 @@ impl NotificationsView {
                     .truncate()
                     .cursor_pointer()
                     .hover(|style| style.underline())
-                    .tooltip(Tooltip::text(repository.clone()))
+                    .tooltip(text_tooltip(
+                        repository.clone(),
+                        format!("notification-repository-{index}-tooltip"),
+                    ))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ = weak.update(cx, |view, cx| view.navigate(index, window, cx));
@@ -603,7 +636,7 @@ impl NotificationsView {
             .size(px(6.0))
             .rounded_full()
             .bg(if item.unread {
-                colors.accent
+                unread_dot_color(&colors)
             } else {
                 gpui::transparent_black()
             });
@@ -620,37 +653,59 @@ impl NotificationsView {
             .aria_label(format!("{type_label}: {reason}"))
             .child(Icon::new(icon).size(IconSize::Sm).color(colors.fg_muted));
 
-        let mut title = div()
+        // The title's hit target is its text, not the rest of the line. The
+        // non-interactive slot below owns the stretch; the nested text keeps
+        // native truncation and carries the pointer/underline/click itself, so
+        // hovering the trailing blank does not promise a title action.
+        let matched_target = item.target();
+        let tooltip = title_tooltip(&item.subject.title, matched_target.as_ref());
+        let mut title_text = div()
             .id(("notification-title", index))
             .debug_selector(move || format!("notification-title-{index}"))
-            .flex_1()
             .min_w_0()
+            .max_w_full()
             .truncate()
             .font_weight(if item.unread {
                 FontWeight::MEDIUM
             } else {
                 FontWeight::NORMAL
             })
+            .tooltip(text_tooltip(
+                tooltip,
+                format!("notification-title-{index}-tooltip"),
+            ))
             .child(item.subject.title.clone());
-        if let Some(target) = item
-            .target()
+        if let Some(target) = matched_target
+            .as_ref()
             .filter(|target| self.subject_is_supported(target))
         {
             let number = target.number();
             let label = format!("Open {} #{number} in {repository}", target.noun());
             let weak = cx.entity().downgrade();
-            title = title
+            title_text = title_text
                 .role(gpui::Role::Link)
-                .aria_label(label.clone())
+                .aria_label(label)
                 .tab_index(0)
                 .cursor_pointer()
                 .hover(|style| style.underline())
-                .tooltip(Tooltip::text(label))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     let _ = weak.update(cx, |view, cx| view.navigate_subject(index, window, cx));
                 });
+        } else {
+            // An unreliable or unsupported subject keeps the title inert, even
+            // though the surrounding row background has a repository fallback:
+            // pressing the text itself must not silently become a repo click.
+            title_text = title_text.on_click(|_, _, cx| cx.stop_propagation());
         }
+        let title = div()
+            .debug_selector(move || format!("notification-title-slot-{index}"))
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(title_text);
 
         let time = div()
             .id(("notification-time", index))
@@ -673,6 +728,7 @@ impl NotificationsView {
             .child(time)
             .child(actions);
 
+        let weak = cx.entity().downgrade();
         div()
             .id(("notification-row", index))
             .debug_selector(move || format!("notification-row-{index}"))
@@ -690,7 +746,14 @@ impl NotificationsView {
             .border_b_1()
             .border_color(colors.border)
             .bg(base_bg)
+            .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
+            // The blank row is the primary action. Links and per-row actions
+            // stop propagation so a click reaches exactly one destination.
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = weak.update(cx, |view, cx| view.open_primary(index, window, cx));
+            })
             .child(unread_dot)
             .child(subject_icon)
             .child(
@@ -744,9 +807,10 @@ impl NotificationsView {
         !busy && !cooling && !(action == ThreadAction::Unsubscribe && unsubscribed)
     }
 
-    /// Three always-visible compact actions: Done, Unsubscribe, Save for later.
-    /// Save has no public API and stays disabled; a successful action never
-    /// mutates the row locally here – the controller publishes the new snapshot.
+    /// Two always-visible compact actions: Done and Unsubscribe. A successful
+    /// action never mutates the row locally here – the controller publishes the
+    /// new snapshot. Save for later is omitted while no public API exists; a
+    /// permanently disabled control would advertise an action that cannot work.
     fn actions(
         &self,
         item: &NotificationThread,
@@ -782,10 +846,15 @@ impl NotificationsView {
             _ => None,
         };
         let mut row = div()
+            .id(("notification-actions", index))
             .flex()
             .items_center()
             .gap(px(2.0))
-            .debug_selector(move || format!("notification-actions-{index}"));
+            .debug_selector(move || format!("notification-actions-{index}"))
+            // The action column is its own hit area even while a button is
+            // disabled or busy: a press there must not fall through to the row's
+            // primary navigation.
+            .on_click(|_, _, cx| cx.stop_propagation());
         if let Some((action, tooltip)) = warning {
             let thread_id = item.id.clone();
             let weak = cx.entity().downgrade();
@@ -855,16 +924,6 @@ impl NotificationsView {
             };
             row = row.child(cell);
         }
-        row = row.child(
-            div()
-                .debug_selector(move || format!("notification-action-save-{index}"))
-                .child(
-                    IconButton::new(("notification-action-save", index), IconName::Bookmark)
-                        .size(ControlSize::Sm)
-                        .disabled(true)
-                        .tooltip("Save for later (unavailable)"),
-                ),
-        );
         row.into_any_element()
     }
 }
@@ -1092,9 +1151,9 @@ impl Render for NotificationsView {
             .track_focus(&self.focus)
             .role(gpui::Role::List)
             .aria_label(if snapshot.historical_at_ms.is_some() {
-                "Saved notifications. Arrow keys select; Enter opens the selected repository."
+                "Saved notifications. Arrow keys select; Enter opens the selected target."
             } else {
-                "Unread notifications. Arrow keys select; Enter opens the selected repository."
+                "Unread notifications. Arrow keys select; Enter opens the selected target."
             })
             .relative()
             .flex_1()
@@ -1209,6 +1268,40 @@ impl Render for NotificationsView {
             })
     }
 }
+/// The unread dot shares the `info` hue of the unread row tint in both themes.
+/// `accent` made the dot near-white in dark and near-black in light, so the two
+/// read-state cues disagreed about which signal colour meant unread.
+fn unread_dot_color(colors: &ely_core::theme::Palette) -> gpui::Hsla {
+    colors.info
+}
+
+/// The tooltip always exposes the full title, including when the visible row
+/// truncates it. A verified Issue/PR also adds its number; unsupported subject
+/// kinds keep the plain title and never advertise a guessed destination.
+fn title_tooltip(title: &str, target: Option<&NotificationTarget>) -> String {
+    match target {
+        Some(target) => format!("{} · {} #{}", title, target.noun(), target.number()),
+        None => title.to_string(),
+    }
+}
+
+/// Named tooltip content keeps the UI face and lets renderer regressions see
+/// the actual delayed tooltip. The standalone Notifications preview does not
+/// compile the whole Home/work-item assembly, so this stays local.
+fn text_tooltip(
+    text: String,
+    selector: String,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    Tooltip::rich(move |_, cx| {
+        crate::ui::tooltip::ui_tooltip_content(text.clone(), cx)
+            .debug_selector({
+                let selector = selector.clone();
+                move || selector
+            })
+            .into_any_element()
+    })
+}
+
 fn read_state_background(
     unread: bool,
     selected: bool,
