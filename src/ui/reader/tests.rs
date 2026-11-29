@@ -2628,6 +2628,76 @@ fn a_supported_labelled_fence_keeps_syntax_colours_without_wrapping(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_released_code_bar_thumb_hands_the_bar_to_the_next_fence(cx: &mut TestAppContext) {
+    let wide = "very-long-unbroken-token-".repeat(20);
+    let body = format!(
+        "```
+first {wide}
+```
+
+prose between.
+
+```
+second {wide}
+```"
+    );
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: body,
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(420.0), px(600.0)));
+    frames(cx);
+    let first = cx.debug_bounds("markdown-code-scroll-0").unwrap();
+    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+    frames(cx);
+    let thumb = cx
+        .debug_bounds("markdown-code-scrollbar-thumb")
+        .expect("the hovered fence exposes its thumb");
+    let start = thumb.center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    for step in 1..=5 {
+        cx.simulate_mouse_move(
+            start + point(px(6.0 * step as f32), px(0.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+    assert!(
+        reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+        "the thumb drag is owned by the fence bar"
+    );
+    // Release outside the fence: the bar must not stay pinned to it, or every
+    // later hover (and every other fence's thumb) would be ignored.
+    let reader_area = cx.debug_bounds("reader-markdown").unwrap();
+    cx.simulate_mouse_up(
+        point(start.x + px(40.0), reader_area.bottom() - px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    frames(cx);
+    assert!(
+        !reader.read_with(cx, |reader, cx| reader.code_bar_dragging(cx)),
+        "a released thumb drag is settled"
+    );
+    let second = cx.debug_bounds("markdown-code-scroll-2").unwrap();
+    cx.simulate_mouse_move(second.center(), None, Modifiers::none());
+    frames(cx);
+    let (owner, _) = reader
+        .read_with(cx, |reader, cx| reader.code_bar(cx))
+        .expect("markdown document");
+    assert_eq!(
+        owner,
+        Some(2),
+        "another fence exposes its bar after the drag ended"
+    );
+    assert!(cx.debug_bounds("markdown-code-scrollbar-thumb").is_some());
+}
+
+#[gpui::test]
 fn a_fenced_code_block_can_be_dragged_and_copied(cx: &mut TestAppContext) {
     let body = "lead paragraph before the code.\n\n```rust\nlet alpha = 1;\nlet beta = 2;\n```\n\ntail paragraph after the code.";
     let (reader, cx) = open(

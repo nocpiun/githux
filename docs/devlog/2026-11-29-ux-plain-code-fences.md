@@ -47,8 +47,14 @@
 
 - `cargo fmt --all`
 - `cargo clippy --locked --all-targets -- -D warnings`
-- `cargo test --locked --bin githux -- ui::reader`（243 通过）
+- `cargo test --locked --bin githux -- ui::reader`（243 通过；审查返工后 244 通过，含新增拖动释放回归）
 - `cargo test --locked --bin githux -- code`（39 通过）
+
+## 审查返工（第 1 轮）
+
+Codex 在首轮审查指出 P2：共享 `Bar` 只在拖动开始时调用 `on_drag(true)`，Markdown 的渲染路径没有在平台释放后调用 `code_bars.settle`，`ReaderView` 的已有 settle 只处理文档纵条。结果代码块 thumb 拖动结束后 `dragging` 永久保留，`hover_code` 会忽略后续 hover，条固定在该代码块，直到换文档。
+
+修复：新增 `MarkdownView::settle_code_bar`，在 `MarkdownView` 根的 mouse-up / mouse-up-out、每帧 tick（平台已结束拖动时）以及 `ReaderView::settle_bars`（覆盖 reader 根上的释放）对当前 owner 的句柄调用 `Bars::settle`；`cancel_gesture`（失活、隐藏、Esc、换文）调用 `cancel_code_bar` 结束拖动并清掉 fade。回归 `a_released_code_bar_thumb_hands_the_bar_to_the_next_fence`：拖动第一个代码块 thumb、在围栏外释放后断言 `code_bar_dragging == false`，随后悬停第二个代码块断言 owner 变为 `Some(2)` 且 thumb 可见。修复前该断言会失败。
 
 ## 未覆盖
 

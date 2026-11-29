@@ -966,11 +966,17 @@ impl ReaderView {
     }
 
     fn settle_bars(&mut self, cx: &mut Context<Self>) {
-        if let Some(document) = self.markdown() {
+        if let Some(document) = self.markdown().cloned() {
             let motion = document.read(cx).motion().clone();
             if !cx.has_active_drag() {
                 self.bars.settle(&motion, self.now_ms(), cx.reduce_motion());
             }
+            // A code-fence thumb drag is this document's own state; a release
+            // inside the reader (or outside the fence) must end it too, or the
+            // bar stays pinned to the fence where the drag started.
+            document.update(cx, |document, cx| {
+                document.settle_code_bar(cx);
+            });
             // Active drag is cleared by GPUI after mouse-up dispatch.
             cx.notify();
         }
@@ -999,6 +1005,13 @@ impl ReaderView {
     #[cfg(test)]
     pub fn code_bar(&self, cx: &App) -> Option<(Option<usize>, f32)> {
         self.markdown().map(|document| document.read(cx).code_bar())
+    }
+
+    /// Whether a code-fence bar thumb drag is still recorded.
+    #[cfg(test)]
+    pub fn code_bar_dragging(&self, cx: &App) -> bool {
+        self.markdown()
+            .is_some_and(|document| document.read(cx).code_bar_dragging())
     }
 
     /// Shows the Markdown bar without waiting for a hover fade.

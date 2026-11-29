@@ -450,6 +450,12 @@ impl MarkdownView {
         (self.code_bar_block, self.code_bar_opacity)
     }
 
+    /// Whether a code-bar thumb drag is still recorded.
+    #[cfg(test)]
+    pub(crate) fn code_bar_dragging(&self) -> bool {
+        self.code_bars.dragging().is_some()
+    }
+
     /// Drops per-fence horizontal offsets that belong to the replaced text.
     fn clear_code_scrolls(&mut self) {
         if let Some(block) = self.code_bar_block
@@ -463,7 +469,7 @@ impl MarkdownView {
         self.code_scrolls.borrow_mut().clear();
     }
 
-    fn reduced_motion(&self, cx: &Context<Self>) -> bool {
+    fn reduced_motion(&self, cx: &App) -> bool {
         cx.theme().reduced_motion || cx.reduce_motion()
     }
 
@@ -492,13 +498,32 @@ impl MarkdownView {
         cx.notify();
     }
 
+    /// Ends a code-bar thumb drag the platform released, including a release
+    /// outside the fence or the reader. The shared `Bar` only reports drag
+    /// starts, so without this the bar stays pinned to its first fence and
+    /// later hovers are ignored forever.
+    pub(crate) fn settle_code_bar(&mut self, cx: &App) -> bool {
+        if self.code_bars.dragging().is_none() || cx.has_active_drag() {
+            return false;
+        }
+        let Some(handle) = self
+            .code_bar_block
+            .and_then(|unit| self.code_scrolls.borrow().get(&unit).cloned())
+        else {
+            return false;
+        };
+        self.code_bars
+            .settle(&handle, self.now_ms(), self.reduced_motion(cx))
+    }
+
     /// Advances the code bar's fade once per frame and asks for another frame
     /// only while it is still moving.
     ///
     /// The first sample of a fade-in can be exactly zero opacity, so the owner
     /// is only forgotten once the fade has settled out; clearing it on
     /// `opacity <= 0` would drop the fence mid-fade and lose the hover.
-    fn tick_code_bar(&mut self, window: &mut Window) {
+    fn tick_code_bar(&mut self, window: &mut Window, cx: &App) {
+        self.settle_code_bar(cx);
         let now = self.now_ms();
         self.code_bar_opacity = self.code_bars.opacity(now);
         if self.code_bars.is_animating() {
@@ -553,7 +578,22 @@ impl MarkdownView {
     /// Ends transient gestures while preserving the completed selection for later copy.
     pub(crate) fn cancel_gesture(&mut self, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.cancel_code_bar();
         self.end_drag(cx);
+    }
+
+    /// Drops the code bar's drag and fade without waiting for a frame: the
+    /// window lost focus or the document is being replaced.
+    fn cancel_code_bar(&mut self) {
+        if let Some(handle) = self
+            .code_bar_block
+            .and_then(|unit| self.code_scrolls.borrow().get(&unit).cloned())
+        {
+            self.code_bars.cancel(&handle);
+            self.code_bar_opacity = 0.0;
+        }
+        self.code_hovered = None;
+        self.code_bar_block = None;
     }
 
     /// Copies the selection; false when there is nothing to copy.
@@ -2131,7 +2171,7 @@ impl MarkdownView {
     /// so selection units, links, code, tables and pictures behave exactly as in
     /// the virtualized viewport. Only the sizing differs.
     fn render_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.tick_code_bar(window);
+        self.tick_code_bar(window, cx);
         let horizontal = window.rem_size() * 0.5;
         self.visible_units.borrow_mut().clear();
         self.picture_hits.borrow_mut().clear();
@@ -2202,12 +2242,18 @@ impl MarkdownView {
                 MouseButton::Left,
                 cx.listener(move |view, _, window, cx| {
                     view.end_drag(cx);
+                    view.settle_code_bar(cx);
                     view.click(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.end_drag(cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.end_drag(cx);
+                    if view.settle_code_bar(cx) {
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
@@ -2232,7 +2278,7 @@ impl Render for MarkdownView {
         if self.layout.is_flow() {
             return self.render_flow(window, cx);
         }
-        self.tick_code_bar(window);
+        self.tick_code_bar(window, cx);
         let colors = cx.theme().colors.clone();
         let repository_layout = self.layout == crate::ui::reader::MarkdownLayout::Repository;
         let horizontal = window.rem_size() * 0.5
@@ -2326,12 +2372,18 @@ impl Render for MarkdownView {
                 MouseButton::Left,
                 cx.listener(move |view, _, window, cx| {
                     view.end_drag(cx);
+                    view.settle_code_bar(cx);
                     view.click(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| view.end_drag(cx)),
+                cx.listener(|view, _, _, cx| {
+                    view.end_drag(cx);
+                    if view.settle_code_bar(cx) {
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
