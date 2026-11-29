@@ -1,6 +1,7 @@
 //! Native title-bar adapter. AppWindow owns the Tall path; legacy DWM is a fallback.
 
-use gpui::Window;
+use ely_core::theme::Theme;
+use gpui::{Hsla, Window};
 use windows::core::Result;
 
 #[path = "caption_legacy.rs"]
@@ -20,14 +21,17 @@ pub fn install(window: &Window, background: gpui::Hsla, foreground: gpui::Hsla) 
     }
 }
 
-/// Applies the current theme's caption palette and preferred title-bar theme. The adapter
-/// installation only ever colors the caption once at startup; a live light/dark toggle must
-/// repaint the native minimize/maximize/close area too, or it would stay in the startup palette
-/// while the GPUI content switches. Which adapter owns the window decides which path runs; both
-/// are no-ops when neither is installed.
-pub fn set_theme(window: &Window, background: gpui::Hsla, foreground: gpui::Hsla, dark: bool) {
-    tall::set_theme(window, background, foreground, dark);
-    legacy::set_theme(window, background, foreground, dark);
+/// Applies Ely's resolved target immediately, while the client continues its theme fade.
+pub fn set_theme(window: &Window, theme: &Theme) {
+    let (background, foreground) = theme_colors(theme);
+    tall::set_theme(window, background, foreground, theme.is_dark());
+    legacy::set_theme(window, background, foreground, theme.is_dark());
+}
+
+fn theme_colors(theme: &Theme) -> (Hsla, Hsla) {
+    // `theme.colors` still holds the previous frame when Shell calls this after `set_mode`.
+    let target = theme.palette();
+    (target.bg, target.fg)
 }
 
 pub fn area(window: &Window) -> Option<CaptionArea> {
@@ -48,4 +52,42 @@ pub fn content_top_inset(window: &Window) -> f32 {
 
 pub fn shutdown() {
     tall::shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app, ui::Shell};
+    use ely_core::theme::{ActiveTheme, Mode, Palette};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn caption_colors_follow_rapid_shell_toggles_before_the_first_fade_frame(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            ely_core::init_for_tests(cx);
+            app::theme::install(cx);
+            Theme::set_high_contrast(true, cx);
+        });
+        let (shell, cx) = cx.add_window_view(Shell::new);
+        shell.update_in(cx, |shell, window, cx| {
+            let dark = app::theme::geek_neutral();
+            let light = Palette::light(true);
+            let startup = (dark.bg, dark.fg);
+            assert_eq!(theme_colors(cx.theme()), startup);
+            for (mode, expected) in [
+                (Mode::Light, &light),
+                (Mode::Dark, &dark),
+                (Mode::Light, &light),
+                (Mode::Dark, &dark),
+            ] {
+                shell.toggle_theme(window, cx);
+                let theme = cx.theme();
+                assert_eq!(theme.mode(), mode);
+                assert_eq!((theme.colors.bg, theme.colors.fg), startup);
+                assert_eq!(theme_colors(theme), (expected.bg, expected.fg));
+            }
+        });
+    }
 }
