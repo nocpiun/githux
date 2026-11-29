@@ -16,6 +16,9 @@ use std::sync::{
 };
 
 const FILES: &str = include_str!("../github/pr_files/fixtures/changed_files.json");
+pub const LARGE_CONTEXT_LINES: usize = 5_500;
+pub const LARGE_FILE: &str = "src/review/shared_prefix_large.rs";
+pub const LONG_LINE_SUFFIX: &str = "end_of_long_line";
 pub const FIRST: u64 = 1;
 pub const EMPTY: u64 = 2;
 
@@ -58,6 +61,15 @@ impl FilesTransport {
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=1")) => {
                 response.status = 200;
                 let mut files: Vec<serde_json::Value> = serde_json::from_str(FILES).unwrap();
+                let mut large_patch = format!(
+                    "@@ -1,{0} +1,{0} @@\n-let label = \"older α\";\n+\tlet label = \"newer β\";",
+                    LARGE_CONTEXT_LINES + 1,
+                );
+                for index in 0..LARGE_CONTEXT_LINES {
+                    use std::fmt::Write as _;
+                    write!(&mut large_patch, "\n const VALUE_{index}: u32 = {index};").unwrap();
+                }
+                write_large_fixture(&mut files, large_patch);
                 files.extend((files.len()..30).map(|index| {
                     serde_json::json!({
                         "filename": format!("docs/notes-{index}.md"), "status": "added",
@@ -76,7 +88,7 @@ impl FilesTransport {
                     response.body = serde_json::json!([{
                         "filename": "docs/page-two.md", "status": "added",
                         "additions": 2, "deletions": 0, "changes": 2,
-                        "patch": format!("@@ -0,0 +1,2 @@\n+{}\n+{} end of line", "a".repeat(500), "\u{202e}".repeat(100)),
+                        "patch": format!("@@ -0,0 +1,2 @@\n+{}\n+{} {LONG_LINE_SUFFIX}", "a".repeat(500), "\u{202e}".repeat(100)),
                     }])
                     .to_string();
                 }
@@ -106,6 +118,23 @@ impl FilesTransport {
         }
         response
     }
+}
+
+fn write_large_fixture(files: &mut Vec<serde_json::Value>, large_patch: String) {
+    files.extend([
+        serde_json::json!({
+            "filename": "src/review/shared_prefix_empty.rs", "status": "modified",
+            "additions": 0, "deletions": 0, "changes": 0, "patch": "",
+        }),
+        serde_json::json!({
+            "filename": LARGE_FILE, "status": "modified",
+            "additions": 1, "deletions": 1, "changes": 2, "patch": large_patch,
+        }),
+        serde_json::json!({
+            "filename": "src/review/shared_prefix_small.rs", "status": "added",
+            "additions": 1, "deletions": 0, "changes": 1, "patch": "@@ -0,0 +1 @@\n+fn small() {}",
+        }),
+    ]);
 }
 
 impl Transport for FilesTransport {

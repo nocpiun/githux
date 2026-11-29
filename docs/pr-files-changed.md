@@ -4,11 +4,17 @@
 
 `src/github/pr_files` 读取 `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`。使用现有 GitHub 客户端、资源定位器及错误分类。每页 30 个文件，单次响应上限为 8 MiB。响应 `Link` 只提供下一页信号。校验 API 源、端点形状、PR 编号和相邻页码后，始终以原 PR 的仓库/编号重建请求。到达 3,000 项时显示 GitHub 文件上限提示，即使响应已省略 `next`。文件列表可翻回上一页，失败时保留当前页，重试原页码。分页反映每次独立读取时 GitHub 的列表，PR 在两次读取之间更新时，刷新会从第一页重新读取。[GitHub REST 文件列表](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
 
-文件行保留变更类型及现路径，重命名时在 diff 标题显示原路径。文本 diff 显示 GitHub 返回的 hunk、旧/新行号、增删、上下文与无行末换行标记。`patch` 缺失、空值或空字符串时显示文本 diff 不可用。该响应没有文件是否二进制的标志。有效前缀可读但 hunk 行数或文件增删统计不符时提示 patch 不完整。每个 patch 最多处理 256 KiB、8,000 行和单行 8 KiB，达到本地展示上限后保留此前的真实行并显示不完整提示。滚动列表只构建当前可见的 diff 行。路径和 patch 均按纯文本显示。
+文件导航按目录分组，每行以文件名开头，并显示状态及文件增删行数。展开的目录可收起。筛选只匹配当前已载入页的现路径及原路径，筛选期间以平面结果显示。导航获得焦点后，方向键与 Home/End 移动高亮，Enter 或 Space 打开文件或切换目录。宽布局可拖动分隔线，窄布局在 diff 上方放置导航。可隐藏导航以留出更多阅读空间。
+
+Diff 分别显示重命名的 Old 和 New 路径，可选取路径文本或使用旁边的完整路径复制按钮。文件行也提供完整路径提示和复制。Diff 用旧/新行号、增删标记与背景区分改动，hunk 单独成带。Ely 按路径识别语言，对可见行按行着色，单行词法着色上限为 1 KiB。词级强调只用于同一 hunk 内邻近、等量且有相同词的短增删块，每侧最多 8 行，每行最多 512 字节及 48 个词法单元。超出着色预算的行仍可阅读和复制。
+
+默认横向滚动，Wrap 切换到可变行高的虚拟列表。选择使用原始行索引和 UTF-8 偏移，滚动与换行时保留。复制保留选中的代码和空白，略去行号、增删标记、hunk 和补丁说明。跨行复制使用换行连接选取的代码行。方向控制字符与制表符在界面上转义或展开，复制使用原始文本。
+
+`patch` 缺失、空值或空字符串时说明 GitHub 未提供文本 patch。该响应没有二进制标志。可读前缀的 hunk 行数或文件增删统计不符时显示不完整提示。每个 patch 最多处理 256 KiB、8,000 行和单行 8 KiB，达到本地展示上限后保留此前的真实行并显示提示。缺失和不完整的 patch 可打开同一 PR 的 GitHub Files changed 页面。请求失败沿用独立错误与重试入口。
 
 `src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
 
-Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和可横向滚动的 diff 视口，避免 Shell 外层拦截滚轮。顶部刷新只刷新当前 PR 页签；选中 Files changed 时重新读取第一页。
+Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和 diff 视口，接入公共 wheel motion 和滚动条。导航和 diff 分别滚动，滚动时保持当前文件。顶部刷新只刷新当前 PR 页签，选中 Files changed 时重新读取第一页。
 
 ## 验证
 
@@ -19,4 +25,4 @@ node scripts/verify.mjs -- cargo test --locked --bin githux files_changed_
 node scripts/verify.mjs -- cargo run --locked --example pr_files_changed
 ```
 
-打开预览后选择 **Files changed · PR #1**，依次查看新增、删除、重命名、文本不可用和不完整 patch。第一次进入 **Next** 会返回 503，确认列表仍显示第一页并点击 **Retry**。选择 **Files changed · PR #2** 查看空状态，**Conversation** 可隐藏 Files changed。
+打开预览后选择 **Files changed · PR #1**。可收起并用键盘展开目录，通过旧路径 `old name.rs` 找到重命名，再切换到具有相同文件名前缀的 `shared_prefix_*` 文件。对照缺失 patch 的 PNG、空字符串 patch 的 Rust 文件和不完整 patch。`shared_prefix_large.rs` 有 5,503 个补丁行，可从首屏滚到中段和末尾，检查文件保持选中及跨视口复制。第一次进入 **Next** 会返回 503，列表保留第一页。点击 **Retry** 后可用较长的行核对横向滚动和 Wrap。选择 **Files changed · PR #2** 查看空状态。预览工具栏可切换应用配色，调整窗口宽度可检查并排和堆叠布局。

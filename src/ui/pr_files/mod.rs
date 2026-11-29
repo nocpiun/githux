@@ -1,7 +1,11 @@
 //! Read-only Files changed pane. Its host activates it only on demand.
+mod diff;
+mod navigator;
+mod selection;
 #[cfg(test)]
 #[path = "../../bin_support/pr_files_tests.rs"]
 pub(crate) mod tests;
+mod words;
 use crate::data::{Scoped, pr_files::FilesSession};
 use crate::domain::{error::GitHubError, repository::RepositoryError};
 use crate::github::pr_files::{FILE_LIMIT, File, Page, PageEnd, Patch, Status, patch::RowKind};
@@ -9,17 +13,21 @@ use crate::network::{
     cancel::{CancellationToken, CancellationTokenSource},
     executor::BackgroundExecutor,
 };
-use crate::ui::scroll::{Bar, BarId, OnDragging, Placement, Style};
+use crate::ui::scroll::{
+    self, Bar, BarId, Motion, OnDragging, Placement, ScrollTarget, Style, WheelAxes,
+};
+use diff::Diff;
 use ely_core::{
     buttons::{Button, ButtonVariant},
     motion::Spinner,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    Context, IntoElement, ListHorizontalSizingBehavior, Render, Task, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    Context, IntoElement, Pixels, Render, ScrollHandle, Task, UniformListScrollHandle, Window, div,
+    prelude::*, px,
 };
-use std::{ops::Range, rc::Rc, sync::Arc};
+use navigator::Navigator;
+use std::{rc::Rc, sync::Arc};
 
 pub struct FilesView {
     session: FilesSession,
@@ -34,10 +42,19 @@ pub struct FilesView {
     failure: Option<(u32, RepositoryError)>,
     diff_scroll: UniformListScrollHandle,
     file_scroll: UniformListScrollHandle,
+    diff_motion: Motion<ScrollHandle>,
+    file_motion: Motion<ScrollHandle>,
+    diff: Diff,
+    navigator: Navigator,
+    body_width: Pixels,
 }
 
 impl FilesView {
     pub fn new(session: FilesSession, executor: Arc<BackgroundExecutor>) -> Self {
+        let diff_scroll = UniformListScrollHandle::new();
+        let file_scroll = UniformListScrollHandle::new();
+        let diff_motion = Motion::new(diff_scroll.0.borrow().base_handle.clone());
+        let file_motion = Motion::new(file_scroll.0.borrow().base_handle.clone());
         Self {
             session,
             executor,
@@ -49,8 +66,13 @@ impl FilesView {
             request: None,
             receiver: None,
             failure: None,
-            diff_scroll: UniformListScrollHandle::new(),
-            file_scroll: UniformListScrollHandle::new(),
+            diff_scroll,
+            file_scroll,
+            diff_motion,
+            file_motion,
+            diff: Diff::new(),
+            navigator: Navigator::new(),
+            body_width: px(560.),
         }
     }
 
@@ -61,7 +83,8 @@ impl FilesView {
         self.session = session;
         self.page = None;
         self.failure = None;
-        self.reset_selection();
+        self.reset_filter(cx);
+        self.reset_selection(cx);
         if self.active {
             self.load(1, cx);
         }
@@ -141,7 +164,7 @@ impl FilesView {
                 if &scoped.context == self.session.context() && scoped.value.number == number =>
             {
                 self.page = Some(scoped.value);
-                self.reset_selection();
+                self.reset_selection(cx);
             }
             Ok(_) => {
                 self.failure = Some((
@@ -162,7 +185,7 @@ impl FilesView {
                     )
                 ) {
                     self.page = None;
-                    self.reset_selection();
+                    self.reset_selection(cx);
                 }
                 self.failure = Some((number, error));
             }
@@ -175,186 +198,23 @@ impl FilesView {
             source.cancel();
         }
         self.receiver = None;
+        self.diff.cancel();
+        self.diff_motion.cancel();
+        self.file_motion.cancel();
     }
 
-    fn reset_selection(&mut self) {
+    fn reset_selection(&mut self, cx: &mut Context<Self>) {
         self.select_file(0);
-        self.file_scroll = UniformListScrollHandle::new();
+        self.reset_navigator(cx);
     }
 
     fn select_file(&mut self, index: usize) {
         self.selected = index;
-        self.diff_scroll = UniformListScrollHandle::new();
-        self.widest_row = None;
-        self.widest_text = gpui::Pixels::ZERO;
+        self.reset_diff();
     }
 
     fn file(&self) -> Option<&File> {
         self.page.as_ref()?.files.get(self.selected)
-    }
-
-    fn render_file(&self, index: usize, cx: &mut Context<Self>) -> gpui::Div {
-        let file = &self.page.as_ref().expect("file list is loaded").files[index];
-        let label = format!("{}  {}", status(&file.status), visible_text(&file.filename));
-        div()
-            .debug_selector(move || format!("pr-file-{index}"))
-            .child(
-                Button::new(("pr-file", index), label)
-                    .full_width()
-                    .variant(if index == self.selected {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .size(ControlSize::Sm)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.selected != index {
-                            view.select_file(index);
-                            cx.notify();
-                        }
-                    })),
-            )
-    }
-
-    fn render_diff(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let mut pane = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden();
-        let Some(file) = self.file() else {
-            return pane;
-        };
-        let mut path = div()
-            .id("pr-diff-file-path")
-            .flex_shrink_0()
-            .overflow_x_scroll()
-            .flex()
-            .flex_col()
-            .p_2()
-            .font_family(theme.mono_family.clone())
-            .whitespace_nowrap();
-        if let Some(previous) = &file.previous_filename {
-            path = path.child(div().child(format!("{} →", visible_text(previous))));
-        }
-        pane = pane.child(path.child(visible_text(&file.filename))).child(
-            div()
-                .px_2()
-                .pb_2()
-                .text_sm()
-                .text_color(theme.colors.fg_muted)
-                .child(format!(
-                    "{}  +{} −{}",
-                    status(&file.status),
-                    file.additions,
-                    file.deletions
-                )),
-        );
-        let (rows, partial) = match &file.patch {
-            Patch::Unavailable => {
-                return pane.child(
-                    div()
-                        .debug_selector(|| "pr-text-diff-unavailable".into())
-                        .p_2()
-                        .child("Text diff unavailable."),
-                );
-            }
-            Patch::Text { rows, partial } => (rows, *partial),
-        };
-        if partial {
-            pane = pane.child(div().p_2().text_sm().child(if rows.is_empty() {
-                "The text patch could not be displayed."
-            } else {
-                "This text patch is incomplete."
-            }));
-        }
-        if rows.is_empty() {
-            return pane;
-        }
-        let list = uniform_list(
-            "pr-diff-lines",
-            rows.len(),
-            cx.processor(|view, range: Range<usize>, _, cx| {
-                let Some(File {
-                    patch: Patch::Text { rows, .. },
-                    ..
-                }) = view.file()
-                else {
-                    return Vec::new();
-                };
-                let theme = cx.theme();
-                range
-                    .map(|index| {
-                        let row = &rows[index];
-                        let colors = &theme.colors;
-                        let color = match row.kind {
-                            RowKind::Addition => colors.success,
-                            RowKind::Deletion => colors.danger,
-                            RowKind::Context => colors.fg,
-                            RowKind::Header | RowKind::Note => colors.fg_muted,
-                        };
-                        let number = |line: Option<u64>| {
-                            div()
-                                .w(px(64.))
-                                .flex_shrink_0()
-                                .text_right()
-                                .pr_2()
-                                .text_color(colors.fg_muted)
-                                .child(line.map_or_else(String::new, |line| line.to_string()))
-                        };
-                        div()
-                            .debug_selector(move || format!("pr-diff-row-{index}"))
-                            .flex()
-                            .items_center()
-                            .h(px(24.))
-                            .font_family(theme.mono_family.clone())
-                            .text_sm()
-                            .whitespace_nowrap()
-                            .text_color(color)
-                            .child(number(row.old))
-                            .child(number(row.new))
-                            .child({
-                                let entity = cx.entity().downgrade();
-                                // Text layout accounts for fallbacks and expanded escapes. Keep the
-                                // measured row as a sizing reference after it scrolls out of view.
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .on_children_prepainted(move |bounds, window, cx| {
-                                        if let Some(text) = bounds.first() {
-                                            let grew = entity
-                                                .update(cx, |view, _| {
-                                                    if text.size.width <= view.widest_text {
-                                                        return false;
-                                                    }
-                                                    view.widest_text = text.size.width;
-                                                    view.widest_row = Some(index);
-                                                    true
-                                                })
-                                                .unwrap_or(false);
-                                            if grew {
-                                                window.request_animation_frame();
-                                            }
-                                        }
-                                    })
-                                    .child(format!(
-                                        "{}{}",
-                                        row.kind.prefix(),
-                                        visible_text(&row.text)
-                                    ))
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.diff_scroll)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .with_width_from_item(self.widest_row)
-        .size_full();
-        pane.child(scroll_region(list, &self.diff_scroll, "pr-diff", true, cx))
     }
 }
 
@@ -365,7 +225,7 @@ impl Drop for FilesView {
 }
 
 impl Render for FilesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let root = div()
             .size_full()
@@ -386,6 +246,14 @@ impl Render for FilesView {
                     .child("Files are unavailable for the current account."),
             );
         }
+        let now = cx.background_executor().now();
+        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+        let files_moving = self.file_motion.tick(now, reduced);
+        let diff_moving = self.diff_motion.tick(now, reduced);
+        let wrapped_moving = self.diff.wrapped_motion.tick(now, reduced);
+        if files_moving || diff_moving || wrapped_moving {
+            window.request_animation_frame();
+        }
         let mut actions = div()
             .flex()
             .items_center()
@@ -394,6 +262,25 @@ impl Render for FilesView {
             .p_2()
             .flex_shrink_0();
         if let Some(page) = &self.page {
+            if !page.files.is_empty() {
+                actions = actions.child(
+                    Button::new(
+                        "pr-toggle-navigator",
+                        if self.navigator.shown {
+                            "Hide files"
+                        } else {
+                            "Show files"
+                        },
+                    )
+                    .size(ControlSize::Sm)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.navigator.shown = !view.navigator.shown;
+                        view.file_motion.cancel();
+                        cx.notify();
+                    })),
+                );
+            }
             if page.number > 1 {
                 actions = actions.child(page_button(
                     "pr-files-prev",
@@ -452,65 +339,87 @@ impl Render for FilesView {
                     }),
             );
         }
-        let files = uniform_list(
-            "pr-files-list",
-            page.files.len(),
-            cx.processor(|view, range: Range<usize>, _, cx| {
-                range
-                    .map(|index| view.render_file(index, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.file_scroll)
-        .size_full();
-        root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(232.))
-                        .max_w(gpui::relative(0.4))
-                        .h_full()
-                        .flex_shrink_0()
-                        .border_r_1()
-                        .border_color(cx.theme().colors.border)
-                        .child(scroll_region(
-                            files,
-                            &self.file_scroll,
-                            "pr-files",
-                            false,
-                            cx,
-                        )),
-                )
-                .child(self.render_diff(cx)),
-        )
+        let width = self.body_width.min(window.viewport_size().width);
+        let maximum = width * 0.42;
+        let stacked = width < px(560.);
+        let navigator_width = if stacked {
+            width
+        } else {
+            self.navigator.width.min(maximum)
+        };
+        let mut body = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .overflow_hidden()
+            .when(stacked, |el| el.flex_col());
+        if self.navigator.shown {
+            let navigator = self.navigator(navigator_width, window, cx);
+            if stacked {
+                body = body.child(
+                    navigator
+                        .h(self.navigator.stacked_height())
+                        .max_h(gpui::relative(0.38))
+                        .border_b_1()
+                        .border_color(cx.theme().colors.border),
+                );
+            } else {
+                body = body
+                    .child(navigator.h_full())
+                    .child(self.sash(navigator_width, cx));
+            }
+        }
+        let entity = cx.entity().downgrade();
+        root.child(body.child(self.render_diff(window, cx)))
+            .on_children_prepainted(move |bounds, window, cx| {
+                if let Some(body) = bounds.get(1) {
+                    let changed = entity
+                        .update(cx, |view, _| {
+                            if view.body_width == body.size.width {
+                                return false;
+                            }
+                            view.body_width = body.size.width;
+                            true
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        window.request_animation_frame();
+                    }
+                }
+            })
     }
 }
 
-fn scroll_region(
-    list: gpui::UniformList,
-    scroll: &UniformListScrollHandle,
+fn scroll_region<T: ScrollTarget + Clone + 'static>(
+    list: impl IntoElement,
+    motion: &Motion<T>,
     name: &'static str,
-    horizontal: bool,
+    axes: WheelAxes,
     cx: &Context<FilesView>,
 ) -> gpui::Div {
     use gpui::Axis::{Horizontal, Vertical};
-    let handle = scroll.0.borrow().base_handle.clone();
-    let metrics =
-        |handle: &gpui::ScrollHandle| (handle.bounds(), handle.max_offset(), handle.offset());
-    let before = metrics(&handle);
-    let after_layout = handle.clone();
+    let horizontal = matches!(axes, WheelAxes::Both);
+    let metrics = |target: &Motion<T>| {
+        (
+            target.viewport_bounds(),
+            target.max_offset(),
+            target.offset(),
+        )
+    };
+    let before = metrics(motion);
+    let after_layout = motion.clone();
     let entity = cx.entity().downgrade();
+    let drag_motion = motion.clone();
     let on_drag: OnDragging = Rc::new(move |_, _, _, cx| {
+        drag_motion.cancel();
         let _ = entity.update(cx, |_, cx| cx.notify());
     });
     let placement = Placement::overlay(1.5, 8.0);
     let bar = |axis, id, placement| {
         Bar {
-            target: &handle,
+            target: motion,
             id: BarId {
                 owner: cx.entity_id(),
                 name: id,
@@ -524,12 +433,20 @@ fn scroll_region(
         .render(cx)
     };
     let entity = cx.entity().downgrade();
+    let clock = cx.background_executor().clone();
     div()
         .size_full()
         .min_h_0()
+        .debug_selector(move || format!("{name}-viewport"))
         .relative()
         .overflow_hidden()
         .child(list)
+        .child(scroll::wheel_overlay_with(
+            name,
+            axes,
+            motion.clone(),
+            move || clock.now(),
+        ))
         .child(bar(
             Vertical,
             name,
@@ -608,16 +525,20 @@ fn error_message(error: &RepositoryError) -> &'static str {
 fn visible_text(text: &str) -> String {
     let mut display = String::with_capacity(text.len());
     for character in text.chars() {
-        match character {
-            '\t' => display.push_str("    "),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => display.extend(character.escape_unicode()),
-            character if character.is_control() => display.extend(character.escape_default()),
-            character => display.push(character),
-        }
+        append_visible_char(&mut display, character);
     }
     display
+}
+
+fn append_visible_char(display: &mut String, character: char) {
+    match character {
+        '\t' => display.push_str("    "),
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => display.extend(character.escape_unicode()),
+        character if character.is_control() => display.extend(character.escape_default()),
+        character => display.push(character),
+    }
 }
