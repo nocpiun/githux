@@ -38,7 +38,13 @@ fn summary_with(
         number,
         title: title.into(),
         state,
-        author: author.map(str::to_owned),
+        metadata: crate::domain::work_item::RowMetadata {
+            author: author.map(|login| crate::domain::work_item::RowAuthor {
+                login: login.into(),
+            }),
+            ..Default::default()
+        },
+        merged_at: None,
         head: DynamicRef::new("feature/x").unwrap(),
         base: DynamicRef::new("main").unwrap(),
         created_at: "2026-11-01T00:00:00Z".into(),
@@ -674,12 +680,12 @@ fn row_display_fields_cover_state_author_title_and_update_time() {
     let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
     let row = draft.row(now);
     assert_eq!(row.title, "Untitled pull request");
-    assert_eq!(row.state_label, "Draft");
-    assert_eq!(row.author, None);
+    assert_eq!(row.state.label(), "Draft");
+    assert_eq!(draft.metadata.author_login(), None);
     assert_eq!(row.head, "feature/x");
     assert_eq!(row.base, "main");
     assert_eq!(row.updated, "Just now");
-    assert_eq!(row.updated_tooltip, "1970-01-01T00:01:00Z");
+    assert_eq!(row.updated_tooltip, "Updated 1970-01-01T00:01:00Z");
 
     let merged = summary_with(
         2,
@@ -691,9 +697,16 @@ fn row_display_fields_cover_state_author_title_and_update_time() {
     );
     let row = merged.row(now);
     assert_eq!(row.title, "Merged change");
-    assert_eq!(row.state_label, "Merged");
-    assert_eq!(row.author.as_deref(), Some("octocat"));
+    assert_eq!(row.state.label(), "Merged");
+    assert_eq!(merged.metadata.author_login(), Some("octocat"));
     assert_eq!(row.updated, "Time unavailable");
+    let merged = PullSummary {
+        merged_at: Some("1970-01-01T00:00:00Z".into()),
+        ..merged
+    };
+    let row = merged.row(now);
+    assert_eq!(row.updated, "1 minute ago");
+    assert_eq!(row.updated_tooltip, "Merged 1970-01-01T00:00:00Z");
 }
 
 fn cached_reader(fixture: &Fixture) -> (tempfile::TempDir, CachedPageReadSession) {
@@ -1019,7 +1032,7 @@ async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the
         "the later page's fields win"
     );
     assert_eq!(rows[0].title, "Merged now");
-    assert_eq!(rows[0].author.as_deref(), Some("reviewer"));
+    assert_eq!(rows[0].metadata.author_login(), Some("reviewer"));
     assert_eq!(rows[1].number, 12);
 
     // The online append honours exactly the same fold.
@@ -1071,5 +1084,5 @@ async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the
     assert_eq!(online.rows()[0].id, rows[0].id);
     assert_eq!(online.rows()[0].state, rows[0].state);
     assert_eq!(online.rows()[0].title, rows[0].title);
-    assert_eq!(online.rows()[0].author, rows[0].author);
+    assert_eq!(online.rows()[0].metadata.author, rows[0].metadata.author);
 }

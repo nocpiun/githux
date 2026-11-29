@@ -988,21 +988,37 @@ fn pull_request_rows_also_render_relative_time_from_the_same_row(cx: &mut TestAp
     );
 }
 
-/// A title becomes the row's detail target only when the host installed a callback, and it always
-/// reports the clicked row's own repository and number. Pull Request rows get the same treatment
-/// the Issue list has, which is what lets the global PR list open its Conversation.
+/// Exercise the list's real pointer and keyboard paths with a connected detail host.
 #[gpui::test]
-fn pull_request_titles_report_their_own_row_identity(cx: &mut TestAppContext) {
-    let (fixture, view, cx) = open_kind(cx, Scene::Mixed, WorkItemKind::PullRequest);
-    cx.simulate_resize(size(px(1000.0), px(700.0)));
+fn global_issue_rows_report_their_own_identity(cx: &mut TestAppContext) {
+    check_work_item_row(WorkItemKind::Issue, 640.0, cx);
+}
+
+#[gpui::test]
+fn global_pull_request_rows_report_their_own_identity(cx: &mut TestAppContext) {
+    check_work_item_row(WorkItemKind::PullRequest, 1000.0, cx);
+}
+
+fn check_work_item_row(kind: WorkItemKind, width: f32, cx: &mut TestAppContext) {
+    let (fixture, view, cx) = open_kind(cx, Scene::Mixed, kind);
+    cx.simulate_resize(size(px(width), px(700.0)));
     cx.run_until_parked();
-    let rows = view.read_with(cx, |view, _| view.controller.rows.clone());
-    let first = rows[0].clone();
-    assert_eq!(first.kind, WorkItemKind::PullRequest);
+    let first = view.read_with(cx, |view, _| view.controller.rows[0].clone());
+    assert_eq!(first.kind, kind);
 
     let opened = Rc::new(RefCell::new(Vec::new()));
+    let authors = Rc::new(RefCell::new(Vec::new()));
+    let repositories = Rc::new(RefCell::new(Vec::new()));
     let sink = opened.clone();
     view.update(cx, |view, cx| {
+        let repositories = repositories.clone();
+        view.on_repository(Rc::new(move |navigation, _, _| {
+            repositories.borrow_mut().push(navigation.repository)
+        }));
+        let authors = authors.clone();
+        view.on_author(Rc::new(move |_, login, _, _| {
+            authors.borrow_mut().push(login)
+        }));
         view.on_open(Rc::new(move |navigation, _, _| {
             sink.borrow_mut()
                 .push((navigation.repository.clone(), navigation.number));
@@ -1011,17 +1027,48 @@ fn pull_request_titles_report_their_own_row_identity(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let title = cx
-        .debug_bounds(Box::leak(
-            format!("work-title-{}", first.id).into_boxed_str(),
-        ))
-        .expect("title is an activation target once the host connects it");
-    cx.simulate_click(title.center(), Modifiers::none());
+    let selector =
+        |name| Box::leak(format!("{name}-{}", first.id).into_boxed_str()) as &'static str;
+    for name in ["work-title", "work-icon", "work-number"] {
+        let target = cx.debug_bounds(selector(name)).expect(name);
+        cx.simulate_click(target.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+    let row = cx.debug_bounds(selector("work-item")).unwrap();
+    cx.simulate_click(
+        gpui::point(row.right() - px(16.0), row.bottom() - px(3.0)),
+        Modifiers::none(),
+    );
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(opened.borrow().len(), 1);
-    let (repository, number) = opened.borrow()[0].clone();
-    assert_eq!(repository, first.repository);
-    assert_eq!(number, first.number);
+    assert_eq!(
+        *opened.borrow(),
+        vec![(first.repository.clone(), first.number); 5]
+    );
+    let author_selector = Box::leak(format!("work-item-{}-author", first.id).into_boxed_str());
+    let author = cx.debug_bounds(author_selector).expect("author link");
+    cx.simulate_click(author.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(authors.borrow().as_slice(), ["synthetic-author"]);
+    assert_eq!(opened.borrow().len(), 5);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
+    for (expected_details, expected_repos, expected_authors) in [(6, 0, 1), (6, 1, 1), (6, 1, 2)] {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().len(), expected_details);
+        assert_eq!(repositories.borrow().len(), expected_repos);
+        assert_eq!(authors.borrow().len(), expected_authors);
+    }
+    assert_eq!(
+        repositories.borrow().as_slice(),
+        std::slice::from_ref(&first.repository)
+    );
+    opened.borrow_mut().clear();
 
     // Selection alone is not navigation, and the repository link keeps its own destination.
     view.update(cx, |view, cx| {
@@ -1029,7 +1076,7 @@ fn pull_request_titles_report_their_own_row_identity(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow().is_empty());
     let repo = cx
         .debug_bounds(Box::leak(
             format!("work-repo-{}", first.id).into_boxed_str(),
@@ -1037,9 +1084,8 @@ fn pull_request_titles_report_their_own_row_identity(cx: &mut TestAppContext) {
         .expect("repository link");
     cx.simulate_click(repo.center(), Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(
-        opened.borrow().len(),
-        1,
+    assert!(
+        opened.borrow().is_empty(),
         "the repository link must not also open the detail route"
     );
     assert!(!fixture.transport.requests().is_empty());
@@ -1057,7 +1103,7 @@ fn pull_request_titles_report_their_own_row_identity(cx: &mut TestAppContext) {
         .expect("title bounds");
     cx.simulate_click(plain.center(), Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(opened.borrow().len(), 1);
+    assert!(opened.borrow().is_empty());
 }
 
 /// A stale title activation must be inert. Both the component and the Shell host re-check the

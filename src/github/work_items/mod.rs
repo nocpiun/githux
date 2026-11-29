@@ -37,9 +37,16 @@ struct RawItem {
     number: u64,
     title: String,
     state: String,
+    #[serde(default)]
     updated_at: String,
     repository_url: String,
     pull_request: Option<PullRequest>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    state_reason: Option<String>,
+    #[serde(flatten)]
+    metadata: RowMetadata,
 }
 #[derive(Deserialize)]
 struct PullRequest {
@@ -51,13 +58,13 @@ enum MergeStatus {
     #[default]
     Unknown,
     Unmerged,
-    Merged,
+    Merged(String),
 }
 fn merge_status<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<MergeStatus, D::Error> {
     Ok(match Option::<String>::deserialize(deserializer)? {
-        Some(value) if !value.trim().is_empty() => MergeStatus::Merged,
+        Some(value) if !value.trim().is_empty() => MergeStatus::Merged(value),
         Some(_) => MergeStatus::Unknown,
         None => MergeStatus::Unmerged,
     })
@@ -314,7 +321,7 @@ pub async fn fetch_page(
         let state = match raw.state.as_str() {
             "open" => ItemState::Open,
             "closed" => match raw.pull_request.as_ref().map(|pr| &pr.merged_at) {
-                Some(MergeStatus::Merged) => ItemState::Merged,
+                Some(MergeStatus::Merged(_)) => ItemState::Merged,
                 Some(MergeStatus::Unknown) => ItemState::Unknown,
                 Some(MergeStatus::Unmerged) | None => ItemState::Closed,
             },
@@ -337,6 +344,13 @@ pub async fn fetch_page(
                 },
                 state,
                 updated_at: raw.updated_at,
+                draft: raw.draft,
+                state_reason: raw.state_reason,
+                merged_at: raw.pull_request.and_then(|pull| match pull.merged_at {
+                    MergeStatus::Merged(time) => Some(time),
+                    _ => None,
+                }),
+                metadata: raw.metadata,
             });
         }
     }

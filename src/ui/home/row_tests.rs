@@ -309,11 +309,7 @@ fn check_rendered_rows(
                 "fixture needs real trailing blank space"
             );
             actions.borrow_mut().clear();
-            let blank = if width >= 640.0 {
-                point(repo.left() + measured + px(4.0), repo.center().y)
-            } else {
-                point((repo.right() + state.left()) / 2.0, repo.center().y)
-            };
+            let blank = point((repo.right() + state.left()) / 2.0, repo.center().y);
             hover_settle(blank, cx);
             assert!(
                 !cx.update(|_, cx| cx
@@ -328,7 +324,9 @@ fn check_rendered_rows(
             );
             cx.simulate_click(blank, Modifiers::none());
             cx.run_until_parked();
-            assert!(actions.borrow().is_empty(), "blank metadata navigated");
+            assert!(
+                matches!(actions.borrow().as_slice(), [HomeAction::ActivateWorkItem(item)] if item.number == 1136)
+            );
             if width >= 640.0 {
                 assert!(
                     (repo.size.width - measured).abs() <= px(1.0),
@@ -369,7 +367,14 @@ fn check_rendered_rows(
             assert!(cx.debug_bounds("home-title-0-tooltip").is_none());
             cx.simulate_click(blank_title, Modifiers::none());
             cx.run_until_parked();
-            assert!(actions.borrow().is_empty(), "blank title activated");
+            assert!(
+                matches!(actions.borrow().as_slice(), [HomeAction::ActivateWorkItem(item)] if item.number == 1136)
+            );
+            actions.borrow_mut().clear();
+            cx.simulate_keystrokes("enter");
+            assert!(
+                matches!(actions.borrow().as_slice(), [HomeAction::ActivateWorkItem(item)] if item.number == 1136)
+            );
             hover_settle(title.center(), cx);
             assert!(cx.debug_bounds("home-title-0-tooltip").is_some());
             click("home-title-0", cx);

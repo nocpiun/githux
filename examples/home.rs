@@ -391,6 +391,8 @@ fn item(index: usize) -> HomeItem {
         html_url: String::new(),
         state: "open".to_string(),
         updated_at: fixture_time(index).unwrap_or_default(),
+        draft: index == 1,
+        metadata: Default::default(),
         repository: HomeRepositoryRef {
             owner: "synthetic-owner".to_string(),
             name: format!("repository-{}", index % 3),

@@ -57,13 +57,33 @@ fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
     let offset = page.read_with(cx, |page, _| {
         page.issues.list_scroll.0.borrow().base_handle.offset()
     });
-    let last = cx
-        .debug_bounds("repository-issue-title-69")
-        .expect("last issue is reachable");
-    cx.simulate_click(last.center(), Modifiers::none());
+    for selector in [
+        "repository-issue-title-69",
+        "repository-issue-icon-69",
+        "repository-issue-number-69",
+    ] {
+        let target = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(target.center(), Modifiers::none());
+        assert!(
+            matches!(actions.borrow().as_slice(), [PageAction::OpenIssue { locator, number: 69, .. }] if locator.name() == "ledger")
+        );
+        actions.borrow_mut().clear();
+    }
+    let author = cx.debug_bounds("repository-issue-69-author").unwrap();
+    cx.simulate_click(author.center(), Modifiers::none());
     assert!(
-        matches!(&actions.borrow()[..], [PageAction::OpenIssue { locator, number: 69, .. }] if locator.name() == "ledger")
+        matches!(actions.borrow().as_slice(), [PageAction::OpenWorkItemAuthor { login, .. }] if login == "fixture-issue-author")
     );
+    actions.borrow_mut().clear();
+    let row = cx.debug_bounds("repository-issue-69").unwrap();
+    cx.simulate_click(
+        gpui::point(row.right() - gpui::px(20.0), row.center().y),
+        Modifiers::none(),
+    );
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [PageAction::OpenIssue { number: 69, .. }]
+    ));
     page.update(cx, |page, cx| page.suspend(cx));
     frames(cx);
     page.read_with(cx, |page, _| {
@@ -143,6 +163,8 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
         rows: vec![IssueRow {
             number: 42,
             title: "Cached issue".into(),
+            state_reason: None,
+            metadata: Default::default(),
             updated_at: "2026-11-01T12:00:00Z".into(),
         }],
         next: None,

@@ -166,7 +166,7 @@ async fn open_draft_merged_and_closed_without_merge_stay_distinct() {
     assert_eq!(page.pulls[2].state.label(), "Merged");
     assert!(page.pulls[0].state.is_open());
     assert!(!page.pulls[3].state.is_open());
-    assert_eq!(page.pulls[2].author.as_deref(), Some("octocat"));
+    assert_eq!(page.pulls[2].metadata.author_login(), Some("octocat"));
     assert_eq!(page.completeness, Completeness::Complete);
 }
 

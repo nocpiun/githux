@@ -19,6 +19,7 @@
 | 分页 | `per_page`（默认 30，上限 100）+ `page`；校验 `Link` 的 `next` 与 `last` 后用页码重新构造请求 | 同页 `per_page`/`page`；[分页说明](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) |
 | 总数量 | 不假设存在；只以“是否有下一页”表达完整性 | 该端点响应为数组，没有 `total_count` |
 | 行状态 | 由 `state` + `draft` + `merged_at` 推导 | 响应 schema：`state` 必填、`draft` 可选布尔、`merged_at` 必填可空 |
+| 元数据 | REST 页提供作者、GitHub 色标签及更新时间和合并时间。缺少普通评论数的行使用同账户的一次有界 GraphQL `nodes(ids:)` 读取 `PullRequest.comments.totalCount` | [PullRequest GraphQL 类型](https://docs.github.com/en/graphql/reference/pulls#pullrequest) |
 
 分页续链的实测形状（2026-11-26，公开仓库只读请求）：GitHub 把 `Link: rel="next"` 改写成
 `/repositories/{id}/pulls?...`，并会省略 `sort`/`direction`。因此适配器不按链接直接请求，而是要求：
@@ -62,7 +63,7 @@
 `RepositoryTab::PullRequests` 现在有内容，复用 Issue 列表已经建立的页面约定，而不是另起一套框架：
 
 - **读取**：`PullListModel` 绑定 `PullListSession`（`RepositorySession` 的凭据、epoch、并发与取消路径）。页面在 Tab 激活、刷新、筛选变化时投递请求；回复经 `mpsc` 回到 GPUI 线程后由模型复核代次、账户上下文、仓库 id、筛选与页号。
-- **呈现**：分段筛选控件 `repository-pull-state`（单击 Open/Closed），行使用共享的 `work_item_row`（`Glyph::PullRequest`）。状态文字由行携带的 `state_label` 决定而不是由颜色推导：Draft 保持 open 色但**可见文字为 Draft**，Merged 为 accent，Closed 为 muted。元信息显示作者与相对更新时间，tooltip/aria 带 `base ← head`。
+- **呈现**：分段筛选控件 `repository-pull-state`（Open/Closed），条目使用[共享工作条目组件](global-work-items.md#共享工作条目组件)。标题 tooltip 与无障碍名称提供 `base ← head`。已合并 PR 优先显示合并时间。评论查询失败时，行和分页仍可用，未知评论数省略。旧快照继续回放，含评论投影的快照可离线显示已保存数值。
 - **分页**：共用紧凑分页栏，每页请求 30 条。已读页可直接返回。合法 `rel="last"` 确认可直达范围，首屏提供页 3 与末页（有跳过的页时显示省略号），跳页只读取目标页。缺少可信范围或响应不完整时，仅提供已读页与已确认的 Next。读取失败保留当前页和游标，Retry 继续同一页。追加页的完整性（SSO/非法分页）与前一页合并，只有成功替换整表时才重置，避免后一页成功把前页缺失“洗掉”。
 - **空态**：首屏成功、零行、无续页且完整性为 `Complete` 时显示 “No open pull requests” 或 “No closed pull requests”。失败、SSO/非法分页 partial 与加载中各有自己的呈现，不冒充空结果。
 - **打开**：行或 Enter 产生 `PageAction::OpenPullRequest { context, locator, number }`；宿主在 `RepoService::is_current` 通过后打开应用内 `Route::PullRequest`（Conversation）。同号 Issue 不会被当成 PR，反向亦然。筛选切换、替换页与刷新会清空宿主行选中；Enter 只作用于仍能索引当前行的选中项，过期索引被丢弃而不是打开任意一行。
@@ -81,7 +82,7 @@
 
 离线 fixture 覆盖：
 
-- 请求只到 `/repos/{owner}/{repo}/pulls`，显式发送 `state/sort/direction/per_page/page`，不访问 search；仓库 A/B 同号 PR 行与游标互不串用。
+- 请求以 `/repos/{owner}/{repo}/pulls` 与显式 `state/sort/direction/per_page/page` 维持原分页。每个含缺失计数的页至多附带一次 GraphQL 评论查询。仓库 A/B 同号 PR 行与游标互不串用。
 - Open/Draft/Merged/Closed 四态；未知 state 与 open+merged_at 拒绝。
 - 有效 `Link` 续页；另一主机、另一仓库、另一筛选、回退页、跳页都变成 partial 而不是丢行或改变查询；SSO partial 保留行。
 - 401/404/5xx/限流分类；超限 body、非 JSON、超大页、单页重复 id 拒绝；取消不消耗响应。

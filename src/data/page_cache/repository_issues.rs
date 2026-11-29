@@ -160,9 +160,24 @@ impl CachedPageReadSession {
             parameters,
             cancel,
             |session| async move {
-                let result = session
+                let mut result = session
                     .repository_issues(repository, filter, cursor, request_cancel.clone())
                     .await;
+                if matches!(mode, PageReadMode::Offline)
+                    && matches!(
+                        &result,
+                        Err(RepositoryError::GitHub(GitHubError::Network { .. }))
+                    )
+                {
+                    result = session
+                        .replay_previous_repository_issues(
+                            repository,
+                            filter,
+                            cursor,
+                            request_cancel.clone(),
+                        )
+                        .await;
+                }
                 if matches!(mode, PageReadMode::Offline)
                     && cursor.is_none()
                     && matches!(

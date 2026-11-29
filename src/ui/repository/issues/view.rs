@@ -15,8 +15,8 @@ use gpui::{
 use super::super::RepositoryPage;
 use crate::github::repository_issues::{IssueFilter, IssueRow};
 use crate::ui::{
-    compact_status, page_layout, relative_time, scroll,
-    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
+    compact_status, page_layout, scroll,
+    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors},
     work_list_pager::{self, PagerOptions},
 };
 
@@ -195,6 +195,7 @@ impl RepositoryPage {
                                 page.issues.filter,
                                 page.issues.selected == Some(first + index),
                                 now,
+                                page,
                                 cx,
                             );
                             let trailing = (index + 1 == end && end < last).then(|| {
@@ -203,6 +204,7 @@ impl RepositoryPage {
                                     page.issues.filter,
                                     page.issues.selected == Some(first + end),
                                     now,
+                                    page,
                                     cx,
                                 )
                             });
@@ -329,50 +331,43 @@ fn issue_row(
     filter: IssueFilter,
     selected: bool,
     now: SystemTime,
+    page: &RepositoryPage,
     cx: &Context<RepositoryPage>,
 ) -> AnyElement {
     let number = item.number;
-    let tone = Tone::from_state(filter.value());
+    let status = Glyph::Issue.status(filter.value(), false, item.state_reason.as_deref());
+    let (updated_label, updated_tooltip) = work_item_row::time(&item.updated_at, None, now);
     let weak = cx.weak_entity();
     let open = Rc::new(move |window: &mut Window, cx: &mut App| {
         let _ = weak.update(cx, |page, cx| page.open_issue(filter, number, window, cx));
     });
-    let open_title = open.clone();
     work_item_row::render(
         Row {
             selectors: Selectors {
                 row: format!("repository-issue-{number}"),
                 title: format!("repository-issue-title-{number}"),
                 title_line: None,
-                icon: None,
+                icon: Some(format!("repository-issue-icon-{number}")),
                 metadata: None,
-                number: None,
+                number: Some(format!("repository-issue-number-{number}")),
                 repository: None,
                 owner: None,
                 updated: None,
             },
-            glyph: Glyph::Issue,
-            state_label: None,
-            tone,
+            status: status.clone(),
+            metadata: &item.metadata,
+            on_author: page.work_item_author_action(&item.metadata, cx),
             number,
             title: item.title.clone(),
             title_tooltip: item.title.clone(),
             repository: RepositoryLink::Omitted,
-            updated_label: relative_time::relative(Some(&item.updated_at), now),
-            updated_tooltip: item.updated_at.clone(),
-            aria: format!(
-                "Issue #{number} {}, {}, {}",
-                item.title,
-                tone.label(),
-                item.updated_at
-            ),
+            updated_label,
+            updated_tooltip,
+            aria: format!("Issue #{number} {}, {}", item.title, status.label),
             selected,
             show_selected_bar: false,
-            on_row_click: Some(open),
-            on_title_click: Some(Rc::new(move |_, window, cx| open_title(window, cx))),
-            // The repository Issues list keeps the title as its single activation target; the
-            // icon and number stay decorative here (the Home column opts in separately).
-            on_identity_click: None,
+            on_row_click: None,
+            on_title_click: Some(Rc::new(move |_, window, cx| open(window, cx))),
         },
         cx,
     )

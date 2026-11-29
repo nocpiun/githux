@@ -73,11 +73,16 @@ struct SearchItem {
     /// deserializes as optional and is normalized in [`convert_item`].
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
     updated_at: String,
     repository_url: String,
     /// Present (as an object) only for pull requests.
     #[serde(default)]
     pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(flatten)]
+    metadata: crate::domain::work_item::RowMetadata,
 }
 
 /// Search for issues and pull requests the caller's login participates in.
@@ -346,6 +351,8 @@ fn convert_item(raw: SearchItem) -> Result<Option<HomeItem>, HomeError> {
         state: state.to_string(),
         updated_at: raw.updated_at,
         repository: parse_repository_url(&raw.repository_url)?,
+        draft: raw.draft,
+        metadata: raw.metadata,
     }))
 }
 

@@ -71,14 +71,18 @@ async fn every_page_actually_read_is_restored_under_its_first_page_generation() 
     let limits = PullListLimits::default();
     let repository = identity("first", 12);
     let collection = new_collection_generation();
+    let initial_requests = fixture.mock.recorded_requests().await.len();
+    let rows = [42, 41].map(|number| {
+        let mut row = pull(number, "Page one");
+        row["node_id"] = serde_json::json!(format!("synthetic-{number}"));
+        row["labels"] = serde_json::json!([{"name":"bug","color":"d73a4a"}]);
+        row
+    });
     fixture
         .mock
-        .enqueue(Ok(page_response(
-            12,
-            serde_json::json!([pull(42, "Page one"), pull(41, "Page one second row")]),
-            Some(2),
-        )))
+        .enqueue(Ok(page_response(12, serde_json::json!(rows), Some(2))))
         .await;
+    fixture.enqueue(r#"{"data":{"nodes":[{"id":"synthetic-42","number":42,"comments":{"totalCount":0}},{"id":"synthetic-41","number":41,"comments":{"totalCount":18}}]}}"#).await;
     let first = cached
         .repository_pulls_online(
             &repository,
@@ -91,15 +95,21 @@ async fn every_page_actually_read_is_restored_under_its_first_page_generation() 
         .await
         .unwrap();
     assert_eq!(first.pulls.len(), 2);
-
+    assert_eq!(first.pulls[0].metadata.comments, Some(0));
+    assert_eq!(first.pulls[1].metadata.comments, Some(18));
+    assert_eq!(
+        first.pulls[0].metadata.labels.as_ref().unwrap()[0]
+            .color
+            .as_deref(),
+        Some("d73a4a")
+    );
+    let mut later = pull(40, "Only on page two");
+    later["node_id"] = serde_json::json!("synthetic-40");
     fixture
         .mock
-        .enqueue(Ok(page_response(
-            12,
-            serde_json::json!([pull(40, "Only on page two")]),
-            None,
-        )))
+        .enqueue(Ok(page_response(12, serde_json::json!([later]), None)))
         .await;
+    fixture.mock.enqueue(Ok(json_response(503, "{}"))).await;
     let second = cached
         .repository_pulls_online(
             &repository,
@@ -112,6 +122,25 @@ async fn every_page_actually_read_is_restored_under_its_first_page_generation() 
         .await
         .unwrap();
     assert_eq!(second.pulls[0].number, 40);
+    assert_eq!(second.pulls[0].metadata.comments, None);
+    let requests = fixture.mock.recorded_requests().await;
+    assert_eq!(
+        requests.len() - initial_requests,
+        4,
+        "one REST and one GraphQL request per page"
+    );
+    let projection: serde_json::Value =
+        serde_json::from_str(requests[initial_requests + 1].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        projection["variables"]["ids"],
+        serde_json::json!(["synthetic-42", "synthetic-41"])
+    );
+    assert!(
+        projection["query"]
+            .as_str()
+            .unwrap()
+            .contains("comments { totalCount }")
+    );
 
     let (restored, generation) = cached
         .repository_pulls_restore(
@@ -123,8 +152,13 @@ async fn every_page_actually_read_is_restored_under_its_first_page_generation() 
         .await
         .expect("the visited pages are restored");
     assert_eq!(restored.len(), 2);
-    assert_eq!(restored[0].pulls.len(), 2);
-    assert_eq!(restored[1].pulls[0].number, 40);
+    assert_eq!(restored[0].pulls, first.pulls);
+    assert_eq!(restored[1].pulls, second.pulls);
+    assert_eq!(
+        fixture.mock.recorded_requests().await.len(),
+        requests.len(),
+        "restore uses local responses"
+    );
     assert!(restored[1].next.is_none());
     assert_eq!(generation, Some(collection));
 }

@@ -1,9 +1,9 @@
 //! Global Issues / Pull Requests rows, rendered by the row presentation shared with Home.
 use super::{RepositoryNavigation, WorkItemNavigation, WorkItemsView};
+use crate::domain::work_item::*;
 use crate::ui::work_item_row::{
-    self, Glyph, RepositoryLink, Row, RowAction, Selectors, TitleAction, Tone,
+    self, Glyph, RepositoryLink, Row, RowAction, Selectors, TitleAction,
 };
-use crate::{data::RepositoryReadContext, domain::work_item::*};
 use gpui::{AnyElement, Context, Window};
 use std::rc::Rc;
 
@@ -11,46 +11,57 @@ use std::rc::Rc;
 pub(super) const ROW_HEIGHT: f32 = work_item_row::WORK_ITEM_ROW_HEIGHT;
 
 /// Main-row text: relative age only, never a redundant "Updated" prefix.
+#[cfg(test)]
 pub(super) fn time_label(value: &str, now: std::time::SystemTime) -> String {
     super::time::relative(Some(value), now)
 }
 
 /// Exact RFC3339 value for the tooltip and accessible name only.
+#[cfg(test)]
 pub(super) fn exact_time(value: &str) -> String {
     value.to_string()
 }
 
 pub(super) fn row(
     item: &WorkItem,
-    kind: WorkItemKind,
-    selected: bool,
-    context: Option<RepositoryReadContext>,
-    has_open_handler: bool,
-    now: std::time::SystemTime,
+    view: &WorkItemsView,
     cx: &mut Context<WorkItemsView>,
 ) -> AnyElement {
+    let kind = view.kind();
+    let context = view.controller.context();
     let id = item.id;
     let weak = cx.entity().downgrade();
     let repository = item.repository.clone();
     let label = repository.full_name();
-    // The title is the row's single detail target. It is only a link when the host installed a
-    // callback for this list's kind and the row really is that kind, so an unconnected preview or
-    // a payload that contradicts the query (an `is:issue` result carrying a pull request) keeps
-    // plain text instead of opening the other resource's route.
-    let open_detail: Option<TitleAction> = (has_open_handler && item.kind == kind).then(|| {
-        let weak = cx.entity().downgrade();
-        let repository = item.repository.clone();
-        let number = item.number;
-        let context = context.clone();
-        Rc::new(
-            move |pointer: bool, window: &mut Window, cx: &mut gpui::App| {
+    // An unconnected preview can still select rows. A connected list opens only its own kind.
+    let on_author = item
+        .metadata
+        .author_login()
+        .and_then(|login| -> Option<RowAction> {
+            let context = context.clone();
+            view.on_author.as_ref()?;
+            let login = login.to_string();
+            let weak = weak.clone();
+            Some(Rc::new(move |window, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    if pointer {
-                        view.selected = Some(id);
-                        view.focus.focus(window, cx);
-                        cx.notify();
-                    }
-                    if let Some(context) = &context {
+                    view.navigate_author(&context, &login, window, cx)
+                });
+            }))
+        });
+    let open_detail: Option<TitleAction> =
+        (view.on_open.is_some() && item.kind == kind).then(|| {
+            let weak = cx.entity().downgrade();
+            let repository = item.repository.clone();
+            let number = item.number;
+            let context = context.clone();
+            Rc::new(
+                move |pointer: bool, window: &mut Window, cx: &mut gpui::App| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if pointer {
+                            view.selected = Some(id);
+                            view.focus.focus(window, cx);
+                            cx.notify();
+                        }
                         view.navigate_open(
                             WorkItemNavigation {
                                 context: context.clone(),
@@ -60,24 +71,22 @@ pub(super) fn row(
                             window,
                             cx,
                         );
-                    }
-                });
-            },
-        ) as TitleAction
-    });
+                    });
+                },
+            ) as TitleAction
+        });
+    let context = context.clone();
     let open_repository: RowAction = Rc::new(move |window, cx| {
-        if let Some(context) = &context {
-            let _ = weak.update(cx, |view, cx| {
-                view.navigate(
-                    RepositoryNavigation {
-                        context: context.clone(),
-                        repository: repository.clone(),
-                    },
-                    window,
-                    cx,
-                )
-            });
-        }
+        let _ = weak.update(cx, |view, cx| {
+            view.navigate(
+                RepositoryNavigation {
+                    context: context.clone(),
+                    repository: repository.clone(),
+                },
+                window,
+                cx,
+            )
+        });
     });
     let select: RowAction = {
         let weak = cx.entity().downgrade();
@@ -93,13 +102,18 @@ pub(super) fn row(
         WorkItemKind::Issue => Glyph::Issue,
         WorkItemKind::PullRequest => Glyph::PullRequest,
     };
-    let updated_label = super::time::relative(Some(&item.updated_at), now);
+    let status = glyph.status(item.state.label(), item.draft, item.state_reason.as_deref());
+    let merged = item
+        .merged_at
+        .as_deref()
+        .filter(|_| item.state == ItemState::Merged);
+    let (updated_label, updated_tooltip) = work_item_row::time(&item.updated_at, merged, view.now);
     work_item_row::render(
         Row {
             selectors: Selectors {
                 row: format!("work-item-{id}"),
                 title_line: None,
-                icon: None,
+                icon: Some(format!("work-icon-{id}")),
                 title: format!("work-title-{id}"),
                 metadata: Some(format!("work-metadata-{id}")),
                 number: Some(format!("work-number-{id}")),
@@ -107,9 +121,9 @@ pub(super) fn row(
                 owner: None,
                 updated: Some(format!("work-updated-{id}")),
             },
-            glyph,
-            tone: Tone::from_state(item.state.label()),
-            state_label: None,
+            status: status.clone(),
+            metadata: &item.metadata,
+            on_author,
             number: item.number,
             title: item.title.clone(),
             title_tooltip: item.title.clone(),
@@ -118,22 +132,18 @@ pub(super) fn row(
                 action: open_repository,
             },
             updated_label,
-            updated_tooltip: item.updated_at.clone(),
             aria: format!(
-                "{} {} #{}, {}, {}",
+                "{} {} #{}, {}",
                 glyph.label(),
                 item.title.trim(),
                 item.number,
-                item.state.label(),
-                exact_time(&item.updated_at)
+                status.label
             ),
-            selected,
+            updated_tooltip,
+            selected: view.selected == Some(id),
             show_selected_bar: false,
             on_row_click: Some(select),
             on_title_click: open_detail,
-            // The icon and number stay decorative here: this list already exposes the title as
-            // its single activation target.
-            on_identity_click: None,
         },
         cx,
     )

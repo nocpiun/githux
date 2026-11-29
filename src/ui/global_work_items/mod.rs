@@ -11,13 +11,16 @@ mod rows;
 // be replaced by that committed module when it lands.
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
 #[path = "../home/time.rs"]
 mod time;
 
 use crate::ui::scroll::{self, Bars, Motion};
 use crate::ui::work_list_pager::{self, PagerOptions};
 use crate::{
-    data::RepoService, domain::work_item::*, github::work_items::WorkItemLimits,
+    data::{RepoService, RepositoryReadContext},
+    domain::work_item::*,
+    github::work_items::WorkItemLimits,
     network::executor::BackgroundExecutor,
 };
 use controller::{Controller, Request, RequestMode};
@@ -45,6 +48,7 @@ pub struct RepositoryNavigation {
     pub repository: WorkRepository,
 }
 pub type OnRepository = Rc<dyn Fn(RepositoryNavigation, &mut Window, &mut App)>;
+pub type OnAuthor = Rc<dyn Fn(RepositoryReadContext, String, &mut Window, &mut App)>;
 
 /// Detail navigation emitted when the user activates a row's title. The kind is the view's own
 /// fixed [`WorkItemKind`]; the repository and number come from the activated row, never from the
@@ -77,6 +81,7 @@ pub struct WorkItemsView {
     fixed_now: bool,
     time_task: Option<Task<()>>,
     on_repository: Option<OnRepository>,
+    on_author: Option<OnAuthor>,
     on_open: Option<OnOpen>,
     _activation: Subscription,
     _visibility: Subscription,
@@ -122,6 +127,7 @@ impl WorkItemsView {
             fixed_now: false,
             time_task: None,
             on_repository: None,
+            on_author: None,
             on_open: None,
             _activation: activation,
             _visibility: visibility,
@@ -172,6 +178,7 @@ impl WorkItemsView {
             fixed_now: false,
             time_task: None,
             on_repository: None,
+            on_author: None,
             on_open: None,
             _activation: activation,
             _visibility: visibility,
@@ -181,14 +188,14 @@ impl WorkItemsView {
         self.on_repository = Some(callback);
     }
 
+    pub fn on_author(&mut self, callback: OnAuthor) {
+        self.on_author = Some(callback);
+    }
+
     /// Detail navigation for rows of this view's kind. Issue and Pull Request lists each own one
     /// destination; a preview that never installs a callback keeps plain, non-interactive titles.
     pub fn on_open(&mut self, callback: OnOpen) {
         self.on_open = Some(callback);
-    }
-
-    pub(super) fn has_open_handler(&self) -> bool {
-        self.on_open.is_some()
     }
 
     pub fn kind(&self) -> WorkItemKind {
@@ -416,6 +423,21 @@ impl WorkItemsView {
             callback(navigation, window, cx);
         }
     }
+    fn navigate_author(
+        &self,
+        context: &RepositoryReadContext,
+        login: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.active
+            && self.repos.is_current(context)
+            && let Some(callback) = &self.on_author
+        {
+            callback(context.clone(), login.to_string(), window, cx);
+        }
+    }
+
     fn navigate_open(&self, navigation: WorkItemNavigation, window: &mut Window, cx: &mut App) {
         if self.active
             && self.repos.is_current(&navigation.context)
@@ -438,8 +460,24 @@ impl WorkItemsView {
             "up" => Some(selected.unwrap_or(0).saturating_sub(1)),
             "home" => Some(0),
             "end" => Some(len.saturating_sub(1)),
-            // Repository navigation has its own explicit keyboard target.
-            // Enter on a title/row does not stand in for unimplemented details.
+            "enter" if !event.is_held && !event.keystroke.modifiers.modified() => {
+                if self.on_open.is_some()
+                    && let Some(item) = selected.and_then(|index| visible.get(index))
+                    && item.kind == self.kind()
+                {
+                    cx.stop_propagation();
+                    self.navigate_open(
+                        WorkItemNavigation {
+                            context: self.controller.context().clone(),
+                            repository: item.repository.clone(),
+                            number: item.number,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
             _ => None,
         };
         if len > 0
@@ -803,22 +841,8 @@ impl WorkItemsView {
                 if !view.controller.current() {
                     return div().into_any_element();
                 }
-                let item = view.controller.rows[first + index].clone();
-                let context = Some(view.controller.context().clone());
-                let kind = view.controller.query.kind;
-                insets.item(
-                    index,
-                    count,
-                    rows::row(
-                        &item,
-                        kind,
-                        view.selected == Some(item.id),
-                        context,
-                        view.has_open_handler(),
-                        view.now,
-                        cx,
-                    ),
-                )
+                let item = &view.controller.rows[first + index];
+                insets.item(index, count, rows::row(item, view, cx))
             }),
         )
         .size_full()

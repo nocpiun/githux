@@ -156,6 +156,9 @@ impl FixtureTransport {
             let closed = q.contains("is:closed") || (!q.contains("is:open") && index % 3 != 0);
             let mut item = json!({"id":(if pr { 20000 } else { 10000 }) + (if created { 5000 } else { 0 }) + identity,
                 "number":index + 1,"title": if index % 5 == 0 { format!("Improve narrow-window keyboard navigation and preserve selection while loading additional results — synthetic item {index}") } else { format!("{} {} work item {index}", if created { "Created" } else { "Assigned" }, if pr { "PR" } else { "Issue" }) },
+                "user": {"login": "synthetic-author"}, "comments": index % 12,
+                "labels": [{"name": "enhancement", "color": "a2eeef"}],
+                "draft": pr && !closed && index.is_multiple_of(5),
                 "state":if closed { "closed" } else { "open" },"updated_at":updated_at(index), "repository_url":format!("https://api.github.com/repos/acme/{}", if index % 4 == 0 { "a-very-long-repository-name-for-narrow-layouts" } else { "desktop" })});
             if pr { item["pull_request"] = json!({"merged_at":if closed && index % 2 == 0 { Some("2026-11-01T04:00:00Z") } else { None }}); }
             item

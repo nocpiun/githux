@@ -191,6 +191,11 @@ pub enum PageAction {
         locator: RepositoryLocator,
         number: u64,
     },
+    /// Open the profile of a work-item author under the captured account.
+    OpenWorkItemAuthor {
+        context: RepositoryReadContext,
+        login: String,
+    },
     /// An absolute `http(s)` URL the user pressed. The page never opens it.
     OpenExternal(String),
     /// A repository link that this page generation did not follow.
@@ -3135,6 +3140,38 @@ impl RepositoryPage {
         self.star.phase = StarPhase::Failed {
             message: error.to_string(),
         };
+    }
+
+    fn work_item_author_action(
+        &self,
+        metadata: &crate::domain::work_item::RowMetadata,
+        cx: &Context<Self>,
+    ) -> Option<crate::ui::work_item_row::RowAction> {
+        let login = metadata.author_login()?.to_string();
+        self.on_action.as_ref()?;
+        let context = self.context.clone()?;
+        let tab = self.tab;
+        let generation = self.generation;
+        let weak = cx.weak_entity();
+        Some(Rc::new(move |window, cx| {
+            let _ = weak.update(cx, |page, cx| {
+                page.check_authorization(cx);
+                if page.active
+                    && page.generation == generation
+                    && page.tab == tab
+                    && page.context.as_ref() == Some(&context)
+                {
+                    page.emit(
+                        PageAction::OpenWorkItemAuthor {
+                            context: context.clone(),
+                            login: login.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }))
     }
 
     fn emit(&mut self, action: PageAction, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,14 +1,4 @@
-//! One work-item row presented identically by Home's Involved column and the global Issues /
-//! Pull Requests lists.
-//!
-//! Both callers used to render their own approximation of the same row (68px vs 72px height,
-//! different metadata order and icon colour, one `Ellipsis` and one native truncation). This
-//! module owns the presentation so the two surfaces cannot drift again. It is deliberately
-//! presentation-only: the callers keep their own data models, account/authorization contexts,
-//! typed navigation and keyboard handling, and hand in display strings plus callbacks.
-//!
-//! Metadata order is `#number → repository → state → relative time`; the number stays first
-//! (owner-requested) instead of moving to the right when reused elsewhere.
+//! Shared presentation and activation for Home, global and repository work-item lists.
 
 #[cfg(test)]
 #[path = "work_item_row_tests.rs"]
@@ -22,9 +12,17 @@ use gpui::{
     AnyElement, App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use std::rc::Rc;
+use std::{rc::Rc, time::SystemTime};
 
-use super::interaction;
+use super::{
+    interaction, relative_time,
+    work_item_visuals::{self, StateChipSpec},
+};
+use crate::domain::{
+    issue_detail::{IssueState, IssueStateReason},
+    pr_conversation::State as PullState,
+    work_item::RowMetadata,
+};
 
 /// The single row height both lists reserve in their virtual list state.
 pub(crate) const WORK_ITEM_ROW_HEIGHT: f32 = 56.0;
@@ -51,35 +49,40 @@ impl Glyph {
     }
 }
 
-/// Semantic state. The colour comes from the theme's severity tokens, never from a fixed colour,
-/// so Open/Closed/Merged/Unknown stay distinguishable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tone {
-    Open,
-    Closed,
-    Merged,
-    Unknown,
+impl Glyph {
+    pub(crate) fn status(self, state: &str, draft: bool, reason: Option<&str>) -> StateChipSpec {
+        match self {
+            Self::Issue => work_item_visuals::issue_state_chip(
+                &IssueState::parse(state),
+                reason.map(IssueStateReason::parse).as_ref(),
+            ),
+            Self::PullRequest => work_item_visuals::pull_request_state_chip(
+                match state.to_ascii_lowercase().as_str() {
+                    "open" | "draft" => PullState::Open,
+                    "closed" => PullState::Closed,
+                    "merged" => PullState::Merged,
+                    _ => PullState::Unknown,
+                },
+                draft,
+            ),
+        }
+    }
 }
 
-impl Tone {
-    /// Map a GitHub state string; anything unrecognised is Unknown rather than silently "open".
-    pub(crate) fn from_state(state: &str) -> Self {
-        match state.trim().to_ascii_lowercase().as_str() {
-            "open" => Self::Open,
-            "closed" => Self::Closed,
-            "merged" => Self::Merged,
-            _ => Self::Unknown,
+pub(crate) fn time(updated: &str, merged: Option<&str>, now: SystemTime) -> (String, String) {
+    if let Some(merged) = merged {
+        let age = relative_time::relative(Some(merged), now);
+        if age != "Time unavailable" {
+            return (age, format!("Merged {merged}"));
         }
     }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Open => "Open",
-            Self::Closed => "Closed",
-            Self::Merged => "Merged",
-            Self::Unknown => "Unknown",
-        }
-    }
+    let age = relative_time::relative(Some(updated), now);
+    let tooltip = if age == "Time unavailable" {
+        age.clone()
+    } else {
+        format!("Updated {updated}")
+    };
+    (age, tooltip)
 }
 
 /// Debug selectors. Both lists keep their existing selector names so their own tests and any
@@ -112,14 +115,11 @@ pub(crate) enum RepositoryLink {
     },
 }
 
-pub(crate) struct Row {
+pub(crate) struct Row<'a> {
     pub selectors: Selectors,
-    pub glyph: Glyph,
-    pub tone: Tone,
-    /// Visible state wording when it is not the tone's own label. A draft pull request is an
-    /// open change not yet ready for review: it keeps the open colour but must read "Draft",
-    /// so the label is independent of the colour token. `None` uses the tone's label.
-    pub state_label: Option<&'static str>,
+    pub status: StateChipSpec,
+    pub metadata: &'a RowMetadata,
+    pub on_author: Option<RowAction>,
     pub number: u64,
     pub title: String,
     /// Full title for the tooltip; the visible title truncates.
@@ -133,12 +133,6 @@ pub(crate) struct Row {
     pub show_selected_bar: bool,
     pub on_row_click: Option<RowAction>,
     pub on_title_click: Option<TitleAction>,
-    /// Pointer activation for the row's visible identity decorations: the leading icon and the
-    /// `#number` cell. They address the same work item as the title, so a click anywhere on those
-    /// identity bits must do the same thing. They stay out of the tab order: the title remains the
-    /// single keyboard and screen-reader entry point. `None` leaves them purely decorative (global
-    /// lists and rows whose caller supplied no destination).
-    pub on_identity_click: Option<RowAction>,
 }
 
 /// One linking text cell.
@@ -150,8 +144,8 @@ struct LinkCell {
     label: String,
     aria: String,
     tooltip: Option<String>,
-    /// Whether a noninteractive slot takes the leftover metadata width.
-    flex: bool,
+    /// Maximum inline width of the link, including its truncated text.
+    max_width: gpui::DefiniteLength,
 }
 
 /// Keep observation attached to the real text node's hitbox in renderer tests. The
@@ -182,14 +176,14 @@ pub(crate) struct TextHover(pub std::collections::HashSet<String>);
 #[cfg(test)]
 impl gpui::Global for TextHover {}
 
-fn action_link(cell: LinkCell, action: RowAction, cx: &App) -> AnyElement {
+fn action_link(cell: LinkCell, action: RowAction, cx: &App) -> gpui::Stateful<gpui::Div> {
     let LinkCell {
         id,
         debug,
         label,
         aria,
         tooltip,
-        flex,
+        max_width,
     } = cell;
     let hover_id = id.clone();
     let tooltip_id = format!("{id}-tooltip");
@@ -199,6 +193,7 @@ fn action_link(cell: LinkCell, action: RowAction, cx: &App) -> AnyElement {
         .aria_label(aria)
         .tab_index(0)
         .min_w_0()
+        .max_w(max_width)
         .overflow_hidden()
         .cursor_pointer()
         .focus_ring(cx)
@@ -221,23 +216,7 @@ fn action_link(cell: LinkCell, action: RowAction, cx: &App) -> AnyElement {
         .truncate()
         .child(label);
 
-    if !flex {
-        // The owner must not consume the entire repository slot on a narrow list.
-        element = element.max_w(gpui::relative(0.45));
-    }
-    let element = text_target(element, hover_id);
-    if flex {
-        div()
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(element)
-            .into_any_element()
-    } else {
-        element.into_any_element()
-    }
+    text_target(element, hover_id)
 }
 
 /// Named tooltip content lets renderer regressions observe the actual delayed tooltip,
@@ -256,24 +235,20 @@ pub(crate) fn text_tooltip(
     })
 }
 
-pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
+pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
     let radius = theme.radius(Radius::Md);
     let tiny = theme.text_size(TextSize::Xs);
     let mono = theme.mono_family.clone();
     let body = theme.text_size(TextSize::Base);
-    let icon = match row.glyph {
-        Glyph::Issue => IconName::CircleDot,
-        Glyph::PullRequest => IconName::GitPullRequest,
-    };
-    let color = tone_color(row.tone, &colors);
+    let icon = row.status.icon;
+    let color = work_item_visuals::state_ink(row.status.visual, &colors);
+    let primary = row.on_title_click.clone();
     let selectors = row.selectors.clone();
 
-    // A title is a link only when the caller actually supplied an activation. Global Issues/PR
-    // deliberately have no detail navigation, so their titles must stay plain text: giving them
-    // a Link role, pointer cursor and a Tab stop would promise keyboard/screen-reader users an
-    // action that does nothing. Both variants use the same bounded flex slot, weight and truncation.
+    // Connected detail lists get a keyboard link. An unconnected preview keeps the same
+    // bounded flex slot, weight and truncation with plain text.
     let title = if let Some(action) = row.on_title_click {
         div()
             .id(SharedString::from(selectors.title.clone()))
@@ -348,23 +323,11 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
         .flex_none()
         .font_family(mono)
         .child(format!("#{}", row.number));
-    if let Some(action) = row.on_identity_click.clone() {
-        number = number
-            .cursor_pointer()
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                action(window, cx);
-            });
-    }
     if let Some(debug) = selectors.number.clone() {
         number = number.debug_selector(move || debug);
     }
     metadata = metadata.child(number);
-    // Only the repository slot grows. Its nested horizontal flex rows keep each link at
-    // its intrinsic text width (or its truncated width), leaving the trailing slack inert.
+    // Bound repository text without stretching its hitbox into the rest of the row.
     match row.repository {
         RepositoryLink::Omitted => {}
         RepositoryLink::Whole { label, action } => {
@@ -378,7 +341,7 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
                     label: label.clone(),
                     aria: format!("Open repository {label}"),
                     tooltip: Some(label),
-                    flex: true,
+                    max_width: gpui::relative(0.45),
                 },
                 action,
                 cx,
@@ -390,13 +353,10 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
             name,
             name_action,
         } => {
-            // Resolve the owner's percentage cap against available metadata space,
-            // not the group's intrinsic owner/repo width (which truncates normal
-            // owner-longer-than-repo pairs even in a wide row).
             let mut repo_cell = div()
                 .flex()
                 .items_center()
-                .flex_1()
+                .max_w(gpui::relative(0.55))
                 .min_w_0()
                 .overflow_hidden();
             if !owner.trim().is_empty() {
@@ -411,7 +371,7 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
                             label: owner.clone(),
                             aria: owner.clone(),
                             tooltip: None,
-                            flex: false,
+                            max_width: px(128.0).into(),
                         },
                         owner_action,
                         cx,
@@ -436,30 +396,72 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
                     label: name.clone(),
                     aria: format!("Open repository {owner}/{name}"),
                     tooltip: Some(format!("{owner}/{name}")),
-                    flex: true,
+                    max_width: px(200.0).into(),
                 },
                 name_action,
                 cx,
             ));
-            metadata = metadata.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(repo_cell),
-            );
+            metadata = metadata.child(repo_cell);
         }
     }
     metadata = metadata.child(
         div()
+            .id(format!("{}-status", selectors.row))
             .flex_none()
+            .aria_label(row.status.aria_label)
             .debug_selector({
                 let debug = format!("{}-state", selectors.row);
                 move || debug.clone()
             })
-            .child(state_text(row.state_label, row.tone)),
+            .child(row.status.label),
     );
+    if let Some(login) = row.metadata.author_login() {
+        let id = format!("{}-author", selectors.row);
+        let author = if let Some(action) = row.on_author {
+            action_link(
+                LinkCell {
+                    id: id.clone(),
+                    debug: Some(id),
+                    label: login.to_string(),
+                    aria: format!("Open profile of author {login}"),
+                    tooltip: Some(login.to_string()),
+                    max_width: gpui::relative(0.24),
+                },
+                action,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            div()
+                .id(id)
+                .min_w_0()
+                .max_w(gpui::relative(0.24))
+                .truncate()
+                .aria_label(format!("Author {login}"))
+                .child(login.to_string())
+                .into_any_element()
+        };
+        metadata = metadata.child(author);
+    }
+    if let Some(count) = row.metadata.comments {
+        let debug = format!("{}-comments", selectors.row);
+        metadata = metadata.child(
+            div()
+                .id(debug.clone())
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap_1()
+                .debug_selector(move || debug.clone())
+                .aria_label(format!("{count} comments"))
+                .child(
+                    Icon::new(IconName::MessageSquare)
+                        .size(IconSize::Xs)
+                        .color(colors.fg_subtle),
+                )
+                .child(count.to_string()),
+        );
+    }
     let mut updated = div()
         .id(SharedString::from(format!("{}-updated", selectors.row)))
         .min_w_0()
@@ -469,7 +471,7 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
             row.updated_tooltip.clone(),
             format!("{}-updated-tooltip", selectors.row),
         ))
-        .aria_label(format!("Updated {}", row.updated_tooltip))
+        .aria_label(row.updated_tooltip)
         .truncate()
         .child(row.updated_label);
     if let Some(debug) = selectors.updated.clone() {
@@ -491,20 +493,6 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
                 .flex()
                 .items_center()
                 .child(Icon::new(icon).size(IconSize::Sm).color(color));
-            // The icon is part of the row's identity, so a pointer click on it must do what a
-            // title click does. The hit area stays the icon itself: the blank space beside the
-            // title stays inert, and the title remains the single keyboard entry point.
-            if let Some(action) = row.on_identity_click.clone() {
-                icon_slot = icon_slot
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                        window.prevent_default()
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        action(window, cx);
-                    });
-            }
             if let Some(debug) = selectors.icon.clone() {
                 icon_slot = icon_slot.debug_selector(move || debug);
             }
@@ -513,11 +501,62 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
         .child(
             div()
                 .flex()
-                .flex_1()
+                .max_w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .child(title),
         );
+    if let Some(labels) = &row.metadata.labels {
+        let visible = labels.len().min(3);
+        let total = row.metadata.label_count.unwrap_or(labels.len() as u64);
+        let hidden = total.saturating_sub(visible as u64);
+        let mut group = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .max_w(gpui::relative(0.42))
+            .flex_shrink_0()
+            .overflow_hidden();
+        for (index, label) in labels.iter().take(visible).enumerate() {
+            let id = format!("{}-label-{index}", selectors.row);
+            group = group.child(
+                work_item_visuals::label_chip(
+                    id,
+                    &label.name,
+                    label.color.as_deref(),
+                    Some(&label.name),
+                    cx,
+                )
+                .debug_selector({
+                    let id = format!("{}-label-{index}", selectors.row);
+                    move || id.clone()
+                })
+                .h(px(17.0))
+                .max_w(px(96.0))
+                .min_w_0()
+                .flex_shrink_1()
+                .px_1()
+                .overflow_hidden(),
+            );
+        }
+        if hidden > 0 {
+            let id = format!("{}-more-labels", selectors.row);
+            group = group.child(
+                div()
+                    .id(id.clone())
+                    .flex_none()
+                    .debug_selector(move || id.clone())
+                    .text_size(tiny)
+                    .text_color(colors.fg_muted)
+                    .aria_label(format!("{hidden} more labels"))
+                    .child(format!("+{hidden}")),
+            );
+        }
+        if visible > 0 || hidden > 0 {
+            title_line = title_line.child(group);
+        }
+    }
     if let Some(debug) = selectors.title_line.clone() {
         title_line = title_line.debug_selector(move || debug);
     }
@@ -566,10 +605,12 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
             let debug = selectors.row.clone();
             move || debug.clone()
         });
-    if let Some(action) = row.on_row_click {
-        // The whole row is the click target in the global lists, so the whole row is also where
-        // the pointer says so. Rows whose only actions are their own text links do not reach this
-        // branch and keep the default cursor on their blank space.
+    let row_action = primary
+        .map(|action| {
+            Rc::new(move |window: &mut Window, cx: &mut App| action(true, window, cx)) as RowAction
+        })
+        .or(row.on_row_click);
+    if let Some(action) = row_action {
         container = container
             .cursor_pointer()
             .active(interaction::pressed_fill(cx))
@@ -582,19 +623,4 @@ pub(crate) fn render(row: Row, cx: &App) -> AnyElement {
         .child(title_line)
         .child(metadata)
         .into_any_element()
-}
-
-/// The visible state wording for a row: an explicit label wins over the tone's own name, so a
-/// draft pull request can stay open-coloured while reading "Draft".
-pub(crate) fn state_text(state_label: Option<&'static str>, tone: Tone) -> &'static str {
-    state_label.unwrap_or_else(|| tone.label())
-}
-
-fn tone_color(tone: Tone, colors: &ely_core::theme::Palette) -> gpui::Hsla {
-    match tone {
-        Tone::Open => colors.success,
-        Tone::Closed => colors.fg_subtle,
-        Tone::Merged => colors.accent,
-        Tone::Unknown => colors.warning,
-    }
 }

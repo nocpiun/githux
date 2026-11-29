@@ -22,7 +22,7 @@
 
 ## 仓库 Issues
 
-Issues 默认选中 Open，单击 Closed 筛选关闭的问题。列表使用 GitHub GraphQL `Repository.issues`，按 `CREATED_AT` 降序，每次读取至多 30 条 Issue。`fullDatabaseId` 必须匹配当前已授权仓库。页尾显示 `totalCount` 报告的匹配数。Previous 和页码直接打开已读页，Next 需要有效的 `pageInfo.endCursor` 以读取未知页。空态按筛选区分，失败可重试原页。 [仓库 GraphQL 类型](https://docs.github.com/en/graphql/reference/objects#repository) · [GraphQL 分页](https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api)
+Issues 默认选中 Open，单击 Closed 筛选关闭的问题。列表使用 GitHub GraphQL `Repository.issues`，按 `CREATED_AT` 降序，每次读取至多 30 条 Issue。`fullDatabaseId` 必须匹配当前已授权仓库。同页读取每行的 `stateReason`、作者、普通评论总数及至多三个标签与标签总数。离线回放也支持此前的简版 GraphQL 页和 REST 首页。行呈现和激活见[共享工作条目组件](global-work-items.md#共享工作条目组件)。页尾显示 `totalCount` 报告的匹配数。Previous 和页码直接打开已读页，Next 需要有效的 `pageInfo.endCursor` 以读取未知页。空态按筛选区分，失败可重试原页。 [仓库 GraphQL 类型](https://docs.github.com/en/graphql/reference/objects#repository) · [GraphQL 分页](https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api)
 
 快照按账户分区、仓库数字 ID 和筛选隔离。离线恢复首屏和同代次已访问的连续页，最多 4 页（120 行）。此前保存的 REST 首批仍可离线回放。进入列表时缓存可先显示，已恢复的页码可直接选择，同时在线验证首屏。手动刷新或网络失败时保留当前页，缓存回退显示 `Cached`。明确的读取权限失败清空列表，凭据拒绝和 `no-store` 沿用缓存门禁。返回详情前的页码与滚动位置由仓库 Tab 保留。
 

@@ -541,6 +541,37 @@ impl FixtureTransport {
                 self.record("RepositoryIssueList");
                 return Ok(self.issues(&body["variables"], url));
             }
+            if body["query"]
+                .as_str()
+                .is_some_and(|query| query.starts_with("query PullListComments"))
+            {
+                self.record("PullListComments");
+                let Some(ids) = body["variables"]["ids"].as_array() else {
+                    return Ok(self.mismatch(url));
+                };
+                let nodes: Option<Vec<_>> =
+                    ids.iter()
+                        .map(|id| {
+                            let number = id
+                                .as_str()?
+                                .strip_prefix("fixture-pull-")?
+                                .parse::<u64>()
+                                .ok()?;
+                            (7..=12).contains(&number).then(|| serde_json::json!({
+                        "id": id, "number": number, "comments": {"totalCount": number % 3}
+                    }))
+                        })
+                        .collect();
+                return Ok(nodes.map_or_else(
+                    || self.mismatch(url),
+                    |nodes| {
+                        json_response(
+                            200,
+                            &serde_json::json!({"data":{"nodes":nodes}}).to_string(),
+                        )
+                    },
+                ));
+            }
             if body["variables"]["owner"] != OWNER
                 || body["variables"]["name"] != NAME
                 || !body["query"].as_str().is_some_and(|query| {
@@ -630,7 +661,11 @@ impl FixtureTransport {
         let row = |number, state| {
             serde_json::json!({
                 "number": number, "title": format!("Fixture issue {number}"),
-                "state": state, "updatedAt": "2026-11-01T12:00:00Z"
+                "state": state, "updatedAt": "2026-11-01T12:00:00Z",
+                "stateReason": (state == "CLOSED").then_some("NOT_PLANNED"),
+                "author": {"login": "fixture-issue-author"},
+                "comments": {"totalCount": 0},
+                "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
             })
         };
         let needs_retry = self.scene() == Scene::IssuePageFailure;
@@ -665,10 +700,11 @@ impl FixtureTransport {
         let page = params.get("page").map(|value| value.as_ref());
         let pulled = |number, state, draft, merged| {
             serde_json::json!({
-                "id": 9000 + number, "number": number,
+                "id": 9000 + number, "number": number, "node_id": format!("fixture-pull-{number}"),
                 "title": format!("Fixture pull request {number}"),
                 "state": state, "draft": draft, "merged_at": merged,
                 "user": {"login": "octo"},
+                "labels": [{"name": "enhancement", "color": "a2eeef"}],
                 "head": {"ref": "feature/fixture"}, "base": {"ref": "main"},
                 "created_at": "2026-10-20T12:00:00Z",
                 "updated_at": "2026-11-01T12:00:00Z"

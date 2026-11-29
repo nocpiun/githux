@@ -25,3 +25,5 @@ pub mod surface;
 pub mod tooltip;
 #[path = "../ui/work_item_row.rs"]
 pub mod work_item_row;
+#[path = "../ui/work_item_visuals.rs"]
+pub mod work_item_visuals;

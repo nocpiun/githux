@@ -9,7 +9,7 @@
 use super::*;
 use crate::domain::repository_pulls::PullFilter;
 use crate::ui::repository::tests::{frames, normal, settle};
-use crate::ui::work_item_row::{Tone, WORK_ITEM_ROW_HEIGHT};
+use crate::ui::work_item_row::{Glyph, WORK_ITEM_ROW_HEIGHT};
 use gpui::{Modifiers, TestAppContext};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -64,21 +64,40 @@ fn the_open_tab_lists_pages_and_reports_a_typed_open_action_with_the_verified_id
     // A visible continuation offers "Load more" instead of claiming the list ended.
     assert!(cx.debug_bounds("pager-next").is_some());
     assert_eq!(fixture.transport.count("/pulls?"), 1);
+    assert_eq!(fixture.transport.count("PullListComments"), 1);
+    assert!(cx.debug_bounds("repository-pull-12-comments").is_some());
 
-    // The row title is the activation target and carries the identity it was listed under.
-    let title = cx
-        .debug_bounds("repository-pull-title-12")
-        .expect("row title");
-    cx.simulate_click(title.center(), Modifiers::none());
+    for selector in [
+        "repository-pull-title-12",
+        "repository-pull-icon-12",
+        "repository-pull-number-12",
+    ] {
+        let target = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(target.center(), Modifiers::none());
+        assert!(
+            matches!(actions.borrow().as_slice(), [PageAction::OpenPullRequest { locator, number: 12, .. }] if locator.owner() == "octo" && locator.name() == "ledger")
+        );
+        actions.borrow_mut().clear();
+    }
+    let author = cx.debug_bounds("repository-pull-12-author").unwrap();
+    cx.simulate_click(author.center(), Modifiers::none());
     assert!(
-        matches!(
-            &actions.borrow()[..],
-            [PageAction::OpenPullRequest { locator, number: 12, .. }]
-                if locator.owner() == "octo" && locator.name() == "ledger"
-        ),
-        "{:?}",
-        actions.borrow()
+        matches!(actions.borrow().as_slice(), [PageAction::OpenWorkItemAuthor { login, .. }] if login == "octo")
     );
+    actions.borrow_mut().clear();
+    let row = cx.debug_bounds("repository-pull-12").unwrap();
+    cx.simulate_click(
+        gpui::point(row.right() - gpui::px(20.0), row.center().y),
+        Modifiers::none(),
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        actions.borrow().as_slice(),
+        [
+            PageAction::OpenPullRequest { number: 12, .. },
+            PageAction::OpenPullRequest { number: 12, .. }
+        ]
+    ));
 }
 
 #[gpui::test]
@@ -212,7 +231,7 @@ fn a_stale_selection_cannot_crash_or_open_a_missing_row(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn the_draft_row_keeps_the_open_colour_but_reads_draft_visibly(cx: &mut TestAppContext) {
+fn the_draft_row_uses_the_draft_icon_and_label(cx: &mut TestAppContext) {
     let (_fixture, page, cx) = normal(cx);
     open_tab(&page, cx);
     settle(&page, cx, |page| {
@@ -226,11 +245,12 @@ fn the_draft_row_keeps_the_open_colour_but_reads_draft_visibly(cx: &mut TestAppC
             crate::domain::repository_pulls::PullState::Draft
         );
         let display = draft.row(std::time::SystemTime::now());
-        assert_eq!(display.state_label, "Draft");
-        // The colour stays the open one; the visible wording comes from the explicit label.
+        assert_eq!(display.state.label(), "Draft");
+        let status = Glyph::PullRequest.status(display.state.label(), true, None);
+        assert_eq!(status.label.as_ref(), "Draft");
         assert_eq!(
-            crate::ui::work_item_row::state_text(Some(display.state_label), Tone::Open),
-            "Draft"
+            status.icon,
+            ely_core::primitives::IconName::GitPullRequestDraft
         );
         let ready = rows.iter().find(|row| row.number == 12).expect("ready row");
         assert_eq!(

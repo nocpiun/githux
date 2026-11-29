@@ -30,9 +30,9 @@ impl Render for ListRow {
                         owner: None,
                         updated: None,
                     },
-                    glyph: self.glyph,
-                    tone: Tone::Open,
-                    state_label: None,
+                    status: self.glyph.status("open", false, None),
+                    metadata: &RowMetadata::default(),
+                    on_author: None,
                     number: 1136,
                     title: "Review changes".into(),
                     title_tooltip: "Review changes".into(),
@@ -49,7 +49,6 @@ impl Render for ListRow {
                         selected_clicks.set(selected_clicks.get() + 1)
                     })),
                     on_title_click: None,
-                    on_identity_click: None,
                 },
                 cx,
             ))
@@ -126,12 +125,46 @@ fn global_issue_and_pr_row_hit_targets_and_selected_geometry(cx: &mut TestAppCon
     }
 }
 
-/// A draft pull request keeps the open colour but must read "Draft" in the visible state cell;
-/// the explicit label exists so the four-state contract is visible, not only in aria.
 #[test]
-fn explicit_state_label_overrides_the_tone_name() {
-    assert_eq!(state_text(Some("Draft"), Tone::Open), "Draft");
-    assert_eq!(state_text(None, Tone::Open), "Open");
-    assert_eq!(state_text(None, Tone::Merged), "Merged");
-    assert_eq!(state_text(None, Tone::Closed), "Closed");
+fn row_status_uses_shared_work_item_semantics() {
+    use crate::ui::work_item_visuals::StateVisual;
+    assert_eq!(
+        Glyph::PullRequest.status("open", true, None).visual,
+        StateVisual::Draft
+    );
+    assert_eq!(
+        Glyph::PullRequest.status("closed", false, None).visual,
+        StateVisual::Closed
+    );
+    assert_eq!(
+        Glyph::PullRequest.status("merged", false, None).visual,
+        StateVisual::Merged
+    );
+    assert_eq!(
+        Glyph::Issue
+            .status("closed", false, Some("COMPLETED"))
+            .visual,
+        StateVisual::Completed
+    );
+    assert_eq!(
+        Glyph::Issue
+            .status("closed", false, Some("NOT_PLANNED"))
+            .visual,
+        StateVisual::NotPlanned
+    );
+    assert_eq!(
+        Glyph::Issue
+            .status("closed", false, Some("duplicate"))
+            .label
+            .as_ref(),
+        "Closed · Duplicate"
+    );
+    assert_eq!(
+        Glyph::Issue.status("closed", false, None).label.as_ref(),
+        "Closed"
+    );
+    assert_eq!(
+        Glyph::PullRequest.status("unknown", false, None).visual,
+        StateVisual::Unknown
+    );
 }
