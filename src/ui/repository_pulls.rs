@@ -38,6 +38,7 @@ use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::storage::cache::CacheError;
 use crate::ui::relative_time;
 use crate::ui::repository::PageError;
+use crate::ui::work_list_pager::PageHistory;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -343,6 +344,7 @@ pub struct PullListModel {
     cached: Option<CachedPageReadSession>,
     filter: PullFilter,
     rows: Vec<PullSummary>,
+    pub(crate) history: PageHistory,
     next: Option<PullPageCursor>,
     completeness: Option<Completeness>,
     error: Option<PullListError>,
@@ -373,6 +375,7 @@ impl PullListModel {
             cached: None,
             filter,
             rows: Vec::new(),
+            history: PageHistory::default(),
             next: None,
             completeness: None,
             error: None,
@@ -476,6 +479,7 @@ impl PullListModel {
         self.loaded
             && !self.historical
             && self.rows.is_empty()
+            && self.next.is_none()
             && self.error.is_none()
             && self.busy.is_none()
             && self.completeness.as_ref() == Some(&Completeness::Complete)
@@ -510,6 +514,7 @@ impl PullListModel {
         self.cancel();
         self.filter = filter;
         self.rows.clear();
+        self.history = PageHistory::default();
         self.next = None;
         self.completeness = None;
         self.error = None;
@@ -645,6 +650,7 @@ impl PullListModel {
         let mut reasons = Vec::new();
         let mut partial = false;
         let mut next = None;
+        let mut history = PageHistory::default();
         for page in pages {
             let page_partial = match page.completeness {
                 Completeness::Partial { reasons: page } => page,
@@ -664,6 +670,7 @@ impl PullListModel {
                     rows.push(pull);
                 }
             }
+            history.append(rows.len());
             next = page.next;
             if partial {
                 next = None;
@@ -672,6 +679,8 @@ impl PullListModel {
         self.next = next;
         self.cached_more = self.next.is_some();
         self.rows = rows;
+        history.select(1);
+        self.history = history;
         self.completeness = Some(if partial {
             Completeness::Partial { reasons }
         } else {
@@ -720,6 +729,7 @@ impl PullListModel {
                 let denied = error.access_failure();
                 if denied {
                     self.rows.clear();
+                    self.history = PageHistory::default();
                     self.next = None;
                     self.completeness = None;
                     self.loaded = false;
@@ -742,7 +752,10 @@ impl PullListModel {
             return PullFinish::Rejected;
         }
         match request.mode {
-            PullRequestMode::Replace => self.rows = page.pulls,
+            PullRequestMode::Replace => {
+                self.history = PageHistory::default();
+                self.rows = page.pulls;
+            }
             PullRequestMode::Append => {
                 // New pull requests shift the server-side pages while the user reads, so a row
                 // may arrive again. Keep one row per id, in the position where it first
@@ -764,6 +777,7 @@ impl PullListModel {
                 }
             }
         }
+        self.history.append(self.rows.len());
         self.next = page.next;
         self.cached_more = false;
         self.historical = false;

@@ -3,6 +3,7 @@ use crate::data::work_items::WorkItemSession;
 use crate::domain::work_item::*;
 use crate::github::work_items::WorkItemLimits;
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
+use crate::ui::work_list_pager::PageHistory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestMode {
@@ -35,6 +36,7 @@ impl Request {
 pub struct Controller {
     pub query: WorkItemQuery,
     pub rows: Vec<WorkItem>,
+    pub(crate) history: PageHistory,
     pub next: Option<WorkItemCursor>,
     pub partial: Vec<PartialReason>,
     pub error: Option<WorkItemError>,
@@ -51,6 +53,7 @@ impl Controller {
         Self {
             query: session.query(kind, Relation::Assigned, StateFilter::Open),
             rows: Vec::new(),
+            history: PageHistory::default(),
             next: None,
             partial: Vec::new(),
             error: None,
@@ -89,6 +92,7 @@ impl Controller {
         self.cancel();
         self.query = query;
         self.rows.clear();
+        self.history = PageHistory::default();
         self.next = None;
         self.partial.clear();
         self.error = None;
@@ -174,6 +178,7 @@ impl Controller {
                 }
                 if request.mode == RequestMode::Replace {
                     self.rows.clear();
+                    self.history = PageHistory::default();
                     self.partial.clear();
                 }
                 let mut seen: std::collections::HashSet<_> =
@@ -185,6 +190,7 @@ impl Controller {
                         self.partial.push(reason);
                     }
                 }
+                self.history.append(self.rows.len());
                 self.next = page.next;
                 self.total_count = Some(page.total_count);
                 self.loaded = true;

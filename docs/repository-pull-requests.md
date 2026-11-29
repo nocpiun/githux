@@ -1,6 +1,6 @@
 # 仓库 Pull requests 列表
 
-更新：2026-11-27。状态：仓库 `Pull requests` Tab 已接入正式仓库页面，Open/Closed、分页、真实空结果、续页重试与打开 `Route::PullRequest` 详情均已在离线集成测试中验证；本轮加入按首屏代次持久化的已读页，使仅出现在后续页的 PR 在真正退出重启、断网后仍能从同一列表找回。真实窗口与真实账户尚未复测。本文记录仓库范围 PR 列表的数据契约、状态机承诺、页面接线与验证边界；该 Tab 不复用全局个人 Issues/PR 搜索语义。
+更新：2026-11-29。状态：仓库 `Pull requests` Tab 已接入正式仓库页面，Open/Closed、分页、真实空结果、续页重试与打开 `Route::PullRequest` 详情均已在离线集成测试中验证；本轮加入按首屏代次持久化的已读页，使仅出现在后续页的 PR 在真正退出重启、断网后仍能从同一列表找回。真实窗口与真实账户尚未复测。本文记录仓库范围 PR 列表的数据契约、状态机承诺、页面接线与验证边界；该 Tab 不复用全局个人 Issues/PR 搜索语义。
 
 ## 范围
 
@@ -62,9 +62,9 @@
 `RepositoryTab::PullRequests` 现在有内容，复用 Issue 列表已经建立的页面约定，而不是另起一套框架：
 
 - **读取**：`PullListModel` 绑定 `PullListSession`（`RepositorySession` 的凭据、epoch、并发与取消路径）。页面在 Tab 激活、刷新、筛选变化时投递请求；回复经 `mpsc` 回到 GPUI 线程后由模型复核代次、账户上下文、仓库 id、筛选与页号。
-- **呈现**：过滤控件 `repository-pull-state`（Open/Closed），行使用共享的 `work_item_row`（`Glyph::PullRequest`）。状态文字由行携带的 `state_label` 决定而不是由颜色推导：Draft 保持 open 色但**可见文字为 Draft**，Merged 为 accent，Closed 为 muted。元信息显示作者与相对更新时间，tooltip/aria 带 `base ← head`。
-- **分页**：只有服务端给出合法下一段时才显示 “Load more”；续页失败保留已加载行与游标，Retry 继续同一游标，不重启列表。追加页的完整性（SSO/非法分页）与前一页合并，只有成功替换整表时才重置，避免后一页成功把前页缺失“洗掉”。
-- **空态**：只有整页成功、零行且完整性为 `Complete` 才显示 “No pull requests”。失败、SSO/非法分页 partial 与加载中各有自己的呈现，不冒充空结果。
+- **呈现**：分段筛选控件 `repository-pull-state`（单击 Open/Closed），行使用共享的 `work_item_row`（`Glyph::PullRequest`）。状态文字由行携带的 `state_label` 决定而不是由颜色推导：Draft 保持 open 色但**可见文字为 Draft**，Merged 为 accent，Closed 为 muted。元信息显示作者与相对更新时间，tooltip/aria 带 `base ← head`。
+- **分页**：共用紧凑分页栏，每页请求 30 条。Previous 和页码直接打开已读页，Next 只读取已确认的后续页。读取失败保留当前页和游标，Retry 继续同一页。追加页的完整性（SSO/非法分页）与前一页合并，只有成功替换整表时才重置，避免后一页成功把前页缺失“洗掉”。
+- **空态**：首屏成功、零行、无续页且完整性为 `Complete` 时显示 “No open pull requests” 或 “No closed pull requests”。失败、SSO/非法分页 partial 与加载中各有自己的呈现，不冒充空结果。
 - **打开**：行或 Enter 产生 `PageAction::OpenPullRequest { context, locator, number }`；宿主在 `RepoService::is_current` 通过后打开应用内 `Route::PullRequest`（Conversation）。同号 Issue 不会被当成 PR，反向亦然。筛选切换、替换页与刷新会清空宿主行选中；Enter 只作用于仍能索引当前行的选中项，过期索引被丢弃而不是打开任意一行。
 - **返回**：仓库页保持挂载，虚拟列表保留自身偏移，模型保留筛选与已加载页；`suspend` 只结束手势并记录锚点，不重读。
 - **刷新/授权**：`tab-refresh` 复用 `refresh_repository` 的 `is_refreshing`/`request_pulls` 路径；账户或授权变化清空模型（保留筛选），旧回复不能再进入页面。
@@ -97,7 +97,7 @@ Shell 组合测试额外覆盖：仓库页 PR Tab → 行 → 真实 `Route::Pul
 缓存与重启集成测试（`src/ui/repository/pulls/pull_offline_tests.rs`）使用两个独立的 GPUI 上下文：冷阶段
 在线读到第二页（第二页独有的 PR #10），关闭账户服务并调用 `quit`；热阶段在同一目录重新打开**新的**
 `CacheStore`（成功即证明旧独占租约已释放），断网并暂扣网络读取。测试断言：网络请求仍挂起时页 1+页 2
-的 3 行已可见且没有 `Cached`/Retry；恢复只请求 page=1/page=2；放开后读取失败才出现 `Cached` 与 Retry；
+已经恢复，点击页码 2 可直接显示 #10，过程中没有 `Cached`/Retry；恢复只请求 page=1/page=2；放开后读取失败才出现 `Cached` 与 Retry；
 从恢复的行仍能产生带验证身份的 `OpenPullRequest`；随后在同一挂载页恢复网络并暂扣 page=1，点击真实 Retry
 使旧行保持可见、徽标与按钮在重试期间消失，放开后网络首屏原位替换存储前缀（页 2 行消失、历史标记清除）。另一用例在冷阶段读 Open 与 Closed 两个筛选，重启断网
 后分别恢复各自的列表，互不串联。缓存适配测试另覆盖账户/数字仓库/筛选/页大小分区、partial 页停止恢复、

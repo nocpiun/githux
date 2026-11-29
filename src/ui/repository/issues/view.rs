@@ -4,8 +4,7 @@ use std::{
 };
 
 use ely_core::{
-    buttons::{Button, ButtonVariant},
-    forms::{Choice, Select},
+    buttons::{Button, SegmentedControl},
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -18,6 +17,7 @@ use crate::github::repository_issues::{IssueFilter, IssueRow};
 use crate::ui::{
     compact_status, page_layout, relative_time, scroll,
     work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
+    work_list_pager,
 };
 
 impl RepositoryPage {
@@ -28,30 +28,28 @@ impl RepositoryPage {
     ) -> AnyElement {
         let filter = self.issues.filter;
         let busy = self.issues.busy();
-        let controls = Select::new(
-            "repository-issue-state",
-            [Choice::new("open", "Open"), Choice::new("closed", "Closed")],
-        )
-        .selected(filter.value())
-        .size(ControlSize::Sm)
-        .on_change({
-            let page = cx.weak_entity();
-            move |value, _, cx| {
-                let filter = if value == "closed" {
-                    IssueFilter::Closed
-                } else {
-                    IssueFilter::Open
-                };
-                let _ = page.update(cx, |page, cx| page.filter_issues(filter, cx));
-            }
-        });
+        let controls = SegmentedControl::new("repository-issue-state", filter.value())
+            .segment("open", "Open", None)
+            .segment("closed", "Closed", None)
+            .size(ControlSize::Sm)
+            .on_change({
+                let page = cx.weak_entity();
+                move |value, _, cx| {
+                    let filter = if value == "closed" {
+                        IssueFilter::Closed
+                    } else {
+                        IssueFilter::Open
+                    };
+                    let _ = page.update(cx, |page, cx| page.filter_issues(filter, cx));
+                }
+            });
         let mut header = div()
             .flex_none()
             .flex()
             .items_center()
             .gap_2()
             .pb_2()
-            .child(div().w(px(104.0)).child(controls));
+            .child(div().w(px(140.0)).child(controls));
         if let Some((first, error)) = &self.issues.failure {
             let first = *first;
             if self.issues.historical && !busy {
@@ -115,52 +113,65 @@ impl RepositoryPage {
                     ),
                 );
         }
-        if self.issues.rows.is_empty() {
-            if self.issues.loaded
-                && self.issues.next.is_none()
-                && (self.issues.failure.is_none() || self.issues.historical)
-            {
-                let message = if self.issues.historical {
-                    "No cached issues"
-                } else {
-                    "No issues"
-                };
-                body = body.child(
-                    div()
-                        .debug_selector(|| "repository-issues-empty".into())
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(cx.theme().colors.fg_subtle)
-                        .child(message),
-                );
-            }
+        let visible = self.issues.history.range();
+        let partial = self.issues.partial || (self.issues.historical && self.issues.next.is_some());
+        if visible.is_empty() {
+            let message = if !self.issues.loaded {
+                None
+            } else if self.issues.history.len() > 1 || partial || self.issues.next.is_some() {
+                Some("No issues on this page")
+            } else if self.issues.historical {
+                Some(match filter {
+                    IssueFilter::Open => "No cached open issues",
+                    IssueFilter::Closed => "No cached closed issues",
+                })
+            } else if self.issues.failure.is_none() {
+                Some(match filter {
+                    IssueFilter::Open => "No open issues",
+                    IssueFilter::Closed => "No closed issues",
+                })
+            } else {
+                None
+            };
+            body = body.child(
+                div()
+                    .when(message.is_some(), |empty| {
+                        empty.debug_selector(|| "repository-issues-empty".into())
+                    })
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().colors.fg_subtle)
+                    .children(message),
+            );
         } else {
             body = body.child(self.issue_list(window, cx));
         }
-        if self.issues.next.is_some() && !self.issues.historical && self.issues.failure.is_none() {
-            body = body.child(
-                div()
-                    .debug_selector(|| "repository-issues-more".into())
-                    .flex()
-                    .flex_none()
-                    .justify_center()
-                    .pb_2()
-                    .child(
-                        Button::new("repository-issues-more", "Load more")
-                            .variant(ButtonVariant::Secondary)
-                            .size(ControlSize::Sm)
-                            .disabled(busy)
-                            .on_click(cx.listener(|page, _, _, cx| page.request_issues(false, cx))),
-                    ),
-            );
-        }
-        body.into_any_element()
+        let weak = cx.weak_entity();
+        let summary = self
+            .issues
+            .total_count
+            .filter(|count| *count > 0 && !self.issues.historical)
+            .map(|count| format!("{count} matches"));
+        body.children(work_list_pager::pager(
+            &self.issues.history,
+            self.issues.next.is_some() && !self.issues.historical && self.issues.failure.is_none(),
+            partial,
+            busy && !self.issues.historical,
+            summary,
+            cx,
+            move |target, _, cx| {
+                let _ = weak.update(cx, |page, cx| page.go_to_issue_page(target, cx));
+            },
+        ))
+        .into_any_element()
     }
 
     fn issue_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let last = self.issues.rows.len();
+        let visible = self.issues.history.range();
+        let first = visible.start;
+        let last = visible.len();
         let now = SystemTime::now();
         let list = uniform_list(
             "repository-issue-list",
@@ -171,17 +182,17 @@ impl RepositoryPage {
                     range
                         .map(|index| {
                             let row = issue_row(
-                                &page.issues.rows[index],
+                                &page.issues.rows[first + index],
                                 page.issues.filter,
-                                page.issues.selected == Some(index),
+                                page.issues.selected == Some(first + index),
                                 now,
                                 cx,
                             );
                             let trailing = (index + 1 == end && end < last).then(|| {
                                 issue_row(
-                                    &page.issues.rows[end],
+                                    &page.issues.rows[first + end],
                                     page.issues.filter,
-                                    page.issues.selected == Some(end),
+                                    page.issues.selected == Some(first + end),
                                     now,
                                     cx,
                                 )
@@ -205,6 +216,10 @@ impl RepositoryPage {
         let opacity = self.issues.bars.opacity(timestamp);
         if motion.tick(Instant::now(), cx.reduce_motion()) || self.issues.bars.is_animating() {
             window.request_animation_frame();
+        }
+        // The tick uses the previous page's scroll range. Restore against the new layout.
+        if let Some(offset) = self.issues.pending_offset.take() {
+            motion.set_axis_offset(Axis::Vertical, offset);
         }
         let weak = cx.weak_entity();
         let bar = scroll::Bar {
@@ -263,19 +278,27 @@ impl RepositoryPage {
         if !self.issues.focus.is_focused(window) || event.keystroke.modifiers.modified() {
             return;
         }
-        let Some(last) = self.issues.rows.len().checked_sub(1) else {
+        let visible = self.issues.history.range();
+        if visible.is_empty() {
             return;
-        };
+        }
+        let first = visible.start;
+        let last = visible.end - 1;
         let index = match event.keystroke.key.as_str() {
-            "up" => self.issues.selected.unwrap_or(0).saturating_sub(1),
+            "up" => self
+                .issues
+                .selected
+                .unwrap_or(first)
+                .saturating_sub(1)
+                .max(first),
             "down" => self
                 .issues
                 .selected
-                .map_or(0, |index| (index + 1).min(last)),
-            "home" => 0,
+                .map_or(first, |index| (index + 1).min(last)),
+            "home" => first,
             "end" => last,
             "enter" if !event.is_held => {
-                let number = self.issues.rows[self.issues.selected.unwrap_or(0)].number;
+                let number = self.issues.rows[self.issues.selected.unwrap_or(first)].number;
                 cx.stop_propagation();
                 self.open_issue(self.issues.filter, number, window, cx);
                 return;
@@ -287,7 +310,7 @@ impl RepositoryPage {
         self.issues.motion.cancel();
         self.issues
             .list_scroll
-            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+            .scroll_to_item(index - first, gpui::ScrollStrategy::Nearest);
         cx.notify();
     }
 }

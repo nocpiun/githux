@@ -286,33 +286,6 @@ impl Transport for PageTransport {
             if url.contains("/repos/alice/demo/issues/7/comments") {
                 return Ok(json(200, serde_json::json!([])));
             }
-            if let Ok(repo_url) = reqwest::Url::parse(url)
-                && repo_url.path() == "/repos/alice/demo/issues"
-            {
-                let page = repo_url
-                    .query_pairs()
-                    .find(|(key, _)| key == "page")
-                    .map(|(_, value)| value.into_owned());
-                let row = |number| {
-                    serde_json::json!({
-                        "number": number,"title":format!("Issue #{number}"),"state":"open","updated_at":"2026-10-28T11:00:00Z"
-                    })
-                };
-                let (rows, next) = match page.as_deref() {
-                    Some("1") => ((30..60).rev().map(row).collect::<Vec<_>>(), Some(2)),
-                    Some("2") => (
-                        vec![serde_json::json!({"number":29,"pull_request":{}})],
-                        Some(3),
-                    ),
-                    Some("3") => (vec![row(21)], None),
-                    _ => return Ok(json(599, serde_json::json!({}))),
-                };
-                let mut response = json(200, serde_json::json!(rows));
-                if let Some(next) = next {
-                    response.headers.push(("link".into(),format!("<https://api.github.com/repos/alice/demo/issues?state=open&sort=created&direction=desc&per_page=30&page={next}>; rel=\"next\"")));
-                }
-                return Ok(response);
-            }
             if url.contains("/repos/alice/demo/issues/42/comments") {
                 return Ok(json(
                     200,
@@ -382,8 +355,8 @@ impl Transport for PageTransport {
                     })
                 };
                 let (rows, next) = match page.as_deref() {
-                    Some("1") => (vec![pull(5), pull(7)], Some(2)),
-                    Some("2") => (vec![pull(6)], None),
+                    Some("1") => (vec![pull(6), pull(7)], Some(2)),
+                    Some("2") => (vec![pull(5)], None),
                     _ => return Ok(json(599, serde_json::json!({}))),
                 };
                 let mut response = json(200, serde_json::json!(rows));
@@ -667,6 +640,35 @@ impl Transport for PageTransport {
                             "baseRefName": "main", "headRefName": "feature/stream", "headRef": null,
                             "headRepository": {"nameWithOwner": "bob/demo"}}
                     }})));
+                }
+                if body.contains("query RepositoryIssueList") {
+                    self.reads
+                        .lock()
+                        .unwrap()
+                        .push("RepositoryIssueList".into());
+                    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let variables = &body["variables"];
+                    assert_eq!(variables["first"], 30);
+                    assert_eq!(variables["states"], serde_json::json!(["OPEN"]));
+                    let row = |number| {
+                        serde_json::json!({
+                            "number": number, "title": format!("Issue #{number}"),
+                            "state": "OPEN", "updatedAt": "2026-10-28T11:00:00Z"
+                        })
+                    };
+                    let (nodes, end) = match &variables["after"] {
+                        after if after.is_null() => (
+                            (30..60).rev().map(row).collect::<Vec<_>>(),
+                            Some("fixture:30"),
+                        ),
+                        after if after == "fixture:30" => (vec![row(21)], None),
+                        _ => return Ok(json(599, serde_json::json!({}))),
+                    };
+                    return Ok(graphql_ok(
+                        serde_json::json!({"repository":{"fullDatabaseId":"10","issues":{
+                            "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": 31
+                        }}}),
+                    ));
                 }
                 // Home/Profile tests can distinguish the profile query from repository counts by
                 // the fixed variables/fields in the body.
@@ -1936,29 +1938,12 @@ fn repository_issue_list_opens_real_detail_and_returns_to_the_same_scroll(cx: &m
         }
         panic!("{selector} did not appear");
     };
-    drain_until("repository-issues-more", cx);
-    let more = cx.debug_bounds("repository-issues-more").unwrap();
+    drain_until("pager-next", cx);
+    let more = cx.debug_bounds("pager-next").unwrap();
     cx.simulate_click(more.center(), gpui::Modifiers::none());
-    for _ in 0..400 {
-        cx.update_window_entity(&shell, |shell, window, cx| {
-            shell.drain_all_pages_for_test(window, cx)
-        });
-        cx.update(|window, cx| window.simulate_next_frame(cx));
-        if cx.debug_bounds("repository-issues-more").is_none() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(transport.seen("/repos/alice/demo/issues?"), 3);
-    let viewport = cx.debug_bounds("repository-issues-viewport").unwrap();
-    cx.simulate_event(gpui::ScrollEvent {
-        position: viewport.center(),
-        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-3000.))),
-        modifiers: gpui::Modifiers::none(),
-        touch_phase: gpui::TouchPhase::Moved,
-        ..Default::default()
-    });
     drain_until("repository-issue-title-21", cx);
+    assert_eq!(transport.seen("RepositoryIssueList"), 2);
+    let viewport = cx.debug_bounds("repository-issues-viewport").unwrap();
     let title = cx.debug_bounds("repository-issue-title-21").unwrap();
     assert!(viewport.contains(&title.center()));
     cx.simulate_click(title.center(), gpui::Modifiers::none());
@@ -1982,7 +1967,7 @@ fn repository_issue_list_opens_real_detail_and_returns_to_the_same_scroll(cx: &m
         repo_tab
     );
     assert_eq!(cx.debug_bounds("repository-issue-title-21").unwrap(), title);
-    assert_eq!(transport.seen("/repos/alice/demo/issues?"), 3);
+    assert_eq!(transport.seen("RepositoryIssueList"), 2);
 }
 
 #[gpui::test]
@@ -2025,20 +2010,21 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
         }
         panic!("{selector} did not appear");
     };
-    drain_until("repository-pull-title-5", cx);
+    drain_until("repository-pull-title-6", cx);
     assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 1);
     assert!(
         transport.seen("/search/issues") == 0,
         "the repository tab never uses the personal search"
     );
     // The continuation is offered explicitly; its by-id link must be accepted.
-    drain_until("repository-pulls-more", cx);
-    let more = cx.debug_bounds("repository-pulls-more").unwrap();
-    cx.simulate_click(more.center(), gpui::Modifiers::none());
-    drain_until("repository-pull-title-6", cx);
+    drain_until("pager-next", cx);
+    let next = cx.debug_bounds("pager-next").unwrap();
+    cx.simulate_click(next.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-5", cx);
     assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 2);
+    assert!(cx.debug_bounds("repository-pull-title-6").is_none());
 
-    // A row opens the real PR Conversation page, not a browser and not the Issue detail.
+    // Open the real Conversation from the second page.
     let title = cx.debug_bounds("repository-pull-title-5").unwrap();
     cx.simulate_click(title.center(), gpui::Modifiers::none());
     wait_for_bounds(cx, "pr-conversation-body");
@@ -2063,9 +2049,12 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
         shell.read_with(cx, |shell, _| shell.active_tab_id()),
         repo_tab
     );
-    // Returning keeps the loaded pages: no re-read of either page.
+    // Returning keeps page two selected. Page one is still directly available.
+    assert!(cx.debug_bounds("repository-pull-title-6").is_none());
+    let first = cx.debug_bounds("pager-page-1").unwrap();
+    cx.simulate_click(first.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-6", cx);
     assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 2);
-    assert!(cx.debug_bounds("repository-pull-title-6").is_some());
 }
 
 #[gpui::test]

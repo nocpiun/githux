@@ -436,10 +436,14 @@ fn a_second_page_pull_request_is_reachable_after_reopening_offline() {
             "a pending verification is not a fallback"
         );
         assert!(vcx.debug_bounds("repository-pulls-retry").is_none());
-        assert!(
-            vcx.debug_bounds("repository-pull-10").is_some(),
-            "the restored page-two row is already drawn"
-        );
+        assert!(vcx.debug_bounds("pager-page-2").is_some());
+        assert!(vcx.debug_bounds("repository-pull-10").is_none());
+        let reads = profile.transport.pull_requests();
+        let second = vcx.debug_bounds("pager-page-2").unwrap();
+        vcx.simulate_click(second.center(), gpui::Modifiers::none());
+        frames(vcx);
+        assert!(vcx.debug_bounds("repository-pull-10").is_some());
+        assert_eq!(profile.transport.pull_requests(), reads);
         let requested = profile.transport.pull_requests();
         assert!(
             requested

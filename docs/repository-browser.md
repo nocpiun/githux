@@ -22,9 +22,9 @@
 
 ## 仓库 Issues
 
-Issues 默认选中 Open，可切换为 Closed。页面使用当前已授权仓库的 `GET /repos/{owner}/{repo}/issues`，按创建时间降序读取，每个源页 30 条。只展示没有 `pull_request` 字段的条目，保留 GitHub 续页游标。每批最多检查四个源页，过滤空页会继续直到找到问题、到达末页或发生错误。有可见结果时通过 **Load more** 续页。按仓库内编号去重。成功到达末页且未找到 Issue 时显示空状态。失败可重试原请求。 [GitHub 仓库 Issues](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28#list-repository-issues) · [GitHub REST 分页](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)
+Issues 默认选中 Open，单击 Closed 筛选关闭的问题。列表使用 GitHub GraphQL `Repository.issues`，按 `CREATED_AT` 降序，每次读取至多 30 条 Issue。`fullDatabaseId` 必须匹配当前已授权仓库。页尾显示 `totalCount` 报告的匹配数。Previous 和页码直接打开已读页，Next 需要有效的 `pageInfo.endCursor` 以读取未知页。空态按筛选区分，失败可重试原页。 [仓库 GraphQL 类型](https://docs.github.com/en/graphql/reference/objects#repository) · [GraphQL 分页](https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api)
 
-首批快照按账户分区、仓库数字 ID 和筛选隔离。进入列表可先显示允许使用的缓存，并并行在线刷新。手动刷新保留当前行直到收到新结果。网络失败可保留已有行，缓存回退显示 `Cached`。明确的读取权限失败清空列表并提供重试，沿用缓存授权账本处理凭据拒绝、确认撤权及模糊 403/404。续页只加入同一次在线读取的列表，缓存快照要在线验证后才可继续翻页。
+快照按账户分区、仓库数字 ID 和筛选隔离。离线恢复首屏和同代次已访问的连续页，最多 4 页（120 行）。此前保存的 REST 首批仍可离线回放。进入列表时缓存可先显示，已恢复的页码可直接选择，同时在线验证首屏。手动刷新或网络失败时保留当前页，缓存回退显示 `Cached`。明确的读取权限失败清空列表，凭据拒绝和 `no-store` 沿用缓存门禁。返回详情前的页码与滚动位置由仓库 Tab 保留。
 
 条目复用共享工作条目行，显示标题、编号、状态和更新时间。方向键、Home/End 移动列表选择，Enter、标题或整行点击发出携带账户上下文、仓库和编号的 `PageAction::OpenIssue`。普通工作区切换保留仓库页实例，因此也保留筛选、翻页结果与滚动位置。正式 Shell 复核当前账户后用 `Route::Issue` 打开或复用对应详情标签。无 PAT 预览与组合验收步骤见[开发日志](devlog/2026-11-24-repo-issue-list.md)。
 

@@ -23,14 +23,14 @@ fn paging_dedup_retry_refresh_and_filter_generation_share_real_adapters() {
     let initial = controller.begin(RequestMode::Replace).unwrap();
     assert!(controller.begin(RequestMode::Replace).is_none());
     complete(&mut controller, &initial, &runtime);
-    assert_eq!(controller.rows.len(), 50);
+    assert_eq!(controller.rows.len(), 30);
     let append = controller.begin(RequestMode::Append).unwrap();
     complete(&mut controller, &append, &runtime);
-    assert_eq!(controller.rows.len(), 50);
+    assert_eq!(controller.rows.len(), 30);
     assert!(controller.error.is_some());
     let retry = controller.begin(RequestMode::Append).unwrap();
     complete(&mut controller, &retry, &runtime);
-    assert_eq!(controller.rows.len(), 99);
+    assert_eq!(controller.rows.len(), 59);
     let old = controller.begin(RequestMode::Append).unwrap();
     let refresh = controller.begin(RequestMode::Replace).unwrap();
     assert!(!controller.finish(
@@ -38,7 +38,7 @@ fn paging_dedup_retry_refresh_and_filter_generation_share_real_adapters() {
         Err(crate::domain::error::GitHubError::Unauthorized.into())
     ));
     complete(&mut controller, &refresh, &runtime);
-    assert_eq!(controller.rows.len(), 50);
+    assert_eq!(controller.rows.len(), 30);
     let old = controller.begin(RequestMode::Append).unwrap();
     let old_success = runtime.block_on(old.execute(&WorkItemLimits::default()));
     let changed = controller
@@ -92,13 +92,21 @@ fn initial_failure_empty_partial_and_repeatable_fixture() {
     assert!(controller.error.is_some());
     let retry = controller.begin(RequestMode::Replace).unwrap();
     complete(&mut controller, &retry, &runtime);
-    assert_eq!(controller.rows.len(), 50);
+    assert_eq!(controller.rows.len(), 30);
     for scene in [Scene::Empty, Scene::Partial, Scene::Mixed, Scene::Mixed] {
         fixture.transport.set_scene(scene);
         let request = controller.begin(RequestMode::Replace).unwrap();
         complete(&mut controller, &request, &runtime);
         assert_eq!(controller.is_empty(), scene == Scene::Empty);
         assert_eq!(!controller.partial.is_empty(), scene == Scene::Partial);
+        if scene == Scene::Partial {
+            assert!(controller.rows.is_empty());
+            assert!(
+                controller
+                    .partial
+                    .contains(&PartialReason::IncompleteResults)
+            );
+        }
     }
 }
 #[test]
@@ -125,7 +133,7 @@ fn thousand_result_limit_requires_explicit_page_requests_and_never_exceeds_bound
         complete(&mut controller, &request, &runtime);
         pages += 1;
     }
-    assert_eq!(pages, 20);
+    assert_eq!(pages, 34);
     assert!(controller.rows.len() <= 1000);
     assert!(controller.partial.contains(&PartialReason::ResultLimit));
     assert!(controller.begin(RequestMode::Append).is_none());
@@ -185,7 +193,7 @@ fn account_replacement_rejects_old_success_and_old_error_and_rebind_clears_rows(
     assert!(controller.rows.is_empty());
     let request = controller.begin(RequestMode::Replace).unwrap();
     complete(&mut controller, &request, &runtime);
-    assert_eq!(controller.rows.len(), 50);
+    assert_eq!(controller.rows.len(), 30);
 }
 #[test]
 fn delayed_old_filter_response_cannot_replace_created_rows() {
@@ -277,6 +285,7 @@ fn list_edges_and_scrollbar_lane_survive_narrow_resize(cx: &mut TestAppContext) 
     // Exercise the content edge with no visible pagination footer.
     view.update(cx, |view, cx| {
         view.controller.next = None;
+        view.controller.total_count = None;
         cx.notify();
     });
     for dimensions in [size(px(960.0), px(740.0)), size(px(420.0), px(550.0))] {
@@ -329,23 +338,36 @@ fn list_edges_and_scrollbar_lane_survive_narrow_resize(cx: &mut TestAppContext) 
 #[gpui::test]
 fn endpoint_global_footer_spacing_is_preserved(cx: &mut TestAppContext) {
     let (_fixture, view, cx) = open(cx, Scene::Mixed);
-    cx.simulate_resize(size(px(960.0), px(740.0)));
-    cx.run_until_parked();
-    let footer = cx
-        .debug_bounds("work-more-footer")
-        .expect("mixed fixture has a continuation");
-    let root = cx.debug_bounds("global-work-items").unwrap();
-    assert!((footer.bottom() - root.bottom()).abs() < px(0.01));
-    cx.update(|w, cx| view.update(cx, |v, cx| v.focus.focus(w, cx)));
-    cx.simulate_keystrokes("end");
-    cx.run_until_parked();
-    let viewport = view.read_with(cx, |v, _| v.list.viewport_bounds());
-    let last_id = view.read_with(cx, |v, _| v.controller.rows.last().unwrap().id);
-    let last = cx
-        .debug_bounds(Box::leak(format!("work-item-{last_id}").into_boxed_str()))
-        .unwrap();
-    assert!((viewport.bottom() - footer.top()).abs() < px(0.01));
-    assert!((footer.top() - last.bottom() - px(8.0)).abs() < px(0.02));
+    for dimensions in [size(px(960.0), px(740.0)), size(px(420.0), px(550.0))] {
+        cx.simulate_resize(dimensions);
+        cx.update(|w, cx| view.update(cx, |v, cx| v.focus.focus(w, cx)));
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        let footer = cx
+            .debug_bounds("work-list-pager")
+            .expect("a continuation has a pager");
+        let root = cx.debug_bounds("global-work-items").unwrap();
+        let viewport = view.read_with(cx, |v, _| v.list.viewport_bounds());
+        let first = cx.debug_bounds("work-item-10000").unwrap();
+        assert!((footer.bottom() - root.bottom()).abs() < px(0.01));
+        assert!((viewport.bottom() - footer.top()).abs() < px(0.01));
+        assert!(footer.size.height < px(40.0));
+        assert!(first.top() >= viewport.top());
+        view.update(cx, |v, cx| {
+            v.list.scroll_to(gpui::ListOffset {
+                item_ix: 12,
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("work-item-10013").is_some());
+        assert!(cx.debug_bounds("work-item-10000").is_none());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        let last = cx.debug_bounds("work-item-10029").unwrap();
+        assert!((footer.top() - last.bottom() - px(8.0)).abs() < px(0.02));
+    }
 }
 
 #[gpui::test]
@@ -425,13 +447,24 @@ fn unconnected_title_is_not_a_tab_stop(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn append_then_keyboard_last_row_and_filter_render_real_identity(cx: &mut TestAppContext) {
-    let (_fixture, view, cx) = open(cx, Scene::Mixed);
+    let (fixture, view, cx) = open(cx, Scene::Mixed);
     load(&view, cx, RequestMode::Append);
-    assert_eq!(view.read_with(cx, |view, _| view.controller.rows.len()), 99);
+    assert_eq!(view.read_with(cx, |view, _| view.controller.rows.len()), 59);
+    let requests = fixture.transport.requests().len();
+    let previous = cx.debug_bounds("pager-previous").unwrap();
+    cx.simulate_click(previous.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("work-item-10000").is_some());
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    cx.simulate_click(second.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("work-item-10031").is_some());
+    assert!(cx.debug_bounds("work-item-10029").is_none());
+    assert_eq!(fixture.transport.requests().len(), requests);
     cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("work-item-10099").is_some());
+    assert!(cx.debug_bounds("work-item-10059").is_some());
     view.update(cx, |view, cx| {
         let request = view
             .controller
@@ -459,7 +492,7 @@ fn bounded_virtual_list_keyboard_end_and_no_render_requests(cx: &mut TestAppCont
     cx.simulate_resize(size(px(420.0), px(450.0)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("work-item-10000").is_some());
-    assert!(cx.debug_bounds("work-item-10049").is_none());
+    assert!(cx.debug_bounds("work-item-10029").is_none());
     let count = fixture.transport.requests().len();
     for _ in 0..4 {
         view.update(cx, |_, cx| cx.notify());
@@ -469,12 +502,12 @@ fn bounded_virtual_list_keyboard_end_and_no_render_requests(cx: &mut TestAppCont
     cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("work-item-10049").is_some());
+    assert!(cx.debug_bounds("work-item-10029").is_some());
     let bounds = cx.debug_bounds("work-rows").unwrap();
     assert!(bounds.size.width <= px(420.0));
     assert!(bounds.size.height < px(450.0));
-    let title = cx.debug_bounds("work-title-10049").unwrap();
-    let row = cx.debug_bounds("work-item-10049").unwrap();
+    let title = cx.debug_bounds("work-title-10029").unwrap();
+    let row = cx.debug_bounds("work-item-10029").unwrap();
     assert!(
         title.right() <= bounds.right(),
         "title {title:?} outside rows {bounds:?}"
@@ -482,6 +515,33 @@ fn bounded_virtual_list_keyboard_end_and_no_render_requests(cx: &mut TestAppCont
     assert!(
         row.right() <= bounds.right(),
         "row {row:?} outside rows {bounds:?}"
+    );
+}
+
+#[gpui::test]
+fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAppContext) {
+    let (fixture, view, cx) = open_kind(cx, Scene::Empty, WorkItemKind::PullRequest);
+    cx.run_until_parked();
+    let button = cx.debug_bounds("work-show-created").unwrap();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.controller.query.relation),
+        Relation::Assigned
+    );
+    assert!(
+        !fixture
+            .transport
+            .requests()
+            .iter()
+            .any(|url| url.contains("author%3A"))
+    );
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| (
+            view.controller.query.relation,
+            view.controller.query.state
+        )),
+        (Relation::Created, StateFilter::Open)
     );
 }
 

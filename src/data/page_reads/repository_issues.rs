@@ -5,6 +5,19 @@ use crate::github::repository_issues::{self, IssueCursor, IssueFilter, IssuePage
 use crate::network::cancel::CancellationToken;
 
 impl PageReadSession {
+    pub(crate) async fn replay_legacy_repository_issues(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: IssueFilter,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<IssuePage>, RepositoryError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                repository_issues::replay_legacy(&self.client, &pat, repository, filter, cancel)
+                    .await
+            })
+            .await
+    }
     pub(crate) async fn repository_issues(
         &self,
         repository: &RepositoryIdentity,

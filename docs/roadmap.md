@@ -63,20 +63,20 @@ Notifications 与全局 Issues/PRs 的现有功能保留；其余筛选、搜索
 ### 1 · 仓库 Issues 列表 → 单条 Issue
 
 1. 侧栏点开一个确有多条 Issue 的仓库，切到页内 **Issues** Tab。
-2. 核对列表只含该仓库的 Issue（不混入 PR），Open/Closed 筛选切换，滚动到底出现 **Load more** 并能续页。
+2. 核对列表只含该仓库的 Issue（不混入 PR），单击切换 Open/Closed。用页尾 **Next** 读取下一页，再用 **Previous** 或已读页码返回。
 3. 点一条标题 → 打开新标签，看到 Issue 正文（Markdown）与普通评论，空正文显示 “No description provided.”，评论可 **Load more comments**。
 4. 关掉详情标签，回到仓库页：筛选与滚动位置保持，不重读列表。
 
 ### 2 · 仓库 PRs 列表 → Conversation → Files changed
 
-1. 同一仓库切到 **Pull requests** Tab，Open/Closed 筛选，**Load more** 续页，Draft/Open/Merged/Closed 状态可见。
+1. 同一仓库切到 **Pull requests** Tab，单击切换 Open/Closed，用页尾 **Next** 续页，可直接返回已读页码，Draft/Open/Merged/Closed 状态可见。
 2. 点一条标题 → PR Conversation：摘要（作者、base/head 分支、合并状态）、正文与普通评论；切到 **Files changed** Tab。
 3. Files changed 首次点击才读取；文本 diff 有增删与行号，重命名显示原路径，无 patch 显示不可用；**Previous/Next** 分页，空 PR 显示 “No changed files.”。
 4. 关掉详情回到仓库页：筛选与分页位置保持。
 
 ### 3 · 全局列表与跨入口同一目标
 
-1. 侧栏底部 **Issues** / **PRs** 入口分别打开全局个人列表；核对 Assigned/Created × Open/Closed/All 筛选与 **Load more**。
+1. 侧栏底部 **Issues** / **PRs** 入口分别打开全局个人列表；核对 Assigned/Created × Open/Closed/All、页尾 **Next** 与已读页码。Assigned PR 为空时可主动切到 Created。
 2. Issue 标题 → Issue 详情，PR 标题 → PR Conversation；同行仓库名链接仍去仓库页，不与标题共用目标。
 3. 从 Home 左栏条目标题（或图标、`#number`）打开同一 Issue/PR；Feed 的合并 PR 图标、含 `#number` 的标题与 **Read more** 打开同一 PR。
 4. 同账户同一目标从不同入口打开时复用同一标签，不重复建标签；同号不同仓库、同库 Issue/PR 不串。

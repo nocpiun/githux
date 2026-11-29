@@ -62,7 +62,7 @@ fn the_open_tab_lists_pages_and_reports_a_typed_open_action_with_the_verified_id
     assert!(cx.debug_bounds("repository-pull-12").is_some());
     assert!(cx.debug_bounds("repository-pull-11").is_some());
     // A visible continuation offers "Load more" instead of claiming the list ended.
-    assert!(cx.debug_bounds("repository-pulls-more").is_some());
+    assert!(cx.debug_bounds("pager-next").is_some());
     assert_eq!(fixture.transport.count("/pulls?"), 1);
 
     // The row title is the activation target and carries the identity it was listed under.
@@ -165,7 +165,7 @@ fn a_confirmed_empty_closed_list_is_a_real_empty_result_and_open_stays_separate(
     });
     assert!(cx.debug_bounds("repository-pulls-empty").is_some());
     assert!(cx.debug_bounds("repository-pulls-retry").is_none());
-    assert!(cx.debug_bounds("repository-pulls-more").is_none());
+    assert!(cx.debug_bounds("pager-next").is_none());
 }
 
 #[gpui::test]
@@ -286,9 +286,9 @@ fn the_filter_and_loaded_pages_survive_leaving_the_tab_and_returning(cx: &mut Te
         assert_eq!(model.rows().len(), 3, "loaded pages are retained");
         assert!(model.next().is_none());
         assert!(
-            model
-                .scroll()
-                .is_some_and(|anchor| anchor.pull_id == model.rows()[0].id),
+            model.scroll().is_some_and(
+                |anchor| anchor.pull_id == model.rows()[model.history.range().start].id
+            ),
             "the position was recorded against the top row"
         );
         assert_eq!(

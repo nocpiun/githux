@@ -526,6 +526,13 @@ impl FixtureTransport {
         {
             let body: serde_json::Value =
                 serde_json::from_str(request.body.as_deref().unwrap_or("")).unwrap_or_default();
+            if body["query"]
+                .as_str()
+                .is_some_and(|query| query.starts_with("query RepositoryIssueList"))
+            {
+                self.record("RepositoryIssueList");
+                return Ok(self.issues(&body["variables"], url));
+            }
             if body["variables"]["owner"] != OWNER
                 || body["variables"]["name"] != NAME
                 || !body["query"].as_str().is_some_and(|query| {
@@ -585,7 +592,6 @@ impl FixtureTransport {
             }
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
             "/branches" => Ok(self.branches(scene, url)),
-            "/issues" => Ok(self.issues(query.unwrap_or_default(), url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
             "/releases" | "/releases/latest" | "/contributors" | "/languages" => {
                 Ok(self.extras(rest, query, scene, url))
@@ -608,50 +614,32 @@ impl FixtureTransport {
         }
     }
 
-    fn issues(&self, query: &str, url: &str) -> HttpResponse {
-        let params = reqwest::Url::parse(url).expect("fixture URL");
-        let params: BTreeMap<_, _> = params.query_pairs().collect();
-        let state = params.get("state").map(|value| value.as_ref());
-        let page = params.get("page").map(|value| value.as_ref());
-        let issue = |number, state| {
+    fn issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
+        if variables["owner"] != OWNER || variables["name"] != NAME || variables["first"] != 30 {
+            return self.mismatch(url);
+        }
+        let state = variables["states"][0].as_str();
+        let row = |number, state| {
             serde_json::json!({
                 "number": number, "title": format!("Fixture issue {number}"),
-                "state": state, "updated_at": "2026-11-01T12:00:00Z"
+                "state": state, "updatedAt": "2026-11-01T12:00:00Z"
             })
         };
-        let (rows, next) = match (state, page) {
-            (Some("open"), Some("1")) => (
-                (71..=100)
-                    .rev()
-                    .map(|number| issue(number, "open"))
-                    .collect(),
-                Some(2),
+        let (nodes, end, total) = match (state, &variables["after"]) {
+            (Some("OPEN"), after) if after.is_null() => (
+                (71..=100).rev().map(|n| row(n, "OPEN")).collect::<Vec<_>>(),
+                Some("fixture:end:71"),
+                31,
             ),
-            (Some("open"), Some("2")) => (
-                vec![serde_json::json!({"number": 70, "pull_request": {}})],
-                Some(3),
-            ),
-            (Some("open"), Some("3")) => (vec![issue(69, "open")], None),
-            (Some("closed"), Some("1")) => (vec![issue(42, "closed")], None),
+            (Some("OPEN"), after) if after == "fixture:end:71" => (vec![row(69, "OPEN")], None, 31),
+            (Some("CLOSED"), after) if after.is_null() => (vec![row(42, "CLOSED")], None, 1),
             _ => return self.mismatch(url),
         };
-        let mut response = json_response(200, &serde_json::json!(rows).to_string());
-        if let Some(next) = next {
-            let query = query.replace(&format!("page={}", next - 1), &format!("page={next}"));
-            response.headers.push((
-                "link".into(),
-                format!(
-                    "<https://api.github.com{}/issues?{query}>; rel=\"next\"",
-                    locator_path()
-                ),
-            ));
-        }
-        response
+        json_response(200, &serde_json::json!({"data":{"repository":{"fullDatabaseId":"42","issues":{
+            "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": total
+        }}}}).to_string())
     }
 
-    /// Repository-scoped pull requests. GitHub answers the continuation by repository
-    /// id and drops `sort`/`direction`, so the fixture reproduces that shape instead of
-    /// echoing the request back.
     fn pulls(&self, _query: &str, url: &str, scene: Scene) -> HttpResponse {
         let params = reqwest::Url::parse(url).expect("fixture URL");
         let params: BTreeMap<_, _> = params.query_pairs().collect();

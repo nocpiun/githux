@@ -2,60 +2,76 @@ use super::*;
 use crate::{
     domain::repository::RepositoryLocator,
     github::GitHubConfig,
-    network::transport::{HttpResponse, MockFailure, MockTransport, json_response},
+    network::transport::{HttpMethod, HttpResponse, MockFailure, MockTransport, json_response},
 };
-use serde_json::json;
 use std::sync::Arc;
 
-fn repository(id: u64, name: &str) -> RepositoryIdentity {
+const REPOSITORY_ID: u64 = 2_300_000_012;
+
+fn repo(id: u64) -> RepositoryIdentity {
     RepositoryIdentity {
         id,
-        locator: RepositoryLocator::new("example", name).unwrap(),
+        locator: RepositoryLocator::new("example", "repo").unwrap(),
     }
 }
 
-fn response(rows: serde_json::Value, next: Option<&str>) -> HttpResponse {
-    let mut response = json_response(200, &rows.to_string());
-    if let Some(next) = next {
-        response
-            .headers
-            .push(("link".into(), format!("<{next}>; rel=\"next\"")));
-    }
-    response
-}
-
-fn issue(title: &str, state: &str) -> serde_json::Value {
-    json!({"number":42,"title":title,"state":state,"updated_at":"2026-11-01T12:00:00Z"})
+fn response(
+    numbers: impl IntoIterator<Item = u64>,
+    state: &str,
+    next: Option<&str>,
+    total: u64,
+) -> HttpResponse {
+    let nodes: Vec<_> = numbers
+        .into_iter()
+        .map(|number| {
+            json!({
+                "number": number, "title": format!("Issue #{number}"), "state": state,
+                "updatedAt": "2026-11-01T12:00:00Z"
+            })
+        })
+        .collect();
+    json_response(200, &json!({"data": {"repository": {"fullDatabaseId": REPOSITORY_ID.to_string(), "issues": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}, "totalCount": total
+    }}}}).to_string())
 }
 
 #[tokio::test]
-async fn repository_issue_pagination_retains_opaque_cursor_and_skips_pr_only_page() {
+async fn repository_issue_connection_fills_a_page_and_retains_the_exact_cursor() {
     let transport = Arc::new(MockTransport::new());
-    let second = "https://api.github.com/repositories/12/issues?state=open&sort=created&direction=desc&per_page=30&page=2&after=dGVzdA%3D%3D";
-    let third = "https://api.github.com/repositories/12/issues?state=open&sort=created&direction=desc&per_page=30&page=3&after=YW5vdGhlcg%3D";
-    transport.enqueue_many(vec![
-        Ok(response(json!([issue("First repository", "open"), {"pull_request": {}, "number": 41}]), Some(second))),
-        Ok(response(json!([{"pull_request": {}}]), Some(third))),
-        Ok(response(json!([{"number":2,"title":"Later issue","state":"open","updated_at":"2026-11-01T12:00:00Z"}]), None)),
-        Ok(response(json!([issue("Second repository", "closed")]), None)),
-    ]).await;
+    let after = "opaque:+/=";
+    // PR numbers occupy the gaps. A mixed REST response would be mostly PRs.
+    let expected = (20..=49).rev().map(|index| index * 5).collect::<Vec<_>>();
+    transport
+        .enqueue(Ok(response(expected.clone(), "OPEN", Some(after), 33)))
+        .await;
+    transport
+        .enqueue(Ok(response([95, 90, 85], "OPEN", None, 33)))
+        .await;
     let client = GitHubClient::new(GitHubConfig::default(), transport.clone());
     let pat = Pat::from_str("synthetic");
-    let repo = repository(12, "first");
-    let other = repository(13, "second");
+    let repository = repo(REPOSITORY_ID);
     let cancel = CancellationToken::default();
     let first = fetch(
         &client,
         &pat,
-        &repo,
+        &repository,
         IssueFilter::Open,
         None,
         cancel.clone(),
     )
     .await
     .unwrap();
-    assert_eq!(first.rows.len(), 1);
-    for (repository, filter) in [(&repo, IssueFilter::Closed), (&other, IssueFilter::Open)] {
+    assert_eq!(
+        first.rows.iter().map(|row| row.number).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(first.total_count, Some(33));
+    assert_eq!(transport.recorded_requests().await.len(), 1);
+    let other = repo(13);
+    for (repository, filter) in [
+        (&repository, IssueFilter::Closed),
+        (&other, IssueFilter::Open),
+    ] {
         assert!(matches!(
             fetch(
                 &client,
@@ -69,67 +85,77 @@ async fn repository_issue_pagination_retains_opaque_cursor_and_skips_pr_only_pag
             Err(RepositoryError::InvalidInput { .. })
         ));
     }
-    let later = fetch(
+    let second = fetch(
         &client,
         &pat,
-        &repo,
+        &repository,
         IssueFilter::Open,
         first.next.as_ref(),
-        cancel.clone(),
+        cancel,
     )
     .await
     .unwrap();
     assert_eq!(
-        later.rows.iter().map(|row| row.number).collect::<Vec<_>>(),
-        [2]
+        second.rows.iter().map(|row| row.number).collect::<Vec<_>>(),
+        [95, 90, 85]
     );
-    assert!(later.next.is_none());
-    let second_repo = fetch(&client, &pat, &other, IssueFilter::Closed, None, cancel)
-        .await
-        .unwrap();
-    assert_eq!(first.rows[0].number, second_repo.rows[0].number);
-    assert_ne!(first.rows[0].title, second_repo.rows[0].title);
+    assert!(second.next.is_none());
     let requests = transport.recorded_requests().await;
-    assert_eq!(
+    assert_eq!(requests.len(), 2);
+    assert!(
         requests
             .iter()
-            .map(|request| request.url.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "https://api.github.com/repos/example/first/issues?state=open&sort=created&direction=desc&per_page=30&page=1",
-            second,
-            third,
-            "https://api.github.com/repos/example/second/issues?state=closed&sort=created&direction=desc&per_page=30&page=1",
-        ]
+            .all(|request| request.method == HttpMethod::Post && request.url.ends_with("/graphql"))
     );
+    let first: serde_json::Value =
+        serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
+    assert!(
+        first["query"]
+            .as_str()
+            .unwrap()
+            .contains("orderBy: {field: CREATED_AT, direction: DESC}")
+    );
+    assert!(first["query"].as_str().unwrap().contains("fullDatabaseId"));
+    assert_eq!(first["variables"]["states"], json!(["OPEN"]));
+    assert_eq!(first["variables"]["first"], 30);
+    assert!(first["variables"]["after"].is_null());
+    assert_eq!(second["variables"]["after"], after);
 }
 
 #[tokio::test]
-async fn repository_issue_empty_and_read_failures_have_distinct_results() {
+async fn repository_issue_empty_failed_and_invalid_continuation_are_distinct() {
     let transport = Arc::new(MockTransport::new());
     transport
         .enqueue_many(vec![
-            Ok(response(json!([]), None)),
+            Ok(response([], "CLOSED", None, 0)),
+            Ok(response([], "CLOSED", Some("unexpected"), 1)),
             Ok(json_response(403, "{}")),
             Err(MockFailure::Timeout),
-            Ok(response(json!([issue("After retry", "open")]), None)),
+            Ok(response([42], "CLOSED", None, 1)),
         ])
         .await;
-    let client = GitHubClient::new(GitHubConfig::default(), transport.clone());
+    let client = GitHubClient::new(GitHubConfig::default(), transport);
     let pat = Pat::from_str("synthetic");
-    let repository = repository(12, "first");
+    let repository = repo(REPOSITORY_ID);
     let read = || {
         fetch(
             &client,
             &pat,
             &repository,
-            IssueFilter::Open,
+            IssueFilter::Closed,
             None,
             CancellationToken::default(),
         )
     };
     let empty = read().await.unwrap();
     assert!(empty.rows.is_empty() && empty.next.is_none());
+    assert_eq!(empty.total_count, Some(0));
+    assert!(matches!(
+        read().await,
+        Err(RepositoryError::InvalidResponse { .. })
+    ));
     assert!(matches!(
         read().await,
         Err(RepositoryError::GitHub(GitHubError::Forbidden))
@@ -138,5 +164,5 @@ async fn repository_issue_empty_and_read_failures_have_distinct_results() {
         read().await,
         Err(RepositoryError::GitHub(GitHubError::Timeout { .. }))
     ));
-    assert_eq!(read().await.unwrap().rows[0].title, "After retry");
+    assert_eq!(read().await.unwrap().rows[0].number, 42);
 }

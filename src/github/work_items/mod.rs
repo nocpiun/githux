@@ -20,7 +20,7 @@ pub struct WorkItemLimits {
 impl Default for WorkItemLimits {
     fn default() -> Self {
         Self {
-            per_page: 50,
+            per_page: 30,
             response_bytes: 4 * 1024 * 1024,
         }
     }
