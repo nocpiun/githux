@@ -178,8 +178,54 @@ impl Route {
         }
     }
 
-    /// The label the session tab shows. Repositories show their full name; the tab strips the
-    /// text with an ellipsis and keeps the full name in a tooltip.
+    /// How one session tab introduces its page: the text the strip may truncate, the item number
+    /// that must stay readable before any truncation, and the full identity for the tooltip and
+    /// the accessible name.
+    ///
+    /// `known_title` is the title the page has already read for this exact resource; it is `None`
+    /// when nothing has been read yet. Passing it never starts a request.
+    pub fn tab_label(&self, known_title: Option<&str>) -> TabLabel {
+        let subject = match self {
+            Self::Issue {
+                namespace, name, ..
+            }
+            | Self::PullRequest {
+                namespace, name, ..
+            }
+            | Self::Repository { namespace, name } => format!("{namespace}/{name}"),
+            other => other.title(),
+        };
+        let kind = match self {
+            Self::Issue { .. } => Some("Issue"),
+            Self::PullRequest { .. } => Some("Pull request"),
+            Self::Repository { .. } => Some("Repository"),
+            _ => None,
+        };
+        let number = match self {
+            Self::Issue { number, .. } | Self::PullRequest { number, .. } => Some(*number),
+            _ => None,
+        };
+        let mut description = match kind {
+            Some(kind) => format!("{kind} · {subject}"),
+            None => subject.clone(),
+        };
+        if let Some(number) = number {
+            description.push_str(&format!(" #{number}"));
+        }
+        if let Some(title) = known_title.map(str::trim).filter(|title| !title.is_empty()) {
+            description.push_str(" · ");
+            description.push_str(title);
+        }
+        TabLabel {
+            subject,
+            number,
+            description,
+        }
+    }
+
+    /// The label the session tab shows without a known page title. Repositories and single
+    /// Issue/pull-request pages show their repository and item number; the tab strips the text
+    /// with an ellipsis and keeps the full identity in a tooltip.
     pub fn title(&self) -> String {
         match self {
             Self::Home => "Home".to_string(),
@@ -202,6 +248,18 @@ impl Route {
             Self::Repository { namespace, name } => format!("{namespace}/{name}"),
         }
     }
+}
+
+/// The identity one session tab shows.
+///
+/// The strip draws `subject` and, when present, `#number`; only `subject` is ellipsized, so the
+/// number of an Issue/pull-request tab stays readable while a long repository name is cut. The
+/// whole of `description` is what the tooltip and the accessible name read out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLabel {
+    pub subject: String,
+    pub number: Option<u64>,
+    pub description: String,
 }
 
 /// Repository browsing state a session carries for the reader that arrives in R3. It stays empty
@@ -644,6 +702,75 @@ mod tests {
             assert_eq!(workspace.sessions().len(), 2);
             assert_eq!(workspace.route(), &repo("Githux-Dev", "GitHux"));
         });
+    }
+
+    #[test]
+    fn item_tabs_keep_the_number_out_of_the_truncated_repository_text() {
+        let issue = Route::Issue {
+            namespace: "northstar".into(),
+            name: "a-very-long-generated-repository-name-for-truncation-checks-0000".into(),
+            number: 41,
+        };
+        let label = issue.tab_label(None);
+        // The strip only ellipsizes the subject; the number is a separate, never-cut part.
+        assert_eq!(
+            label.subject,
+            "northstar/a-very-long-generated-repository-name-for-truncation-checks-0000"
+        );
+        assert_eq!(label.number, Some(41));
+        assert_eq!(
+            label.description,
+            "Issue · northstar/a-very-long-generated-repository-name-for-truncation-checks-0000 #41"
+        );
+
+        // A loaded title extends the description and never replaces the identity parts.
+        let with_title = issue.tab_label(Some("  Fix the flickering row  "));
+        assert!(with_title.description.starts_with(&label.description));
+        assert!(with_title.description.ends_with("· Fix the flickering row"));
+        assert_eq!(with_title.subject, label.subject);
+        assert_eq!(with_title.number, Some(41));
+
+        // The same number as another kind, or in another repository, keeps its own identity.
+        let pull_request = Route::PullRequest {
+            namespace: "northstar".into(),
+            name: "a-very-long-generated-repository-name-for-truncation-checks-0000".into(),
+            number: 41,
+        };
+        assert!(
+            pull_request
+                .tab_label(None)
+                .description
+                .starts_with("Pull request · ")
+        );
+        let other_repo = Route::Issue {
+            namespace: "studio".into(),
+            name: "a-very-long-generated-repository-name-for-truncation-checks-0000".into(),
+            number: 41,
+        };
+        assert_eq!(other_repo.tab_label(None).number, Some(41));
+        assert_ne!(
+            other_repo.tab_label(None).subject,
+            issue.tab_label(None).subject
+        );
+
+        // A blank known title adds nothing; a repository tab has no number at all.
+        assert_eq!(
+            issue.tab_label(Some("   ")).description,
+            issue.tab_label(None).description
+        );
+        let repository = repo("northstar", "long-name");
+        assert_eq!(repository.tab_label(Some("ignored")).number, None);
+        assert_eq!(repository.tab_label(None).subject, "northstar/long-name");
+        assert_eq!(
+            repository.tab_label(None).description,
+            "Repository · northstar/long-name"
+        );
+
+        // Other pages keep their plain label.
+        let home = Route::Home.tab_label(None);
+        assert_eq!(home.subject, "Home");
+        assert_eq!(home.number, None);
+        assert_eq!(home.description, "Home");
     }
 
     #[gpui::test]

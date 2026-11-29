@@ -128,6 +128,11 @@ impl IssueDetailPage {
         }
     }
 
+    /// The Issue title this page has already read, or `None` before that read settles.
+    pub(crate) fn known_title(&self, cx: &gpui::App) -> Option<String> {
+        self.view.as_ref()?.read(cx).known_title()
+    }
+
     pub(crate) fn refresh_state(&self, cx: &gpui::App) -> crate::ui::shell_refresh::RefreshState {
         let Some(view) = &self.view else {
             return crate::ui::shell_refresh::RefreshState::disabled("Sign in to refresh Issue");

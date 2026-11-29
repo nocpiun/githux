@@ -42,6 +42,17 @@ pub enum MountedPage {
 }
 
 impl MountedPage {
+    /// The page's own already-read title, for a tab tooltip or the command palette. It returns
+    /// `None` until the page has read it, and only while that read still belongs to this account,
+    /// so this never starts a request and never surfaces another account's content.
+    pub fn known_title(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::IssueDetail(page) => page.read(cx).known_title(cx),
+            Self::PullRequest(page) => page.read(cx).known_title(cx),
+            _ => None,
+        }
+    }
+
     pub fn render(&self, _window: &mut Window, _cx: &mut App) -> gpui::AnyElement {
         match self {
             Self::Home(page) => page.clone().into_any_element(),

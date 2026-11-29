@@ -1725,6 +1725,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// The current account's already-open Issue and pull-request sessions, with the titles their
+    /// mounted pages have already read. Only the visible workspace is consulted, so the palette can
+    /// never offer another account's tabs, and no read starts just to build this list.
+    fn open_palette_tabs(&self, cx: &App) -> Vec<palette::OpenTab> {
+        self.workspace
+            .sessions()
+            .iter()
+            .filter_map(|session| match session.route() {
+                Route::Issue { .. } | Route::PullRequest { .. } => Some(palette::OpenTab {
+                    route: session.route().clone(),
+                    known_title: self
+                        .pages
+                        .get(&session.id())
+                        .and_then(|page| page.known_title(cx)),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_motion.cancel();
         self.repo_smooth.cancel();
@@ -1736,7 +1756,9 @@ impl Shell {
         self.close_sidebar_menu(window, cx);
         // The palette returns focus to the entry, not to whatever transient node holds it.
         window.focus(&self.search_focus, cx);
-        let mut session = palette::Session::new(window, cx, palette::commands(&self.repositories));
+        let open = self.open_palette_tabs(cx);
+        let mut session =
+            palette::Session::new(window, cx, palette::commands(&self.repositories, &open));
         // The query field notifies only itself; the shell owns the filtered rows, so it must redraw
         // whenever the query changes.
         let input = session.input.clone();
@@ -1834,6 +1856,23 @@ impl Shell {
     /// Only local navigation is reachable: no network call is made and the future search scope is
     /// not decided here.
     pub fn run_command(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // An open-tab command focuses the session it names and nothing else. It is resolved against
+        // the current workspace, so a value from another account or one whose tab has gone can
+        // never create a duplicate tab or read a resource this workspace does not hold.
+        if let Some(target) = palette::open_route(value) {
+            let key = target.key();
+            let exists = self
+                .workspace
+                .sessions()
+                .iter()
+                .any(|session| session.route().key() == key);
+            if exists {
+                self.navigate(target, window, cx);
+            } else {
+                self.close_palette(cx);
+            }
+            return;
+        }
         let route = match value {
             "nav:home" => Some(Route::Home),
             "nav:settings" => Some(Route::Settings),
@@ -2545,6 +2584,8 @@ impl Shell {
     fn tab_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _ = window;
         let this = cx.entity();
+        let active = self.workspace.active_id();
+        let pages = &self.pages;
         let entries = self
             .workspace
             .sessions()
@@ -2552,6 +2593,10 @@ impl Shell {
             .enumerate()
             .map(|(index, session)| {
                 let id = session.id();
+                // The shell only reads a title the mounted page has already loaded; an unopened or
+                // still loading page leaves the number-only identity in place.
+                let known_title = pages.get(&id).and_then(|page| page.known_title(cx));
+                let label = session.route().tab_label(known_title.as_deref());
                 let select_this = this.clone();
                 let select = Rc::new(move |window: &mut Window, cx: &mut App| {
                     select_this.update(cx, |shell, cx| shell.activate_tab(id, window, cx));
@@ -2563,9 +2608,11 @@ impl Shell {
                 tabs::Entry {
                     id,
                     index,
-                    title: session.route().title(),
+                    subject: label.subject,
+                    number: label.number,
+                    description: label.description,
                     icon: tabs::route_icon(session.route()),
-                    active: id == self.workspace.active_id(),
+                    active: id == active,
                     focus: session.state().strip_focus.clone(),
                     select,
                     close,
