@@ -77,6 +77,7 @@ pub struct WorkItemsView {
     pending_reveal: Option<usize>,
     clock: Instant,
     active: bool,
+    shell_refresh: bool,
     now: SystemTime,
     fixed_now: bool,
     time_task: Option<Task<()>>,
@@ -123,6 +124,7 @@ impl WorkItemsView {
             pending_reveal: None,
             clock: Instant::now(),
             active: true,
+            shell_refresh: false,
             now: SystemTime::now(),
             fixed_now: false,
             time_task: None,
@@ -159,6 +161,7 @@ impl WorkItemsView {
             cx.notify();
         });
         Self {
+            shell_refresh: false,
             controller,
             repos,
             executor,
@@ -221,6 +224,10 @@ impl WorkItemsView {
     }
     /// Call when retained tabs leave the foreground. Cancellation invalidates
     /// successes and errors; reentry loads only when no snapshot was obtained.
+    pub(crate) fn use_shell_refresh(&mut self) {
+        self.shell_refresh = true;
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if !active {
@@ -581,6 +588,11 @@ impl Render for WorkItemsView {
         }
         let colors = cx.theme().colors.clone();
         let busy = self.controller.busy.is_some() && current;
+        let (title, retry_scope) = if self.controller.query.kind == WorkItemKind::Issue {
+            ("Issues", "issues")
+        } else {
+            ("Pull requests", "pull requests")
+        };
         let refresh = if busy {
             div()
                 .size(px(28.0))
@@ -593,14 +605,9 @@ impl Render for WorkItemsView {
             IconButton::new("work-refresh", IconName::RotateCw)
                 .size(ControlSize::Sm)
                 .disabled(!current)
-                .tooltip("Refresh")
+                .tooltip(format!("Refresh {retry_scope}"))
                 .on_click(cx.listener(|view, _, _, cx| view.request(RequestMode::Replace, cx)))
                 .into_any_element()
-        };
-        let title = if self.controller.query.kind == WorkItemKind::Issue {
-            "Issues"
-        } else {
-            "Pull Requests"
         };
         let header = div()
             .debug_selector(|| "work-header".into())
@@ -621,24 +628,32 @@ impl Render for WorkItemsView {
                     .text_size(cx.theme().text_size(TextSize::Lg))
                     .child(title),
             )
-            .child(refresh);
+            .when(!self.shell_refresh, |header| {
+                header.child(
+                    div()
+                        .debug_selector(|| "work-refresh-slot".into())
+                        .flex_none()
+                        .child(refresh),
+                )
+            });
         let controls = self.controls(cx);
         let mut status = div().flex_none().flex().items_center().gap_2().min_w_0();
         if current && let Some(error) = &self.controller.error {
             let retry_mode = self.controller.failed_mode.unwrap_or(RequestMode::Replace);
-            status = status
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .size(IconSize::Sm)
-                        .color(colors.danger),
-                )
-                .child(
-                    IconButton::new("work-retry", IconName::RotateCw)
-                        .size(ControlSize::Sm)
-                        .disabled(busy)
-                        .tooltip(presentation::error_message(error))
-                        .on_click(cx.listener(move |view, _, _, cx| view.request(retry_mode, cx))),
-                );
+            let weak = cx.weak_entity();
+            status = status.child(crate::ui::compact_status::retry(
+                "work-retry",
+                if retry_mode == RequestMode::Append {
+                    "loading this page"
+                } else {
+                    retry_scope
+                },
+                presentation::error_message(error),
+                busy,
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| view.request(retry_mode, cx));
+                },
+            ));
         }
         if current && !self.controller.partial.is_empty() {
             status = status.child(

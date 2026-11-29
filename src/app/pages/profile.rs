@@ -811,6 +811,10 @@ impl ProfilePage {
         });
         if submitted.is_err() {
             self.work[index] = None;
+        } else if let Some(view) = &self.view {
+            view.update(cx, |view, cx| {
+                view.begin_cached_retry(section.retry_action(), cx);
+            });
         }
     }
 
@@ -3196,8 +3200,12 @@ mod tests {
             });
             harness.transport.hold(true);
             harness.transport.set_readme_mode(mode);
-            let retry = cx.debug_bounds("profile-readme-cache-retry").unwrap();
-            cx.simulate_click(retry.center(), gpui::Modifiers::none());
+            if matches!(mode, ReadmeMode::ServerError) {
+                let retry = cx.debug_bounds("profile-readme-cache-retry").unwrap();
+                cx.simulate_click(retry.center(), gpui::Modifiers::none());
+            } else {
+                assert!(harness.page.update(cx, |page, cx| page.refresh_all(cx)));
+            }
             pump_page(&harness, cx);
             assert!(
                 cx.debug_bounds("profile-readme-provenance-historical")

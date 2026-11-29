@@ -1,5 +1,7 @@
 //! Minimal standalone UI assembly; no Shell or duplicate whole-app test target.
 #![allow(dead_code, unused_imports)]
+#[path = "../ui/compact_status.rs"]
+pub mod compact_status;
 #[path = "../ui/geometry.rs"]
 pub mod geometry;
 #[path = "../ui/notifications/mod.rs"]

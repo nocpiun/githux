@@ -1,5 +1,7 @@
 // Standalone preview assembly. No second whole-app integration test target.
 #![allow(dead_code, unused_imports)]
+#[path = "../ui/compact_status.rs"]
+pub mod compact_status;
 #[path = "work_items_fixture.rs"]
 pub mod fixture;
 #[path = "../ui/geometry.rs"]

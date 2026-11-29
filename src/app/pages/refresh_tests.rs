@@ -820,6 +820,14 @@ fn repository_tab_refresh_revalidates_mounted_sources_without_writes_or_full_tra
             && transport.seen("/repos/alice/demo/branches") >= 1
     });
 
+    for width in [760.0, 1240.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        pump_all(&view, &controller, cx);
+        assert!(cx.debug_bounds("tab-refresh").is_some());
+        assert!(cx.debug_bounds("repository-refresh-all").is_none());
+        assert!(cx.debug_bounds("repository-refresh").is_none());
+    }
+
     let repo_before = transport.seen("/repos/alice/demo");
     let branches_before = transport.seen("/repos/alice/demo/branches");
     let languages_before = transport.seen("/repos/alice/demo/languages");

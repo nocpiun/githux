@@ -99,6 +99,7 @@ impl NotificationsPage {
                 window,
                 cx,
             );
+            view.use_shell_refresh();
             // Both Issue and Pull Request targets have a mounted detail page.
             view.on_subject(on_subject, Rc::new(|_| true));
             view

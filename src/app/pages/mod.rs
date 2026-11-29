@@ -177,6 +177,7 @@ pub fn repository_page(
     let repositories = services.repositories();
     let page = cx.new(|cx| {
         let mut page = RepositoryPage::new(page_services, locator, intent, window, cx);
+        page.use_shell_refresh();
         page.on_action(Rc::new(move |action, window, cx| match action {
             PageAction::OpenExternal(url) => navigation(PageNavigation::External(url), window, cx),
             PageAction::Overview(

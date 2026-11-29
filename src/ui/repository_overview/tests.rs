@@ -1015,7 +1015,9 @@ fn a_replayed_summary_is_not_presented_as_the_current_latest(cx: &mut TestAppCon
         );
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("overview-releases-cached").is_some());
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+    assert!(cx.debug_bounds("overview-retry-releases").is_some());
+    assert!(cx.debug_bounds("overview-releases-cached").is_none());
     assert!(
         cx.debug_bounds("overview-latest-badge").is_none(),
         "a failed refresh leaves the version unverified"

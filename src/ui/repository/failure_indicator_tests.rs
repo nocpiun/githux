@@ -150,6 +150,13 @@ fn scoped_failure(
         .store(503, std::sync::atomic::Ordering::SeqCst);
     f.transport.tree_release.send_replace(true);
     drive(&page, cx, |_, cx| cx.debug_bounds(marker).is_some());
+    for width in [640.0, 1200.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
+        frames(cx);
+        let control = cx.debug_bounds(retry).expect("the scope offers a retry");
+        assert!(control.size.width > gpui::px(0.0));
+        assert!(control.right() <= gpui::px(width));
+    }
     assert!(reader_text(&page, cx).contains("Ledger"));
     for other in MARKERS {
         if other != marker {

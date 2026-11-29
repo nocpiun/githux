@@ -3,12 +3,11 @@ use std::rc::Rc;
 
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    data_display::Tone,
     theme::{ActiveTheme, AvatarSize, ControlSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
-    div, prelude::*,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    prelude::*,
 };
 
 use crate::data::pr_conversation::{LiveComments, Refresh};
@@ -19,7 +18,6 @@ use crate::domain::{
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::ui::{
     avatar::AvatarSlot,
-    badge::Badge,
     compact_status,
     issue_detail::controller::CommentsRequest,
     relative_time,
@@ -47,7 +45,7 @@ impl ConversationView {
         let session = self.session.clone();
         let scope = self.cache_scope.clone();
         let collection = self.comment_collection;
-        let persist = !self.cached_body;
+        let persist = self.cached_body_at_ms.is_none();
         let work = self.executor.spawn(async move {
             session
                 .refresh_comments(
@@ -109,7 +107,7 @@ impl ConversationView {
 
     fn clear_comment_history(&mut self) {
         self.cached_comments_partial = None;
-        if !self.cached_body {
+        if self.cached_body_at_ms.is_none() {
             self.cache_authorization = None;
         }
     }
@@ -259,10 +257,41 @@ impl ConversationView {
                     .child("Previously read comments"),
             );
         }
-        if self.cached_comments_partial.is_some() && self.comments.comments_error.is_some() {
-            heading = heading.child(Badge::new("Cached").tone(Tone::Neutral));
-        }
-
+        let retry = if self.pending.is_none()
+            && let Some(error) = &self.comments.comments_error
+        {
+            let mode = self
+                .comments
+                .comments_failed_mode
+                .unwrap_or(CommentsRequestMode::Replace);
+            let scope = match mode {
+                CommentsRequestMode::Replace => "comments",
+                CommentsRequestMode::Append => "loading more comments",
+            };
+            if mode == CommentsRequestMode::Replace && self.cached_comments_partial.is_some() {
+                heading = heading.child(compact_status::cached("pr-comments-cached", None, cx));
+            }
+            let view = cx.weak_entity();
+            Some((
+                mode,
+                compact_status::retry(
+                    "pr-comments-retry",
+                    scope,
+                    error.to_string(),
+                    false,
+                    move |window, cx| {
+                        let _ = view.update(cx, |view, cx| view.request_comments(mode, window, cx));
+                    },
+                ),
+            ))
+        } else {
+            None
+        };
+        let (heading_retry, append_retry) = match retry {
+            Some((CommentsRequestMode::Replace, retry)) => (Some(retry), None),
+            Some((CommentsRequestMode::Append, retry)) => (None, Some(retry)),
+            None => (None, None),
+        };
         let mut content = div()
             .debug_selector(|| "pr-comments-section".into())
             .w_full()
@@ -270,49 +299,7 @@ impl ConversationView {
             .flex_col()
             .gap_3()
             .pt_2()
-            .child(heading);
-
-        // Surface comment refresh failure near the top of the comments section when cached
-        // comments are shown, or inline when no comments are displayed yet.
-        if self.pending.is_none()
-            && let Some(error) = &self.comments.comments_error
-        {
-            let view = cx.entity().downgrade();
-            let mode = self
-                .comments
-                .comments_failed_mode
-                .unwrap_or(CommentsRequestMode::Replace);
-            let label = if self.cached_comments_partial.is_some() {
-                "Cached · Comments refresh failed"
-            } else {
-                "Could not read comments."
-            };
-            content = content.child(
-                div()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_color(colors.fg_subtle)
-                    .child(compact_status::failed(
-                        "pr-comments-retry",
-                        label,
-                        error.to_string(),
-                        Some(move |window: &mut Window, cx: &mut App| {
-                            let _ =
-                                view.update(cx, |view, cx| view.request_comments(mode, window, cx));
-                        }),
-                        Some("pr-comments-retry"),
-                        cx,
-                    ))
-                    .child(label),
-            );
-        }
+            .child(heading.children(heading_retry));
 
         for comment in &self.comments.comments {
             let id = comment.id;
@@ -362,6 +349,8 @@ impl ConversationView {
                     .text_color(colors.fg_subtle)
                     .child("No comments yet."),
             );
+        } else if let Some(retry) = append_retry {
+            content = content.child(div().flex().child(retry));
         } else if self.comments.comments_next.is_some() {
             let view = cx.entity().downgrade();
             content = content.child(

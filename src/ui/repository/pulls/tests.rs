@@ -123,11 +123,12 @@ fn a_failed_continuation_keeps_page_one_and_retry_continues_from_its_own_cursor(
     assert_eq!(row_count(&page, cx), 2);
     let failed = page.read_with(cx, |page, _| page.pulls_failed());
     assert!(failed.as_ref().is_some_and(|(first, _)| !*first));
-    assert!(cx.debug_bounds("repository-pulls-retry").is_some());
+    let retry = cx.debug_bounds("repository-pulls-retry").unwrap();
+    assert!(cx.debug_bounds("repository-pulls-cached").is_none());
     assert!(cx.debug_bounds("repository-pull-12").is_some());
 
     // Retry continues the same page rather than restarting the list.
-    page.update(cx, |page, cx| page.retry_pulls(cx));
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| {
         page.pulls_model()
             .is_some_and(|model| model.rows().len() == 3 && model.error().is_none())

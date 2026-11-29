@@ -290,13 +290,22 @@ impl Render for FilesView {
                     cx,
                 ));
             }
+            let mut page_label = format!("Page {}", page.number);
             if !page.files.is_empty() {
-                actions = actions.child(format!(
-                    "Files {}–{}",
+                page_label.push_str(&format!(
+                    " · Files {}–{}",
                     page.offset() + 1,
                     page.offset() + page.files.len() as u32
                 ));
             }
+            actions = actions.child(
+                div()
+                    .debug_selector({
+                        let label = page_label.clone();
+                        move || label.clone()
+                    })
+                    .child(page_label),
+            );
             if page.end == PageEnd::More {
                 actions = actions.child(page_button(
                     "pr-files-next",

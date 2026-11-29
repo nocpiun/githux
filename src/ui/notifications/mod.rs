@@ -65,6 +65,7 @@ pub struct NotificationsView {
     now: std::time::SystemTime,
     fixed_now: bool,
     active: bool,
+    shell_refresh: bool,
     time_task: Option<gpui::Task<()>>,
     authorization_task: Option<gpui::Task<()>>,
     cooldown_until: Option<Instant>,
@@ -119,6 +120,7 @@ impl NotificationsView {
             now: std::time::SystemTime::now(),
             fixed_now: false,
             active: true,
+            shell_refresh: false,
             time_task: None,
             authorization_task: None,
             cooldown_until: None,
@@ -162,6 +164,10 @@ impl NotificationsView {
 
     /// A retained page's host calls this when switching tabs. No elapsed-time
     /// timer or scroll animation runs for an inactive page.
+    pub(crate) fn use_shell_refresh(&mut self) {
+        self.shell_refresh = true;
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if !active {
@@ -975,7 +981,7 @@ impl Render for NotificationsView {
         let colors = cx.theme().colors.clone();
         let insets = scroll::ContentInsets::new(
             px(0.0),
-            if self.snapshot.has_more {
+            if self.snapshot.has_more && self.snapshot.failed_request != Some(RequestKind::More) {
                 px(0.0)
             } else {
                 px(crate::ui::page_layout::PAGE_BOTTOM)
@@ -1043,67 +1049,76 @@ impl Render for NotificationsView {
                         String::new()
                     }),
             )
-            .child(if busy {
-                div()
-                    .child(Spinner::new("notifications-loading").size(IconSize::Sm))
-                    .into_any_element()
-            } else {
-                refresh.into_any_element()
-            });
-        let error = snapshot
-            .error
-            .as_ref()
-            .filter(|_| !busy || snapshot.historical_at_ms.is_none())
-            .map(|error| {
-                let tooltip = format!("{} {}", error, error.recovery());
-                let kind = if snapshot.failed_request == Some(RequestKind::More) {
-                    RequestKind::More
-                } else {
-                    RequestKind::Refresh
-                };
-                div().debug_selector(|| "notifications-error".into()).child(
-                    IconButton::new("notifications-error", IconName::CircleAlert)
-                        .size(ControlSize::Sm)
-                        .disabled(
-                            busy || (kind == RequestKind::Refresh && self.is_cooling())
-                                || !error.is_transient(),
-                        )
-                        .tooltip(tooltip)
-                        .on_click({
-                            let weak = cx.entity().downgrade();
-                            move |_, _, cx| {
-                                let _ = weak.update(cx, |view, cx| view.request(kind, cx));
-                            }
+            .when(!self.shell_refresh, |header| {
+                header.child(
+                    div()
+                        .debug_selector(|| "notifications-refresh-slot".into())
+                        .flex_none()
+                        .child(if busy {
+                            div()
+                                .child(Spinner::new("notifications-loading").size(IconSize::Sm))
+                                .into_any_element()
+                        } else {
+                            refresh.into_any_element()
                         }),
                 )
             });
+        let retry_more = snapshot.failed_request == Some(RequestKind::More);
+        let error = snapshot.error.as_ref().filter(|_| !busy).map(|error| {
+            let reason = format!("{} {}", error, error.recovery());
+            let (kind, scope, cooling) = if retry_more {
+                (
+                    RequestKind::More,
+                    "loading more notifications",
+                    self.action_cooldown_until
+                        .is_some_and(|deadline| deadline > Instant::now()),
+                )
+            } else {
+                (RequestKind::Refresh, "notifications", cooling)
+            };
+            let weak = cx.weak_entity();
+            if error.is_transient() {
+                crate::ui::compact_status::retry(
+                    "notifications-error",
+                    scope,
+                    reason,
+                    cooling,
+                    move |_, cx| {
+                        let _ = weak.update(cx, |view, cx| view.request(kind, cx));
+                    },
+                )
+            } else {
+                crate::ui::compact_status::failed(
+                    "notifications-error",
+                    "Notifications could not be loaded",
+                    reason,
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("notifications-error"),
+                    cx,
+                )
+            }
+        });
         let historical = snapshot
             .historical_at_ms
             .filter(|_| {
                 !busy
+                    && !retry_more
                     && snapshot
                         .error
                         .as_ref()
                         .is_some_and(|error| error.is_transient())
             })
             .map(|stamp| {
-                let time = chrono::DateTime::from_timestamp_millis(stamp)
-                    .map(|date| date.format("%Y-%m-%d %H:%M UTC").to_string());
-                div()
-                    .id("notifications-saved")
-                    .debug_selector(|| "notifications-saved".into())
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(colors.fg_subtle)
-                    .tooltip(Tooltip::text(time.map_or_else(
-                        || "Showing previously loaded notifications".into(),
-                        |time| format!("Last synced {time}"),
-                    )))
-                    .child("Saved notifications · refresh failed")
+                crate::ui::compact_status::cached(
+                    "notifications-saved",
+                    crate::ui::relative_time::snapshot_time(stamp, self.now),
+                    cx,
+                )
             });
         let partial = !snapshot.partial.is_empty();
         let empty = snapshot.is_empty();
         let no_rows = snapshot.items.is_empty();
-        let has_more = snapshot.has_more;
+        let has_more = snapshot.has_more && !retry_more;
         let count = snapshot.items.len();
         let list = gpui::list(
             self.list.clone(),

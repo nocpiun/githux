@@ -106,7 +106,7 @@ pub(crate) fn state_for_active_page(
         },
         Route::PullRequests => match page {
             Some(MountedPage::WorkItems(page)) => page.read(cx).refresh_state(cx),
-            _ => RefreshState::disabled("Sign in to refresh Pull Requests"),
+            _ => RefreshState::disabled("Sign in to refresh Pull requests"),
         },
         Route::Settings => RefreshState::disabled("Settings has no remote data to refresh"),
         Route::PullRequest { .. } => match page {
