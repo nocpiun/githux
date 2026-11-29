@@ -7,3 +7,9 @@ Home/Feed、Profile、Issue、PR Conversation 和 Notifications 共用紧凑 `Ca
 本地验收使用隔离持久账户、内存凭据、GPUI 测试平台和可控 transport。覆盖静默待响应、瞬态错误、旧内容保留、恢复、权威空结果与拒绝后的缓存清理。长 PR 的反馈仍在正文上方。Files changed 的翻页 fixture 逐帧检查 `Page 1 · Files 1–30`、第二页失败后的原页标记和重试成功后的 `Page 2 · Files 31–31`。
 
 Windows 并行测试中，Home 的 deferred action 可以在 GPUI 停驻后才抵达 transport。原回归现在等 `/search/issues` 新请求与空响应渲染，再核对 Home 请求增加一次且 Feed 首屏计数保持原值。Phase A 的聚焦批次通过 259 项，1 项忽略，构建槽等待 0.4 秒，命令运行 105.2 秒。Windows all-targets Clippy 通过，构建槽等待 0.2 秒，命令运行 259.2 秒。原生 Windows 窗口和真实断网状态未验证。
+
+## 仓库列表
+
+将 Phase A 同步到含 #130 的 `92ccf21` 后，仓库 Issues 与 Pull requests 的筛选器旁使用同一套 `Cached` 文案和紧凑 Retry。缓存恢复接口提供已读页，列表因此只显示 `Cached`。列表首屏、续页和仓库摘要的恢复入口有各自的名称。读取时保留当前行，续页重试继续失败游标。仓库 host、overview 和 Releases 的整合仍等待 `ux-repo-context`。
+
+仓库列表的 Windows 聚焦批次通过 15 项。测试在窄、宽 viewport 检查缓存提示和 Retry 的可达性，点击实际控件并核对请求数，覆盖缓存首帧、续页失败、原位替换、确认空列表和 Issues 授权拒绝。命令运行 68.0 秒，构建槽等待 0.2 秒。

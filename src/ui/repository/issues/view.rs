@@ -4,7 +4,7 @@ use std::{
 };
 
 use ely_core::{
-    buttons::{Button, SegmentedControl},
+    buttons::SegmentedControl,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -47,34 +47,37 @@ impl RepositoryPage {
             .flex_none()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_2()
             .pb_2()
             .child(div().w(px(140.0)).child(controls));
-        if let Some((first, error)) = &self.issues.failure {
+        if !busy && let Some((first, error)) = &self.issues.failure {
             let first = *first;
-            if self.issues.historical && !busy {
-                header = header.child(crate::ui::badge::Badge::new("Cached").outline());
-            }
-            header = header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child(error.clone()),
-            );
-            if !busy {
+            if self.issues.historical {
+                header = header.child(compact_status::cached("repository-issues-cached", None, cx));
+            } else {
                 header = header.child(
                     div()
-                        .debug_selector(|| "repository-issues-retry".into())
-                        .child(
-                            Button::new("repository-issues-retry", "Retry")
-                                .size(ControlSize::Sm)
-                                .on_click(cx.listener(move |page, _, _, cx| {
-                                    page.request_issues(first, cx)
-                                })),
-                        ),
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().colors.fg_muted)
+                        .child(error.clone()),
                 );
             }
+            let page = cx.weak_entity();
+            header = header.child(compact_status::retry(
+                "repository-issues-retry",
+                if first {
+                    "repository issues"
+                } else {
+                    "loading more issues"
+                },
+                error.clone(),
+                false,
+                move |_, cx| {
+                    let _ = page.update(cx, |page, cx| page.request_issues(first, cx));
+                },
+            ));
         }
         if busy
             || (!self.issues.loaded
@@ -103,19 +106,22 @@ impl RepositoryPage {
         if self.details().is_none()
             && let Some(error) = self.error()
         {
+            let page = cx.weak_entity();
             body = body
                 .child(
                     div()
                         .text_color(cx.theme().colors.fg_muted)
                         .child(error.title.clone()),
                 )
-                .child(
-                    div().flex().child(
-                        Button::new("repository-issues-retry-repository", "Retry")
-                            .size(ControlSize::Sm)
-                            .on_click(cx.listener(|page, _, _, cx| page.refresh_repository(cx))),
-                    ),
-                );
+                .child(div().flex().child(compact_status::retry(
+                    "repository-issues-retry-repository",
+                    "repository",
+                    error.title.clone(),
+                    false,
+                    move |_, cx| {
+                        let _ = page.update(cx, |page, cx| page.refresh_repository(cx));
+                    },
+                )));
         }
         let visible = self.issues.history.range();
         let partial = self.issues.partial || (self.issues.historical && self.issues.next.is_some());

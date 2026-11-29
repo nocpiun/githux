@@ -11,7 +11,7 @@ use std::{
 };
 
 use ely_core::{
-    buttons::{Button, SegmentedControl},
+    buttons::SegmentedControl,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -54,46 +54,45 @@ impl RepositoryPage {
             .flex_none()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_2()
             .pb_2()
             .child(div().w(px(140.0)).child(controls));
 
         let failed = self.pulls_failed();
         let failed_now = failed.is_some();
-        if let Some((first, error)) = failed {
-            // A stored prefix is only labelled "Cached" after the network read actually
-            // failed; a cache-first paint that is still being verified is not a fallback yet.
-            if self.pulls_historical() && !busy {
+        if !busy && let Some((first, error)) = failed {
+            if self.pulls_historical() {
+                header = header.child(compact_status::cached("repository-pulls-cached", None, cx));
+            } else {
                 header = header.child(
                     div()
-                        .debug_selector(|| "repository-pulls-cached".into())
-                        .child(crate::ui::badge::Badge::new("Cached").outline()),
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().colors.fg_muted)
+                        .child(error.clone()),
                 );
             }
-            header = header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child(error),
-            );
-            if !busy {
-                header = header.child(
-                    div()
-                        .debug_selector(|| "repository-pulls-retry".into())
-                        .child(
-                            Button::new("repository-pulls-retry", "Retry")
-                                .size(ControlSize::Sm)
-                                .on_click(cx.listener(move |page, _, _, cx| {
-                                    if first {
-                                        page.request_pulls(true, cx);
-                                    } else {
-                                        page.retry_pulls(cx);
-                                    }
-                                })),
-                        ),
-                );
-            }
+            let page = cx.weak_entity();
+            header = header.child(compact_status::retry(
+                "repository-pulls-retry",
+                if first {
+                    "repository pull requests"
+                } else {
+                    "loading more pull requests"
+                },
+                error,
+                false,
+                move |_, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        if first {
+                            page.request_pulls(true, cx);
+                        } else {
+                            page.retry_pulls(cx);
+                        }
+                    });
+                },
+            ));
         }
         if busy
             || (self.pulls_model().is_none() && self.details().is_none() && self.error().is_none())
@@ -123,19 +122,22 @@ impl RepositoryPage {
         if self.details().is_none()
             && let Some(error) = self.error()
         {
+            let page = cx.weak_entity();
             body = body
                 .child(
                     div()
                         .text_color(cx.theme().colors.fg_muted)
                         .child(error.title.clone()),
                 )
-                .child(
-                    div().flex().child(
-                        Button::new("repository-pulls-retry-repository", "Retry")
-                            .size(ControlSize::Sm)
-                            .on_click(cx.listener(|page, _, _, cx| page.refresh_repository(cx))),
-                    ),
-                );
+                .child(div().flex().child(compact_status::retry(
+                    "repository-pulls-retry-repository",
+                    "repository",
+                    error.title.clone(),
+                    false,
+                    move |_, cx| {
+                        let _ = page.update(cx, |page, cx| page.refresh_repository(cx));
+                    },
+                )));
         }
 
         let Some(model) = self.pulls_model() else {

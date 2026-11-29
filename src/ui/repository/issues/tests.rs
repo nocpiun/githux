@@ -149,7 +149,7 @@ fn retrying_issue_page_three_from_page_one_keeps_both_visited_pages(cx: &mut Tes
 fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure(
     cx: &mut TestAppContext,
 ) {
-    let (_fixture, page, cx) = normal(cx);
+    let (fixture, page, cx) = normal(cx);
     let (disk, online) = page.update(cx, |page, cx| {
         page.select_tab(RepositoryTab::Issues, cx);
         let request = page.issues.request.as_mut().unwrap();
@@ -175,7 +175,12 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     page.update(cx, |page, cx| page.drain_issues(cx));
     frames(cx);
     assert!(cx.debug_bounds("repository-issue-title-42").is_some());
+    assert!(cx.debug_bounds("repository-issues-cached").is_none());
+    assert!(cx.debug_bounds("repository-issues-retry").is_none());
     assert!(page.read_with(cx, |page, _| page.issues.busy() && page.issues.historical));
+    settle(&page, cx, |_| {
+        fixture.transport.count("RepositoryIssueList") == 1
+    });
     online
         .send(Err(PageCacheError::Read(
             GitHubError::Timeout { seconds: 1 }.into(),
@@ -186,12 +191,44 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     assert!(cx.debug_bounds("repository-issue-title-42").is_some());
     assert!(page.read_with(cx, |page, _| !page.issues.busy()
         && page.issues.failure.is_some()));
-    page.update(cx, |page, cx| page.request_issues(true, cx));
+    for width in [640.0, 1200.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(650.0)));
+        frames(cx);
+        assert!(cx.debug_bounds("repository-issue-title-42").is_some());
+        assert!(cx.debug_bounds("repository-issues-cached").is_some());
+        assert!(cx.debug_bounds("repository-issues-retry").unwrap().right() <= gpui::px(width));
+        assert!(
+            cx.debug_bounds("repository-issues-retry-repository")
+                .is_none()
+        );
+    }
+    let reads = fixture.transport.count("RepositoryIssueList");
+    let retry = cx.debug_bounds("repository-issues-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
     settle(&page, cx, |page| {
         page.issues.rows.len() == 30 && !page.issues.busy()
     });
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), reads + 1);
+    assert!(cx.debug_bounds("repository-issues-cached").is_none());
+    assert!(cx.debug_bounds("repository-issues-retry").is_none());
     assert!(page.read_with(cx, |page, _| !page.issues.historical
         && page.issues.failure.is_none()));
+
+    let denied = page.update(cx, |page, cx| {
+        page.request_issues(true, cx);
+        let (send, network) = mpsc::channel();
+        page.issues.request.as_mut().unwrap().network = network;
+        send
+    });
+    denied
+        .send(Err(PageCacheError::Context(GitHubError::Unauthorized)))
+        .unwrap();
+    settle(&page, cx, |page| {
+        page.issues.failure.is_some() && !page.issues.busy()
+    });
+    assert!(page.read_with(cx, |page, _| page.issues.rows.is_empty()));
+    assert!(cx.debug_bounds("repository-issues-cached").is_none());
+    assert!(cx.debug_bounds("repository-issues-empty").is_none());
 }
 
 #[gpui::test]

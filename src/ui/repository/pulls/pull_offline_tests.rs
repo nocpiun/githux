@@ -460,9 +460,16 @@ fn a_second_page_pull_request_is_reachable_after_reopening_offline() {
                 .is_some_and(|model| model.error().is_some())
                 && !page.pulls.busy()
         });
-        frames(vcx);
-        assert!(vcx.debug_bounds("repository-pulls-cached").is_some());
-        assert!(vcx.debug_bounds("repository-pulls-retry").is_some());
+        for width in [640.0, 1200.0] {
+            vcx.simulate_resize(gpui::size(gpui::px(width), gpui::px(650.0)));
+            frames(vcx);
+            assert!(vcx.debug_bounds("repository-pulls-cached").is_some());
+            assert!(vcx.debug_bounds("repository-pulls-retry").unwrap().right() <= gpui::px(width));
+            assert!(
+                vcx.debug_bounds("repository-pulls-retry-repository")
+                    .is_none()
+            );
+        }
         assert_eq!(
             page.read_with(vcx, |page, _| numbers(page)),
             vec![12, 11, 10]
@@ -530,10 +537,10 @@ fn a_second_page_pull_request_is_reachable_after_reopening_offline() {
             vcx.debug_bounds("repository-pulls-retry").is_none(),
             "the retry control hides while it runs"
         );
-        assert!(
-            profile.transport.pull_requests().len() > reads,
-            "the retry actually issues a new read"
-        );
+        let requested = profile.transport.pull_requests();
+        let retry_reads = &requested[reads..];
+        assert_eq!(retry_reads.len(), 1);
+        assert!(retry_reads[0].contains("page=1"));
 
         // Releasing the held first page publishes the verified list in place: the stored
         // page-two row is gone and the list is no longer historical.
