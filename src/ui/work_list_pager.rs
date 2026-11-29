@@ -1,5 +1,9 @@
 //! Numbered navigation for lists whose next page is supplied by GitHub.
-use std::{ops::Range, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
+};
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
@@ -12,38 +16,37 @@ use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, div, pre
 /// Page boundaries in a deduplicated row buffer. Only successful reads add pages.
 #[derive(Default)]
 pub(crate) struct PageHistory {
-    ends: Vec<usize>,
+    ranges: BTreeMap<usize, Range<usize>>,
+    buffer_end: usize,
     current: usize,
 }
 
 impl PageHistory {
     pub(crate) fn append(&mut self, end: usize) {
-        self.ends.push(end);
-        self.current = self.ends.len();
+        self.insert(self.current + 1, end);
+    }
+
+    pub(crate) fn insert(&mut self, page: usize, end: usize) {
+        self.ranges.insert(page, self.buffer_end..end);
+        self.buffer_end = end;
+        self.current = page;
     }
 
     pub(crate) fn current(&self) -> usize {
         self.current
     }
-
     pub(crate) fn len(&self) -> usize {
-        self.ends.len()
+        self.ranges.len()
     }
-
+    pub(crate) fn contains(&self, page: usize) -> bool {
+        self.ranges.contains_key(&page)
+    }
     pub(crate) fn range(&self) -> Range<usize> {
-        let start = self
-            .current
-            .checked_sub(2)
-            .map_or(0, |index| self.ends[index]);
-        let end = self
-            .current
-            .checked_sub(1)
-            .map_or(0, |index| self.ends[index]);
-        start..end
+        self.ranges.get(&self.current).cloned().unwrap_or(0..0)
     }
 
     pub(crate) fn select(&mut self, page: usize) -> bool {
-        if page == 0 || page > self.len() || page == self.current {
+        if !self.contains(page) || page == self.current {
             return false;
         }
         self.current = page;
@@ -51,27 +54,66 @@ impl PageHistory {
     }
 }
 
+pub(crate) struct PagerOptions {
+    pub next: bool,
+    pub last: Option<usize>,
+    pub partial: bool,
+    pub busy: bool,
+    pub summary: Option<String>,
+}
+
 pub(crate) fn pager(
     history: &PageHistory,
-    next: bool,
-    partial: bool,
-    busy: bool,
-    summary: Option<String>,
+    options: PagerOptions,
     cx: &App,
     navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Option<AnyElement> {
+    let PagerOptions {
+        next,
+        last,
+        partial,
+        busy,
+        summary,
+    } = options;
     let current = history.current();
     let known = history.len();
-    if known == 0 || (known == 1 && !next && !partial && summary.is_none()) {
+    if known == 0 || (known == 1 && !next && !partial && summary.is_none() && last.is_none()) {
         return None;
+    }
+    let previous_page = if current > 1 && last.is_some_and(|last| current - 1 <= last) {
+        Some(current - 1)
+    } else {
+        history
+            .ranges
+            .range(..current)
+            .next_back()
+            .map(|(page, _)| *page)
+    };
+    let following_page = if next || last.is_some_and(|last| current < last) {
+        Some(current + 1)
+    } else {
+        history
+            .ranges
+            .range(current.saturating_add(1)..)
+            .next()
+            .map(|(page, _)| *page)
+    };
+    let mut pages = BTreeSet::from([current]);
+    if let Some(last) = last {
+        pages.extend([1, last]);
+        pages.extend(current.saturating_sub(1).max(1)..=current.saturating_add(1).min(last));
+        if current == 1 {
+            pages.extend(1..=3.min(last));
+        }
+    } else {
+        pages.extend(history.ranges.keys().take(1).copied());
+        pages.extend(previous_page);
+        pages.extend(following_page.filter(|page| history.contains(*page)));
+        pages.extend(history.ranges.keys().next_back().copied());
     }
     let navigate = Rc::new(navigate);
     let previous = navigate.clone();
     let following = navigate.clone();
-    let first = current
-        .saturating_sub(1)
-        .max(1)
-        .min(known.saturating_sub(2).max(1));
     let mut controls = div()
         .id("work-list-pager")
         .debug_selector(|| "work-list-pager".into())
@@ -86,11 +128,21 @@ pub(crate) fn pager(
                 IconButton::new("pager-previous", IconName::ChevronLeft)
                     .size(ControlSize::Sm)
                     .tooltip("Previous page")
-                    .disabled(busy || current == 1)
-                    .on_click(move |_, window, cx| previous(current - 1, window, cx)),
+                    .disabled(busy || previous_page.is_none())
+                    .on_click(move |_, window, cx| {
+                        if let Some(page) = previous_page {
+                            previous(page, window, cx);
+                        }
+                    }),
             ),
         );
-    for page in first..=known.min(first + 2) {
+    let all_known_are_visible = history.ranges.keys().all(|page| pages.contains(page));
+    let mut preceding = 0;
+    for page in pages {
+        if preceding > 0 && page - preceding > 1 {
+            controls = controls.child(div().debug_selector(|| "pager-gap".into()).child("…"));
+        }
+        preceding = page;
         let select = navigate.clone();
         controls = controls.child(
             div()
@@ -118,16 +170,23 @@ pub(crate) fn pager(
             IconButton::new("pager-next", IconName::ChevronRight)
                 .size(ControlSize::Sm)
                 .tooltip("Next page")
-                .disabled(busy || !(current < known || next))
-                .on_click(move |_, window, cx| following(current + 1, window, cx)),
+                .disabled(busy || following_page.is_none())
+                .on_click(move |_, window, cx| {
+                    if let Some(page) = following_page {
+                        following(page, window, cx);
+                    }
+                }),
         ),
     );
-    if known > 3 {
+    if !all_known_are_visible {
         controls = controls.child(
             div().w(gpui::px(100.0)).child(
                 Select::new(
                     "pager-known",
-                    (1..=known).map(|page| Choice::new(page.to_string(), format!("Page {page}"))),
+                    history
+                        .ranges
+                        .keys()
+                        .map(|page| Choice::new(page.to_string(), format!("Page {page}"))),
                 )
                 .selected(current.to_string())
                 .size(ControlSize::Sm)
@@ -142,7 +201,7 @@ pub(crate) fn pager(
     }
     let coverage = if partial {
         Some("Partial results")
-    } else if next {
+    } else if next && last.is_none() {
         Some("Known pages")
     } else {
         None

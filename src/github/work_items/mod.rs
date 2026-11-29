@@ -5,7 +5,7 @@ use crate::domain::work_item::*;
 use crate::github::{
     client::GitHubClient,
     error::{classify_status, classify_transport},
-    headers::{parse_link_next, parse_sso_header},
+    headers::{parse_link_next, parse_link_relation, parse_sso_header},
 };
 use crate::network::cancel::CancellationToken;
 use reqwest::Url;
@@ -61,6 +61,43 @@ fn merge_status<'de, D: serde::Deserializer<'de>>(
         Some(_) => MergeStatus::Unknown,
         None => MergeStatus::Unmerged,
     })
+}
+
+fn linked_page(
+    client: &GitHubClient,
+    link: &str,
+    source: &Url,
+    verify_query: bool,
+) -> Result<u32, PartialReason> {
+    if !client.url_is_trusted(link) {
+        return Err(PartialReason::UntrustedPagination);
+    }
+    let target = Url::parse(link).map_err(|_| PartialReason::InvalidPagination)?;
+    if target.path() != source.path()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.fragment().is_some()
+    {
+        return Err(PartialReason::InvalidPagination);
+    }
+    let mut seen = HashSet::new();
+    let mut page = None;
+    for (name, value) in target.query_pairs() {
+        if (name == "page" || verify_query) && !seen.insert(name.clone()) {
+            return Err(PartialReason::InvalidPagination);
+        }
+        if name == "page" {
+            page = value.parse::<u32>().ok();
+        } else if verify_query
+            && !source.query_pairs().any(|(expected_name, expected_value)| {
+                name == expected_name && value == expected_value
+            })
+        {
+            return Err(PartialReason::InvalidPagination);
+        }
+    }
+    page.filter(|page| *page > 0)
+        .ok_or(PartialReason::InvalidPagination)
 }
 
 pub async fn fetch_page(
@@ -155,52 +192,69 @@ pub async fn fetch_page(
     if let Some(organizations) = parse_sso_header(response.header("x-github-sso")) {
         partial.push(PartialReason::SsoPartial { organizations });
     }
-    let mut next = None;
-    if let Some(target) = parse_link_next(response.header("link")) {
-        let parsed = Url::parse(&target).ok();
-        if !client.url_is_trusted(&target) {
-            partial.push(PartialReason::UntrustedPagination);
-        } else if let Some(target) = parsed.filter(|target| {
-            target.path() == url.path()
-                && target.username().is_empty()
-                && target.password().is_none()
-                && target.fragment().is_none()
-        }) {
-            let pages: Vec<_> = target
-                .query_pairs()
-                .filter(|(key, _)| key == "page")
-                .collect();
-            match pages
-                .first()
-                .and_then(|(_, value)| value.parse::<u32>().ok())
-                .filter(|_| pages.len() == 1)
-            {
-                Some(n) if n <= page => partial.push(PartialReason::PaginationCycle),
-                Some(n) if n != page + 1 => partial.push(PartialReason::InvalidPagination),
-                Some(n) if u64::from(n.saturating_sub(1)) * u64::from(limits.per_page) >= 1000 => {
-                    if !partial.contains(&PartialReason::ResultLimit) {
-                        partial.push(PartialReason::ResultLimit);
-                    }
-                }
-                Some(n) => {
-                    next = Some(WorkItemCursor {
-                        query: query.clone(),
-                        page: n,
-                        per_page: limits.per_page,
-                        origin: endpoint,
-                    })
-                }
-                None => partial.push(PartialReason::InvalidPagination),
+    let link = response.header("link");
+    let cursor = |page| WorkItemCursor {
+        query: query.clone(),
+        page,
+        per_page: limits.per_page,
+        origin: endpoint.clone(),
+    };
+    let search_pages = 1000_u32.div_ceil(limits.per_page);
+    let next = match parse_link_next(link) {
+        Some(target) => match linked_page(client, &target, &url, false) {
+            Ok(next) if next <= page => {
+                partial.push(PartialReason::PaginationCycle);
+                None
             }
-        } else {
-            partial.push(PartialReason::InvalidPagination);
+            Ok(next) if next != page + 1 => {
+                partial.push(PartialReason::InvalidPagination);
+                None
+            }
+            Ok(next) if next > search_pages => {
+                if !partial.contains(&PartialReason::ResultLimit) {
+                    partial.push(PartialReason::ResultLimit);
+                }
+                None
+            }
+            Ok(next) => Some(cursor(next)),
+            Err(error) => {
+                partial.push(error);
+                None
+            }
+        },
+        None => {
+            if link.is_some_and(|header| header.contains("next")) {
+                partial.push(PartialReason::InvalidPagination);
+            }
+            None
         }
-    } else if response
-        .header("link")
-        .is_some_and(|link| link.contains("next"))
-    {
-        partial.push(PartialReason::InvalidPagination);
-    }
+    };
+    let last = parse_link_relation(link, "last").and_then(|target| {
+        match linked_page(client, &target, &url, true) {
+            Ok(last)
+                if next.as_ref().is_some_and(|next| last >= next.page())
+                    && u64::from(last) <= raw.total_count.div_ceil(u64::from(limits.per_page)) =>
+            {
+                Some(cursor(last.min(search_pages)))
+            }
+            // A capped search can send a next/last link beyond its reachable window.
+            Ok(last)
+                if page == search_pages
+                    && last >= page
+                    && partial.contains(&PartialReason::ResultLimit) =>
+            {
+                None
+            }
+            Ok(_) => {
+                partial.push(PartialReason::InvalidPagination);
+                None
+            }
+            Err(error) => {
+                partial.push(error);
+                None
+            }
+        }
+    });
     if next.is_none()
         && ((raw.items.is_empty() && raw.total_count > 0)
             || (raw.total_count.min(1000) > u64::from(page) * u64::from(limits.per_page)))
@@ -292,6 +346,11 @@ pub async fn fetch_page(
         items,
         total_count: raw.total_count,
         next,
+        last: last.filter(|_| {
+            partial
+                .iter()
+                .all(|reason| *reason == PartialReason::ResultLimit)
+        }),
         partial,
     })
 }

@@ -75,6 +75,34 @@ fn paging_dedup_retry_refresh_and_filter_generation_share_real_adapters() {
     );
 }
 #[test]
+fn retry_keeps_the_failed_direct_page_even_after_selecting_a_known_page() {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut controller = Controller::new(
+        fixture.accounts.repo_service().work_item_session().unwrap(),
+        WorkItemKind::Issue,
+    );
+    let first = controller.begin(RequestMode::Replace).unwrap();
+    complete(&mut controller, &first, &runtime);
+    let last = controller.begin_page(5).unwrap();
+    complete(&mut controller, &last, &runtime);
+    let third = controller.begin_page(3).unwrap();
+    assert!(controller.finish(
+        &third,
+        Err(crate::domain::error::GitHubError::Timeout { seconds: 1 }.into())
+    ));
+    assert_eq!(controller.history.current(), 5);
+    assert!(controller.select_known(1));
+    let retry = controller.begin(RequestMode::Append).unwrap();
+    assert_eq!(retry.cursor.as_ref().map(WorkItemCursor::page), Some(3));
+    complete(&mut controller, &retry, &runtime);
+    assert_eq!(controller.history.current(), 3);
+}
+
+#[test]
 fn initial_failure_empty_partial_and_repeatable_fixture() {
     let fixture = FixtureRuntime::new(Scene::InitialFailure);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -285,6 +313,7 @@ fn list_edges_and_scrollbar_lane_survive_narrow_resize(cx: &mut TestAppContext) 
     // Exercise the content edge with no visible pagination footer.
     view.update(cx, |view, cx| {
         view.controller.next = None;
+        view.controller.last = None;
         view.controller.total_count = None;
         cx.notify();
     });
@@ -516,6 +545,54 @@ fn bounded_virtual_list_keyboard_end_and_no_render_requests(cx: &mut TestAppCont
         row.right() <= bounds.right(),
         "row {row:?} outside rows {bounds:?}"
     );
+}
+
+#[gpui::test]
+fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut TestAppContext) {
+    for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
+        let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
+        let wait_for_page = |window: &mut VisualTestContext, expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                window.run_until_parked();
+                if view.read_with(window, |view, _| {
+                    view.controller.history.current() == expected && view.controller.busy.is_none()
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "page {expected} did not settle");
+                std::thread::yield_now();
+            }
+        };
+        window.run_until_parked();
+        assert!(window.debug_bounds("pager-gap").is_some());
+        for (selector, page) in [
+            ("pager-page-3", 3),
+            ("pager-page-1", 1),
+            ("pager-page-5", 5),
+        ] {
+            let control = window.debug_bounds(selector).unwrap();
+            window.simulate_click(control.center(), Modifiers::none());
+            wait_for_page(window, page);
+        }
+        let requests = fixture.transport.requests();
+        let pages: Vec<_> = requests
+            .iter()
+            .filter_map(|url| {
+                let url = reqwest::Url::parse(url).ok()?;
+                url.query_pairs()
+                    .find(|(key, _)| key == "page")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect();
+        assert_eq!(pages, ["1", "3", "5"]);
+        assert!(
+            requests
+                .iter()
+                .filter(|url| url.contains("/search/issues"))
+                .all(|url| url.contains("assignee%3Atest-user") && url.contains("is%3Aopen"))
+        );
+    }
 }
 
 #[gpui::test]

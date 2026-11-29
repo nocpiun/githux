@@ -164,7 +164,7 @@ impl RepositoryPage {
             return;
         };
         let current = model.history.current();
-        if model.history.select(target) {
+        if model.select_known(target) {
             let offset = self.pulls.list_scroll.0.borrow().base_handle.offset().y;
             self.pulls.offsets.insert(current, offset);
             self.pulls.reset_position(
@@ -175,8 +175,8 @@ impl RepositoryPage {
                     .unwrap_or(gpui::px(0.0)),
             );
             cx.notify();
-        } else if target == model.history.len() + 1 {
-            self.request_pulls(false, cx);
+        } else if let Some(request) = model.begin_page(target) {
+            self.spawn_pulls(request, false, cx);
         }
     }
     pub(super) fn pulls_model(&self) -> Option<&PullListModel> {

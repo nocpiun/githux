@@ -165,8 +165,8 @@ impl FixtureTransport {
             response.headers.push((
                 "link".into(),
                 format!(
-                    "<https://api.github.com/search/issues?page={}>; rel=\"next\"",
-                    page + 1
+                    "<https://api.github.com/search/issues?page={}>; rel=\"next\", <https://api.github.com/search/issues?page={}>; rel=\"last\"",
+                    page + 1, total.min(1000).div_ceil(per_page)
                 ),
             ));
         }

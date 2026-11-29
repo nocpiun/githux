@@ -24,7 +24,7 @@ use crate::domain::repository_pulls::{PullFilter, PullState, PullSummary};
 use crate::ui::{
     compact_status, page_layout, scroll,
     work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
-    work_list_pager,
+    work_list_pager::{self, PagerOptions},
 };
 
 impl RepositoryPage {
@@ -184,10 +184,16 @@ impl RepositoryPage {
             .expect("the model is retained during render");
         body.children(work_list_pager::pager(
             &model.history,
-            next && !historical && !failed_now,
-            partial,
-            busy && !historical,
-            None,
+            PagerOptions {
+                next: next && !historical && !failed_now,
+                last: model
+                    .last()
+                    .filter(|_| !historical && !failed_now)
+                    .map(|last| last.page() as usize),
+                partial,
+                busy: busy && !historical,
+                summary: None,
+            },
             cx,
             move |target, _, cx| {
                 let _ = weak.update(cx, |page, cx| page.go_to_pull_page(target, cx));

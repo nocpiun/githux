@@ -130,6 +130,81 @@ async fn every_page_actually_read_is_restored_under_its_first_page_generation() 
 }
 
 #[tokio::test]
+async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
+    let fixture = Fixture::new().await;
+    let (directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let generation = new_collection_generation();
+    let cancel = CancellationToken::default();
+    let mut first_response = page_response(12, page_rows(40, 1), Some(2));
+    first_response
+        .headers
+        .iter_mut()
+        .find(|(name, _)| name == "link")
+        .unwrap()
+        .1
+        .push_str(", <https://api.github.com/repositories/12/pulls?state=open&per_page=30&page=16>; rel=\"last\"");
+    fixture.mock.enqueue(Ok(first_response)).await;
+    let first = cached
+        .repository_pulls_online(
+            &repository,
+            PullFilter::Open,
+            &limits,
+            None,
+            Some(generation),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let last = first.last.unwrap();
+    for cursor in [last.for_page(3), last] {
+        fixture
+            .mock
+            .enqueue(Ok(page_response(
+                12,
+                page_rows(u64::from(cursor.page()), 1),
+                None,
+            )))
+            .await;
+        cached
+            .repository_pulls_online(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                Some(&cursor),
+                Some(generation),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(cached);
+    drop(store);
+    let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(
+        directory.path().to_path_buf(),
+    ))
+    .unwrap();
+    let restored = fixture
+        .cached(&store)
+        .repository_pulls_restore(&repository, PullFilter::Open, &limits, cancel)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        restored.iter().map(|page| page.page).collect::<Vec<_>>(),
+        [1, 3, 16]
+    );
+    let requests = fixture.mock.recorded_requests().await;
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.ends_with("&page=2"))
+    );
+}
+
+#[tokio::test]
 async fn a_replaced_first_page_does_not_offer_pages_from_the_old_generation() {
     let fixture = Fixture::new().await;
     let (_directory, store) = temp();

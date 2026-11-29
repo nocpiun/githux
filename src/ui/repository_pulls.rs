@@ -346,6 +346,9 @@ pub struct PullListModel {
     rows: Vec<PullSummary>,
     pub(crate) history: PageHistory,
     next: Option<PullPageCursor>,
+    last: Option<PullPageCursor>,
+    continuations: HashMap<usize, PullPageCursor>,
+    failed_cursor: Option<PullPageCursor>,
     completeness: Option<Completeness>,
     error: Option<PullListError>,
     failed_mode: Option<PullRequestMode>,
@@ -377,6 +380,9 @@ impl PullListModel {
             rows: Vec::new(),
             history: PageHistory::default(),
             next: None,
+            last: None,
+            continuations: HashMap::new(),
+            failed_cursor: None,
             completeness: None,
             error: None,
             failed_mode: None,
@@ -433,6 +439,26 @@ impl PullListModel {
         self.next.as_ref()
     }
 
+    pub(crate) fn last(&self) -> Option<&PullPageCursor> {
+        self.last.as_ref()
+    }
+
+    pub(crate) fn select_known(&mut self, target: usize) -> bool {
+        if !self.history.select(target) {
+            return false;
+        }
+        self.next = self.continuations.get(&target).cloned();
+        true
+    }
+
+    fn clear_pages(&mut self) {
+        self.history = PageHistory::default();
+        self.next = None;
+        self.last = None;
+        self.continuations.clear();
+        self.failed_cursor = None;
+    }
+
     pub fn error(&self) -> Option<&PullListError> {
         self.error.as_ref()
     }
@@ -478,6 +504,7 @@ impl PullListModel {
     pub fn is_empty_result(&self) -> bool {
         self.loaded
             && !self.historical
+            && self.history.current() == 1
             && self.rows.is_empty()
             && self.next.is_none()
             && self.error.is_none()
@@ -514,8 +541,7 @@ impl PullListModel {
         self.cancel();
         self.filter = filter;
         self.rows.clear();
-        self.history = PageHistory::default();
-        self.next = None;
+        self.clear_pages();
         self.completeness = None;
         self.error = None;
         self.failed_mode = None;
@@ -534,21 +560,47 @@ impl PullListModel {
     /// available for a list that was verified online: appending a live page to a bounded stored
     /// prefix would join two different first-page generations.
     pub fn begin(&mut self, mode: PullRequestMode) -> Option<PullListRequest> {
-        if !self.verify() || self.busy == Some(mode) {
+        let cursor = match mode {
+            PullRequestMode::Replace => None,
+            PullRequestMode::Append => {
+                Some(self.failed_cursor.clone().or_else(|| self.next.clone())?)
+            }
+        };
+        self.begin_read(mode, cursor)
+    }
+
+    pub(crate) fn begin_page(&mut self, target: usize) -> Option<PullListRequest> {
+        if self.history.contains(target) {
             return None;
         }
-        if mode == PullRequestMode::Append
-            && (self.busy.is_some() || self.next.is_none() || self.historical)
+        let number = u32::try_from(target).ok()?;
+        let cursor = self
+            .next
+            .as_ref()
+            .filter(|cursor| cursor.page() == number)
+            .cloned()
+            .or_else(|| {
+                self.last
+                    .as_ref()
+                    .filter(|last| (2..=last.page()).contains(&number))
+                    .map(|last| last.for_page(number))
+            })?;
+        self.begin_read(PullRequestMode::Append, Some(cursor))
+    }
+
+    fn begin_read(
+        &mut self,
+        mode: PullRequestMode,
+        cursor: Option<PullPageCursor>,
+    ) -> Option<PullListRequest> {
+        if !self.verify()
+            || self.busy == Some(mode)
+            || (mode == PullRequestMode::Append && (self.busy.is_some() || self.historical))
         {
             return None;
         }
         self.cancel();
         let (cancel, source) = CancellationToken::new();
-        let cursor = if mode == PullRequestMode::Append {
-            self.next.clone()
-        } else {
-            None
-        };
         let page = cursor.as_ref().map_or(1, PullPageCursor::page);
         // A replacement starts a fresh first-page generation; an append keeps the generation
         // the displayed rows were read under, so two list versions cannot be joined.
@@ -581,6 +633,7 @@ impl PullListModel {
         self.busy = Some(mode);
         self.error = None;
         self.failed_mode = None;
+        self.failed_cursor = None;
         self.flight = Some(request.clone());
         Some(request)
     }
@@ -634,8 +687,9 @@ impl PullListModel {
         {
             return false;
         }
-        for (expected, page) in (1..).zip(pages.iter()) {
-            if page.page != expected || page.query != self.query() {
+        let mut page_numbers = std::collections::HashSet::new();
+        for page in &pages {
+            if page.page == 0 || !page_numbers.insert(page.page) || page.query != self.query() {
                 return false;
             }
         }
@@ -649,7 +703,7 @@ impl PullListModel {
         let mut index: HashMap<u64, usize> = HashMap::new();
         let mut reasons = Vec::new();
         let mut partial = false;
-        let mut next = None;
+        let mut continuations = HashMap::new();
         let mut history = PageHistory::default();
         for page in pages {
             let page_partial = match page.completeness {
@@ -670,17 +724,20 @@ impl PullListModel {
                     rows.push(pull);
                 }
             }
-            history.append(rows.len());
-            next = page.next;
-            if partial {
-                next = None;
+            history.insert(page.page as usize, rows.len());
+            if !partial && let Some(next) = page.next {
+                continuations.insert(page.page as usize, next);
             }
         }
-        self.next = next;
-        self.cached_more = self.next.is_some();
+        self.cached_more = continuations
+            .values()
+            .any(|cursor| !history.contains(cursor.page() as usize));
         self.rows = rows;
+        self.continuations = continuations;
         history.select(1);
         self.history = history;
+        self.next = self.continuations.get(&1).cloned();
+        self.last = None;
         self.completeness = Some(if partial {
             Completeness::Partial { reasons }
         } else {
@@ -729,8 +786,7 @@ impl PullListModel {
                 let denied = error.access_failure();
                 if denied {
                     self.rows.clear();
-                    self.history = PageHistory::default();
-                    self.next = None;
+                    self.clear_pages();
                     self.completeness = None;
                     self.loaded = false;
                     self.historical = false;
@@ -739,6 +795,7 @@ impl PullListModel {
                     self.restore_generation = None;
                     self.scroll = None;
                 }
+                self.failed_cursor = request.cursor.clone().filter(|_| !denied);
                 self.error = Some(error);
                 self.failed_mode = Some(if denied {
                     PullRequestMode::Replace
@@ -751,9 +808,10 @@ impl PullListModel {
         if page.query != self.query() || page.page != request.page {
             return PullFinish::Rejected;
         }
+        let has_rows = !page.pulls.is_empty();
         match request.mode {
             PullRequestMode::Replace => {
-                self.history = PageHistory::default();
+                self.clear_pages();
                 self.rows = page.pulls;
             }
             PullRequestMode::Append => {
@@ -777,7 +835,25 @@ impl PullListModel {
                 }
             }
         }
-        self.history.append(self.rows.len());
+        let number = page.page as usize;
+        self.history.insert(number, self.rows.len());
+        if let Some(next) = &page.next {
+            self.continuations.insert(number, next.clone());
+        }
+        if matches!(page.completeness, Completeness::Partial { .. })
+            || (request.mode == PullRequestMode::Append
+                && matches!(self.completeness, Some(Completeness::Partial { .. })))
+        {
+            self.last = None;
+        } else if let Some(last) = page.last {
+            self.last = Some(last);
+        } else if page.next.is_none() {
+            self.last = self
+                .last
+                .take()
+                .filter(|_| has_rows)
+                .map(|last| last.for_page(page.page));
+        }
         self.next = page.next;
         self.cached_more = false;
         self.historical = false;

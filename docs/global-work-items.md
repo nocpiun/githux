@@ -16,7 +16,7 @@
 | Closed | `is:closed`，PR 同时包括 merged 和未合并关闭 |
 | All | 不加状态限定符 |
 
-请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载；筛选、刷新或通过 Next 首次进入下一页时读取。Previous 与已读页码使用当前筛选下已加载的页。render 不发请求，没有周期轮询、数据库缓存或远程写操作。
+请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载；筛选、刷新或首次进入一个可达页时读取。Previous 与已读页码复用当前筛选下已加载的页。可信 `rel="last"` 提供可直达范围，页 3 和末页可从首屏直接打开，略去的页码用省略号表示。render 不发请求，没有周期轮询、数据库缓存或远程写操作。
 
 Assigned 不包含仅 author、mention、commenter 或 review-requested 的条目。Created 使用 author；两者均不使用 Home 的 involves 语义。PR state 以 `pull_request.merged_at` 区分 Merged/Closed：非空时间为 Merged、明确 null 为 Closed；字段缺失或未知 state 单独表示 Unknown。
 
@@ -30,7 +30,7 @@ Assigned 不包含仅 author、mention、commenter 或 review-requested 的条�
 
 成功、无未取页、无 partial 且没有错误的零行结果显示 No results。空的 Assigned PR 列表提供 Show created pull requests 按钮，由用户主动切换，保留状态筛选。初载失败、取消、SSO/截断返回零行都不冒充空集合。`HomePartialReason` 复用共享完整性词汇；ResultLimit、IncompleteResults、SsoPartial 和分页异常保留在列表状态，页面用小图标及 tooltip 呈现。后续页错误保留 `WorkItemError` / `GitHubError` 原类型，不降为普通字符串或空页。
 
-Search 最多可访问 1,000 个位置，默认最后一页至多返回 10 个位置。分页栏分别显示 API 报告的匹配数和 1,000 个位置的可访问上限，有 incomplete、SSO 或分页异常时隐藏不确定的总数。已读页有直接入口，服务端的连续 Next 链接逐页验证；匹配数不用于推算可直接打开的页。updated 排序随服务端变化，去重不能保证无漏项。
+Search 最多可访问 1,000 个位置，默认最后一页至多返回 10 个位置。分页栏分别显示 API 报告的匹配数和 1,000 个位置的可访问上限，有 incomplete、SSO 或分页异常时隐藏不确定的总数。连续 Next 链接和 Last 链接分别验证。直达范围以 Last 证据、安全的搜索上限和完整性为准；匹配数本身不提供直达页。updated 排序随服务端变化，去重不能保证无漏项。
 
 ## 共享工作条目组件（2026-11-04 返工）
 

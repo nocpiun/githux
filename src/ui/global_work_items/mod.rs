@@ -15,7 +15,7 @@ mod tests;
 mod time;
 
 use crate::ui::scroll::{self, Bars, Motion};
-use crate::ui::work_list_pager::{self, PageHistory};
+use crate::ui::work_list_pager::{self, PagerOptions};
 use crate::{
     data::RepoService, domain::work_item::*, github::work_items::WorkItemLimits,
     network::executor::BackgroundExecutor,
@@ -279,9 +279,8 @@ impl WorkItemsView {
         self.controller.cancel();
         self.receiver = None;
         self.controller.rows.clear();
-        self.controller.history = PageHistory::default();
+        self.controller.clear_pages();
         self.offsets.clear();
-        self.controller.next = None;
         self.controller.loaded = false;
         self.controller.partial.clear();
         self.controller.error = None;
@@ -400,13 +399,13 @@ impl WorkItemsView {
             return;
         }
         let previous = self.controller.history.current();
-        if self.controller.history.select(page) {
+        if self.controller.select_known(page) {
             self.offsets
                 .insert(previous, self.list.logical_scroll_top());
             self.show_page(self.offsets.get(&page).copied());
             cx.notify();
-        } else if page == self.controller.history.len() + 1 {
-            self.request(RequestMode::Append, cx);
+        } else if let Some(request) = self.controller.begin_page(page) {
+            self.dispatch(request, cx);
         }
     }
     fn navigate(&self, navigation: RepositoryNavigation, window: &mut Window, cx: &mut App) {
@@ -732,10 +731,18 @@ impl Render for WorkItemsView {
             .then(|| {
                 work_list_pager::pager(
                     &self.controller.history,
-                    self.controller.next.is_some() && self.controller.error.is_none(),
-                    partial,
-                    busy,
-                    summary,
+                    PagerOptions {
+                        next: self.controller.next.is_some() && self.controller.error.is_none(),
+                        last: self
+                            .controller
+                            .last
+                            .as_ref()
+                            .filter(|_| self.controller.error.is_none())
+                            .map(|last| last.page() as usize),
+                        partial,
+                        busy,
+                        summary,
+                    },
                     cx,
                     move |page, _, cx| {
                         let _ = navigation.update(cx, |view, cx| view.go_to_page(page, cx));

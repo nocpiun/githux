@@ -17,7 +17,7 @@ use crate::github::repository_issues::{IssueFilter, IssueRow};
 use crate::ui::{
     compact_status, page_layout, relative_time, scroll,
     work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
-    work_list_pager,
+    work_list_pager::{self, PagerOptions},
 };
 
 impl RepositoryPage {
@@ -156,10 +156,15 @@ impl RepositoryPage {
             .map(|count| format!("{count} matches"));
         body.children(work_list_pager::pager(
             &self.issues.history,
-            self.issues.next.is_some() && !self.issues.historical && self.issues.failure.is_none(),
-            partial,
-            busy && !self.issues.historical,
-            summary,
+            PagerOptions {
+                next: self.issues.next.is_some()
+                    && !self.issues.historical
+                    && self.issues.failure.is_none(),
+                last: None,
+                partial,
+                busy: busy && !self.issues.historical,
+                summary,
+            },
             cx,
             move |target, _, cx| {
                 let _ = weak.update(cx, |page, cx| page.go_to_issue_page(target, cx));

@@ -22,7 +22,7 @@ use crate::domain::repository::{Completeness, RepositoryError, RepositoryIdentit
 use crate::domain::repository_pulls::{PullFilter, PullListPage, PullPageCursor};
 use crate::github::repository_pulls::PullListLimits;
 use crate::network::cancel::CancellationToken;
-use crate::storage::cache::{AccessEvent, CacheError};
+use crate::storage::cache::{AccessEvent, CacheError, CacheKey, CacheRead};
 
 #[cfg(test)]
 mod tests;
@@ -90,9 +90,20 @@ impl CachedPageReadSession {
         };
         match cached {
             Ok(Scoped {
-                value: PageValue::Value { value, .. },
+                value: PageValue::Value {
+                    value, metadata, ..
+                },
                 ..
-            }) => return Ok(value),
+            }) => {
+                if let (Some(cursor), Some(generation)) = (cursor, generation)
+                    && metadata.cache_control.as_deref() != Some("no-store")
+                {
+                    self.remember_pull_page(repository, filter, limits, generation, cursor.page())
+                        .await;
+                }
+                self.guard(&cancel)?;
+                return Ok(value);
+            }
             Ok(Scoped {
                 value: PageValue::Miss(_),
                 ..
@@ -156,20 +167,39 @@ impl CachedPageReadSession {
             }) => (value, metadata_feed_collection(&metadata)),
             _ => return None,
         };
+        let first_cursor = first
+            .next
+            .clone()
+            .filter(|_| first.completeness == Completeness::Complete);
         let mut pages = vec![first];
         let mut rows = pages[0].pulls.len();
-        let generation = collection;
+        let (Some(first_cursor), Some(generation)) = (first_cursor, collection) else {
+            return Some((pages, collection));
+        };
+        let visited = self
+            .visited_pull_pages(repository, filter, limits, generation)
+            .await;
+        let indexed = !visited.is_empty();
+        let mut visited = visited.into_iter();
         while pages.len() < MAX_RESTORED_PAGES && rows < MAX_RESTORED_ROWS {
-            let Some(page) = pages.last() else {
-                break;
+            let cursor = if indexed {
+                let Some(page) = visited.next() else {
+                    break;
+                };
+                first_cursor.for_page(page)
+            } else {
+                // Older snapshots only have a consecutive prefix and no separate index.
+                let page = pages.last().expect("the first page is retained");
+                let Some(cursor) = page
+                    .next
+                    .clone()
+                    .filter(|_| page.completeness == Completeness::Complete)
+                else {
+                    break;
+                };
+                cursor
             };
-            if page.completeness != Completeness::Complete {
-                break;
-            }
-            let (Some(cursor), Some(generation)) = (page.next.clone(), generation) else {
-                break;
-            };
-            match self
+            let value = self
                 .repository_pulls_page(
                     PageReadMode::Offline,
                     repository,
@@ -179,25 +209,97 @@ impl CachedPageReadSession {
                     generation,
                     cancel.clone(),
                 )
-                .await
-            {
+                .await;
+            match value {
                 Ok(Scoped {
                     value: PageValue::Value { value, .. },
                     ..
                 }) => {
-                    // Never overshoot the row budget: keep the contiguous prefix and leave the
-                    // page that would cross the budget unread, so the restored list stays a
-                    // bounded, honestly partial prefix even for a larger legal page size.
                     if rows + value.pulls.len() > MAX_RESTORED_ROWS {
                         break;
                     }
                     rows += value.pulls.len();
+                    let complete = value.completeness == Completeness::Complete;
                     pages.push(value);
+                    if !complete {
+                        break;
+                    }
                 }
-                _ => break,
+                _ if !indexed => break,
+                _ => {}
             }
         }
         Some((pages, collection))
+    }
+
+    fn pull_page_index_key(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: PullFilter,
+        limits: &PullListLimits,
+        collection: CollectionGeneration,
+    ) -> Result<CacheKey, CacheError> {
+        self.key(
+            Some(repository.id()),
+            "repository-pulls-visited",
+            serde_json::json!([
+                repository.locator().owner(),
+                repository.locator().name(),
+                filter.api_state(),
+                limits.per_page,
+                limits.response_bytes,
+                collection.suffix(),
+            ]),
+            false,
+        )
+    }
+
+    async fn visited_pull_pages(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: PullFilter,
+        limits: &PullListLimits,
+        collection: CollectionGeneration,
+    ) -> Vec<u32> {
+        let Ok(key) = self.pull_page_index_key(repository, filter, limits, collection) else {
+            return Vec::new();
+        };
+        self.blocking::<_, RepositoryError>(move |store, scope| {
+            pull_page_index(&store, &scope, &key)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn remember_pull_page(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: PullFilter,
+        limits: &PullListLimits,
+        collection: CollectionGeneration,
+        page: u32,
+    ) {
+        let Ok(key) = self.pull_page_index_key(repository, filter, limits, collection) else {
+            return;
+        };
+        // One list model writes a generation serially. Save the index after its page, so a
+        // crash can only leave an unindexed snapshot. Cache eviction can still produce misses.
+        let _ = self
+            .blocking::<_, RepositoryError>(move |store, scope| {
+                let mut pages = pull_page_index(&store, &scope, &key)?;
+                if pages.len() < MAX_RESTORED_PAGES - 1 && !pages.contains(&page) {
+                    pages.push(page);
+                    let bytes = serde_json::to_vec(&pages).map_err(|_| CacheError::Corrupt)?;
+                    let ticket = store.begin_write(&scope, &key)?;
+                    store.put(
+                        ticket,
+                        &bytes,
+                        super::metadata(super::now(), CacheCompleteness::Complete, false),
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
     }
 
     /// Read and store the first stored page of one filter.
@@ -278,6 +380,25 @@ impl CachedPageReadSession {
         )
         .await
     }
+}
+
+fn pull_page_index(
+    store: &super::CacheStore,
+    scope: &super::CacheScope,
+    key: &CacheKey,
+) -> Result<Vec<u32>, CacheError> {
+    let CacheRead::Hit(lease) = store.read(scope, key)? else {
+        return Ok(Vec::new());
+    };
+    let Some(snapshot) = lease.snapshot()? else {
+        return Ok(Vec::new());
+    };
+    let pages: Vec<u32> =
+        serde_json::from_slice(&snapshot.bytes).map_err(|_| CacheError::Corrupt)?;
+    if pages.len() >= MAX_RESTORED_PAGES || pages.iter().any(|page| *page < 2) {
+        return Err(CacheError::Corrupt);
+    }
+    Ok(pages)
 }
 
 fn completeness(page: &PullListPage) -> CacheCompleteness {

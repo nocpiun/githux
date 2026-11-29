@@ -356,14 +356,16 @@ impl Transport for PageTransport {
                 };
                 let (rows, next) = match page.as_deref() {
                     Some("1") => (vec![pull(6), pull(7)], Some(2)),
-                    Some("2") => (vec![pull(5)], None),
+                    Some("2") => (vec![pull(5)], Some(3)),
+                    Some("3") => (vec![pull(8)], Some(4)),
+                    Some("16") => (vec![pull(20)], None),
                     _ => return Ok(json(599, serde_json::json!({}))),
                 };
                 let mut response = json(200, serde_json::json!(rows));
                 if let Some(next) = next {
                     // The real by-id continuation drops sort/direction and the repository
                     // name; only state/per_page/page survive.
-                    response.headers.push(("link".into(), format!("<https://api.github.com/repositories/10/pulls?state=open&per_page=30&page={next}>; rel=\"next\"")));
+                    response.headers.push(("link".into(), format!("<https://api.github.com/repositories/10/pulls?state=open&per_page=30&page={next}>; rel=\"next\", <https://api.github.com/repositories/10/pulls?state=open&per_page=30&page=16>; rel=\"last\"")));
                 }
                 return Ok(response);
             }
@@ -2016,12 +2018,32 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
         transport.seen("/search/issues") == 0,
         "the repository tab never uses the personal search"
     );
-    // The continuation is offered explicitly; its by-id link must be accepted.
-    drain_until("pager-next", cx);
+    assert!(cx.debug_bounds("pager-gap").is_some());
+    let third = cx.debug_bounds("pager-page-3").unwrap();
+    cx.simulate_click(third.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-8", cx);
+    let first = cx.debug_bounds("pager-page-1").unwrap();
+    cx.simulate_click(first.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-6", cx);
+    let last = cx.debug_bounds("pager-page-16").unwrap();
+    cx.simulate_click(last.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-20", cx);
+    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 3);
+    assert_eq!(
+        transport.seen(
+            "/repos/alice/demo/pulls?state=open&sort=created&direction=desc&per_page=30&page=2"
+        ),
+        0
+    );
+    let first = cx.debug_bounds("pager-page-1").unwrap();
+    cx.simulate_click(first.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-6", cx);
+
+    // The consecutive continuation still works after returning to page one.
     let next = cx.debug_bounds("pager-next").unwrap();
     cx.simulate_click(next.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-5", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 2);
+    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 4);
     assert!(cx.debug_bounds("repository-pull-title-6").is_none());
 
     // Open the real Conversation from the second page.
@@ -2054,7 +2076,7 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
     let first = cx.debug_bounds("pager-page-1").unwrap();
     cx.simulate_click(first.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-6", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 2);
+    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 4);
 }
 
 #[gpui::test]
