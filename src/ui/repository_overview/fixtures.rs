@@ -8,7 +8,7 @@ use crate::domain::repository::{RepositoryIdentity, RepositoryLocator};
 use crate::domain::repository_extras::{
     Contributor, ContributorsOutcome, ContributorsState, ExtrasCompleteness,
     ExtrasIncompleteReason, LanguageStat, LanguagesOutcome, LatestReleaseOutcome, Release,
-    ReleasesOutcome, ResponseMetadata,
+    ReleaseSummary, ReleaseSummaryOutcome, ReleasesOutcome, ResponseMetadata,
 };
 use crate::ui::repository_overview::{OverviewBinding, ReleasesData, SectionState};
 
@@ -140,9 +140,34 @@ pub fn historical_empty_releases() -> SectionState<ReleasesData, Vec<ExtrasIncom
     }
 }
 
+/// The bounded metadata-only observation the overview normally reads: GitHub's
+/// own visible count and latest release, with no list and no release bodies.
+pub fn summary_releases(total_count: u64, latest_tag: Option<&str>) -> ReleasesData {
+    let latest = latest_tag.map(|tag| ReleaseSummary {
+        id: 4,
+        tag_name: tag.to_string(),
+        name: Some("Next".to_string()),
+        html_url: Some(format!(
+            "https://example.invalid/nocpiun/githux/releases/{tag}"
+        )),
+        created_at: Some("2026-10-28T00:00:00Z".to_string()),
+        published_at: Some("2026-10-28T00:00:00Z".to_string()),
+        draft: false,
+        prerelease: false,
+    });
+    ReleasesData::from_summary(ReleaseSummaryOutcome {
+        repository: repository(),
+        total_count,
+        latest,
+    })
+}
+
 pub fn partial_releases() -> ReleasesData {
     let mut data = ready_releases();
-    data.list.completeness = ExtrasCompleteness::Partial {
+    data.list
+        .as_mut()
+        .expect("fixture release list")
+        .completeness = ExtrasCompleteness::Partial {
         reasons: vec![ExtrasIncompleteReason::PageLimit { limit: 2 }],
     };
     data

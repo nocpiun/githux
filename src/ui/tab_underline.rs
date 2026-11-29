@@ -231,34 +231,19 @@ impl TabUnderline {
     /// active/inactive colour *and* its hover colour keep working exactly as before (an explicit
     /// colour on the label would win over the ancestor's hover style).
     pub(crate) fn label(text: impl Into<gpui::SharedString>, active: bool) -> AnyElement {
-        let text = text.into();
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .font_weight(if active {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .child(text.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(0.0))
-                    .overflow_hidden()
-                    .opacity(0.0)
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(text),
-            )
-            .into_any_element()
+        label_with(text.into(), active, false)
+    }
+
+    /// The same stable-width label, but the visible text may shrink and end in an
+    /// ellipsis instead of forcing its strip to wrap when the window is narrow.
+    ///
+    /// A strip that can shrink must be allowed to: its tab row keeps one line, so
+    /// the shared band stays on the selected tab's bottom edge (which is the
+    /// strip's own border) rather than being drawn between two wrapped rows. The
+    /// hidden `MEDIUM` sizer still supplies the intrinsic width, so selecting a tab
+    /// does not push its neighbours.
+    pub(crate) fn fitted_label(text: impl Into<gpui::SharedString>, active: bool) -> AnyElement {
+        label_with(text.into(), active, true)
     }
 
     /// Whether the band still has frames to draw at `now_ms`.
@@ -273,6 +258,52 @@ impl TabUnderline {
     #[cfg(test)]
     pub(crate) fn painted(&self) -> Option<Bounds<Pixels>> {
         self.shared.borrow().painted
+    }
+}
+
+/// The one label layout: a real-weight line over a hidden active-weight sizer.
+/// `fit` additionally allows the line to shrink and end in an ellipsis.
+fn label_with(text: gpui::SharedString, active: bool, fit: bool) -> AnyElement {
+    let weight = if active {
+        gpui::FontWeight::MEDIUM
+    } else {
+        gpui::FontWeight::NORMAL
+    };
+    let visible = if fit {
+        div()
+            .flex()
+            .min_w_0()
+            .overflow_hidden()
+            .font_weight(weight)
+            .child(ely_core::typography::Ellipsis::new(text.clone()))
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .flex_none()
+            .font_weight(weight)
+            .child(text.clone())
+            .into_any_element()
+    };
+    let sizer = div()
+        .flex()
+        .flex_none()
+        .h(px(0.0))
+        .overflow_hidden()
+        .opacity(0.0)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(text)
+        .into_any_element();
+    let label = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(visible)
+        .child(sizer);
+    if fit {
+        label.min_w_0().overflow_hidden().into_any_element()
+    } else {
+        label.flex_none().into_any_element()
     }
 }
 

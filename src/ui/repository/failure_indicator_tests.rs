@@ -1,6 +1,5 @@
 //! Current-request failure indicators over the real persistent-cache page composition.
 use super::*;
-use crate::ui::repository_overview::SectionState;
 
 const MARKERS: [&str; 6] = [
     "repository-cached-badge",
@@ -35,7 +34,6 @@ fn observed(page: &Entity<RepositoryPage>, cx: &mut VisualTestContext, historica
         p.overview().is_some_and(|v| {
             let v = v.read(cx);
             v.releases().value().is_some()
-                && v.latest_release().and_then(SectionState::value).is_some()
                 && v.contributors().value().is_some()
                 && v.languages().value().is_some()
                 && (!historical
@@ -139,7 +137,6 @@ fn scoped_failure(
                 let v = p.overview().unwrap().read(cx);
                 let states = [
                     v.releases().is_historical(),
-                    v.latest_release().unwrap().is_historical(),
                     v.contributors().is_historical(),
                     v.languages().is_historical(),
                 ];
@@ -193,8 +190,7 @@ fn scoped_failure(
                 let v = p.overview().unwrap().read(cx);
                 match endpoint {
                     0 => !v.releases().is_historical(),
-                    1 => !v.latest_release().unwrap().is_historical(),
-                    2 => !v.contributors().is_historical(),
+                    1 => !v.contributors().is_historical(),
                     _ => !v.languages().is_historical(),
                 }
             })
@@ -206,23 +202,15 @@ fn scoped_failure(
     );
 }
 #[gpui::test]
-fn indicator_release_list_failure_and_retry_are_scoped(cx: &mut TestAppContext) {
+fn indicator_release_summary_failure_and_retry_are_scoped(cx: &mut TestAppContext) {
+    // The bounded summary is the only release read; one failure covers both the
+    // count and the latest version, so the single Retry re-reads that response.
     scoped_failure(
         cx,
-        "/releases?",
+        "/graphql",
         "overview-releases-cached",
         "overview-retry-releases",
         0,
-    );
-}
-#[gpui::test]
-fn indicator_latest_failure_and_retry_are_scoped(cx: &mut TestAppContext) {
-    scoped_failure(
-        cx,
-        "/releases/latest",
-        "overview-releases-cached",
-        "overview-retry-releases",
-        1,
     );
 }
 #[gpui::test]
@@ -232,7 +220,7 @@ fn indicator_contributors_failure_and_retry_are_scoped(cx: &mut TestAppContext) 
         "/contributors",
         "overview-contributors-cached",
         "overview-retry-contributors",
-        2,
+        1,
     );
 }
 #[gpui::test]
@@ -242,7 +230,7 @@ fn indicator_languages_failure_and_retry_are_scoped(cx: &mut TestAppContext) {
         "/languages",
         "overview-languages-cached",
         "overview-retry-languages",
-        3,
+        2,
     );
 }
 #[gpui::test]
@@ -461,4 +449,74 @@ fn indicator_reopening_same_account_does_not_restore_previous_failure(cx: &mut T
     let (_host, page, cx) = open_cached(cx, &f, RepositoryNavigation::default());
     drive(&page, cx, |p, cx| observed(p, cx, true));
     quiet(cx);
+}
+
+/// An authoritative refusal replaces the previously displayed summary instead of
+/// leaving it on screen with a "Cached" mark; a transient 5xx keeps it.
+#[gpui::test]
+fn denied_release_summary_replaces_prior_data_while_5xx_keeps_it(cx: &mut TestAppContext) {
+    // `Denied` covers three distinct shapes that must behave the same way, plus a
+    // retryable 503 that must keep the stored observation.
+    for case in ["http-403", "graphql-forbidden", "retryable-503"] {
+        let denied = case != "retryable-503";
+        let mut f = CachedFixture::new(Scene::Normal);
+        f.login(1);
+        warm(cx, &f);
+        f.restart();
+        f.transport.hold(true);
+        let (host, page, cx) = open_cached(cx, &f, RepositoryNavigation::default());
+        drive(&page, cx, |p, cx| observed(p, cx, true));
+        quiet(cx);
+        if case == "http-403" {
+            *f.transport.failed_path.lock().unwrap() = Some("/graphql".into());
+            f.transport
+                .failed_status
+                .store(403, std::sync::atomic::Ordering::SeqCst);
+        } else if case == "retryable-503" {
+            *f.transport.failed_path.lock().unwrap() = Some("/graphql".into());
+            f.transport
+                .failed_status
+                .store(503, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            f.transport.forbid_release_summary(true);
+        }
+        f.transport.release_all();
+        let marker = if denied {
+            "overview-releases-unavailable"
+        } else {
+            "overview-releases-cached"
+        };
+        drive(&page, cx, |_, cx| cx.debug_bounds(marker).is_some());
+        page.read_with(cx, |p, cx| {
+            let view = p.overview().unwrap().read(cx);
+            if denied {
+                assert!(
+                    view.releases().value().is_none(),
+                    "{case}: a refusal must not leave denied content on screen"
+                );
+            } else {
+                assert!(
+                    view.releases().value().is_some(),
+                    "{case}: a retryable failure keeps the stored observation"
+                );
+                assert!(view.releases().is_historical());
+            }
+        });
+        assert_eq!(
+            cx.debug_bounds("overview-retry-releases").is_some(),
+            !denied,
+            "{case}: only a retryable failure offers a retry"
+        );
+        // Sibling sections keep their values in every case.
+        page.read_with(cx, |p, cx| {
+            let view = p.overview().unwrap().read(cx);
+            assert!(view.contributors().value().is_some());
+            assert!(view.languages().value().is_some());
+        });
+        f.transport.forbid_release_summary(false);
+        f.transport.hold(false);
+        f.transport.release_all();
+        release_page(&host, cx);
+        drop(page);
+    }
 }

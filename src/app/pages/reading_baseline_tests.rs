@@ -733,6 +733,16 @@ impl Transport for BaselineTransport {
                         }}}),
                     ));
                 }
+                if body_str.contains("RepositoryReleaseSummary") {
+                    // The bounded overview summary: GitHub's own count and latest, no bodies.
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "fullDatabaseId": "100",
+                            "releases": { "totalCount": 0 },
+                            "latestRelease": null
+                        }
+                    })));
+                }
                 if body_str.contains("query PRConversation") {
                     return Ok(graphql_ok(serde_json::json!({
                         "repository": {

@@ -20,8 +20,8 @@ use crate::domain::repository::{
     SnapshotDirectory,
 };
 use crate::domain::repository_extras::{
-    ContributorsOutcome, LanguagesOutcome, LatestReleaseOutcome, ReleasesOutcome,
-    RepositoryExtrasError,
+    ContributorsOutcome, LanguagesOutcome, LatestReleaseOutcome, ReleaseSummaryOutcome,
+    ReleasesOutcome, RepositoryExtrasError,
 };
 use crate::github::home::{FeedLimits, FollowingLimits, HomeSearchLimits, PullRequestDetailLimits};
 use crate::github::profile::ProfileLimits;
@@ -614,6 +614,29 @@ impl PageReadSession {
                     &pat,
                     repository,
                     limits,
+                    cancel,
+                )
+                .await
+            })
+            .await
+    }
+
+    /// Bounded metadata-only release summary: GitHub's count of visible releases
+    /// plus its `latestRelease` selection, with no release bodies or assets.
+    ///
+    /// The overview uses this only when a full release body exceeds the REST
+    /// response bound; it is not a replacement for [`PageReadSession::releases`].
+    pub async fn release_summary(
+        &self,
+        repository: &RepositoryIdentity,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<ReleaseSummaryOutcome>, RepositoryExtrasError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                github::repository_extras::fetch_release_summary(
+                    &self.client,
+                    &pat,
+                    repository,
                     cancel,
                 )
                 .await

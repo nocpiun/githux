@@ -8,7 +8,9 @@ use crate::domain::cache::CacheCompleteness;
 use crate::domain::error::GitHubError;
 use crate::domain::profile::ProfileError;
 use crate::domain::repository::RepositoryIdentity;
-use crate::domain::repository_extras::{ExtrasCompleteness, RepositoryExtrasError};
+use crate::domain::repository_extras::{
+    ExtrasCompleteness, ReleaseSummaryOutcome, RepositoryExtrasError,
+};
 use crate::github::RepositoryExtrasLimits;
 use crate::storage::cache::CacheAuthorization;
 use crate::ui::repository_overview::{
@@ -21,8 +23,12 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 enum Endpoint {
+    /// Bounded metadata-only release summary: GitHub's own visible count and its
+    /// `latestRelease`. This is the normal overview path; the full REST release
+    /// list is deliberately not read here because a single release body can be
+    /// larger than the fixed response bound, and repeating that transfer on every
+    /// refresh would never converge.
     Releases,
-    Latest,
     Contributors,
     Languages,
 }
@@ -30,11 +36,16 @@ impl Endpoint {
     fn index(self) -> usize {
         match self {
             Self::Releases => 0,
-            Self::Latest => 1,
-            Self::Contributors => 2,
-            Self::Languages => 3,
+            Self::Contributors => 1,
+            Self::Languages => 2,
         }
     }
+    /// Every endpoint the overview reads, in slot order.
+    const ALL: [Endpoint; 3] = [
+        Endpoint::Releases,
+        Endpoint::Contributors,
+        Endpoint::Languages,
+    ];
 }
 struct Reply {
     binding: OverviewBinding,
@@ -62,8 +73,8 @@ pub(super) struct Extras {
     session: Option<PageReadSession>,
     cached: Option<CachedPageReadSession>,
     binding: Option<OverviewBinding>,
-    requests: [u64; 4],
-    work: [Option<Work>; 4],
+    requests: [u64; 3],
+    work: [Option<Work>; 3],
     /// Retained until the next repository refresh, including cache previews that finish late.
     interruption: Option<PageError>,
     inbox: Arc<Mutex<VecDeque<Reply>>>,
@@ -174,12 +185,7 @@ impl RepositoryPage {
             // an older displayed section by swapping its invalidation token.
             let authorization = self.extras.displayed_authorization.clone();
             self.read_counts(offline_only, authorization.clone());
-            for endpoint in [
-                Endpoint::Releases,
-                Endpoint::Latest,
-                Endpoint::Contributors,
-                Endpoint::Languages,
-            ] {
+            for endpoint in Endpoint::ALL {
                 self.read_extra(
                     endpoint,
                     offline_only,
@@ -266,12 +272,7 @@ impl RepositoryPage {
         let authorization = self.current_authorization(repository.id());
         self.extras.displayed_authorization = authorization.clone();
         self.read_counts(offline_only, authorization.clone());
-        for endpoint in [
-            Endpoint::Releases,
-            Endpoint::Latest,
-            Endpoint::Contributors,
-            Endpoint::Languages,
-        ] {
+        for endpoint in Endpoint::ALL {
             self.read_extra(
                 endpoint,
                 offline_only,
@@ -358,7 +359,6 @@ impl RepositoryPage {
         self.extras.work[index] = Some(work);
         let loading = match endpoint {
             Endpoint::Releases => OverviewUpdate::Releases(SectionState::Loading),
-            Endpoint::Latest => OverviewUpdate::LatestRelease(SectionState::Loading),
             Endpoint::Contributors => OverviewUpdate::Contributors(SectionState::Loading),
             Endpoint::Languages => OverviewUpdate::Languages(SectionState::Loading),
         };
@@ -375,10 +375,6 @@ impl RepositoryPage {
                 .map(|view| view.read(cx))
                 .map(|view| match endpoint {
                     Endpoint::Releases => view.releases().value().is_some(),
-                    Endpoint::Latest => view
-                        .latest_release()
-                        .and_then(SectionState::value)
-                        .is_some(),
                     Endpoint::Contributors => view.contributors().value().is_some(),
                     Endpoint::Languages => view.languages().value().is_some(),
                 }),
@@ -400,6 +396,7 @@ impl RepositoryPage {
                 Some(cached) => {
                     read_cached_extra(
                         &cached,
+                        &session,
                         endpoint,
                         &repository,
                         &limits,
@@ -414,9 +411,6 @@ impl RepositoryPage {
                     match endpoint {
                         Endpoint::Releases => {
                             OverviewUpdate::Releases(SectionState::Error { message })
-                        }
-                        Endpoint::Latest => {
-                            OverviewUpdate::LatestRelease(SectionState::Error { message })
                         }
                         Endpoint::Contributors => {
                             OverviewUpdate::Contributors(SectionState::Error { message })
@@ -446,7 +440,6 @@ impl RepositoryPage {
             let message = "Background services are closing.".to_string();
             let update = match endpoint {
                 Endpoint::Releases => OverviewUpdate::Releases(SectionState::Error { message }),
-                Endpoint::Latest => OverviewUpdate::LatestRelease(SectionState::Error { message }),
                 Endpoint::Contributors => {
                     OverviewUpdate::Contributors(SectionState::Error { message })
                 }
@@ -473,21 +466,12 @@ impl RepositoryPage {
         else {
             return;
         };
-        for endpoint in [
-            Endpoint::Releases,
-            Endpoint::Latest,
-            Endpoint::Contributors,
-            Endpoint::Languages,
-        ] {
+        for endpoint in Endpoint::ALL {
             if self.extras.work[endpoint.index()].is_some() {
                 continue;
             }
             let loading = match endpoint {
                 Endpoint::Releases => view.read(cx).releases().is_loading(),
-                Endpoint::Latest => view
-                    .read(cx)
-                    .latest_release()
-                    .is_some_and(SectionState::is_loading),
                 Endpoint::Contributors => view.read(cx).contributors().is_loading(),
                 Endpoint::Languages => view.read(cx).languages().is_loading(),
             };
@@ -497,7 +481,6 @@ impl RepositoryPage {
             let message = error.title.clone();
             let update = match endpoint {
                 Endpoint::Releases => OverviewUpdate::Releases(SectionState::Error { message }),
-                Endpoint::Latest => OverviewUpdate::LatestRelease(SectionState::Error { message }),
                 Endpoint::Contributors => {
                     OverviewUpdate::Contributors(SectionState::Error { message })
                 }
@@ -615,8 +598,7 @@ impl RepositoryPage {
                 // A scoped retry re-reads the same values, so it reuses the token
                 // that already authorizes the displayed overview.
                 OverviewSection::Releases => {
-                    self.read_extra(Endpoint::Releases, false, false, authorization.clone(), cx);
-                    self.read_extra(Endpoint::Latest, false, false, authorization.clone(), cx);
+                    self.read_extra(Endpoint::Releases, false, false, authorization.clone(), cx)
                 }
                 OverviewSection::Contributors => self.read_extra(
                     Endpoint::Contributors,
@@ -640,15 +622,30 @@ impl RepositoryPage {
                         tag_name,
                         html_url,
                         ..
-                    } => view
-                        .latest_release()
-                        .and_then(SectionState::value)
-                        .and_then(|latest| latest.release.as_ref())
-                        .is_some_and(|release| {
-                            release.id == *release_id
-                                && release.tag_name == *tag_name
-                                && release.html_url == *html_url
-                        }),
+                    } => {
+                        // The bounded summary is the version the row shows; a host that applies
+                        // the full latest endpoint independently keeps that source too.
+                        let summary = view
+                            .releases()
+                            .value()
+                            .and_then(|data| data.summary.as_ref())
+                            .and_then(|summary| summary.latest.as_ref())
+                            .is_some_and(|latest| {
+                                latest.id == *release_id
+                                    && latest.tag_name == *tag_name
+                                    && latest.html_url.as_deref() == html_url.as_deref()
+                            });
+                        summary
+                            || view
+                                .latest_release()
+                                .and_then(SectionState::value)
+                                .and_then(|latest| latest.release.as_ref())
+                                .is_some_and(|release| {
+                                    release.id == *release_id
+                                        && release.tag_name == *tag_name
+                                        && release.html_url == *html_url
+                                })
+                    }
                     OverviewAction::OpenContributor {
                         login, html_url, ..
                     } => view.contributors().value().is_some_and(|value| {
@@ -690,7 +687,223 @@ fn is_transient_github(error: &GitHubError) -> bool {
 fn is_transient_extras(error: &RepositoryExtrasError) -> bool {
     match error {
         RepositoryExtrasError::GitHub(inner) => is_transient_github(inner),
+        RepositoryExtrasError::Summary(ProfileError::GitHub(inner)) => is_transient_github(inner),
         _ => false,
+    }
+}
+
+/// What the overview says instead of an implementation limit. A full release
+/// body or a single latest release can exceed the fixed response bound; the same
+/// request cannot be made smaller, so the user is told what to do next instead of
+/// being offered a retry that must fail again.
+const RELEASES_TOO_LARGE: &str = "Releases could not be summarized because a response is larger than the read limit. Open this repository's releases on GitHub to view them.";
+
+/// An answer the client could not turn into a release summary. Repeating the same
+/// query is unlikely to help, and it is not evidence that the repository has no
+/// releases, so it is reported as an unknown observation with a next step.
+const RELEASES_UNREADABLE: &str = "The release summary could not be read. Open this repository's releases on GitHub to view them.";
+
+/// The result of one bounded metadata-only release summary read.
+// The observation is naturally the largest variant; boxing it would only move the
+// size into a heap allocation on the happy path.
+#[allow(clippy::large_enum_variant)]
+enum SummaryRead {
+    Observed(
+        ReleaseSummaryOutcome,
+        PageOrigin,
+        Option<crate::domain::cache::CacheMetadata>,
+    ),
+    /// A fixed size bound or an unreadable answer: repeating the identical request
+    /// cannot help, but the section is still an unknown observation, not an empty one.
+    Permanent(String),
+    /// Network, timeout, 5xx, rate limit or cache plumbing: a retry may succeed, so
+    /// a previously stored observation may stay on screen meanwhile.
+    Transient(String),
+    /// An authoritative answer that this read is not allowed: rejected credential,
+    /// forbidden scope/SSO, or a repository the account cannot see. Retained data
+    /// must not keep standing in for content the account was just refused.
+    Denied(String),
+}
+
+/// One online bounded release summary read.
+///
+/// This is the overview's normal Releases source. It asks GitHub for its own
+/// visible release count and its `latestRelease` selection through one small
+/// query, so a repository whose full release bodies are larger than the fixed
+/// REST response bound still gets an accurate count and version, and reopening
+/// or refreshing never repeats a request known to be too large.
+async fn read_release_summary(
+    session: &PageReadSession,
+    cached: Option<&CachedPageReadSession>,
+    repository: &RepositoryIdentity,
+    cancel: crate::network::cancel::CancellationToken,
+) -> SummaryRead {
+    match cached {
+        Some(cached) => {
+            match cached
+                .release_summary(PageReadMode::Online, repository, cancel)
+                .await
+            {
+                Ok(scoped) => match scoped.value {
+                    PageValue::Value {
+                        value,
+                        origin,
+                        metadata,
+                    } => SummaryRead::Observed(value, origin, Some(metadata)),
+                    PageValue::Miss(_) => SummaryRead::Transient(
+                        "The release summary could not be stored in the local cache.".into(),
+                    ),
+                },
+                Err(PageCacheError::Read(error)) => summary_failure(error),
+                Err(PageCacheError::Cache(error)) => SummaryRead::Transient(error.to_string()),
+                Err(PageCacheError::Context(error)) => SummaryRead::Transient(error.to_string()),
+            }
+        }
+        None => match session.release_summary(repository, cancel).await {
+            Ok(scoped) => SummaryRead::Observed(scoped.value, PageOrigin::Network, None),
+            Err(error) => summary_failure(error),
+        },
+    }
+}
+
+/// A stored summary snapshot, used when the online summary read failed or while
+/// the page is browsing offline in this session.
+async fn read_stored_release_summary(
+    cached: Option<&CachedPageReadSession>,
+    repository: &RepositoryIdentity,
+    cancel: crate::network::cancel::CancellationToken,
+) -> Option<SummaryRead> {
+    let cached = cached?;
+    match cached
+        .release_summary(PageReadMode::Offline, repository, cancel)
+        .await
+    {
+        Ok(scoped) => match scoped.value {
+            PageValue::Value {
+                value, metadata, ..
+            } => Some(SummaryRead::Observed(
+                value,
+                PageOrigin::HistoricalSnapshot,
+                Some(metadata),
+            )),
+            PageValue::Miss(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Classify one failed summary read.
+///
+/// A fixed size bound cannot be fixed by repeating the request; a network, timeout,
+/// 5xx, rate-limit or cache failure may heal; an authentication, permission, SSO or
+/// not-found answer is authoritative and must not be papered over with an older
+/// snapshot. The classification reuses the existing transient-GitHub rules instead
+/// of inventing a second policy.
+fn summary_failure(error: RepositoryExtrasError) -> SummaryRead {
+    if crate::github::repository_extras::is_response_limit(&error) {
+        return SummaryRead::Permanent(RELEASES_TOO_LARGE.into());
+    }
+    if is_transient_extras(&error) {
+        return SummaryRead::Transient(error.to_string());
+    }
+    if is_authoritative_refusal(&error) {
+        return SummaryRead::Denied(error.to_string());
+    }
+    // An unreadable or identity-mismatched answer is terminal but not an authorization
+    // claim: it is an unknown observation, never a zero, and a retry would repeat it.
+    SummaryRead::Permanent(RELEASES_UNREADABLE.into())
+}
+
+/// Whether this failure says the account may not read the repository at all.
+///
+/// Both shapes must be recognized: a transport-level HTTP 401/403/404 arrives wrapped
+/// as `Summary(ProfileError::GitHub(..))`, while a `200` answer carrying a GraphQL
+/// error is mapped by the decoder to `GitHub(..)`. Missing either one would let an
+/// older snapshot stand in for content the account was just refused.
+fn is_authoritative_refusal(error: &RepositoryExtrasError) -> bool {
+    let github = match error {
+        RepositoryExtrasError::GitHub(error) => Some(error),
+        RepositoryExtrasError::Summary(ProfileError::GitHub(error)) => Some(error),
+        _ => None,
+    };
+    matches!(
+        github,
+        Some(
+            GitHubError::Unauthorized
+                | GitHubError::Forbidden
+                | GitHubError::NotFound
+                | GitHubError::SsoRequired { .. }
+        )
+    )
+}
+
+/// A stored full release list from an older build. It is still shown, marked as
+/// historical, so an existing offline snapshot keeps working; new reads never
+/// use the full list.
+async fn read_legacy_release_snapshot(
+    cached: Option<&CachedPageReadSession>,
+    repository: &RepositoryIdentity,
+    limits: &RepositoryExtrasLimits,
+    cancel: crate::network::cancel::CancellationToken,
+) -> Option<crate::ui::repository_overview::ReleasesState> {
+    let cached = cached?;
+    match cached
+        .releases(PageReadMode::Offline, repository, limits, cancel.clone())
+        .await
+    {
+        Ok(scoped) => match scoped.value {
+            PageValue::Value {
+                value, metadata, ..
+            } => {
+                // The separate latest snapshot an older build stored next to the list stays
+                // readable too, but only as a historical value (never a verified Latest badge).
+                let latest = match cached
+                    .latest_release(PageReadMode::Offline, repository, limits, cancel)
+                    .await
+                {
+                    Ok(scoped) => match scoped.value {
+                        PageValue::Value { value, .. } => Some(value),
+                        PageValue::Miss(_) => None,
+                    },
+                    Err(_) => None,
+                };
+                Some(releases_state(
+                    value,
+                    latest,
+                    PageOrigin::HistoricalSnapshot,
+                    &metadata,
+                ))
+            }
+            PageValue::Miss(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+fn summary_state(read: SummaryRead) -> crate::ui::repository_overview::ReleasesState {
+    match read {
+        SummaryRead::Observed(value, origin, metadata) => {
+            if origin == PageOrigin::HistoricalSnapshot {
+                let sync_label = metadata
+                    .as_ref()
+                    .map(|metadata| format_sync_age(metadata.verified_at_ms));
+                let data = ReleasesData::from_summary(value).with_provenance(
+                    true,
+                    true,
+                    sync_label.clone(),
+                );
+                SectionState::Historical {
+                    value: data,
+                    sync_label,
+                    reason: None,
+                }
+            } else {
+                SectionState::Ready(ReleasesData::from_summary(value))
+            }
+        }
+        SummaryRead::Permanent(message) => SectionState::Unavailable { message },
+        SummaryRead::Denied(message) => SectionState::Denied { message },
+        SummaryRead::Transient(message) => SectionState::Error { message },
     }
 }
 
@@ -763,22 +976,9 @@ async fn read_online_extra(
     cancel: crate::network::cancel::CancellationToken,
 ) -> OverviewUpdate {
     match endpoint {
-        Endpoint::Releases => {
-            OverviewUpdate::Releases(match session.releases(repository, limits, cancel).await {
-                Ok(value) => SectionState::Ready(ReleasesData::new(value.value, None)),
-                Err(error) => SectionState::Error {
-                    message: error.to_string(),
-                },
-            })
-        }
-        Endpoint::Latest => OverviewUpdate::LatestRelease(
-            match session.latest_release(repository, limits, cancel).await {
-                Ok(value) => SectionState::Ready(value.value),
-                Err(error) => SectionState::Error {
-                    message: error.to_string(),
-                },
-            },
-        ),
+        Endpoint::Releases => OverviewUpdate::Releases(summary_state(
+            read_release_summary(session, None, repository, cancel).await,
+        )),
         Endpoint::Contributors => OverviewUpdate::Contributors(
             match session.contributors(repository, limits, cancel).await {
                 Ok(value) => SectionState::Ready(value.value),
@@ -798,8 +998,10 @@ async fn read_online_extra(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_cached_extra(
     cached: &CachedPageReadSession,
+    session: &PageReadSession,
     endpoint: Endpoint,
     repository: &RepositoryIdentity,
     limits: &RepositoryExtrasLimits,
@@ -821,38 +1023,24 @@ async fn read_cached_extra(
     }
     if offline_only {
         return match endpoint {
-            Endpoint::Releases => OverviewUpdate::Releases(
-                match cached
-                    .releases(PageReadMode::Offline, repository, limits, cancel)
-                    .await
-                {
-                    Ok(scoped) => match scoped.value {
-                        PageValue::Value {
-                            value, metadata, ..
-                        } => releases_state(value, PageOrigin::HistoricalSnapshot, &metadata),
-                        PageValue::Miss(_) => unanswered(preliminary),
-                    },
-                    Err(error) => SectionState::Error {
-                        message: format!("{error:?}"),
-                    },
-                },
-            ),
-            Endpoint::Latest => OverviewUpdate::LatestRelease(
-                match cached
-                    .latest_release(PageReadMode::Offline, repository, limits, cancel)
-                    .await
-                {
-                    Ok(scoped) => match scoped.value {
-                        PageValue::Value {
-                            value, metadata, ..
-                        } => latest_state(value, PageOrigin::HistoricalSnapshot, &metadata),
-                        PageValue::Miss(_) => unanswered(preliminary),
-                    },
-                    Err(error) => SectionState::Error {
-                        message: format!("{error:?}"),
-                    },
-                },
-            ),
+            Endpoint::Releases => OverviewUpdate::Releases({
+                // The stored summary is the primary offline source. Only when it has
+                // never been recorded does a full list snapshot from an older build
+                // stand in, still marked historical so its age stays visible.
+                let stored =
+                    read_stored_release_summary(Some(cached), repository, cancel.clone()).await;
+                match stored {
+                    Some(read) => summary_state(read),
+                    None => {
+                        match read_legacy_release_snapshot(Some(cached), repository, limits, cancel)
+                            .await
+                        {
+                            Some(state) => state,
+                            None => unanswered(preliminary),
+                        }
+                    }
+                }
+            }),
             Endpoint::Contributors => OverviewUpdate::Contributors(
                 match cached
                     .contributors(PageReadMode::Offline, repository, limits, cancel)
@@ -889,90 +1077,48 @@ async fn read_cached_extra(
     }
     match endpoint {
         Endpoint::Releases => {
-            let online = cached
-                .releases(PageReadMode::Online, repository, limits, cancel.clone())
-                .await;
-            let state = match online {
-                Ok(scoped) => match scoped.value {
-                    PageValue::Value {
-                        value,
-                        origin,
-                        metadata,
-                    } => releases_state(value, origin, &metadata),
-                    PageValue::Miss(miss) => SectionState::Error {
-                        message: format!("cached releases unavailable: {miss:?}"),
-                    },
-                },
-                Err(PageCacheError::Read(error)) if is_transient_extras(&error) => match cached
-                    .releases(PageReadMode::Offline, repository, limits, cancel)
-                    .await
+            let state =
+                match read_release_summary(session, Some(cached), repository, cancel.clone()).await
                 {
-                    Ok(scoped) => match scoped.value {
-                        PageValue::Value {
-                            value, metadata, ..
-                        } => releases_state(value, PageOrigin::HistoricalSnapshot, &metadata),
-                        PageValue::Miss(_) => SectionState::Error {
-                            message: error.to_string(),
-                        },
-                    },
-                    Err(_) => SectionState::Error {
-                        message: error.to_string(),
-                    },
-                },
-                Err(PageCacheError::Read(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-                Err(PageCacheError::Cache(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-                Err(PageCacheError::Context(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-            };
+                    // A rejected credential, forbidden scope/SSO or a repository the account
+                    // cannot see is an authoritative answer: a retained snapshot must not keep
+                    // standing in for content that was just refused.
+                    SummaryRead::Denied(message) => SectionState::Denied { message },
+                    // A summary the request itself could not fit is a permanent unknown, not a
+                    // reason to try the larger full list again.
+                    SummaryRead::Permanent(message) => SectionState::Unavailable { message },
+                    SummaryRead::Transient(message) => {
+                        // An older summary, or a full list snapshot from an older build, may still
+                        // describe the repository while this attempt failed.
+                        match read_stored_release_summary(Some(cached), repository, cancel.clone())
+                            .await
+                        {
+                            Some(read) => match read {
+                                SummaryRead::Observed(value, _, metadata) => {
+                                    summary_state(SummaryRead::Observed(
+                                        value,
+                                        PageOrigin::HistoricalSnapshot,
+                                        metadata,
+                                    ))
+                                }
+                                _ => SectionState::Error { message },
+                            },
+                            None => match read_legacy_release_snapshot(
+                                Some(cached),
+                                repository,
+                                limits,
+                                cancel,
+                            )
+                            .await
+                            {
+                                Some(state) => state,
+                                None => SectionState::Error { message },
+                            },
+                        }
+                    }
+                    observed => summary_state(observed),
+                };
             OverviewUpdate::Releases(state)
-        }
-        Endpoint::Latest => {
-            let online = cached
-                .latest_release(PageReadMode::Online, repository, limits, cancel.clone())
-                .await;
-            let state = match online {
-                Ok(scoped) => match scoped.value {
-                    PageValue::Value {
-                        value,
-                        origin,
-                        metadata,
-                    } => latest_state(value, origin, &metadata),
-                    PageValue::Miss(miss) => SectionState::Error {
-                        message: format!("cached latest release unavailable: {miss:?}"),
-                    },
-                },
-                Err(PageCacheError::Read(error)) if is_transient_extras(&error) => match cached
-                    .latest_release(PageReadMode::Offline, repository, limits, cancel)
-                    .await
-                {
-                    Ok(scoped) => match scoped.value {
-                        PageValue::Value {
-                            value, metadata, ..
-                        } => latest_state(value, PageOrigin::HistoricalSnapshot, &metadata),
-                        PageValue::Miss(_) => SectionState::Error {
-                            message: error.to_string(),
-                        },
-                    },
-                    Err(_) => SectionState::Error {
-                        message: error.to_string(),
-                    },
-                },
-                Err(PageCacheError::Read(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-                Err(PageCacheError::Cache(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-                Err(PageCacheError::Context(error)) => SectionState::Error {
-                    message: error.to_string(),
-                },
-            };
-            OverviewUpdate::LatestRelease(state)
         }
         Endpoint::Contributors => {
             let online = cached
@@ -1065,6 +1211,7 @@ async fn read_cached_extra(
 
 fn releases_state(
     outcome: crate::domain::repository_extras::ReleasesOutcome,
+    latest: Option<crate::domain::repository_extras::LatestReleaseOutcome>,
     origin: PageOrigin,
     metadata: &crate::domain::cache::CacheMetadata,
 ) -> crate::ui::repository_overview::ReleasesState {
@@ -1077,8 +1224,12 @@ fn releases_state(
     };
     let historical = origin == PageOrigin::HistoricalSnapshot;
     let sync_label = historical.then(|| format_sync_age(metadata.verified_at_ms));
-    let data =
-        ReleasesData::new(outcome, None).with_provenance(historical, false, sync_label.clone());
+    let latest_historical = latest.is_some() && historical;
+    let data = ReleasesData::new(outcome, latest).with_provenance(
+        historical,
+        latest_historical,
+        sync_label.clone(),
+    );
     if historical {
         SectionState::Historical {
             value: data,
@@ -1087,26 +1238,6 @@ fn releases_state(
         }
     } else {
         SectionState::Ready(data)
-    }
-}
-
-fn latest_state(
-    outcome: crate::domain::repository_extras::LatestReleaseOutcome,
-    origin: PageOrigin,
-    metadata: &crate::domain::cache::CacheMetadata,
-) -> crate::ui::repository_overview::LatestReleaseState {
-    // Notice: CachedPageReadSession marks a 404 latest release (release.is_none())
-    // as CacheCompleteness::Partial in storage so a future Complete can win,
-    // while online LatestReleaseOutcome is SectionState::Ready(outcome) with release=None
-    // (neutral empty dot, not "Partial" text). Only historical snapshots become Historical.
-    if origin == PageOrigin::HistoricalSnapshot {
-        SectionState::Historical {
-            value: outcome,
-            sync_label: Some(format_sync_age(metadata.verified_at_ms)),
-            reason: None,
-        }
-    } else {
-        SectionState::Ready(outcome)
     }
 }
 
@@ -1164,6 +1295,58 @@ mod tests {
     use super::*;
     use crate::ui::repository::tests::{frames, normal};
     use gpui::TestAppContext;
+
+    #[test]
+    fn summary_failure_classifies_refusals_limits_and_retryable_failures() {
+        // A transport-level HTTP refusal wraps a ProfileError, a server-level GraphQL error is
+        // mapped to a direct GitHubError; both are the same authoritative denial.
+        for error in [
+            RepositoryExtrasError::Summary(ProfileError::GitHub(GitHubError::Forbidden)),
+            RepositoryExtrasError::Summary(ProfileError::GitHub(GitHubError::Unauthorized)),
+            RepositoryExtrasError::Summary(ProfileError::GitHub(GitHubError::NotFound)),
+            RepositoryExtrasError::GitHub(GitHubError::Forbidden),
+            RepositoryExtrasError::GitHub(GitHubError::NotFound),
+        ] {
+            assert!(
+                matches!(summary_failure(error.clone()), SummaryRead::Denied(_)),
+                "{error:?} is an authoritative refusal"
+            );
+        }
+        // Retryable: network, timeout, 5xx, rate limit.
+        for error in [
+            RepositoryExtrasError::Summary(ProfileError::GitHub(GitHubError::Network {
+                message: "refused".into(),
+            })),
+            RepositoryExtrasError::GitHub(GitHubError::UnexpectedStatus { status: 503 }),
+            RepositoryExtrasError::GitHub(GitHubError::RateLimited {
+                retry: crate::domain::error::RetryAfter {
+                    kind: crate::domain::error::RateLimitKind::Primary,
+                    seconds: None,
+                },
+            }),
+        ] {
+            assert!(
+                matches!(summary_failure(error.clone()), SummaryRead::Transient(_)),
+                "{error:?} may heal on retry"
+            );
+        }
+        // Fixed bound and unreadable answers are permanent unknowns, never zero.
+        for error in [
+            RepositoryExtrasError::Summary(ProfileError::LimitExceeded {
+                resource: "GraphQL JSON bytes",
+                limit: 8,
+            }),
+            RepositoryExtrasError::InvalidResponse {
+                message: "release summary repository identity mismatch",
+            },
+            RepositoryExtrasError::GitHub(GitHubError::UnexpectedStatus { status: 400 }),
+        ] {
+            assert!(
+                matches!(summary_failure(error.clone()), SummaryRead::Permanent(_)),
+                "{error:?} must not be retried"
+            );
+        }
+    }
     #[gpui::test]
     fn continuity_branch_switch_settles_a_late_cache_preview_miss(cx: &mut TestAppContext) {
         let (_fixture, page, cx) = normal(cx);
@@ -1252,11 +1435,11 @@ mod tests {
             let context = page.context.clone().unwrap();
             // Isolate the publication boundary from the real worker's speed:
             // a fresh worker may already finish on Linux before this assertion.
-            if let Some(work) = page.extras.work[3].take() {
+            if let Some(work) = page.extras.work[2].take() {
                 work.source.cancel();
             }
-            page.extras.requests[3] += 1;
-            let request = page.extras.requests[3];
+            page.extras.requests[2] += 1;
+            let request = page.extras.requests[2];
             page.extras.inbox.lock().unwrap().clear();
             page.extras.view.as_ref().unwrap().update(cx, |view, cx| {
                 view.apply_languages(&binding, SectionState::Loading, cx);

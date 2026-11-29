@@ -358,7 +358,7 @@ fn supplied_latest_flags_and_partial_do_not_disappear(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("overview-draft").is_some());
     assert!(cx.debug_bounds("overview-prerelease").is_some());
     assert!(overview(&h, cx).read_with(cx, |v, _| matches!(
-        v.releases().value().unwrap().list.completeness,
+        v.releases().value().unwrap().list.as_ref().unwrap().completeness,
         crate::domain::repository_extras::ExtrasCompleteness::Partial { .. }
     )));
 }
@@ -599,11 +599,11 @@ fn no_latest_stable_release_is_not_a_repository_without_releases(cx: &mut TestAp
     // Draft/prerelease-only data is still a release list, not an empty one. The latest endpoint
     // has no qualifying stable release, but the count and the block stay.
     let mut prerelease_only = fixtures::empty_releases();
-    let mut list = fixtures::ready_releases().list;
+    let mut list = fixtures::ready_releases().list.expect("fixture list");
     list.releases
         .retain(|release| release.prerelease || release.draft);
     assert_eq!(list.releases.len(), 2);
-    prerelease_only.list = list;
+    prerelease_only.list = Some(list);
     apply_releases(&h, &b, SectionState::Ready(prerelease_only), cx);
     assert!(cx.debug_bounds("overview-releases").is_some());
     assert!(cx.debug_bounds("overview-release-count").is_some());
@@ -759,10 +759,10 @@ fn cached_non_empty_releases_keep_their_block_and_cached_mark(cx: &mut TestAppCo
     assert!(cx.debug_bounds("overview-latest-badge").is_none());
     // A list that only holds drafts/prereleases is still a release list, cached or not.
     let mut prerelease_only = fixtures::empty_releases();
-    let mut list = fixtures::ready_releases().list;
+    let mut list = fixtures::ready_releases().list.expect("fixture list");
     list.releases
         .retain(|release| release.prerelease || release.draft);
-    prerelease_only.list = list;
+    prerelease_only.list = Some(list);
     let sync_label = Some("5 minutes ago".to_string());
     apply_releases(
         &h,
@@ -872,4 +872,194 @@ fn colorless_and_unknown_languages_still_draw_one_segment_each(cx: &mut TestAppC
         );
     }
     assert!(cx.debug_bounds("overview-language-segment-8").is_none());
+}
+
+#[gpui::test]
+fn bounded_summary_count_and_latest_render_like_a_read_repository(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(66, Some("v2.2.12"))),
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases").is_some());
+    let count = cx
+        .debug_bounds("overview-release-count")
+        .expect("GitHub's own count is exact, not a page length");
+    let text = overview(&h, cx).read_with(cx, |view, _| {
+        format!("{:?}", view.releases().value().unwrap().release_count())
+    });
+    assert!(text.contains("66"), "{text}");
+    assert!(count.size.width > px(0.0));
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+    assert!(cx.debug_bounds("overview-latest-badge").is_some());
+    assert!(cx.debug_bounds("overview-retry-releases").is_none());
+    assert!(cx.debug_bounds("overview-partial").is_none());
+}
+
+#[gpui::test]
+fn bounded_summary_zero_omits_the_whole_block_and_unknown_is_not_zero(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    // GitHub said zero: the section has nothing to summarize.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(0, None)),
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases").is_none());
+    assert!(cx.debug_bounds("overview-release-count").is_none());
+
+    // No observation at all is unknown, never a zero and never an empty section.
+    apply_releases(&h, &b, SectionState::Idle, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases").is_some());
+    assert!(cx.debug_bounds("overview-release-count").is_none());
+}
+
+#[gpui::test]
+fn permanent_release_size_failure_explains_itself_without_a_retry(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    let message = "Releases could not be summarized because a response is larger than the read limit. Open this repository's releases on GitHub to view them.";
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Unavailable {
+            message: message.into(),
+        },
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    // The block stays visible as an unknown observation: no zero, no fake count.
+    assert!(cx.debug_bounds("overview-releases").is_some());
+    assert!(cx.debug_bounds("overview-release-count").is_none());
+    assert!(
+        cx.debug_bounds("overview-releases-unavailable").is_some(),
+        "the permanent bound keeps a compact explanation mark"
+    );
+    assert!(
+        cx.debug_bounds("overview-retry-releases").is_none(),
+        "repeating the identical oversized request cannot help"
+    );
+    // A transient failure keeps its single scoped retry.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Error {
+            message: "network unreachable".into(),
+        },
+        cx,
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases-unavailable").is_none());
+    assert!(cx.debug_bounds("overview-retry-releases").is_some());
+}
+
+#[gpui::test]
+fn a_replayed_summary_is_not_presented_as_the_current_latest(cx: &mut TestAppContext) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    let sync_label = Some("5 minutes ago".to_string());
+    // A cached summary still names a version, but it was verified earlier, so it must not wear
+    // the green Latest badge the same way an online read does.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Historical {
+            value: fixtures::summary_releases(66, Some("v2.2.12")).with_provenance(
+                true,
+                true,
+                sync_label.clone(),
+            ),
+            sync_label,
+            reason: None,
+        },
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+    assert!(
+        cx.debug_bounds("overview-latest-badge").is_none(),
+        "an unverified cached version is not the current Latest"
+    );
+
+    // The same summary read online is trusted again.
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(66, Some("v2.2.12"))),
+        cx,
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-latest-badge").is_some());
+
+    // A failed refresh of the displayed summary also withholds the badge.
+    overview(&h, cx).update(cx, |view, cx| {
+        view.apply_result(
+            &b,
+            OverviewUpdate::Releases(SectionState::Error {
+                message: "network unreachable".into(),
+            }),
+            true,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-releases-cached").is_some());
+    assert!(
+        cx.debug_bounds("overview-latest-badge").is_none(),
+        "a failed refresh leaves the version unverified"
+    );
+}
+
+#[gpui::test]
+fn a_permanent_failure_replaces_a_retained_summary_instead_of_offering_retry(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let b = fixtures::binding(1);
+    apply_releases(
+        &h,
+        &b,
+        SectionState::Ready(fixtures::summary_releases(66, Some("v2.2.12"))),
+        cx,
+    );
+    cx.simulate_resize(size(px(1100.0), px(760.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("overview-retry-releases").is_none());
+
+    // A later read that exceeds the fixed bound cannot be fixed by repeating it: the retained
+    // value must not hide that classification behind a Cached mark and a useless Retry.
+    overview(&h, cx).update(cx, |view, cx| {
+        view.apply_result(
+            &b,
+            OverviewUpdate::Releases(SectionState::Unavailable {
+                message: "response is larger than the read limit".into(),
+            }),
+            true,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("overview-releases-unavailable").is_some(),
+        "the permanent classification stays visible"
+    );
+    assert!(cx.debug_bounds("overview-retry-releases").is_none());
+    assert!(cx.debug_bounds("overview-releases-cached").is_none());
+    assert!(cx.debug_bounds("overview-release-version").is_none());
+    assert!(
+        overview(&h, cx).read_with(cx, |view, _| view.releases().value().is_none()),
+        "a permanent failure is the current state, not a retained value"
+    );
 }

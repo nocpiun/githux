@@ -1,6 +1,6 @@
 # 仓库浏览页面（repository-browser）
 
-更新：2026-10-28（返工：可反复浏览的示例、行式文件树、页内 Tabs、分层错误）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
+更新：2026-11-29（浏览器页结构：分支选择器移入 Code 工具栏、Tabs 单行；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
 
 ## 统一页面与 overview 服务组合
 
@@ -122,7 +122,7 @@ let page = cx.new(|cx| {
 
 ## 2026-10-28 四项布局修订与只读计数
 
-branch_picker 唯一实例在页内 Tabs 行最右侧，和 tab 垂直对齐，窄窗合理换行；长值截断并可悬停查看完整分支。顶部原位置为 Star/Fork 两个无数字按钮，使用 Ely icon/按钮 token；不增加 Watch 或写接口。`PageAction::StarRequested/ForkRequested { binding }` 仅是宿主动作请求，发布前核对当前完整授权/仓库 binding；无宿主回调时禁用，有回调时每次鼠标/Enter/Space 一次事件。example 输出明确标明 host entry only/no mutation；不改 Starred 状态。
+branch_picker 唯一实例位于 **Code 内容自己的工具栏**（页内 Tabs 下方、文件树/阅读器上方），只有 Code 是分支作用域内容，Issues/Pull requests/Releases/Settings 不画选择器；长值截断并可悬停查看完整分支。页内 Tabs 不再承载选择器，保持单行：窄窗时标签以省略号收缩而不是换行，共享动效下划线始终落在选中标签自己的底边（即 Tabs 条的下边框），不会出现在两行标签之间。顶部原位置为 Star/Fork 两个无数字按钮，使用 Ely icon/按钮 token；不增加 Watch 或写接口。`PageAction::StarRequested/ForkRequested { binding }` 仅是宿主动作请求，发布前核对当前完整授权/仓库 binding；无宿主回调时禁用，有回调时每次鼠标/Enter/Space 一次事件。example 输出明确标明 host entry only/no mutation；不改 Starred 状态。
 
 Issues/Pull requests 的数字来自新增 `PageReadSession::repository_counts`，复用既有 bounded GraphQL query POST / captured RepositorySession.read 授权管线，单次64KiB上限。固定 query 读取 `repository(owner,name){databaseId issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount}}`，不枚举列表、不用 Search，也不使用 REST `open_issues_count` 合计推算。databaseId 必须与 canonical RepositoryIdentity.id 相同；GraphQL errors 按 path 失效受影响字段，身份错误/未知 error path 不发布任一数值。typed CountsError 保留 GraphQL/transport 分类；成功0画0，loading/unknown/error 隐藏对应badge，无常驻错误文字。计数使用仓库级取消/请求代次，不受分支切换影响，切账户/授权失效/释放后清空，render不请求。
 

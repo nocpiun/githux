@@ -132,7 +132,7 @@ impl RepositoryOverview {
     ) -> bool {
         if !self.binding.matches(binding)
             || state.value().is_some_and(|data| {
-                data.list.repository != binding.repository
+                data.repository() != Some(&binding.repository)
                     || data
                         .latest
                         .as_ref()
@@ -238,7 +238,12 @@ impl RepositoryOverview {
             2 => self.contributors.value().is_some(),
             _ => self.languages.value().is_some(),
         };
-        if error && has_value {
+        // A retained value is only honest when the failure may still heal. An authoritative
+        // refusal replaces it, because keeping it would show content the account was just denied;
+        // a permanent failure replaces it too, because the retained value would otherwise hide the
+        // classification and offer a retry that cannot work.
+        let retains_value = error && has_value && !update.is_denied() && !update.is_unavailable();
+        if retains_value {
             self.failures[index] = true;
             cx.notify();
             return true;
