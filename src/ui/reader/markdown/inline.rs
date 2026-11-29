@@ -53,6 +53,9 @@ pub struct LocalLayout {
     align: TextAlign,
     /// The font size these rows were shaped at.
     font_size: Pixels,
+    /// How many syntax colour runs this paragraph asked for. Zero for prose,
+    /// inline code and fences without an explicit supported language.
+    syntax_runs: usize,
 }
 
 impl LocalLayout {
@@ -215,6 +218,9 @@ pub struct ParagraphView {
     syntax: Vec<(Range<usize>, gpui::HighlightStyle)>,
     /// Draw every run in the code font (a fenced code block).
     mono: bool,
+    /// Preformatted text: only hard line breaks end a row, and the widest row
+    /// sets the element width so its owner can scroll it horizontally.
+    nowrap: bool,
     /// Column alignment inherited from the table cell.
     align: TextAlign,
     /// This paragraph's range in the document text model.
@@ -249,6 +255,7 @@ impl ParagraphView {
             prefix: None,
             syntax: Vec::new(),
             mono: false,
+            nowrap: false,
             align: TextAlign::Left,
         }
     }
@@ -281,6 +288,14 @@ impl ParagraphView {
         self
     }
 
+    /// Lay a fenced block out as preformatted text. Only a hard line break
+    /// starts a new row; a long line keeps its literal bytes on one row and the
+    /// owner scrolls the wider-than-viewport element horizontally.
+    pub fn nowrap(mut self) -> Self {
+        self.nowrap = true;
+        self
+    }
+
     pub fn prefix(mut self, prefix: impl Into<SharedString>) -> Self {
         self.prefix = Some(prefix.into());
         self
@@ -291,13 +306,29 @@ impl RenderOnce for ParagraphView {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let prefix = self.prefix;
+        let nowrap = self.nowrap;
+        let paragraph = Paragraph {
+            inline: self.inline,
+            doc: self.doc,
+            selection: self.selection,
+            layout: self.layout,
+            links: self.links,
+            link_cursor: self.link_cursor,
+            syntax: self.syntax,
+            mono: self.mono,
+            nowrap,
+            align: self.align,
+        };
         div()
             .id(self.id)
             .debug_selector(|| "reader-inline-paragraph".into())
             .flex()
             .items_start()
             .gap_2()
-            .w_full()
+            // Prose fills the reading column. Preformatted code keeps its own
+            // measured width so a wide line overflows into the scroll region
+            // instead of being clamped by the column.
+            .when(!nowrap, |row| row.w_full())
             .when_some(prefix, |row, prefix| {
                 row.child(
                     div()
@@ -306,17 +337,11 @@ impl RenderOnce for ParagraphView {
                         .child(prefix),
                 )
             })
-            .child(div().flex_1().min_w_0().child(Paragraph {
-                inline: self.inline,
-                doc: self.doc,
-                selection: self.selection,
-                layout: self.layout,
-                links: self.links,
-                link_cursor: self.link_cursor,
-                syntax: self.syntax,
-                mono: self.mono,
-                align: self.align,
-            }))
+            .child(if nowrap {
+                div().child(paragraph).into_any_element()
+            } else {
+                div().flex_1().min_w_0().child(paragraph).into_any_element()
+            })
             .into_any_element()
     }
 }
@@ -330,6 +355,7 @@ struct Paragraph {
     link_cursor: bool,
     syntax: Vec<(Range<usize>, gpui::HighlightStyle)>,
     mono: bool,
+    nowrap: bool,
     align: TextAlign,
 }
 
@@ -510,6 +536,7 @@ impl Element for Paragraph {
         let theme = cx.theme();
         let mono = theme.mono_family.clone();
         let inline = self.inline.clone();
+        let nowrap = self.nowrap;
         let paragraph_links = self.links.clone();
         let link_color = cx.theme().colors.link;
         let shaped_runs = runs(&inline, &style, &mono, link_color, &self.syntax, self.mono);
@@ -520,6 +547,7 @@ impl Element for Paragraph {
             .filter(|run| run.font.family == mono)
             .map(|run| run.font.family.clone())
             .collect::<Vec<_>>();
+        let syntax_runs = self.syntax.len();
         let id = window.request_measured_layout(
             gpui::Style::default(),
             move |known, available, window, _| {
@@ -593,6 +621,11 @@ impl Element for Paragraph {
                         if grapheme == "\n" {
                             end += 1;
                             break;
+                        }
+                        if nowrap {
+                            // Preformatted: only a hard break starts a row.
+                            end += 1;
+                            continue;
                         }
                         let code = is_code(a);
                         // A code piece that continues from the previous row
@@ -721,8 +754,17 @@ impl Element for Paragraph {
                     code_fonts: code_fonts.clone(),
                     align,
                     font_size,
+                    syntax_runs,
                 };
-                size(known.width.unwrap_or(measured.ceil().min(width)), height)
+                // A preformatted block reports the widest shaped row so the
+                // scroll owner's content box (and reach) follows the real
+                // glyphs instead of the visible column.
+                let measured_width = if nowrap {
+                    measured.ceil().max(px(1.0))
+                } else {
+                    known.width.unwrap_or(measured.ceil().min(width))
+                };
+                size(measured_width, height)
             },
         );
         (id, ())
@@ -766,6 +808,7 @@ impl Element for Paragraph {
                 font_size: layout.font_size,
                 line_height: layout.line_height,
                 code_fonts: layout.code_fonts.clone(),
+                syntax_runs: layout.syntax_runs,
                 pieces: layout
                     .pieces
                     .iter()
@@ -902,6 +945,8 @@ pub struct Snapshot {
     pub font_size: Pixels,
     pub line_height: Pixels,
     pub code_fonts: Vec<SharedString>,
+    /// Syntax colour runs requested for this paragraph (0 = none invented).
+    pub syntax_runs: usize,
     pub pieces: Vec<PieceSnapshot>,
 }
 

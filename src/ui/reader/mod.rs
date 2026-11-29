@@ -986,6 +986,21 @@ impl ReaderView {
         self.scroll_clock.pin(ms);
     }
 
+    /// Freezes the code-fence bar's fade clock on the current document.
+    #[cfg(test)]
+    pub fn pin_code_bar_clock(&self, ms: u64, cx: &mut Context<Self>) {
+        if let Some(document) = self.markdown() {
+            document.update(cx, |document, _| document.pin_code_clock(ms));
+        }
+    }
+
+    /// The fence (by document unit) that owns the code bar and its last sampled
+    /// opacity. `None` means no fence's bar is built.
+    #[cfg(test)]
+    pub fn code_bar(&self, cx: &App) -> Option<(Option<usize>, f32)> {
+        self.markdown().map(|document| document.read(cx).code_bar())
+    }
+
     /// Shows the Markdown bar without waiting for a hover fade.
     #[cfg(test)]
     pub fn show_scrollbar(&mut self) {

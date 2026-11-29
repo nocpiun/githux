@@ -82,6 +82,9 @@ Markdown 阅读使用 `src/ui/reader/markdown/` 内由 Githux 单独维护的组
 - 文档使用真实 `gpui::ListState` 虚拟化块；只有可见块被构建。公开 `list_state()` 是真实滚动源，当前由 reader 的 3px 圆角半透明滚动条读取，hover/拖动使用 140ms 双向 `Fade`；无溢出时不构建条。
 - inline code 使用主题 `mono_family`（Google Sans Code）、3.5px 左右与 1px 上下真实 padding、4px 圆角；padding 参与换行/绘制/命中的同一排版坐标，跨中文/emoji/长代码的选择复制直接读原文。
 - fenced code 语言标签为真实元素并在代码块内上移；代码正文位置保留。
+- fenced code 按预格式化文本排版（2026-11-29）：只有真实换行才换行，长行不再按字符硬折，宽度取真实字形宽度，代码块自身用共享横向条滚动。只有 `syntax_fenced` 认识的显式语言（如 `rust`、`bash`、`sql`）上色；无语言或未知/`text`/`plain` 等 prose 语言一律纯色，不再套用通用 C-like 着色。语言标签、字号、内边距、选区与复制字节保持不变；嵌套在引用/列表/脚注里的围栏走同一实现，不再退化为不可选择的纯文本子块。
+- 代码块的横向条：每个代码块按 `DocText` 单元索引持有自己的 `ScrollHandle`，同一时刻只为指针所在（或正在拖动其 thumb）的代码块构建**一条**共享 `Bar`，避免多个条共享同一 `BarId`。入场/出场是 140ms 双向 `Fade`；owner 只在淡出结束后释放，因此在淡入首个采样仍是 0 透明度时不会丢失 hover 归属，在两块之间移动会把条直接交给新块。`restrict_scroll_to_axis` 让原生横向滚轮只作用于代码块，纵向滚轮仍滚动文档；代码块自身不再捕获纵向输入。
+- 显式 `text`/`plaintext`/`plain` 以及未知语言名与未标注一致：不上色，但仍按预格式化排版与滚动。
 - 表格排版与正文同源：表头行与表体共用正文的 `body` 字号（`TextSize::Base` 换算）和 `body * 1.6` 行高，在表格公共父容器上显式设置，单元格的 shaped 文本、选区、链接与换行高度都按这一尺寸测量。顶层表格、引用/列表/脚注内嵌套表格，以及长表按 `LAZY_CHILDREN` 分块后重复绘制的表头都走同一层，所以字号不随父容器或分块变化。表头仍保留 `MEDIUM` 字重与 `fg_muted` 颜色层级，单元格 padding 由共享排版策略给出（约 6px 纵 / 13px 横 @16px 正文），边框、列对齐与 `flex_1` 宽度策略不变；单元格内的 inline code 仍用代码字体，但字号与该单元格正文一致。
 - 单元格图片（Markdown `![alt](url)` 与 HTML `<img>`）不再退化为 alt 文本：`ast::CellImage` 记录图片及其 alt 在 cell 文本中的字节范围，`cell_parts` 给出按阅读顺序的「文本段 / 图片」序列。`DocText` 与渲染器遍历同一份序列，每个 piece 一个单元，复制文本仍是原 cell 文本；同一 cell 内的文字、链接和图片保持先后顺序。图片按 cell 内容宽等比缩放，行高由图片的逻辑尺寸决定，落地后重测所在顶层块；非 Ready 的 cell 图片（pending/失败/拒绝/不可用/已释放）一律不占行、不显示 alt 或占位。
 - 图片按注入的 provider 显示（未请求/排队/加载中/失败/拒绝/不可用/已释放全部静默，只绘制 Ready 的真实像素），HTML 规范化后走同一 `Block`/`Inline`（其中 `<img>` 同样交给图片板），链接经版本化 `ReaderAction` 回调且危险 scheme 拒绝；异步旧结果不覆盖新文档，图片完成同样只发布到当前文档代次，2 MiB 边界保持在内容层。图片成功时按解码原生尺寸绘制，不拉伸到栏宽、不叠加占位背景；`<img width="…" height="…">` 的像素提示会被保留到渲染层，仅能缩小（不超过原生尺寸），超宽图按比例缩小到可用栏宽。
@@ -101,7 +104,7 @@ Markdown 阅读使用 `src/ui/reader/markdown/` 内由 Githux 单独维护的组
 | 嵌套列表 | 同一 tight 间距 | 由 marker 列自然缩进 |
 | 引用 | 内缩 1，条宽 0.25，纵向 0.15 | 普通引用保持中性：`fg_muted` 文字 + 中性条，无底色 |
 | `hr` | 上下各 1.5 | 1px `border` 颜色 |
-| fenced code | 内边距 0.9 / 0.5 | 语言标签位置与代码字号不变 |
+| fenced code | 内边距 0.9 / 0.5 | 语言标签位置与代码字号不变；代码正文不折行，超宽时用内层共享横向条滚动 |
 | Callout | 纵向 0.5、横向 1、条宽 0.25 | GitHub alert 的 padding 与 accent bar |
 
 - **Callout 色调**：Note 蓝（`colors.info`）、Tip 绿（`colors.success`）、Important 紫（调色板 violet chart hue，调色板没有紫色语义 token）、Warning 琥珀（`colors.warning`）、Caution 红（`colors.danger`）；填充用对应 `*_subtle`（Important 用低透明度 violet）。标题色经 `readable()` 处理，保证在 light / dark / high-contrast 页面上正文对比度 ≥ 4.5:1（`rhythm` 单元测试覆盖），`h6`/普通引用等中性层级不受影响。每类带固定 Lucide 图标（info / lightbulb / message-square-warning / triangle-alert / octagon-alert）与标题行，标题行是呈现元素，不进入 `DocText`，因此不改变复制文本与选区偏移。顶层引用与引用/列表内嵌套引用走同一个 `quote_frame`。
@@ -130,7 +133,7 @@ main 的 PR #29 已提供 `src/ui/scroll/`：统一 3 logical px、两端圆、�
 
 - Markdown 纵向条绑定本地 `MarkdownView::list_state()` 的真实 `ListState`（PR #29 的 `ScrollTarget for ListState` 适配）；滚轮、thumb 拖拽、范围更新、长文异步落地均作用于同一个列表。无溢出时 `Bar::render` 不构建元素，也不保留透明拦截区域。
 - Source 纵/横条沿用同一 `Bars`/`Bar`/`Style`，绑定包装真实 `UniformListScrollHandle.base_handle` 的持久 `Motion<ScrollHandle>`，两轴独立、互不抢角落；Markdown 绑定自身真实 `ListState` 的持久 `Motion<ListState>`。wheel 与 Bar 共享实例，离散输入约 130ms 缓动，precise Pointer / Touch / reduced-motion 直接写真实目标，不再额外运行列表内建 wheel。
-- Source 保留原生 x/y 双轴，Shift 仅在缺少原生 x 时映射 y；Markdown 仅纵向，不将水平输入变成纵向。现有代码块/表格是换行布局，没有内层横向 ScrollHandle，本轮保留该布局、字号与选择模型。
+- Source 保留原生 x/y 双轴，Shift 仅在缺少原生 x 时映射 y；Markdown 文档列表仅纵向，不将水平输入变成纵向。代码块自 2026-11-29 起有内层横向 `ScrollHandle`（见 [Markdown 阅读](#markdown-阅读本地维护组件)）。
 - hover 入场、快速反向和拖动移出后释放都由 `Bars`/`Fade` 处理；140ms fade 与 wheel 动画分离，拖动期间保持可见，结束后回到 hover 状态。
 - wheel tick 与输入使用 owner 的同一时钟，只有动画未完成才请求帧。thumb drag、程序 offset 写入、选择按下、reset/adopt、正文替换、Esc、窗口失活/隐藏、移出布局和 dispose 均取消适当目标与 Bars；真实 ListState 的测量/drag hooks 没有替换或 `measure_all`。
 - 失活/隐藏/取消只结束未完成的拖动与待激活链接，保留完成的文本选区供重新激活后复制；正文替换与显式空白取消仍清空选区。
