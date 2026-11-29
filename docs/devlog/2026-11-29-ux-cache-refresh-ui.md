@@ -18,4 +18,4 @@ Windows 并行测试中，Home 的 deferred action 可以在 GPUI 停驻后才�
 
 本地组合基线为仓库摘要 producer 的 `63bf24d`，其父提交为 `3c7d750`。仓库正式 Shell 的常规刷新由标签栏提供。独立预览仍有页内刷新。摘要、分支和 Code 的局部失败提示位于各自的内容旁，历史快照显示其同步时间。Releases、Contributors 与 Languages 的重试继续各自读取原分区，Releases 仍使用一次有界 metadata 查询。宽、窄布局验证覆盖真实 Shell 路由和仓库组件中的重试与内容保留。移除两项由 producer 负责的重叠改动后，固定基线的 Windows 聚焦批次通过 192 项，1 项忽略，命令运行 98.0 秒，构建槽等待 23.0 秒。
 
-PR #133 负责历史 `Latest` 与永久 `Unavailable` 的审查修正。最终组合会在 producer 合入后验证这两个回归以及瞬态 503 的单次分区 Retry，再提交一个相对 `main` 的 PR。
+PR #133 负责历史 `Latest` 与永久 `Unavailable` 的审查修正。PR 合入 `main` 的 `c3d7481` 后，只迁移了本任务的三个提交。整合测试保留了历史版本去除 `Latest` 和永久失败替换旧值的断言。此前在线成功的版本在瞬态重试失败后仍可见，提供一个局部 Retry，缓存反馈留给历史快照。协调者在迁移前的候选提交上完成五轮 Windows 阅读 fixture。
