@@ -62,6 +62,12 @@ Codex 指出：拖出围栏时 `hover_code` 的早退丢弃了 leave/enter，`se
 
 修复：拖拽期间仍更新 `code_hovered`（真实 hover），只固定显示 owner；`settle_code_bar` 在拖动结束后用最新的指针位置（`on_mouse_move` 与 mouse-up 记录）命中已渲染代码块的 scroll viewport，重新设置 `code_hovered`/`code_bar_block` 和 `Bars::hover`：空白处松开走淡出，另一代码块上松开同帧移交。回归 `a_released_code_bar_thumb_reconciles_the_hover` 覆盖两种释放位置：空白处释放后断言 `dragging == false`、owner 清空且 thumb 消失；在第二个代码块上释放后断言 owner 变为 `Some(2)` 且 thumb 可见。修复前两条断言都会失败（bar 被固定）。
 
+### 第 3 轮
+
+Codex 指出释放时的 viewport 命中扫描包含虚拟化已卸载但仍保留句柄的代码块；旧 bounds 可能落在窗口坐标里，导致空白处释放把条分给屏外代码块，或最小面积比较选中错误 owner。
+
+修复：`code_fence_at` 与段落命中一样只接受 `visible_units` 中本帧已布局的单元；未渲染的句柄不参与。该规则与既有段落命中同源，正常释放路径由前一轮回归覆盖；专门的虚拟化旧坐标探针没有新增（ScrollHandle 的 bounds 由真实布局写入，测试平台没有可设的假 bounds），作为未覆盖项记录。
+
 ## 未覆盖
 
 - 真实 Windows 窗口中的鼠标横向拖动、触控板双向手势、DPI 缩放下的 3px 条外观与手感未在本轮原生窗口核验；测试平台不经过原生输入分发。

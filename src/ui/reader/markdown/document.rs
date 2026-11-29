@@ -506,10 +506,21 @@ impl MarkdownView {
         cx.notify();
     }
 
-    /// The innermost rendered code fence whose scroll viewport contains `at`.
+    /// The innermost code fence rendered this frame whose scroll viewport
+    /// contains `at`.
+    ///
+    /// A virtualized list unmounts offscreen fences without clearing their
+    /// retained handles, so only units laid out in the current frame may take
+    /// part - the same rule [`Self::hit_in`] uses for paragraphs. Otherwise a
+    /// stale offscreen handle could claim a release over blank space.
     fn code_fence_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let visible = self.visible_units.borrow();
+        let scrolls = self.code_scrolls.borrow();
         let mut best: Option<(f32, usize)> = None;
-        for (unit, handle) in self.code_scrolls.borrow().iter() {
+        for (unit, handle) in scrolls.iter() {
+            if !visible.contains(unit) {
+                continue;
+            }
             let bounds = handle.bounds();
             if bounds.size.width <= Pixels::ZERO || !bounds.contains(&at) {
                 continue;
