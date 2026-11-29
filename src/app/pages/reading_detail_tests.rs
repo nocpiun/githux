@@ -1,0 +1,500 @@
+use super::*;
+use crate::app::accounts::runtime::open_accounts_with_cache;
+use crate::auth::token::Pat;
+use crate::network::cancel::CancellationToken;
+use crate::storage::cache::{CacheConfig, CacheStore};
+use ely_core::theme::{Mode, Theme};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct ReadingDetailTransport {
+    base: PageTransport,
+    offline: AtomicBool,
+    files_requests: AtomicUsize,
+}
+
+impl ReadingDetailTransport {
+    fn new() -> Self {
+        Self {
+            base: PageTransport::default(),
+            offline: AtomicBool::new(false),
+            files_requests: AtomicUsize::new(0),
+        }
+    }
+
+    fn files_requests(&self) -> usize {
+        self.files_requests.load(Ordering::Acquire)
+    }
+}
+
+fn long_pr_markdown() -> String {
+    let mut text = String::from(
+        "## Overview\n\nThis pull request unifies the Issue detail and PR Conversation reading layout.\n\n",
+    );
+    for section in 1..=8 {
+        text.push_str(&format!(
+            "## Section {section}: Detailed architecture and rollout notes\n\n\
+             Paragraph {section} describes the shared 920px reading column, aligned comment cards, \
+             and pinned pull request tabs that stay reachable while scrolling long discussions.\n\n"
+        ));
+    }
+    text
+}
+
+impl Transport for ReadingDetailTransport {
+    fn execute_bounded<'a>(
+        &'a self,
+        request: HttpRequest,
+        cancel: CancellationToken,
+        max_body_bytes: usize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let response = self.execute(request, cancel).await?;
+            if response.body.len() > max_body_bytes {
+                return Err(TransportError::ResponseTooLarge {
+                    limit: max_body_bytes,
+                });
+            }
+            Ok(response)
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: HttpRequest,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if self.offline.load(Ordering::Acquire)
+                && (request.url.contains("/graphql") || request.url.contains("/issues/"))
+            {
+                return Err(TransportError::Network {
+                    message: "synthetic offline".into(),
+                });
+            }
+            if request.url.contains("/pulls/5/files") {
+                self.files_requests.fetch_add(1, Ordering::AcqRel);
+                return self.base.execute(request, cancel).await;
+            }
+            if let Ok(payload) =
+                serde_json::from_str::<serde_json::Value>(request.body.as_deref().unwrap_or(""))
+                && payload["query"]
+                    .as_str()
+                    .is_some_and(|q| q.starts_with("query PRConversation"))
+            {
+                let number = payload["variables"]["number"].as_u64().unwrap_or(5);
+                let (title, state, draft, body) = if number == 22 {
+                    ("Empty body draft PR", "OPEN", true, "   ".to_string())
+                } else {
+                    (
+                        "Unify Issue and PR reading layout",
+                        "MERGED",
+                        false,
+                        long_pr_markdown(),
+                    )
+                };
+                return Ok(graphql_ok(serde_json::json!({
+                    "repository": {
+                        "nameWithOwner": "alice/demo",
+                        "databaseId": 10,
+                        "pullRequest": {
+                            "number": number,
+                            "title": title,
+                            "state": state,
+                            "isDraft": draft,
+                            "createdAt": "2026-11-20T09:30:00Z",
+                            "author": {
+                                "login": "bob",
+                                "avatarUrl": "https://avatars.githubusercontent.com/u/42",
+                                "databaseId": 42
+                            },
+                            "body": body,
+                            "baseRefName": "main",
+                            "headRefName": "feat/ux-reading-detail",
+                            "headRef": { "name": "feat/ux-reading-detail" },
+                            "headRepository": { "nameWithOwner": "bob/demo" },
+                            "labels": {
+                                "nodes": [
+                                    { "name": "ux-reading-detail-long-label-name", "color": "0075ca", "description": "Reading ergonomics" },
+                                    { "name": "high-contrast-yellow", "color": "fbca04", "description": "Yellow label contrast check" },
+                                    { "name": "bug", "color": "d73a4a", "description": "Something is not working" }
+                                ]
+                            },
+                            "comments": { "totalCount": 2 },
+                            "changedFiles": 12,
+                            "additions": 340,
+                            "deletions": 85
+                        }
+                    }
+                })));
+            }
+            if request.url.contains("/repos/alice/demo/issues/5/comments") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {
+                            "id": 701,
+                            "user": { "id": 22, "login": "carol", "avatar_url": "https://avatars.githubusercontent.com/u/22" },
+                            "body": "First long comment with **Markdown** formatting and enough text to verify that the comment header and comment body share the exact same horizontal card inset without double padding.",
+                            "created_at": "2026-11-21T10:00:00Z",
+                            "updated_at": "2026-11-21T10:00:00Z",
+                            "author_association": "MEMBER"
+                        },
+                        {
+                            "id": 702,
+                            "user": { "id": 42, "login": "bob", "avatar_url": "https://avatars.githubusercontent.com/u/42" },
+                            "body": "Second comment confirming lazy Files changed loading.",
+                            "created_at": "2026-11-22T12:00:00Z",
+                            "updated_at": "2026-11-22T12:00:00Z",
+                            "author_association": "CONTRIBUTOR"
+                        }
+                    ]),
+                ));
+            }
+            if request.url.contains("/repos/alice/demo/issues/22/comments") {
+                return Ok(json(200, serde_json::json!([])));
+            }
+            self.base.execute(request, cancel).await
+        })
+    }
+}
+
+fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
+    wait_for_bounds(cx, selector);
+    let bounds = cx.debug_bounds(selector).unwrap();
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn open_reading_shell(
+    cx: &mut TestAppContext,
+    transport: Arc<ReadingDetailTransport>,
+) -> (Entity<Shell>, Entity<Accounts>, &mut VisualTestContext) {
+    setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let executor = Arc::new(BackgroundExecutor::new(4));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let accounts = runtime
+        .block_on(async {
+            AccountService::open(
+                AccountDatabaseConfig::at(temp.path().join("accounts.sqlite3")),
+                Arc::new(InMemoryCredentialStore::new()),
+                Arc::new(GitHubClient::new(
+                    GitHubConfig::default(),
+                    transport as Arc<dyn Transport>,
+                )),
+                executor.clone(),
+            )
+            .await
+        })
+        .expect("open account service");
+    std::mem::forget(temp);
+    let runtime = AccountRuntime::new(accounts, executor);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let controller = cx.new(|cx| Accounts::new(Some(Arc::new(runtime)), window, cx));
+        cx.set_global(AccountsHandle(controller));
+        Shell::new(window, cx)
+    });
+    let controller = cx.update(|_, cx| cx.global::<AccountsHandle>().0.clone());
+    (view, controller, cx)
+}
+
+#[gpui::test]
+fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppContext) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
+    cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+
+    // 1. Open Issue #42 on wide viewport (1400x900) and record baseline geometry.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 42,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-detail-body");
+    wait_for_bounds(cx, "issue-comment-401");
+    let issue_body_wide = cx.debug_bounds("issue-detail-body").unwrap();
+    assert!(
+        issue_body_wide.size.width <= gpui::px(920.0),
+        "Issue body must stay inside the 920px reading column: {issue_body_wide:?}"
+    );
+    assert!(
+        issue_body_wide.left() > gpui::px(100.0),
+        "Issue body must be centered on wide viewports: {issue_body_wide:?}"
+    );
+    let issue_comment_header = cx.debug_bounds("issue-comment-401-header").unwrap();
+    let issue_comment_body = cx.debug_bounds("issue-comment-401-body").unwrap();
+    assert_eq!(issue_comment_header.left(), issue_comment_body.left());
+    assert_eq!(
+        issue_comment_header.size.width,
+        issue_comment_body.size.width
+    );
+
+    // 2. Open long PR #5 with H2 headings, labels, comments, and genuine diff totals.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-body");
+    wait_for_bounds(cx, "pr-comment-701");
+
+    // Genuine changed-file totals/+/- appear on the Files changed tab WITHOUT fetching file pages.
+    assert_eq!(transport.files_requests(), 0);
+    assert!(cx.debug_bounds("pr-tab-files-count").is_some());
+    assert!(cx.debug_bounds("pr-tab-files-diffstat").is_some());
+    assert!(cx.debug_bounds("pr-conversation-labels").is_some());
+    assert!(cx.debug_bounds("pr-conversation-created-at").is_some());
+
+    // Wide column parity with Issue detail (~920px centered column).
+    let pr_body_wide = cx.debug_bounds("pr-conversation-body").unwrap();
+    assert!(
+        pr_body_wide.size.width <= gpui::px(920.0),
+        "PR body must stay inside the 920px reading column: {pr_body_wide:?}"
+    );
+    assert!(
+        (pr_body_wide.size.width - issue_body_wide.size.width).abs() <= gpui::px(2.0),
+        "PR body width ({:?}) should match Issue body width ({:?})",
+        pr_body_wide.size.width,
+        issue_body_wide.size.width
+    );
+
+    // Comment card header and body share exact horizontal card bounds (no double padding).
+    let comment_header = cx.debug_bounds("pr-comment-701-header").unwrap();
+    let comment_body = cx.debug_bounds("pr-comment-701-body").unwrap();
+    assert_eq!(comment_header.left(), comment_body.left());
+    assert_eq!(comment_header.size.width, comment_body.size.width);
+
+    // Shared PR tabs sit below context/header.
+    let pr_title_before = cx.debug_bounds("pr-conversation-title").unwrap();
+    let pr_summary_before = cx.debug_bounds("pr-conversation-summary").unwrap();
+    let pr_tabs_before = cx.debug_bounds("pr-tabs").unwrap();
+    assert!(
+        pr_tabs_before.top() >= pr_summary_before.bottom(),
+        "PR tabs ({pr_tabs_before:?}) must appear below context/summary ({pr_summary_before:?})"
+    );
+
+    // Scroll PR Conversation and verify header + tabs remain pinned while body moves upward.
+    let conv_entity = shell
+        .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
+        .expect("mounted conversation view");
+    let max_scroll = conv_entity.read_with(cx, |view, _| view.max_scroll_offset());
+    assert!(
+        max_scroll.y > gpui::px(0.0),
+        "long H2 PR fixture should be scrollable"
+    );
+    let target_offset = gpui::point(gpui::px(0.0), -gpui::px(220.0).min(max_scroll.y));
+    conv_entity.update(cx, |view, cx| {
+        view.set_scroll_offset(target_offset);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let pr_title_scrolled = cx.debug_bounds("pr-conversation-title").unwrap();
+    let pr_tabs_scrolled = cx.debug_bounds("pr-tabs").unwrap();
+    let pr_body_scrolled = cx.debug_bounds("pr-conversation-body").unwrap();
+    assert_eq!(pr_title_scrolled.top(), pr_title_before.top());
+    assert_eq!(pr_tabs_scrolled.top(), pr_tabs_before.top());
+    assert!(
+        pr_body_scrolled.top() < pr_body_wide.top(),
+        "scrolling Conversation must move body upward while keeping tabs pinned"
+    );
+
+    // Switch to Files changed: title & tabs remain visible, lazy file load runs once.
+    click_selector(cx, "pr-tab-files-changed");
+    wait_for_bounds(cx, "pr-file-0");
+    assert_eq!(transport.files_requests(), 1);
+    assert!(
+        cx.debug_bounds("pr-conversation-title").is_some(),
+        "PR title must remain visible on Files changed"
+    );
+    assert!(cx.debug_bounds("pr-conversation-state").is_some());
+    assert!(cx.debug_bounds("pr-tab-conversation").is_some());
+    assert!(cx.debug_bounds("pr-tab-files-changed").is_some());
+
+    // Return to Conversation: prior scroll offset & comments survive, no second files fetch.
+    click_selector(cx, "pr-tab-conversation");
+    wait_for_bounds(cx, "pr-conversation-body");
+    assert_eq!(transport.files_requests(), 1);
+    let restored_offset = conv_entity.read_with(cx, |view, _| view.scroll_offset());
+    assert!(
+        restored_offset.y < gpui::px(0.0),
+        "prior Conversation scroll position must survive Files changed round-trip: {restored_offset:?}"
+    );
+
+    // Narrow viewport (760x700) + Dark/Light theme toggle without overflow.
+    cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(700.0)));
+    cx.run_until_parked();
+    for mode in [Mode::Dark, Mode::Light] {
+        cx.update(|_, cx| {
+            Theme::set_mode(mode, cx);
+        });
+        cx.run_until_parked();
+        let narrow_body = cx.debug_bounds("pr-conversation-body").unwrap();
+        assert!(
+            narrow_body.right() <= gpui::px(760.0),
+            "PR body must fit narrow viewport in {mode:?}: {narrow_body:?}"
+        );
+    }
+
+    // Empty-body Draft PR #22 renders aligned empty body card and tabs below header.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 22,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-empty-body");
+    wait_for_bounds(cx, "pr-comments-empty");
+    assert!(cx.debug_bounds("pr-conversation-title").is_some());
+    assert!(cx.debug_bounds("pr-tabs").is_some());
+
+    // Real routes: clicking PR repo link opens Route::Repository, author link opens UserProfile.
+    click_selector(cx, "pr-conversation-repo-link");
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.route()),
+        Route::Repository {
+            namespace: "alice".into(),
+            name: "demo".into(),
+        }
+    );
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-author-login");
+    click_selector(cx, "pr-conversation-author-login");
+    assert!(matches!(
+        shell.read_with(cx, |shell, _| shell.route()),
+        Route::UserProfile { login, .. } if login == "bob"
+    ));
+}
+
+#[gpui::test]
+fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContext) {
+    setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let clock = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = CacheStore::open(CacheConfig::at(temp.path().join("cache"))).unwrap();
+    let credentials = Arc::new(InMemoryCredentialStore::new());
+    let transport = Arc::new(ReadingDetailTransport::new());
+
+    let make_runtime = || {
+        let executor = Arc::new(BackgroundExecutor::new(4));
+        let service = clock
+            .block_on(open_accounts_with_cache(
+                AccountDatabaseConfig::at(temp.path().join("accounts.sqlite3")),
+                credentials.clone(),
+                Arc::new(GitHubClient::new(
+                    GitHubConfig::default(),
+                    transport.clone(),
+                )),
+                executor.clone(),
+                Ok(store.clone()),
+            ))
+            .unwrap();
+        Arc::new(AccountRuntime::new(service, executor))
+    };
+
+    let first = make_runtime();
+    clock
+        .block_on(
+            first
+                .accounts
+                .login(Pat::from_str("synthetic-alice-detail")),
+        )
+        .unwrap();
+    {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let controller = cx.new(|cx| Accounts::new(Some(first.clone()), window, cx));
+            cx.set_global(AccountsHandle(controller));
+            Shell::new(window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(800.0)));
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 5,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-comment-701");
+    }
+    clock.block_on(first.accounts.close()).unwrap();
+
+    // Go offline and reopen: cached body appears and refresh failure appears NEAR THE TOP above body.
+    transport.offline.store(true, Ordering::Release);
+    let second = make_runtime();
+    {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let controller = cx.new(|cx| Accounts::new(Some(second.clone()), window, cx));
+            cx.set_global(AccountsHandle(controller));
+            Shell::new(window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(800.0)));
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 5,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-conversation-body");
+        wait_for_bounds(cx, "compact-failed-Cached · Pull request refresh failed");
+        let failure = cx
+            .debug_bounds("compact-failed-Cached · Pull request refresh failed")
+            .unwrap();
+        let body = cx.debug_bounds("pr-conversation-body").unwrap();
+        assert!(
+            failure.bottom() <= body.top(),
+            "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
+        );
+    }
+    clock.block_on(second.accounts.close()).unwrap();
+}

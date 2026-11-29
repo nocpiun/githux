@@ -71,6 +71,7 @@ pub(crate) mod tooltip;
 // One work-item row presentation shared by Home's Involved column and the global Issues/PR
 // lists. It is a UI module (no service, controller or account state) so every caller keeps its
 // own data model and typed navigation.
+pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
 
 #[cfg(test)]
@@ -635,7 +636,7 @@ impl Shell {
                 number,
             } => Some(crate::app::pages::MountedPage::PullRequest(cx.new(|cx| {
                 crate::app::pages::PullRequestPage::new(
-                    namespace, name, *number, services, window, cx,
+                    namespace, name, *number, services, navigation, avatars, window, cx,
                 )
             }))),
         };
@@ -982,6 +983,19 @@ impl Shell {
     ) -> Option<&'a crate::domain::pr_conversation::Conversation> {
         match self.pages.get(&self.workspace.active_id())? {
             crate::app::pages::MountedPage::PullRequest(page) => page.read(cx).summary_for_test(cx),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pull_request_conversation_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Entity<pr_conversation::ConversationView>> {
+        match self.pages.get(&self.workspace.active_id())? {
+            crate::app::pages::MountedPage::PullRequest(page) => {
+                page.read(cx).conversation_view_for_test()
+            }
             _ => None,
         }
     }
@@ -2412,12 +2426,9 @@ impl Shell {
         let strip = self.tab_strip(window, cx);
         let settings_route = self.workspace.route() == &Route::Settings;
         let session_id = self.workspace.active_id();
-        let pull_request_route = matches!(self.workspace.route(), Route::PullRequest { .. });
-        let files_selected = matches!(self.pages.get(&session_id), Some(crate::app::pages::MountedPage::PullRequest(page)) if page.read(cx).files_selected());
         let mounted = self.mounted_page(session_id, window, cx);
-        let outer_scroll = mounted.is_none() || (pull_request_route && !files_selected);
-        let page_bar =
-            (settings_route && mounted.is_none()) || (pull_request_route && !files_selected);
+        let outer_scroll = mounted.is_none();
+        let page_bar = settings_route && mounted.is_none();
         let (body, scroll, smooth, focus) = {
             let session = self.workspace.active();
             (
@@ -2445,11 +2456,7 @@ impl Shell {
                     target: &bars.smooth,
                     id: scroll::BarId {
                         owner,
-                        name: if settings_route {
-                            "settings-scrollbar-y"
-                        } else {
-                            "pr-conversation-scrollbar"
-                        },
+                        name: "settings-scrollbar-y",
                         axis: gpui::Axis::Vertical,
                     },
                     placement: scroll::Placement::overlay(1.5, 8.0),
@@ -2494,11 +2501,11 @@ impl Shell {
                             .id(("island-page", session_id_value))
                             .debug_selector(|| "island-page".to_string())
                             .size_full()
-                            .when(!files_selected, |page| page.overflow_y_scroll())
+                            .when(outer_scroll, |page| page.overflow_y_scroll())
                             // Content never paints past the island's right edge; wide text is
                             // cut inside.
                             .overflow_x_hidden()
-                            .when(!files_selected, |page| page.track_scroll(&scroll))
+                            .when(outer_scroll, |page| page.track_scroll(&scroll))
                             .track_focus(&focus)
                             .when(page_bar, |page| {
                                 // The account page region owns one `Bars`: its bar only shows while

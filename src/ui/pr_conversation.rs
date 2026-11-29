@@ -1,4 +1,5 @@
-//! PR Conversation content, including the shared ordinary-comment read controller.
+//! PR Conversation content, including the shared ordinary-comment read controller and
+//! self-contained vertical scroll viewport aligned with Issue detail.
 
 mod comments;
 
@@ -8,27 +9,28 @@ use std::{
     rc::Rc,
     sync::{Arc, mpsc},
     task::{Context as PollContext, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
-use ely_core::{
-    primitives::{Icon, IconName},
-    theme::{ActiveTheme, IconSize, TextSize},
-};
+use ely_core::theme::{ActiveTheme, TextSize};
 use gpui::{
-    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window,
-    div, prelude::*,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, ScrollHandle, Styled, Subscription, Task, Window, div, prelude::*, px,
 };
 
+use crate::app::avatar::AvatarKey;
+use crate::app::pages::PageAvatars;
 use crate::content::PreparedBody;
+use crate::data::RepositoryReadContext;
 use crate::data::pr_conversation::{
     CachedConversation, CommentCollection, ConversationSession, LiveComments, LiveConversation,
     ReadingScope, Refresh,
 };
 use crate::domain::{
     error::GitHubError,
-    issue_detail::IssueDetailError,
-    pr_conversation::{Conversation, SourceBranch, State, Target, access_denied},
+    issue_detail::{IssueAuthor, IssueDetailError},
+    pr_conversation::{Conversation, Target, access_denied},
+    repository::RepositoryLocator,
 };
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::network::{
@@ -42,12 +44,30 @@ use crate::ui::{
         controller::{CommentsRequest, CommentsRequestMode, Controller},
         resolve_relative_issue_link,
     },
-    page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP},
+    page_layout::{PAGE_BOTTOM, PAGE_GUTTER},
     reader::{
         DocumentKind, ImageProvider, LinkTarget, MarkdownLayout, ReaderAction, ReaderView,
         ResourceContext,
     },
+    scroll::{self, Bar, BarId, Bars, Motion, Placement, Style},
+    work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_markdown_card},
 };
+
+/// Typed navigation emitted by [`ConversationView`] and its host header.
+#[derive(Clone, Debug)]
+pub(crate) enum ConversationAction {
+    Repository {
+        context: RepositoryReadContext,
+        repository: RepositoryLocator,
+    },
+    Author {
+        context: RepositoryReadContext,
+        login: String,
+    },
+    External(String),
+}
+
+pub(crate) type OnConversationAction = Rc<dyn Fn(ConversationAction, &mut Window, &mut App)>;
 
 struct BodyRead {
     cancel: CancellationTokenSource,
@@ -64,7 +84,9 @@ pub(crate) struct ConversationView {
     session: ConversationSession,
     target: Target,
     executor: BackgroundExecutorHandle,
+    avatars: PageAvatars,
     images: Option<Arc<dyn ImageProvider>>,
+    on_action: Option<OnConversationAction>,
     summary: Option<Conversation>,
     reader: Option<Entity<ReaderView>>,
     error: Option<GitHubError>,
@@ -79,23 +101,50 @@ pub(crate) struct ConversationView {
     comments: Controller,
     comment_task: Option<CommentRead>,
     comment_readers: std::collections::HashMap<u64, (String, Entity<ReaderView>)>,
+
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    motion: Motion<ScrollHandle>,
+    bars: Bars,
+    clock: Instant,
+    now: SystemTime,
+    _activation: Subscription,
+    _visibility: Subscription,
 }
 
 impl ConversationView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session: ConversationSession,
         comments: Controller,
         target: Target,
         executor: BackgroundExecutorHandle,
+        avatars: PageAvatars,
         images: Option<Arc<dyn ImageProvider>>,
-        window: &Window,
+        on_action: Option<OnConversationAction>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let scroll = ScrollHandle::new();
+        let activation = cx.observe_window_activation(window, |view, _, cx| {
+            scroll::cancel_region(&mut view.bars, &view.motion);
+            view.cancel_reader_interactions(cx);
+            cx.notify();
+        });
+        let visibility = cx.observe_window_visibility(window, |view, visibility, _, cx| {
+            if !visibility.is_visible() {
+                scroll::cancel_region(&mut view.bars, &view.motion);
+                view.cancel_reader_interactions(cx);
+            }
+            cx.notify();
+        });
         let mut view = Self {
             session,
             target,
             executor,
+            avatars,
             images,
+            on_action,
             summary: None,
             reader: None,
             error: None,
@@ -110,6 +159,14 @@ impl ConversationView {
             comments,
             comment_task: None,
             comment_readers: Default::default(),
+            focus: cx.focus_handle().tab_stop(true),
+            motion: Motion::new(scroll.clone()),
+            scroll,
+            bars: Bars::new(),
+            clock: Instant::now(),
+            now: SystemTime::now(),
+            _activation: activation,
+            _visibility: visibility,
         };
         view.refresh(window, cx);
         view
@@ -121,6 +178,48 @@ impl ConversationView {
         } else {
             None
         }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn error(&self) -> Option<&GitHubError> {
+        self.error.as_ref()
+    }
+
+    pub fn cached_body(&self) -> bool {
+        self.cached_body
+    }
+
+    pub fn comments_loaded_count(&self) -> Option<usize> {
+        self.comments
+            .comments_loaded
+            .then_some(self.comments.comments.len())
+    }
+
+    pub fn now(&self) -> SystemTime {
+        self.now
+    }
+
+    pub fn avatars(&self) -> &PageAvatars {
+        &self.avatars
+    }
+
+    pub fn context(&self) -> &RepositoryReadContext {
+        self.comments.context()
+    }
+
+    pub fn emit_action(&self, action: ConversationAction, window: &mut Window, cx: &mut App) {
+        if let Some(callback) = &self.on_action {
+            callback(action, window, cx);
+        }
+    }
+
+    pub(crate) fn avatar_key(author: &IssueAuthor) -> Option<AvatarKey> {
+        let id = author.id?;
+        let url = author.avatar_url.clone()?;
+        Some(AvatarKey::new("github.com", id, url))
     }
 
     fn cache_is_authorized(&self) -> bool {
@@ -145,6 +244,7 @@ impl ConversationView {
             self.clear_conversation();
         }
         self.error = None;
+        self.now = SystemTime::now();
         let (cancel, source) = CancellationToken::new();
         let session = self.session.clone();
         let read_cache = self.summary.is_none();
@@ -369,7 +469,7 @@ impl ConversationView {
             reader.on_layout_changed(Rc::new(move |_, cx| {
                 let _ = view.update(cx, |_, cx| cx.notify());
             }));
-            reader.on_action(Rc::new(move |ReaderAction::Link(target), _, cx| {
+            reader.on_action(Rc::new(move |ReaderAction::Link(target), window, cx| {
                 let url = match target {
                     LinkTarget::External { url } => Some(url),
                     LinkTarget::Repository(link) => resolve_relative_issue_link(
@@ -381,18 +481,26 @@ impl ConversationView {
                     _ => None,
                 };
                 if let Some(url) = url
-                    && link_view
-                        .upgrade()
-                        .is_some_and(|view| view.read(cx).summary().is_some())
+                    && let Some(view) = link_view.upgrade()
                 {
-                    cx.open_url(&url);
+                    let (valid, callback) = {
+                        let v = view.read(cx);
+                        (v.summary().is_some(), v.on_action.clone())
+                    };
+                    if valid {
+                        if let Some(callback) = callback {
+                            callback(ConversationAction::External(url), window, cx);
+                        } else {
+                            cx.open_url(&url);
+                        }
+                    }
                 }
             }));
             reader
         })
     }
 
-    pub fn suspend(&self, cx: &mut Context<Self>) {
+    fn cancel_reader_interactions(&self, cx: &mut Context<Self>) {
         for reader in self
             .reader
             .iter()
@@ -400,6 +508,32 @@ impl ConversationView {
         {
             reader.update(cx, |reader, cx| reader.cancel_interactions(cx));
         }
+    }
+
+    pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        scroll::cancel_region(&mut self.bars, &self.motion);
+        self.cancel_reader_interactions(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
+        self.scroll.offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scroll_offset(&self, offset: gpui::Point<gpui::Pixels>) {
+        self.scroll.set_offset(offset);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
+        self.scroll.max_offset()
+    }
+}
+
+impl Focusable for ConversationView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
@@ -415,78 +549,195 @@ impl Drop for ConversationView {
 impl Render for ConversationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_reads(window, cx);
-        let color = cx.theme().colors.fg_subtle;
-        let mut content = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap_3()
-            .px(gpui::px(PAGE_GUTTER))
-            .pt(gpui::px(PAGE_TOP))
-            .pb(gpui::px(PAGE_BOTTOM));
+        let colors = cx.theme().colors.clone();
+        let text_sm = cx.theme().text_size(TextSize::Sm);
         if !self.is_current() {
-            return content
-                .text_color(color)
-                .child("Sign in to read this pull request.");
+            return div()
+                .debug_selector(|| "pr-conversation-account-changed".into())
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(colors.surface)
+                .text_color(colors.fg_subtle)
+                .text_size(text_sm)
+                .child("Sign in to read this pull request.")
+                .into_any_element();
         }
         if !self.cache_is_authorized() {
             self.clear_conversation();
             self.error = Some(GitHubError::Forbidden);
         }
-        if let Some(summary) = self.summary() {
-            content = content.child(header(summary, cx));
-            if let Some(reader) = self.reader.clone() {
-                content = content.child(
-                    div()
-                        .debug_selector(|| "pr-conversation-body".into())
-                        .child(reader),
-                );
-            } else {
-                content = content.child(
-                    div()
-                        .debug_selector(|| "pr-conversation-empty-body".into())
-                        .text_color(color)
-                        .child("No description provided."),
-                );
-            }
-            content = content.child(self.render_comments(cx));
+
+        if self.motion.tick(Instant::now(), cx.reduce_motion()) {
+            window.request_animation_frame();
         }
-        if let Some(error) = &self.error {
-            let view = cx.entity().downgrade();
-            let label = if self.cached_body {
-                "Cached · Pull request refresh failed"
-            } else if self.summary.is_some() {
-                "Pull request refresh failed"
-            } else {
-                "Could not read this pull request"
-            };
-            content = content.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_color(color)
-                    .child(compact_status::failed(
-                        "pr-conversation-error",
-                        label,
-                        error.to_string(),
-                        Some(move |window: &mut Window, cx: &mut App| {
-                            let _ = view.update(cx, |view, cx| view.refresh(window, cx));
-                        }),
-                        None,
-                        cx,
-                    ))
-                    .child(label),
-            );
-        } else if self.is_refreshing() && self.summary.is_none() {
-            content = content.child(compact_status::loading(
-                "pr-conversation-loading",
-                "Loading pull request",
+        let now_ms = self.clock.elapsed().as_millis() as u64;
+        if self.bars.dragging().is_some() && !cx.has_active_drag() {
+            self.bars.settle(&self.motion, now_ms, cx.reduce_motion());
+        }
+        let opacity = self.bars.opacity(now_ms);
+        if self.bars.is_animating() {
+            window.request_animation_frame();
+        }
+
+        let body_content: AnyElement = if self.summary().is_some() {
+            let body_card = render_markdown_card(
+                "pr-conversation-body",
+                "pr-conversation-empty-body",
+                self.reader.clone(),
+                "No description provided.",
                 cx,
-            ));
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .min_w_0()
+                .child(body_card)
+                .child(self.render_comments(cx))
+                .into_any_element()
+        } else if let Some(error) = &self.error {
+            let view = cx.entity().downgrade();
+            let label = "Could not read this pull request";
+            div()
+                .w_full()
+                .py_12()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(colors.fg_subtle)
+                .child(compact_status::failed(
+                    "pr-conversation-error",
+                    label,
+                    error.to_string(),
+                    Some(move |window: &mut Window, cx: &mut App| {
+                        let _ = view.update(cx, |view, cx| view.refresh(window, cx));
+                    }),
+                    None,
+                    cx,
+                ))
+                .child(label)
+                .into_any_element()
+        } else if self.is_refreshing() {
+            div()
+                .w_full()
+                .py_12()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(compact_status::loading(
+                    "pr-conversation-loading",
+                    "Loading pull request",
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .py_12()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(colors.fg_subtle)
+                .child("Pull request could not be loaded.")
+                .into_any_element()
+        };
+
+        let weak = cx.entity().downgrade();
+        let on_drag: scroll::OnDragging = Rc::new(move |axis, active, _, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.bars.drag(
+                    &view.motion,
+                    axis,
+                    active,
+                    view.clock.elapsed().as_millis() as u64,
+                    cx.reduce_motion(),
+                );
+                cx.notify();
+            });
+        });
+        let bar = Bar {
+            target: &self.motion,
+            id: BarId {
+                owner: cx.entity_id(),
+                name: "pr-conversation-scrollbar",
+                axis: gpui::Axis::Vertical,
+            },
+            placement: Placement::overlay(1.5, scroll::LIST_BAR_LANE),
+            style: Style::DEFAULT,
+            opacity,
+            on_drag,
         }
-        content
+        .render(cx);
+
+        let weak = cx.entity().downgrade();
+        let lease_key = format!("pr-conversation-visible-{}", cx.entity_id().as_u64());
+        let lease = gpui::canvas(
+            move |_, window, cx| {
+                let weak = weak.clone();
+                window.use_keyed_state(lease_key.clone(), cx, move |_, lease| {
+                    lease
+                        .on_release(move |_, cx| {
+                            let _ = weak.update(cx, |view, _| {
+                                scroll::cancel_region(&mut view.bars, &view.motion);
+                            });
+                        })
+                        .detach();
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size(px(0.0));
+
+        div()
+            .id("pr-conversation-root")
+            .debug_selector(|| "pr-conversation".into())
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(colors.surface)
+            .text_color(colors.fg)
+            .text_size(text_sm)
+            .child(
+                div()
+                    .id("pr-conversation-viewport")
+                    .debug_selector(|| "pr-conversation-viewport".into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                            .mx_auto()
+                            .px(px(PAGE_GUTTER + 8.0))
+                            .pt_4()
+                            .pb(px(PAGE_BOTTOM + 24.0))
+                            .child(body_content),
+                    ),
+            )
+            .child(scroll::wheel_overlay_with(
+                "pr-conversation-wheel",
+                scroll::WheelAxes::Vertical,
+                self.motion.clone(),
+                Instant::now,
+            ))
+            .child(bar)
+            .child(lease)
+            .on_hover(cx.listener(|view, hovered, _, cx| {
+                if view.bars.hover(
+                    *hovered,
+                    view.clock.elapsed().as_millis() as u64,
+                    cx.reduce_motion(),
+                ) {
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
     }
 }
 
@@ -510,101 +761,4 @@ fn request_interrupted() -> GitHubError {
     GitHubError::Network {
         message: "pull request request interrupted".into(),
     }
-}
-
-fn header(summary: &Conversation, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let colors = &theme.colors;
-    let (label, color) = match summary.state {
-        State::Open if summary.draft => ("Draft", colors.fg_muted),
-        State::Open => ("Open", colors.success),
-        State::Closed => ("Closed", colors.fg_subtle),
-        State::Merged => ("Merged", colors.accent),
-    };
-    let base = &summary.target.repository;
-    let (head_repository, branch_status) = match &summary.source_branch {
-        SourceBranch::Present { repository } => (Some(repository.as_str()), None),
-        SourceBranch::Deleted { repository } => (Some(repository.as_str()), Some("Branch deleted")),
-        SourceBranch::Unavailable => (None, Some("Source branch unavailable")),
-    };
-    let head = head_repository.map_or_else(
-        || summary.head_branch.clone(),
-        |repo| format!("{repo}:{}", summary.head_branch),
-    );
-    div()
-        .debug_selector(|| "pr-conversation-summary".into())
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .text_size(theme.text_size(TextSize::Lg))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(summary.title.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .text_size(theme.text_size(TextSize::Sm))
-                .text_color(colors.fg_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_color(color)
-                        .child(
-                            Icon::new(IconName::GitPullRequest)
-                                .size(IconSize::Xs)
-                                .color(color),
-                        )
-                        .child(label),
-                )
-                .child(format!("#{}", summary.target.number()))
-                .child(summary.author.as_ref().map_or_else(
-                    || "Unknown author".to_owned(),
-                    |login| format!("Opened by {login}"),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_size(theme.text_size(TextSize::Sm))
-                .child(branch_row(
-                    "Base",
-                    format!("{}/{}:{}", base.owner(), base.name(), summary.base_branch),
-                    None,
-                    cx,
-                ))
-                .child(branch_row("Head", head, branch_status, cx)),
-        )
-}
-
-fn branch_row(
-    label: &'static str,
-    branch: String,
-    status: Option<&'static str>,
-    cx: &App,
-) -> impl IntoElement {
-    let colors = &cx.theme().colors;
-    div()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            div()
-                .w(gpui::px(32.))
-                .flex_none()
-                .text_color(colors.fg_subtle)
-                .child(label),
-        )
-        .child(div().min_w_0().max_w_full().child(branch))
-        .children(status.map(|text| div().text_color(colors.fg_subtle).child(text)))
 }

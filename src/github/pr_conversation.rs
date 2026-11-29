@@ -3,6 +3,7 @@
 use crate::auth::token::Pat;
 use crate::domain::{
     error::{GitHubError, RateLimitKind, RetryAfter},
+    issue_detail::IssueLabel,
     pr_conversation::{ConversationReading, SourceBranch, State, Target, access_denied},
     profile::{GraphqlErrorKind, ProfileError},
 };
@@ -17,8 +18,19 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
   repository(owner: $owner, name: $name) {
     nameWithOwner databaseId
     pullRequest(number: $number) {
-      number title state isDraft author { login } body
+      number title state isDraft createdAt
+      author {
+        login
+        avatarUrl
+        ... on User { databaseId }
+        ... on Bot { databaseId }
+        ... on Organization { databaseId }
+      }
+      body
       baseRefName headRefName headRef { name } headRepository { nameWithOwner }
+      labels(first: 20) { nodes { name color description } }
+      comments { totalCount }
+      changedFiles additions deletions
     }
   }
 }";
@@ -43,6 +55,8 @@ struct PullRequest {
     title: String,
     state: State,
     is_draft: bool,
+    #[serde(default)]
+    created_at: Option<String>,
     author: Option<Author>,
     body: String,
     base_ref_name: String,
@@ -51,11 +65,47 @@ struct PullRequest {
     head_ref: Option<HeadRef>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     head_repository: Option<HeadRepository>,
+    #[serde(default)]
+    labels: Option<LabelConnection>,
+    #[serde(default)]
+    comments: Option<CountConnection>,
+    #[serde(default)]
+    changed_files: Option<u64>,
+    #[serde(default)]
+    additions: Option<u64>,
+    #[serde(default)]
+    deletions: Option<u64>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Author {
     login: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(default)]
+    database_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LabelConnection {
+    #[serde(default)]
+    nodes: Option<Vec<Option<GraphqlLabel>>>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlLabel {
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CountConnection {
+    total_count: u64,
 }
 
 #[derive(Deserialize)]
@@ -130,16 +180,42 @@ fn decode(
         (None, _) => SourceBranch::Unavailable,
         _ => return Err(invalid_response()),
     };
+    let (author, author_id, author_avatar_url) = match pr.author {
+        Some(author) if !author.login.trim().is_empty() => (
+            Some(author.login),
+            author.database_id.filter(|id| *id > 0),
+            author.avatar_url.filter(|url| !url.trim().is_empty()),
+        ),
+        _ => (None, None, None),
+    };
+    let labels = pr
+        .labels
+        .and_then(|conn| conn.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|label| !label.name.trim().is_empty())
+        .map(|label| IssueLabel {
+            name: label.name,
+            color: label.color.filter(|c| !c.trim().is_empty()),
+            description: label.description.filter(|d| !d.trim().is_empty()),
+        })
+        .collect();
     Ok((
         repository.database_id.filter(|id| *id > 0),
         ConversationReading {
             title: pr.title,
             state: pr.state,
             draft: pr.is_draft,
-            author: pr
-                .author
-                .map(|author| author.login)
-                .filter(|login| !login.is_empty()),
+            author,
+            author_id,
+            author_avatar_url,
+            created_at: pr.created_at.filter(|ts| !ts.trim().is_empty()),
+            labels,
+            comments_count: pr.comments.map(|c| c.total_count),
+            changed_files: pr.changed_files,
+            additions: pr.additions,
+            deletions: pr.deletions,
             body: (!pr.body.trim().is_empty()).then_some(pr.body),
             base_branch: pr.base_ref_name,
             head_branch: pr.head_ref_name,
@@ -180,5 +256,100 @@ fn graphql_error(kind: GraphqlErrorKind) -> GitHubError {
         GraphqlErrorKind::RateLimitPrimary => rate_limit(RateLimitKind::Primary),
         GraphqlErrorKind::RateLimitSecondary => rate_limit(RateLimitKind::Secondary),
         GraphqlErrorKind::Unknown => invalid_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::repository::RepositoryLocator;
+
+    fn target() -> Target {
+        Target::new(RepositoryLocator::new("alice", "demo").unwrap(), 5).unwrap()
+    }
+
+    #[test]
+    fn decode_populates_metadata_labels_and_diff_totals() {
+        let data = serde_json::json!({
+            "repository": {
+                "nameWithOwner": "alice/demo",
+                "databaseId": 10,
+                "pullRequest": {
+                    "number": 5,
+                    "title": "Stream the index",
+                    "state": "MERGED",
+                    "isDraft": false,
+                    "createdAt": "2026-11-20T09:30:00Z",
+                    "author": {
+                        "login": "bob",
+                        "avatarUrl": "https://avatars.githubusercontent.com/u/42",
+                        "databaseId": 42
+                    },
+                    "body": "## Overview\n\nBody text.",
+                    "baseRefName": "main",
+                    "headRefName": "feature/stream",
+                    "headRef": null,
+                    "headRepository": { "nameWithOwner": "bob/demo" },
+                    "labels": {
+                        "nodes": [
+                            { "name": "enhancement", "color": "0075ca", "description": "New feature" },
+                            null
+                        ]
+                    },
+                    "comments": { "totalCount": 7 },
+                    "changedFiles": 12,
+                    "additions": 340,
+                    "deletions": 85
+                }
+            }
+        });
+        let (repo_id, reading) = decode(target(), data).unwrap();
+        assert_eq!(repo_id, Some(10));
+        assert_eq!(reading.state, State::Merged);
+        assert_eq!(reading.author.as_deref(), Some("bob"));
+        assert_eq!(reading.author_id, Some(42));
+        assert_eq!(
+            reading.author_avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/42")
+        );
+        assert_eq!(reading.created_at.as_deref(), Some("2026-11-20T09:30:00Z"));
+        assert_eq!(reading.labels.len(), 1);
+        assert_eq!(reading.labels[0].name, "enhancement");
+        assert_eq!(reading.labels[0].color.as_deref(), Some("0075ca"));
+        assert_eq!(reading.comments_count, Some(7));
+        assert_eq!(reading.changed_files, Some(12));
+        assert_eq!(reading.additions, Some(340));
+        assert_eq!(reading.deletions, Some(85));
+    }
+
+    #[test]
+    fn decode_preserves_unknown_state_and_omits_missing_optional_fields() {
+        let data = serde_json::json!({
+            "repository": {
+                "nameWithOwner": "alice/demo",
+                "databaseId": 10,
+                "pullRequest": {
+                    "number": 5,
+                    "title": "Minimal PR",
+                    "state": "UNRECOGNIZED",
+                    "isDraft": false,
+                    "author": { "login": "bob" },
+                    "body": "   ",
+                    "baseRefName": "main",
+                    "headRefName": "feat",
+                    "headRef": null,
+                    "headRepository": null
+                }
+            }
+        });
+        let (_, reading) = decode(target(), data).unwrap();
+        assert_eq!(reading.state, State::Unknown);
+        assert_eq!(reading.body, None);
+        assert_eq!(reading.created_at, None);
+        assert!(reading.labels.is_empty());
+        assert_eq!(reading.comments_count, None);
+        assert_eq!(reading.changed_files, None);
+        assert_eq!(reading.additions, None);
+        assert_eq!(reading.deletions, None);
     }
 }

@@ -1,18 +1,33 @@
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    theme::{ActiveTheme, TextSize},
+    data_display::Tone,
+    theme::{ActiveTheme, AvatarSize, ControlSize, Radius, TextSize},
 };
-use gpui::{App, Context, IntoElement, ParentElement, Styled, Window, div, prelude::*};
-use std::{collections::HashSet, time::SystemTime};
+use gpui::{
+    AnyElement, App, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window,
+    div, prelude::*,
+};
 
 use crate::data::pr_conversation::{LiveComments, Refresh};
-use crate::domain::{error::GitHubError, issue_detail::IssueDetailError};
+use crate::domain::{
+    error::GitHubError,
+    issue_detail::{IssueAuthor, IssueDetailError},
+};
 use crate::github::issue_detail::IssueDetailLimits;
-use crate::ui::{compact_status, relative_time};
+use crate::ui::{
+    avatar::AvatarSlot,
+    badge::Badge,
+    compact_status,
+    issue_detail::controller::CommentsRequest,
+    relative_time,
+    tooltip::ui_tooltip,
+    work_item_chips::{render_comment_card, render_text_link},
+};
 
-use crate::ui::issue_detail::controller::CommentsRequest;
-
-use super::{CommentRead, CommentsRequestMode, ConversationView};
+use super::{CommentRead, CommentsRequestMode, ConversationAction, ConversationView};
 
 impl ConversationView {
     pub(super) fn request_comments(
@@ -125,75 +140,138 @@ impl ConversationView {
         }
     }
 
+    fn render_comment_author_line(
+        &self,
+        id: u64,
+        author: Option<&IssueAuthor>,
+        created_at: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let rel = relative_time::relative(Some(created_at), self.now);
+        let exact = created_at.to_string();
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .text_size(theme.text_size(TextSize::Xs))
+            .text_color(colors.fg_muted);
+
+        if let Some(author) = author {
+            let avatar_el = self.avatars.element(
+                &format!("pr-comment-{id}-avatar"),
+                &format!("pr-comment-{id}-avatar"),
+                &author.login,
+                Self::avatar_key(author),
+                AvatarSlot::Size(AvatarSize::Xs),
+                cx,
+            );
+            let login = author.login.clone();
+            let login_text = author.login.clone();
+            let context = self.comments.context().clone();
+            let selector = format!("pr-comment-{id}-login");
+            let weak = cx.entity().downgrade();
+            let author_link = render_text_link(
+                SharedString::from(selector.clone()),
+                selector,
+                login_text.clone(),
+                format!("Open profile {login_text}"),
+                colors.fg,
+                colors.fg,
+                FontWeight::MEDIUM,
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.emit_action(
+                            ConversationAction::Author {
+                                context: context.clone(),
+                                login: login.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            );
+            row = row.child(avatar_el).child(author_link);
+        } else {
+            row = row.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child("ghost"),
+            );
+        }
+
+        row.child("commented")
+            .child(
+                div()
+                    .id(SharedString::from(format!("pr-comment-{id}-time")))
+                    .text_color(colors.fg_subtle)
+                    .tooltip(ui_tooltip(exact))
+                    .child(rel),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_comments(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let color = theme.colors.fg_subtle;
-        let border = theme.colors.border;
+        let colors = theme.colors.clone();
+        let radius = theme.radius(Radius::Md);
+        let text_base = theme.text_size(TextSize::Base);
+        let text_sm = theme.text_size(TextSize::Sm);
+
+        let loaded_count = self.comments.comments.len();
+        let total_count = self.summary().and_then(|summary| summary.comments_count);
+        let heading_text = match total_count {
+            Some(total)
+                if self.comments.comments_loaded && loaded_count as u64 != total && total > 0 =>
+            {
+                format!("Comments ({loaded_count} of {total})")
+            }
+            Some(total) => format!("Comments ({total})"),
+            None if self.comments.comments_loaded => format!("Comments ({loaded_count})"),
+            None => "Comments".to_string(),
+        };
+
+        let mut heading = div().flex().items_center().flex_wrap().gap_2().child(
+            div()
+                .debug_selector(|| "pr-comments-heading".into())
+                .text_size(text_base)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.fg)
+                .child(heading_text),
+        );
+        if self.cached_comments_partial == Some(true) {
+            heading = heading.child(
+                div()
+                    .debug_selector(|| "pr-comments-partial".into())
+                    .text_size(text_sm)
+                    .text_color(colors.fg_subtle)
+                    .child("Previously read comments"),
+            );
+        }
+        if self.cached_comments_partial.is_some() && self.comments.comments_error.is_some() {
+            heading = heading.child(Badge::new("Cached").tone(Tone::Neutral));
+        }
+
         let mut content = div()
+            .debug_selector(|| "pr-comments-section".into())
             .w_full()
             .flex()
             .flex_col()
             .gap_3()
-            .border_t_1()
-            .border_color(border)
-            .pt_3()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Comments"),
-            );
-        let now = SystemTime::now();
-        for comment in &self.comments.comments {
-            let id = comment.id;
-            let author = comment
-                .author
-                .as_ref()
-                .map_or("Unknown author", |author| author.login.as_str());
-            content = content.child(
-                div()
-                    .id(("pr-comment", id))
-                    .debug_selector(move || format!("pr-comment-{id}"))
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_color(color)
-                            .text_size(theme.text_size(TextSize::Sm))
-                            .child(format!(
-                                "{author} · {}",
-                                relative_time::relative(Some(&comment.created_at), now)
-                            )),
-                    )
-                    .child(if let Some((_, reader)) = self.comment_readers.get(&id) {
-                        reader.clone().into_any_element()
-                    } else {
-                        div()
-                            .text_color(color)
-                            .child("No comment text.")
-                            .into_any_element()
-                    }),
-            );
-        }
-        if self.cached_comments_partial == Some(true) {
-            content = content.child(
-                div()
-                    .debug_selector(|| "pr-comments-partial".into())
-                    .text_color(color)
-                    .child("Some comments are unavailable until refresh."),
-            );
-        }
-        if self.pending.is_some() {
-            return content;
-        }
-        if let Some(mode) = self.comments.comments_busy {
-            let label = match mode {
-                CommentsRequestMode::Replace => "Loading comments",
-                CommentsRequestMode::Append => "Loading more comments",
-            };
-            content = content.child(compact_status::loading("pr-comments-loading", label, cx));
-        } else if let Some(error) = &self.comments.comments_error {
+            .pt_2()
+            .child(heading);
+
+        // Surface comment refresh failure near the top of the comments section when cached
+        // comments are shown, or inline when no comments are displayed yet.
+        if self.pending.is_none()
+            && let Some(error) = &self.comments.comments_error
+        {
             let view = cx.entity().downgrade();
             let mode = self
                 .comments
@@ -206,10 +284,16 @@ impl ConversationView {
             };
             content = content.child(
                 div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(colors.border)
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_color(color)
+                    .text_color(colors.fg_subtle)
                     .child(compact_status::failed(
                         "pr-comments-retry",
                         label,
@@ -223,14 +307,54 @@ impl ConversationView {
                     ))
                     .child(label),
             );
-        } else if self.cached_comments_partial != Some(true)
+        }
+
+        for comment in &self.comments.comments {
+            let id = comment.id;
+            let author_line = self.render_comment_author_line(
+                id,
+                comment.author.as_ref(),
+                &comment.created_at,
+                cx,
+            );
+            content = content.child(render_comment_card(
+                id,
+                "pr-comment",
+                author_line,
+                comment.author_association.as_deref(),
+                self.comment_readers
+                    .get(&id)
+                    .map(|(_, reader)| reader.clone()),
+                "Empty comment.",
+                cx,
+            ));
+        }
+
+        if self.pending.is_some() {
+            return content;
+        }
+        if let Some(mode) = self.comments.comments_busy {
+            let label = match mode {
+                CommentsRequestMode::Replace => "Loading comments",
+                CommentsRequestMode::Append => "Loading more comments",
+            };
+            content = content.child(compact_status::loading("pr-comments-loading", label, cx));
+        } else if self.comments.comments_error.is_none()
+            && self.cached_comments_partial != Some(true)
             && self.comments.comments_confirmed_empty()
             && self.comments.comments_next.is_none()
         {
             content = content.child(
                 div()
                     .debug_selector(|| "pr-comments-empty".into())
-                    .text_color(color)
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(colors.border)
+                    .text_size(text_sm)
+                    .text_color(colors.fg_subtle)
                     .child("No comments yet."),
             );
         } else if self.comments.comments_next.is_some() {
@@ -238,8 +362,10 @@ impl ConversationView {
             content = content.child(
                 div()
                     .debug_selector(|| "pr-comments-load-more".into())
+                    .pt_1()
                     .child(
                         Button::new("pr-comments-load-more", "Load more comments")
+                            .size(ControlSize::Sm)
                             .variant(ButtonVariant::Secondary)
                             .on_click(move |_, window, cx| {
                                 let _ = view.update(cx, |view, cx| {
