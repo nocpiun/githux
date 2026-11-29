@@ -1,6 +1,6 @@
 # Notifications 鼠标与键盘交互（ux-notification-interaction）
 
-- 2026-11-29，任务 `ux-notification-interaction`，基线 `42ec404`（`main` 当时最新提交）；PR 与最终审查记录在 GitHub，本文件只保留实现与本地证据。
+- 2026-11-29，任务 `ux-notification-interaction`，开发基线 `42ec404`；交付前已 rebase 到当时最新 `main` `3f8cd4e`（#124 pagination）。PR 与最终审查记录在 GitHub，本文件只保留实现与本地证据。
 - 状态：实现与本地检查完成，待 PR 审查。范围仅 Notifications 行交互、未读呈现和不可用 Save 的呈现，不改远端通知写入语义或离线策略。
 
 ## 现象与保留行为
@@ -41,7 +41,9 @@
 - `cargo build --locked`：`b311c619` 成功。
 - `cargo build --locked --example notifications`：`e9e88067` 成功。
 
-原生 Ely 预览用合成账户和 fixture 启动 960×740 窗口，并通过 `PrintWindow` 取暗色画面：选中/未读行呈深蓝底与蓝点，长标题在行内截断，未出现横向撑宽；另一次临时把预览模式设为 Light 构建后取图，确认浅色下未读行是 pale blue、圆点保持蓝色可辨，随后已还原 example，不留在提交中。原生截图只验证画面状态；标题 hover/tooltip 的命中范围由 GPUI 延迟 tooltip 回归验证，没有把 `PrintWindow` 当作 tooltip 层验证。
+rebase 到 `3f8cd4e` 后按新基线重新检查，源码与 rebase 前相同：`cargo fmt --all -- --check` `eb30949f`、`cargo clippy --locked --all-targets -- -D warnings` `b6dc6ad2`、`cargo test --locked --bins --tests` `e1777921`（1706 passed / 0 failed / 9 ignored）、`cargo build --locked` `1716310d` 均成功。
+
+原生 Ely 预览用合成账户和 fixture 启动 960×740 窗口，并通过 `PrintWindow` 取暗色画面：选中/未读行呈深蓝底与蓝点，长标题在行内截断，未出现横向撑宽；另一次临时把预览模式设为 Light 构建后取图，确认浅色下未读行是 pale blue、圆点保持蓝色可辨，随后已还原 example，不留在提交中。两次截图取自 rebase 前但源码相同的 worktree。原生截图只验证画面状态；标题 hover/tooltip 的命中范围由 GPUI 延迟 tooltip 回归验证，没有把 `PrintWindow` 当作 tooltip 层验证。
 
 未使用真实账户、真实未读收件箱或任何远端写操作复现；fixture 为合成账户和确定性响应。未覆盖 Windows 原生输入分发、真实 IME、真实 PAT、窄窗口原生 resize 与触控板滚动手感；这些仍是人工/后续验收边界，不说成已完成。
 
