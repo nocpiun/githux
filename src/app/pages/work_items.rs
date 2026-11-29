@@ -61,6 +61,18 @@ impl WorkItemsPage {
                     );
                 });
             view.on_repository(on_repository);
+            let author_navigation = navigation.clone();
+            let author_repos = repos.clone();
+            let active_account = services.accounts().active_summary();
+            view.on_author(Rc::new(move |context, login, window, cx| {
+                if author_repos.is_current(&context) {
+                    author_navigation(
+                        PageNavigation::Open(Route::profile(login, active_account.as_ref())),
+                        window,
+                        cx,
+                    );
+                }
+            }));
 
             // Both lists own one detail destination for their own kind; the route carries the
             // clicked row's repository and number, never a value inferred from the title.

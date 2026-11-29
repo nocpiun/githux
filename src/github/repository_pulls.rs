@@ -23,9 +23,11 @@ use crate::domain::repository::{
 use crate::domain::repository_pulls::{
     PullFilter, PullListPage, PullListQuery, PullPageCursor, PullState, PullSummary,
 };
+use crate::domain::work_item::RowMetadata;
 use crate::github::client::GitHubClient;
 use crate::github::error::{classify_status, classify_transport};
 use crate::github::headers::{parse_link_next, parse_link_relation, parse_sso_header};
+use crate::github::profile::graphql::{ProfileLimits, run_query};
 use crate::github::repository::endpoint;
 use crate::network::cancel::CancellationToken;
 use reqwest::Url;
@@ -63,16 +65,14 @@ struct PullResponse {
     #[serde(default)]
     merged_at: Option<String>,
     #[serde(default)]
-    user: Option<AuthorResponse>,
+    node_id: Option<String>,
+    #[serde(flatten)]
+    metadata: RowMetadata,
     head: BranchResponse,
     base: BranchResponse,
     created_at: String,
+    #[serde(default)]
     updated_at: String,
-}
-
-#[derive(Deserialize)]
-struct AuthorResponse {
-    login: String,
 }
 
 #[derive(Deserialize)]
@@ -202,16 +202,13 @@ fn summary(raw: PullResponse) -> Result<PullSummary, RepositoryError> {
         });
     }
     let state = PullState::classify(&raw.state, raw.draft, raw.merged_at.as_deref())?;
-    let author = raw
-        .user
-        .map(|user| user.login.trim().to_string())
-        .filter(|login| !login.is_empty());
     Ok(PullSummary {
         id: raw.id,
         number: raw.number,
         title: raw.title,
         state,
-        author,
+        metadata: raw.metadata,
+        merged_at: raw.merged_at,
         head: DynamicRef::new(raw.head.branch)?,
         base: DynamicRef::new(raw.base.branch)?,
         created_at: raw.created_at,
@@ -338,7 +335,16 @@ pub async fn fetch_page(
     let last = last.filter(|_| reasons.is_empty());
     let mut seen = HashSet::new();
     let mut pulls = Vec::with_capacity(raw.len());
+    let mut comment_nodes = Vec::new();
     for raw in raw {
+        if raw.metadata.comments.is_none()
+            && let Some(node_id) = raw
+                .node_id
+                .as_ref()
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+        {
+            comment_nodes.push((node_id.clone(), pulls.len()));
+        }
         let pull = summary(raw)?;
         if !seen.insert(pull.id) {
             return Err(RepositoryError::InvalidResponse {
@@ -346,6 +352,12 @@ pub async fn fetch_page(
             });
         }
         pulls.push(pull);
+    }
+    if !comment_nodes.is_empty() {
+        enrich_comments(client, token, &comment_nodes, &mut pulls, cancel.clone()).await;
+    }
+    if cancel.is_cancelled() {
+        return Err(GitHubError::Cancelled.into());
     }
     Ok(PullListPage {
         query,
@@ -355,6 +367,54 @@ pub async fn fetch_page(
         last,
         completeness: Completeness::from_reasons(reasons),
     })
+}
+
+// REST list rows omit the ordinary issue-comment count. Fetch only the nodes from this
+// validated page, under the same account permit and cache transport as the list request.
+const COMMENTS_QUERY: &str = "query PullListComments($ids: [ID!]!) {
+  nodes(ids: $ids) { ... on PullRequest { id number comments { totalCount } } }
+}";
+
+async fn enrich_comments(
+    client: &GitHubClient,
+    token: &Pat,
+    nodes: &[(String, usize)],
+    pulls: &mut [PullSummary],
+    cancel: CancellationToken,
+) {
+    let ids: Vec<_> = nodes.iter().map(|(id, _)| id).collect();
+    let Ok(outcome) = run_query(
+        client,
+        token,
+        COMMENTS_QUERY,
+        &serde_json::json!({ "ids": ids }),
+        &ProfileLimits {
+            response_bytes: 64 * 1024,
+            ..Default::default()
+        },
+        cancel,
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(data) = outcome
+        .data
+        .as_ref()
+        .and_then(|data| data["nodes"].as_array())
+    else {
+        return;
+    };
+    if data.len() != nodes.len() {
+        return;
+    }
+    for ((id, index), node) in nodes.iter().zip(data) {
+        let pull = &mut pulls[*index];
+        if node["id"].as_str() == Some(id.as_str()) && node["number"].as_u64() == Some(pull.number)
+        {
+            pull.metadata.comments = node["comments"]["totalCount"].as_u64();
+        }
+    }
 }
 
 #[cfg(test)]

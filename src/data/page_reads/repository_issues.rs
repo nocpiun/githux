@@ -18,6 +18,28 @@ impl PageReadSession {
             })
             .await
     }
+    pub(crate) async fn replay_previous_repository_issues(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: IssueFilter,
+        cursor: Option<&IssueCursor>,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<IssuePage>, RepositoryError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                repository_issues::replay_previous(
+                    &self.client,
+                    &pat,
+                    repository,
+                    filter,
+                    cursor,
+                    cancel,
+                )
+                .await
+            })
+            .await
+    }
+
     pub(crate) async fn repository_issues(
         &self,
         repository: &RepositoryIdentity,

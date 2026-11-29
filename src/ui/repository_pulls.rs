@@ -36,8 +36,8 @@ use crate::domain::repository_pulls::{
 use crate::github::repository_pulls::PullListLimits;
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::storage::cache::CacheError;
-use crate::ui::relative_time;
 use crate::ui::repository::PageError;
+use crate::ui::work_item_row;
 use crate::ui::work_list_pager::PageHistory;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -266,8 +266,6 @@ pub struct PullRow {
     pub number: u64,
     pub title: String,
     pub state: PullState,
-    pub state_label: &'static str,
-    pub author: Option<String>,
     pub head: String,
     pub base: String,
     /// Relative update time at render time; an unavailable timestamp stays honest.
@@ -277,24 +275,26 @@ pub struct PullRow {
 }
 
 impl PullSummary {
-    /// Map the loaded fields to the shared row's display strings. An absent author stays
-    /// absent and an empty title falls back, so the row never renders an empty slot.
+    /// Map the loaded fields to the shared row's display strings.
     pub fn row(&self, now: SystemTime) -> PullRow {
         let title = if self.title.trim().is_empty() {
             "Untitled pull request".to_string()
         } else {
             self.title.clone()
         };
+        let merged = self
+            .merged_at
+            .as_deref()
+            .filter(|_| self.state == PullState::Merged);
+        let (updated, updated_tooltip) = work_item_row::time(&self.updated_at, merged, now);
         PullRow {
             number: self.number,
             title,
             state: self.state,
-            state_label: self.state.label(),
-            author: self.author.clone(),
             head: self.head.as_str().to_string(),
             base: self.base.as_str().to_string(),
-            updated: relative_time::relative(Some(&self.updated_at), now),
-            updated_tooltip: self.updated_at.clone(),
+            updated,
+            updated_tooltip,
         }
     }
 }

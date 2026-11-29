@@ -243,12 +243,12 @@ pub(super) fn home_row(
     now: SystemTime,
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
-    use crate::ui::work_item_row::{self, Glyph, RepositoryLink, Row, RowAction, Selectors, Tone};
+    use crate::ui::work_item_row::{self, Glyph, RepositoryLink, Row, RowAction, Selectors};
     let kind = match item.kind {
         HomeItemKind::Issue => Glyph::Issue,
         HomeItemKind::PullRequest => Glyph::PullRequest,
     };
-    let mut selectors = Selectors {
+    let selectors = Selectors {
         row: format!("home-item-row-{index}"),
         title_line: Some(format!("home-title-line-{index}")),
         icon: Some(format!("home-icon-{index}")),
@@ -262,16 +262,14 @@ pub(super) fn home_row(
     let weak = cx.entity().downgrade();
     let owner = item.repository.owner.clone();
     let name = item.repository.name.clone();
-    let owner_action: RowAction = {
+    let profile_action = |login: String| -> RowAction {
         let weak = weak.clone();
-        let owner = owner.clone();
         Rc::new(move |window, cx| {
-            let owner = owner.clone();
             let _ = weak.update(cx, |view, cx| {
                 view.emit(
                     HomeAction::Profile(ProfileIdentity {
                         id: None,
-                        login: owner,
+                        login: login.clone(),
                     }),
                     window,
                     cx,
@@ -279,6 +277,11 @@ pub(super) fn home_row(
             });
         })
     };
+    let owner_action = profile_action(owner.clone());
+    let on_author = item
+        .metadata
+        .author_login()
+        .map(|login| profile_action(login.to_string()));
     let name_action: RowAction = {
         let weak = weak.clone();
         let repository = RepositoryIdentity {
@@ -293,65 +296,57 @@ pub(super) fn home_row(
             });
         })
     };
-    // The icon and the `#number` cell address the same item as the title. Pointer activation
-    // selects the row and then emits the typed activation, exactly like a pointer title click;
-    // the owner/repo links keep their own destinations because they stop propagation.
-    let identity_action: work_item_row::RowAction = {
-        let weak = weak.clone();
-        Rc::new(move |window, cx| {
-            let _ = weak.update(cx, |view, cx| {
-                view.select(Column::Home, index, window, cx);
-                view.activate(Column::Home, index, window, cx);
-            });
-        })
-    };
     let title_label = nonempty(&item.title, &format!("{} #{}", kind.label(), item.number));
     let title_action: work_item_row::TitleAction = {
         let weak = weak.clone();
+        let id = item.id;
         Rc::new(move |pointer, window, cx| {
             let _ = weak.update(cx, |view, cx| {
+                let Some(HomeAction::ActivateWorkItem(target)) = view.work_item_action(index)
+                else {
+                    return;
+                };
+                if target.id != id {
+                    return;
+                }
                 if pointer {
                     view.select(Column::Home, index, window, cx);
                 }
-                view.activate(Column::Home, index, window, cx);
+                view.emit(HomeAction::ActivateWorkItem(target), window, cx);
             });
         })
     };
-    let _ = &mut selectors;
-    let state = nonempty(&item.state, "state unavailable");
-    let tone = Tone::from_state(&item.state);
-    // Home's own metadata line keeps its historical wording; the shared row only owns geometry,
-    // order and the state colour.
+    let status = kind.status(&item.state, item.draft, None);
     let repository = RepositoryLink::Split {
         owner: item.repository.owner.clone(),
         owner_action,
         name: item.repository.name.clone(),
         name_action,
     };
-    let updated_label = relative(Some(&item.updated_at), now);
+    let (updated_label, updated_tooltip) = work_item_row::time(&item.updated_at, None, now);
     work_item_row::render(
         Row {
             selectors,
-            glyph: kind,
-            tone,
-            state_label: None,
+            metadata: &item.metadata,
+            on_author,
+            status: status.clone(),
             number: item.number,
             title: title_label,
             title_tooltip: nonempty(&item.title, &format!("{} #{}", kind.label(), item.number)),
             repository,
             updated_label,
-            updated_tooltip: item.updated_at.clone(),
+            updated_tooltip,
             aria: format!(
-                "{} {} #{}, {state}",
+                "{} {} #{}, {}",
                 kind.label(),
                 item.title.trim(),
-                item.number
+                item.number,
+                status.label,
             ),
             selected,
             show_selected_bar: true,
             on_row_click: None,
             on_title_click: Some(title_action),
-            on_identity_click: Some(identity_action),
         },
         cx,
     )
@@ -399,6 +394,12 @@ pub(super) fn feed_pull_request_action(
     .ok()?;
     Some(HomeAction::OpenPullRequest { repository, number })
 }
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct DescriptionLayouts(pub std::collections::HashMap<usize, gpui::TextLayout>);
+#[cfg(test)]
+impl gpui::Global for DescriptionLayouts {}
 
 /// Renders one already-validated Feed activity.
 ///
@@ -530,6 +531,13 @@ pub(super) fn feed_row(
     if activity.kind == FeedActivityKind::RepositoryStarred
         && let Some(desc) = repo_description.filter(|d| !d.trim().is_empty())
     {
+        let description = gpui::StyledText::new(desc.trim().to_string());
+        #[cfg(test)]
+        if cx.has_global::<DescriptionLayouts>() {
+            cx.global_mut::<DescriptionLayouts>()
+                .0
+                .insert(index, description.layout().clone());
+        }
         inset = inset.child(
             div()
                 .id(format!("feed-repo-description-{index}"))
@@ -538,8 +546,10 @@ pub(super) fn feed_row(
                 .pl_5()
                 .text_size(tiny)
                 .text_color(colors.fg_subtle)
+                .whitespace_normal()
                 .line_clamp(3)
-                .child(desc.trim().to_string()),
+                .text_ellipsis()
+                .child(description),
         );
     }
     let mut inset = inset;

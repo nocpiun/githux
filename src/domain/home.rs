@@ -199,6 +199,8 @@ pub struct HomeItem {
     pub state: String,
     pub updated_at: String,
     pub repository: HomeRepositoryRef,
+    pub draft: bool,
+    pub metadata: crate::domain::work_item::RowMetadata,
 }
 
 impl HomeItem {

@@ -2421,6 +2421,8 @@ fn a_stale_home_row_does_not_navigate(cx: &mut TestAppContext) {
     let replacement = crate::domain::home::HomeSearchOutcome {
         items: vec![crate::domain::home::HomeItem {
             id: 9100,
+            draft: false,
+            metadata: Default::default(),
             kind: crate::domain::home::HomeItemKind::Issue,
             number: 100,
             title: "Replacement issue".into(),

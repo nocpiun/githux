@@ -23,7 +23,7 @@ use super::super::RepositoryPage;
 use crate::domain::repository_pulls::{PullFilter, PullState, PullSummary};
 use crate::ui::{
     compact_status, page_layout, scroll,
-    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, Tone},
+    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors},
     work_list_pager::{self, PagerOptions},
 };
 
@@ -230,6 +230,7 @@ impl RepositoryPage {
                                 filter,
                                 selected == Some(first + index),
                                 now,
+                                page,
                                 cx,
                             );
                             let trailing = (index + 1 == end && end < last).then(|| {
@@ -244,6 +245,7 @@ impl RepositoryPage {
                                     filter,
                                     selected == Some(first + end),
                                     now,
+                                    page,
                                     cx,
                                 )
                             });
@@ -381,16 +383,20 @@ fn pull_row(
     filter: PullFilter,
     selected: bool,
     now: SystemTime,
+    page: &RepositoryPage,
     cx: &Context<RepositoryPage>,
 ) -> AnyElement {
-    let number = item.number;
-    let tone = pull_tone(item.state);
+    let display = item.row(now);
+    let number = display.number;
+    let status = Glyph::PullRequest.status(
+        display.state.label(),
+        display.state == PullState::Draft,
+        None,
+    );
     let weak = cx.weak_entity();
     let open = Rc::new(move |window: &mut Window, cx: &mut App| {
         let _ = weak.update(cx, |page, cx| page.open_pull(filter, number, window, cx));
     });
-    let open_title = open.clone();
-    let display = item.row(now);
     let branch = format!("{} ← {}", display.base, display.head);
     work_item_row::render(
         Row {
@@ -398,51 +404,31 @@ fn pull_row(
                 row: format!("repository-pull-{number}"),
                 title: format!("repository-pull-title-{number}"),
                 title_line: None,
-                icon: None,
+                icon: Some(format!("repository-pull-icon-{number}")),
                 metadata: None,
                 number: Some(format!("repository-pull-number-{number}")),
                 repository: None,
                 owner: None,
                 updated: None,
             },
-            glyph: Glyph::PullRequest,
-            tone,
-            // A draft is open-coloured but must read "Draft" visibly, not only in aria.
-            state_label: Some(display.state_label),
+            status: status.clone(),
+            metadata: &item.metadata,
+            on_author: page.work_item_author_action(&item.metadata, cx),
             number,
             title: display.title.clone(),
             title_tooltip: format!("{}\n{branch}", display.title),
             repository: RepositoryLink::Omitted,
-            updated_label: if display.state == PullState::Merged {
-                let who = display.author.as_deref().unwrap_or("unknown author");
-                format!("{} · merged", who)
-            } else {
-                let who = display.author.as_deref().unwrap_or("unknown author");
-                format!("{} · {}", who, display.updated)
-            },
-            updated_tooltip: format!("{branch}\nUpdated {}", display.updated_tooltip),
+            updated_label: display.updated,
+            updated_tooltip: display.updated_tooltip,
             aria: format!(
-                "Pull request #{number} {}, {}, {branch}, updated {}",
-                display.title, display.state_label, display.updated_tooltip
+                "Pull request #{number} {}, {}, {branch}",
+                display.title, status.label
             ),
             selected,
             show_selected_bar: false,
-            on_row_click: Some(open.clone()),
-            // The leading icon and #number address the same pull request as the title, so a
-            // click anywhere on those identity bits opens it; they stay out of the tab order.
-            on_identity_click: Some(open),
-            on_title_click: Some(Rc::new(move |_, window, cx| open_title(window, cx))),
+            on_row_click: None,
+            on_title_click: Some(Rc::new(move |_, window, cx| open(window, cx))),
         },
         cx,
     )
-}
-
-/// The row tone for a PR. Draft is an open change not yet ready for review, so it keeps the
-/// open colour and states "Draft" in the metadata; merged and closed stay distinct.
-fn pull_tone(state: PullState) -> Tone {
-    match state {
-        PullState::Draft | PullState::Open => Tone::Open,
-        PullState::Merged => Tone::Merged,
-        PullState::Closed => Tone::Closed,
-    }
 }

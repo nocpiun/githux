@@ -24,6 +24,8 @@ fn populate(view: &Entity<HomeView>, count: usize, cx: &mut VisualTestContext) {
                 items: (0..count)
                     .map(|index| HomeItem {
                         id: index as u64 + 1,
+                        draft: false,
+                        metadata: Default::default(),
                         kind: HomeItemKind::Issue,
                         number: index as u64 + 1,
                         title: format!("Viewport item {index}"),

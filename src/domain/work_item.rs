@@ -3,6 +3,41 @@ pub use crate::domain::home::HomePartialReason as PartialReason;
 use crate::domain::home::{HomeError, Login};
 pub type WorkItemError = HomeError;
 
+/// Optional list metadata shared by Search, repository issues and repository pulls.
+/// Missing fields in old snapshots remain unknown, including the comment count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct RowMetadata {
+    #[serde(default, rename = "user")]
+    pub author: Option<RowAuthor>,
+    #[serde(default)]
+    pub labels: Option<Vec<RowLabel>>,
+    #[serde(skip)]
+    pub label_count: Option<u64>,
+    #[serde(default)]
+    pub comments: Option<u64>,
+}
+
+impl RowMetadata {
+    pub fn author_login(&self) -> Option<&str> {
+        self.author
+            .as_ref()
+            .map(|author| author.login.trim())
+            .filter(|login| !login.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RowAuthor {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RowLabel {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkItemKind {
     Issue,
@@ -94,6 +129,10 @@ pub struct WorkItem {
     pub repository: WorkRepository,
     pub state: ItemState,
     pub updated_at: String,
+    pub draft: bool,
+    pub state_reason: Option<String>,
+    pub merged_at: Option<String>,
+    pub metadata: RowMetadata,
 }
 /// Constructed only by the adapter after validating a next link. Contains the
 /// complete query identity; a subsequent page cannot adopt a different filter.

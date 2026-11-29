@@ -187,6 +187,15 @@ pub fn repository_page(
                 html_url: Some(url),
                 ..
             }) => navigation(PageNavigation::External(url), window, cx),
+            PageAction::OpenWorkItemAuthor { context, login } => {
+                if repositories.is_current(&context) {
+                    navigation(
+                        PageNavigation::Open(Route::profile(login, active_account.as_ref())),
+                        window,
+                        cx,
+                    );
+                }
+            }
             PageAction::OpenIssue {
                 context,
                 locator,

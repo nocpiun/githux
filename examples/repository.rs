@@ -247,6 +247,7 @@ impl Preview {
                     PageAction::Overview(action) => {
                         format!("overview action (not opened): {action:?}")
                     }
+                    PageAction::OpenWorkItemAuthor { login, .. } => format!("Open profile {login}"),
                     PageAction::OpenIssue {
                         locator, number, ..
                     } => format!(

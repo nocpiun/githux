@@ -12,6 +12,7 @@ use crate::domain::{
     error::{GitHubError, RateLimitKind, RetryAfter},
     profile::{GraphqlErrorKind, ProfileError},
     repository::{RepositoryError, RepositoryIdentity},
+    work_item::{RowAuthor, RowLabel, RowMetadata},
 };
 use crate::github::{
     client::GitHubClient,
@@ -21,11 +22,25 @@ use crate::github::{
 use crate::network::cancel::CancellationToken;
 
 const PER_PAGE: usize = 30;
-const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
+const PREVIOUS_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, first: $first, after: $after) {
       nodes { number title state updatedAt }
+      pageInfo { hasNextPage endCursor }
+      totalCount
+    }
+  }
+}";
+const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, first: $first, after: $after) {
+      nodes {
+        number title state updatedAt stateReason author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
       pageInfo { hasNextPage endCursor }
       totalCount
     }
@@ -78,8 +93,12 @@ impl IssueCursor {
 pub(crate) struct IssueRow {
     pub number: u64,
     pub title: String,
-    #[serde(alias = "updatedAt")]
+    #[serde(default, alias = "updatedAt")]
     pub updated_at: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(flatten)]
+    pub metadata: RowMetadata,
 }
 
 #[derive(Debug)]
@@ -113,8 +132,26 @@ struct Connection {
 #[derive(Deserialize)]
 struct Node {
     state: String,
+    #[serde(rename = "stateReason")]
+    state_reason: Option<String>,
+    author: Option<RowAuthor>,
+    labels: Option<Labels>,
+    comments: Option<Count>,
     #[serde(flatten)]
     row: IssueRow,
+}
+
+#[derive(Deserialize)]
+struct Labels {
+    nodes: Option<Vec<Option<RowLabel>>>,
+    #[serde(rename = "totalCount")]
+    total_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Count {
+    #[serde(rename = "totalCount")]
+    total_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +169,38 @@ pub(crate) async fn fetch(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
+    fetch_projection(client, token, repository, filter, cursor, QUERY, cancel).await
+}
+
+pub(crate) async fn replay_previous(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+    cursor: Option<&IssueCursor>,
+    cancel: CancellationToken,
+) -> Result<IssuePage, RepositoryError> {
+    fetch_projection(
+        client,
+        token,
+        repository,
+        filter,
+        cursor,
+        PREVIOUS_QUERY,
+        cancel,
+    )
+    .await
+}
+
+async fn fetch_projection(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+    cursor: Option<&IssueCursor>,
+    projection: &str,
+    cancel: CancellationToken,
+) -> Result<IssuePage, RepositoryError> {
     let endpoint = &client.config().base_url;
     if cursor.is_some_and(|cursor| {
         cursor.repository != *repository || cursor.filter != filter || cursor.endpoint != *endpoint
@@ -144,7 +213,7 @@ pub(crate) async fn fetch(
     let outcome = run_query(
         client,
         token,
-        QUERY,
+        projection,
         &json!({
             "owner": repository.locator().owner(),
             "name": repository.locator().name(),
@@ -222,7 +291,18 @@ pub(crate) async fn fetch(
             return Err(invalid_response("invalid repository issue number or state"));
         }
         if seen.insert(node.row.number) {
-            rows.push(node.row);
+            let mut row = node.row;
+            row.state_reason = node.state_reason;
+            row.metadata = RowMetadata {
+                author: node.author,
+                comments: node.comments.and_then(|count| count.total_count),
+                label_count: node.labels.as_ref().and_then(|labels| labels.total_count),
+                labels: node
+                    .labels
+                    .and_then(|labels| labels.nodes)
+                    .map(|labels| labels.into_iter().flatten().collect()),
+            };
+            rows.push(row);
         }
     }
     if result.issues.total_count < rows.len() as u64

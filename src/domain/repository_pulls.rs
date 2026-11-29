@@ -112,8 +112,8 @@ pub struct PullSummary {
     pub number: u64,
     pub title: String,
     pub state: PullState,
-    /// Author login; an author GitHub cannot report stays absent, not empty.
-    pub author: Option<String>,
+    pub metadata: crate::domain::work_item::RowMetadata,
+    pub merged_at: Option<String>,
     pub head: DynamicRef,
     pub base: DynamicRef,
     pub created_at: String,

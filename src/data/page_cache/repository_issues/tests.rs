@@ -127,6 +127,54 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
 }
 
 #[tokio::test]
+async fn repository_issue_cache_replays_the_previous_graphql_projection() {
+    let fixture = Fixture::new().await;
+    let (_temp, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = repository(12, "first");
+    let cancel = CancellationToken::default();
+    let initial_requests = fixture.mock.recorded_requests().await.len();
+    fixture.enqueue(&issue_page(42, None)).await;
+    cached
+        .read(
+            PageReadMode::Online,
+            Some(repository.id()),
+            "repository-issues",
+            json!(["octo", "first", "open"]),
+            cancel.clone(),
+            |session| {
+                let request_cancel = cancel.clone();
+                let repository = &repository;
+                async move {
+                    session
+                        .replay_previous_repository_issues(
+                            repository,
+                            IssueFilter::Open,
+                            None,
+                            request_cancel,
+                        )
+                        .await
+                }
+            },
+            |_| crate::domain::cache::CacheCompleteness::Complete,
+            None,
+        )
+        .await
+        .unwrap();
+    let pages = cached
+        .repository_issues_restore(&repository, IssueFilter::Open, cancel)
+        .await
+        .unwrap();
+    let item = &pages[0].rows[0];
+    assert_eq!(item.number, 42);
+    assert_eq!(item.metadata, Default::default());
+    assert_eq!(
+        fixture.mock.recorded_requests().await.len() - initial_requests,
+        1
+    );
+}
+
+#[tokio::test]
 async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
     let fixture = Fixture::new().await;
     let (_temp, store) = temp();

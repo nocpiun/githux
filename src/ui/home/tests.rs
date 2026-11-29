@@ -66,6 +66,8 @@ fn binding() -> RequestBinding {
 fn home_item(index: usize, kind: HomeItemKind) -> HomeItem {
     HomeItem {
         id: 10_000 + index as u64,
+        draft: false,
+        metadata: Default::default(),
         kind,
         number: 100 + index as u64,
         title: if index == 0 {
@@ -1812,6 +1814,7 @@ fn starred_cards_render_repository_description_under_name_and_missing_is_quiet(
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = open(cx);
+    cx.update(|_, cx| cx.set_global(super::rows::DescriptionLayouts::default()));
     // Two cards starring the same repository ("owner/shared-repo"), plus one starring
     // another repository ("owner/undescribed").
     let mut card0 = starred_activity(0);
@@ -1853,6 +1856,31 @@ fn starred_cards_render_repository_description_under_name_and_missing_is_quiet(
     // The undescribed repository has no description element, no placeholder, and no error box.
     assert!(cx.debug_bounds("feed-repo-description-2").is_none());
     assert!(cx.debug_bounds("feed-event-row-2").is_some());
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| cx.global::<super::rows::DescriptionLayouts>().0[&0].text())
+    };
+    assert_eq!(
+        text(cx),
+        "A shared core repository for autonomous agent components."
+    );
+
+    let long = "多语言说明 English café 한국어 description を折り返す ".repeat(30);
+    view.update(cx, |view, cx| {
+        assert!(view.set_repository_description(
+            &binding(),
+            1,
+            "owner/shared-repo",
+            Some(long.clone()),
+            cx
+        ));
+    });
+    for width in [360.0, 1000.0] {
+        cx.simulate_resize(size(px(width), px(850.0)));
+        cx.run_until_parked();
+        let rendered = text(cx);
+        assert!(rendered.ends_with('…'), "actual text layout: {rendered:?}");
+        assert!(rendered.len() < long.len());
+    }
 }
 
 #[gpui::test]
@@ -2029,7 +2057,7 @@ fn read_more_link_can_be_keyboard_activated(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn clicking_blank_space_after_repository_does_not_trigger_navigation(cx: &mut TestAppContext) {
+fn row_slack_opens_the_work_item_and_feed_links_keep_text_sized_targets(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     apply(&view, cx);
     let actions = action_sink(&view, cx);
@@ -2046,14 +2074,12 @@ fn clicking_blank_space_after_repository_does_not_trigger_navigation(cx: &mut Te
     cx.simulate_click(blank_point, Modifiers::none());
     cx.run_until_parked();
 
-    // No navigation action should have fired from clicking the blank space!
     assert!(
-        actions.borrow().is_empty(),
-        "clicking blank space after repo link must not fire repository navigation: {:?}",
-        actions.borrow()
+        matches!(actions.borrow().as_slice(), [HomeAction::ActivateWorkItem(item)] if item.number == 100)
     );
+    actions.borrow_mut().clear();
 
-    // Clicking directly on the repository link DOES fire navigation
+    // Clicking the repository text emits only the repository action.
     click("home-0-repository", cx);
     assert_eq!(actions.borrow().len(), 1);
     assert!(matches!(&actions.borrow()[0], HomeAction::Repository(_)));
@@ -2091,12 +2117,29 @@ fn work_item_metadata_supports_compact_display_and_chinese_english_truncation(
     item_0.title = "opanel-mc / opanel metadata test".into();
     item_0.repository.owner = "opanel-mc".into();
     item_0.repository.name = "opanel".into();
+    item_0.draft = true;
+    item_0.metadata = crate::domain::work_item::RowMetadata {
+        author: Some(crate::domain::work_item::RowAuthor {
+            login: "actual-author".into(),
+        }),
+        comments: Some(0),
+        labels: Some(
+            (0..5)
+                .map(|index| crate::domain::work_item::RowLabel {
+                    name: format!("标签 {index}"),
+                    color: Some("d73a4a".into()),
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
 
     let mut item_1 = home_item(1, HomeItemKind::Issue);
     item_1.number = 999;
     item_1.title = "中文测试混合条目".into();
     item_1.repository.owner = "开源社区组织".into();
     item_1.repository.name = "核心基础库-core".into();
+    item_1.metadata.labels = Some(Vec::new());
 
     let outcome = home_outcome(vec![item_0, item_1], HomeReadiness::Complete);
     view.update(cx, |view, cx| {
@@ -2123,12 +2166,30 @@ fn work_item_metadata_supports_compact_display_and_chinese_english_truncation(
     assert!((number_1.center().y - owner_1.center().y).abs() <= px(1.0));
     assert!((owner_1.center().y - repo_1.center().y).abs() <= px(1.0));
 
-    // In a narrow layout, items stay bounded and don't overflow
-    cx.simulate_resize(size(px(320.0), px(400.0)));
-    cx.run_until_parked();
-    let panel = bounds("home-panel", cx);
-    let row_0 = bounds("home-item-row-0", cx);
-    assert!(row_0.right() <= panel.right() + px(1.0));
+    let actions = action_sink(&view, cx);
+    for (mode, width) in [
+        (ely_core::theme::Mode::Light, 1200.0),
+        (ely_core::theme::Mode::Dark, 360.0),
+    ] {
+        cx.update(|_, cx| ely_core::theme::Theme::set_mode_now(mode, cx));
+        cx.simulate_resize(size(px(width), px(650.0)));
+        cx.run_until_parked();
+        let panel = bounds("home-panel", cx);
+        let row = bounds("home-item-row-0", cx);
+        assert!(row.right() <= panel.right() + px(1.0));
+        let overflow = bounds("home-item-row-0-more-labels", cx);
+        assert!(overflow.right() < row.right());
+        assert!(cx.debug_bounds("home-item-row-0-label-2").is_some());
+        assert!(cx.debug_bounds("home-item-row-0-label-3").is_none());
+        assert!(cx.debug_bounds("home-item-row-0-comments").is_some());
+        assert!(cx.debug_bounds("home-item-row-1-comments").is_none());
+        assert!(cx.debug_bounds("home-item-row-1-label-0").is_none());
+        click("home-item-row-0-author", cx);
+        assert!(
+            matches!(actions.borrow().as_slice(), [HomeAction::Profile(profile)] if profile.login == "actual-author")
+        );
+        actions.borrow_mut().clear();
+    }
 }
 
 #[test]

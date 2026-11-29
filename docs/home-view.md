@@ -70,7 +70,7 @@ Feed 的领域 payload 不保存 Issue/PR 全局 id，因此 Feed 激活不会�
 
 `src/ui/home/navigation.rs` 的 `work_item_target(&WorkItemIdentity) -> Option<WorkItemTarget>` 把同一份 typed 身份一次性映射成工作区坐标：`kind` 来自 `HomeItemKind`，repository 与 number 来自被点击的行，**绝不从标题推断**。因此同库同号的 Issue 与 PR 是两个不同目标，同号不同库也是两个目标；编号为 0 或 owner/name 不能作为仓库段（空、含 `/`、控制字符）时返回 `None`，不构造猜测的路线。目标保留行上显示的大小写，别名复用由工作区按 `RouteKey` 决定。
 
-目标在 host 侧按 kind 变成真实工作区路线：Issue → `Route::Issue { namespace, name, number }`（详情由 issue-detail 提供），Pull request → `Route::PullRequest`。Home 行的标题、左侧图标和 metadata 中的 `#number` 都指向同一目标；owner 与仓库名仍是各自独立的链接，点击它们不会被行激活吞掉。图标与编号只做 pointer 入口，title 仍是唯一键盘/Tab 入口，空白区域保持惰性。
+目标在 host 侧按 kind 变成真实工作区路线：Issue → `Route::Issue { namespace, name, number }`（详情由 issue-detail 提供），Pull request → `Route::PullRequest`。Home 整行（标题、图标、编号及留白）都指向同一条目。聚焦标题或列表所选行时，Enter 打开同一详情。owner、仓库名和实际作者各自保留独立的文字链接。
 
 host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签且捕获的 session 仍有效（`HomeView::is_active`），并且该身份仍是当前 Home 快照中的一行（`HomeView::has_work_item`，同时比对全局 id、kind、number、owner/name）。因此切换账户、隐藏标签或替换快照之后到达的旧激活不会导航。
 
@@ -78,9 +78,9 @@ host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签
 
 - 两栏标题严格为 **Home** 与 **Feed**，各自拥有独立 header、状态区、虚拟化行、焦点、选择、滚动偏移、`Bars` 与 `Motion<ListState>`。
 - 单栏最多同时呈现 loading、empty、error、unavailable 或 Ready 中的一种；Partial 仍保留已取条目并显示原因提示。
-- Home 保持紧凑 work-item 列表；Issue/PR 图标和标题在同一 flex 行对齐，metadata 位于其下。与全局 Issues/PR 共用 `work_item_row`：56 logical px 行高、8px 水平内边距、两行间距 3px，metadata 的编号起点与标题文字左沿对齐。未选中事项带 `hover` 底色，选中事项保持 `active` 底色并显示左侧 2.5px `accent` 强调条（上下各 10px 留白，不扩增链接热区；该竖条仅 Home 启用）。元信息文字使用 `fg_muted`，相对时间使用 `fg_subtle`。owner/name 无额外布局空隙地组成 `owner/repo`，各自独立导航；owner 的宽度上限按可用 metadata 空间计算，为窄栏名称保留空间，同时避免因 owner/name 长度比例而提前截断正常 owner；更新时间为相对时间。链接与 tooltip 的交互节点只占实际显示文字宽度，非交互的横向 flex slot 吸收余宽；长标题/名称在可用宽度内原生截断。整行原本的选择/激活行为由调用方保留。
+- Home 保持紧凑 work-item 列表；Issue/PR 图标和标题在同一 flex 行对齐，metadata 位于其下。与全局 Issues/PR 共用 `work_item_row`：56 logical px 行高、8px 水平内边距、两行间距 3px，metadata 的编号起点与标题文字左沿对齐。未选中事项带 `hover` 底色，选中事项保持 `active` 底色并显示左侧 2.5px `accent` 强调条（上下各 10px 留白，不扩增链接热区；该竖条仅 Home 启用）。元信息文字使用 `fg_muted`，相对时间使用 `fg_subtle`。owner/name 无额外间隙并各自导航。仓库组合和作者使用受限宽度，文字链接和 tooltip 只覆盖实际显示区域；长标题/名称在可用宽度内原生截断。作者、普通评论数和标签来自同一 Search 响应。状态和元信息共用[工作条目组件](global-work-items.md#共享工作条目组件)。
 - Feed 是紧凑的活动卡片，页面背景使用 `surface::page`（`surface`），未选中卡片使用 `surface::raised`（`overlay`），卡内详情区使用 `surface::well`（`sunken`），选中卡片保持 `active` 底色并配 `border_strong` 边框；avatar、可点击的 credited 用户、动作句与相对时间组成 header，inset repository panel 放目标仓库及相关内容：
-  - **星标仓库**：使用主题 `warning` 颜色的星标图标（其他 Feed 活动保留原有图标与颜色），在仓库链接下方展示与仓库文字左沿对齐（`pl_5`）的真实描述（通过 `set_repository_description` 异步丰富），三行限制截断；描述缺失或为空时直接静默，不画空占位、不保留额外边距，也绝不渲染“Unavailable / Retry”错误段落。
+  - **星标仓库**：使用主题 `warning` 颜色的星标图标（其他 Feed 活动保留原有图标与颜色），在仓库链接下方展示与仓库文字左沿对齐（`pl_5`）的真实描述（通过 `set_repository_description` 异步丰富），最多换行三行，截断处显示 `…`；描述缺失或为空时直接静默，不画空占位、不保留额外边距，也绝不渲染“Unavailable / Retry”错误段落。
   - **合并 PR**：PR 标题左侧图标使用主题 `chart[4]` 紫色（仅 `PullRequestMerged` 上色，其他状态/活动不上色），展示 PR 标题与紧凑的正文摘要（`BodyPreview`，自动剥除 Markdown 标记、HTML 注释与标签，保证只展示纯净可读文本），摘要与“Read more”均与 PR 标题文字左沿对齐（`pl_6`，不扩增“Read more”点击热区）；内容较短时完整展示、无展开按钮；内容超出上限（约 200 字符）时截断至单词边界并附省略号，附“Read more”按钮（沿用主题 `accent` 原色）。
   - **PR 图标与标题**：合并卡片的 PR 图标与标题（标题末尾带 `#number`）都是进入同一个 PR 的入口，与 `Read more` 使用同一个 `OpenPullRequest` 动作；正文是否被截断都不影响标题可用性，短正文（没有 `Read more`）时标题仍可单击或键盘 Enter 进入。图标是可点击的同一目标但不新增 Tab stop，标题仍是唯一键盘入口；无法解析出可用仓库/编号时标题退回纯文本，不加 Link 角色、指针或 Tab stop。
   - **Read more 交互**：点击或键盘激活经宿主的延迟导航通道打开 `Route::PullRequest { namespace, name, number }`。标签显示 `owner/repo #number` 和 PR 图标；同账户同仓库同编号复用标签，仓库名大小写别名不重复开页。目标页是正式 PR Conversation（摘要、Markdown 正文、分页评论）；不打开系统浏览器、不在卡片内展开全文；阻止事件冒泡，不触发卡片选中或次级激活。
