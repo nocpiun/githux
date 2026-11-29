@@ -21,10 +21,12 @@ use std::collections::HashSet;
 
 mod contributors;
 mod languages;
+mod release_summary;
 mod releases;
 
 pub use contributors::fetch_contributors;
 pub use languages::fetch_languages;
+pub use release_summary::fetch_release_summary;
 pub use releases::{fetch_latest_release, fetch_releases};
 
 #[cfg(test)]
@@ -88,6 +90,23 @@ pub(crate) fn canonical_continuation_path(
         .extend(["repositories", &repository_id.to_string()])
         .extend(suffix.iter().copied());
     Some(url.path().to_owned())
+}
+
+/// Whether an extras error is a fixed receive-size bound rather than a
+/// transient failure.
+///
+/// Repeating the identical bounded request cannot make a response that already
+/// exceeded that bound smaller, so callers present it as a permanent unknown
+/// instead of offering an endless retry. This covers the REST page bound and the
+/// metadata-only summary bound; it never raises either limit.
+pub fn is_response_limit(error: &RepositoryExtrasError) -> bool {
+    matches!(
+        error,
+        RepositoryExtrasError::Repository(RepositoryError::LimitExceeded { .. })
+            | RepositoryExtrasError::Summary(
+                crate::domain::profile::ProfileError::LimitExceeded { .. }
+            )
+    )
 }
 
 pub(crate) fn metadata(response: &HttpResponse) -> ResponseMetadata {

@@ -91,6 +91,9 @@ pub(super) struct OfflineTransport {
     tree_release: tokio::sync::watch::Sender<bool>,
     failed_path: Mutex<Option<String>>,
     failed_status: std::sync::atomic::AtomicU16,
+    /// Test-only: answer the release-summary query with HTTP 200 and a GraphQL
+    /// FORBIDDEN error, the shape a server-level refusal takes after transport.
+    forbidden_summary: std::sync::atomic::AtomicBool,
     remove_main: std::sync::atomic::AtomicBool,
     moved_readme: std::sync::atomic::AtomicBool,
 }
@@ -111,6 +114,7 @@ impl OfflineTransport {
             tree_release: tokio::sync::watch::channel(false).0,
             failed_path: Mutex::new(None),
             failed_status: std::sync::atomic::AtomicU16::new(500),
+            forbidden_summary: std::sync::atomic::AtomicBool::new(false),
             remove_main: std::sync::atomic::AtomicBool::new(false),
             moved_readme: std::sync::atomic::AtomicBool::new(false),
         }
@@ -140,6 +144,12 @@ impl OfflineTransport {
         *self.offline.lock().unwrap() = offline;
     }
 
+    /// Server-level refusal: HTTP 200 whose GraphQL body carries a FORBIDDEN error.
+    pub(super) fn forbid_release_summary(&self, forbidden: bool) {
+        self.forbidden_summary
+            .store(forbidden, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(super) fn set_readme_image(&self, enabled: bool) {
         *self.readme_image.lock().unwrap() = enabled;
     }
@@ -157,6 +167,24 @@ impl OfflineTransport {
     }
 
     fn custom_answer(&self, request: &HttpRequest) -> Option<HttpResponse> {
+        if self
+            .forbidden_summary
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && request.url.ends_with("/graphql")
+            && request
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains("RepositoryReleaseSummary"))
+        {
+            return Some(json_response(
+                200,
+                &serde_json::json!({
+                    "data": null,
+                    "errors": [{"type": "FORBIDDEN", "path": ["repository", "releases"]}]
+                })
+                .to_string(),
+            ));
+        }
         if let Some(branch) = self.default_branch.lock().unwrap().clone()
             && request.method == crate::network::transport::HttpMethod::Get
             && request.url.ends_with(&format!("/repos/{OWNER}/{NAME}"))
@@ -1738,16 +1766,16 @@ fn cached_extras_report_a_historical_snapshot(cx: &mut TestAppContext) {
     );
 }
 
-/// A repository whose persisted cache already recorded a complete empty release list must never
-/// paint the Releases group: not on the cache-first frame, not while the online revalidation is
-/// held, and not after it finishes. This is the reported defect — the group used to appear with
-/// `Cached`/spinner/warning chrome and then pop out of the layout once the refresh completed.
+/// A repository whose persisted cache already recorded an authoritative zero release count must
+/// never paint the Releases group: not on the cache-first frame, not while the online
+/// revalidation is held, and not after it finishes. This is the reported defect — the group used
+/// to appear with `Cached`/spinner/warning chrome and then pop out of the layout once the refresh
+/// completed.
 #[gpui::test]
 fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext) {
     let mut fixture = CachedFixture::new(Scene::OverviewZero);
     fixture.login(1);
-    // Warm the cache from the network: the fixture answers `/releases` with `[]` and
-    // `/releases/latest` with 404.
+    // Warm the cache from the network: the bounded summary reports a zero count and no latest.
     {
         let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
         settle(&page, cx, |page| {
@@ -1760,13 +1788,10 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
                 page.overview().is_some_and(|view| {
                     let view = view.read(cx);
                     !view.releases().is_loading()
-                        && view.latest_release().is_some_and(|latest| {
-                            latest.value().is_some_and(|value| value.release.is_none())
-                        })
                         && view
                             .releases()
                             .value()
-                            .is_some_and(|data| data.list.releases.is_empty())
+                            .is_some_and(|data| data.release_count() == Some(0))
                 })
             });
             if settled {
@@ -1779,13 +1804,8 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
             assert!(
                 view.releases()
                     .value()
-                    .is_some_and(|data| data.list.releases.is_empty()),
-                "the warm-up observed a complete empty release list"
-            );
-            assert!(
-                view.latest_release().is_some_and(|latest| latest
-                    .value()
-                    .is_some_and(|value| value.release.is_none()))
+                    .is_some_and(|data| data.release_count() == Some(0)),
+                "the warm-up observed GitHub's own zero release count"
             );
         });
         assert!(
@@ -1816,7 +1836,7 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
                     && view
                         .releases()
                         .value()
-                        .is_some_and(|data| data.list.releases.is_empty())
+                        .is_some_and(|data| data.release_count() == Some(0))
             })
         });
         if observing_cached_empty {
@@ -1845,14 +1865,13 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
                 (people.origin.x - strip.origin.x).abs() < gpui::px(0.5),
                 "contributors take the leading edge while releases is omitted"
             );
-            // List and latest are independent reads. Keep checking the first-frame omission
-            // while the other cache read finishes, rather than assuming list publication joins it.
+            // Other summary reads finish after the release observation; the omission must hold
+            // for every frame, not only after the whole strip settles.
             if page.read_with(cx, |page, cx| {
-                page.overview()
-                    .unwrap()
-                    .read(cx)
-                    .latest_release()
-                    .is_some_and(|latest| latest.value().is_some())
+                let view = page.overview().unwrap().read(cx);
+                !view.releases().is_loading()
+                    && !view.contributors().is_loading()
+                    && !view.languages().is_loading()
             }) {
                 break;
             }
@@ -1870,9 +1889,10 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
         );
         let view = page.overview().expect("overview mounted").read(cx);
         assert!(
-            view.latest_release()
-                .is_some_and(|latest| latest.value().is_some()),
-            "the cached latest observation was published too"
+            view.releases()
+                .value()
+                .is_some_and(|data| data.release_count() == Some(0)),
+            "the stored summary keeps its authoritative zero count"
         );
     });
 
@@ -1902,6 +1922,114 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
         "the refreshed page keeps the empty group omitted"
     );
     assert!(cx.debug_bounds("overview-contributors").is_some());
+    release_page(&host, cx);
+}
+
+/// A cache written by an older build only holds the full REST release list and its separate latest
+/// response. Reopening that cache offline in this build must still show the saved observation as
+/// historical; the new summary is only written when the overview actually reads online.
+#[gpui::test]
+fn legacy_rest_release_snapshot_stays_readable_offline(cx: &mut TestAppContext) {
+    use crate::data::page_cache::{CachedPageReadSession, PageReadMode};
+    use crate::domain::repository::{RepositoryIdentity, RepositoryLocator};
+    use crate::github::RepositoryExtrasLimits;
+
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let repository = RepositoryIdentity {
+        id: 42,
+        locator: RepositoryLocator::new(OWNER, NAME).expect("fixture locator"),
+    };
+    // Seed only what an older build persisted: the full list and the separate latest read.
+    fixture.runtime.block_on(async {
+        let store = fixture.store.clone().expect("open cache store");
+        let session = fixture.accounts().page_session().expect("page session");
+        let scope = store
+            .saved_account(session.context().auth().account.clone())
+            .expect("saved account scope");
+        let cached = CachedPageReadSession::new(session, store, scope).expect("cached session");
+        cached
+            .releases(
+                PageReadMode::Online,
+                &repository,
+                &RepositoryExtrasLimits::default(),
+                CancellationToken::default(),
+            )
+            .await
+            .expect("legacy full list read");
+        cached
+            .latest_release(
+                PageReadMode::Online,
+                &repository,
+                &RepositoryExtrasLimits::default(),
+                CancellationToken::default(),
+            )
+            .await
+            .expect("legacy latest read");
+    });
+    // Warm the rest of the page (details, branch, revision, tree) online while the bounded
+    // summary is scripted to fail, so the cache stays exactly in the older build's shape: a full
+    // release list and latest snapshot, but no summary entry.
+    {
+        *fixture.transport.failed_path.lock().unwrap() = Some("/graphql".into());
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        release_page(&host, cx);
+        *fixture.transport.failed_path.lock().unwrap() = None;
+    }
+    fixture.restart();
+    fixture.transport.set_offline(true);
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    for _ in 0..300 {
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        let legacy = page.read_with(cx, |page, cx| {
+            page.overview().is_some_and(|view| {
+                let view = view.read(cx);
+                view.releases().is_historical()
+                    && view.releases().value().is_some_and(|data| {
+                        data.summary.is_none()
+                            && data
+                                .list
+                                .as_ref()
+                                .is_some_and(|list| list.releases.len() == 1)
+                    })
+            })
+        });
+        if legacy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    page.read_with(cx, |page, cx| {
+        let view = page.overview().expect("overview mounted").read(cx);
+        let data = view.releases().value().expect("legacy release observation");
+        assert!(
+            data.summary.is_none() && data.list.is_some(),
+            "only the older full-list snapshot exists in this cache"
+        );
+        assert_eq!(data.release_count(), Some(1));
+        assert!(view.releases().sync_label().is_some());
+    });
+    assert!(
+        cx.debug_bounds("overview-release-version").is_some(),
+        "the saved version stays readable offline"
+    );
+    assert!(
+        !page.read_with(cx, |page, app| page
+            .overview()
+            .unwrap()
+            .read(app)
+            .releases()
+            .value()
+            .is_some_and(|data| data.summary.is_some())),
+        "no bounded summary exists in a cache written by an older build"
+    );
     release_page(&host, cx);
 }
 

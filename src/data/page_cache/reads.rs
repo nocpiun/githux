@@ -331,6 +331,30 @@ impl CachedPageReadSession {
         )
         .await
     }
+    /// Bounded metadata-only release summary. Its own snapshot key keeps a
+    /// full-body release failure from discarding the count/latest observation,
+    /// and lets an offline replay answer the overview from that same summary.
+    pub async fn release_summary(
+        &self,
+        mode: PageReadMode,
+        repository: &RepositoryIdentity,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<PageValue<ReleaseSummaryOutcome>>, PageCacheError<RepositoryExtrasError>>
+    {
+        let parameters = serde_json::json!(format!("{repository:?}"));
+        let request_cancel = cancel.clone();
+        self.read(
+            mode,
+            Some(repository.id()),
+            "repository-release-summary-v1",
+            parameters,
+            cancel,
+            |session| async move { session.release_summary(repository, request_cancel).await },
+            |_| CacheCompleteness::Complete,
+            None,
+        )
+        .await
+    }
     pub async fn contributors(
         &self,
         mode: PageReadMode,

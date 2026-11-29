@@ -10,9 +10,6 @@ fn overview_ready(page: &RepositoryPage, cx: &gpui::App) -> bool {
     page.overview().is_some_and(|view| {
         let view = view.read(cx);
         !view.releases().is_loading()
-            && view
-                .latest_release()
-                .is_some_and(|state| !state.is_loading())
             && !view.contributors().is_loading()
             && !view.languages().is_loading()
     })
@@ -44,13 +41,17 @@ fn ready(
 fn overview_reads_once_and_branch_changes_keep_the_embedded_entity(cx: &mut TestAppContext) {
     let (fixture, page, cx) = ready(cx, Scene::Normal);
     let overview = page.read_with(cx, |p, _| p.overview().unwrap().clone());
-    for resource in [
-        "/releases?",
-        "/releases/latest",
-        "/contributors?",
-        "/languages",
-    ] {
+    // One bounded metadata query answers the release count and latest version; the
+    // full release list and its separate latest read are never part of the overview.
+    for resource in ["RepositoryReleaseSummary", "/contributors?", "/languages"] {
         assert_eq!(fixture.transport.count(resource), 1, "{resource}");
+    }
+    for full_body in ["/releases?", "/releases/latest"] {
+        assert_eq!(
+            fixture.transport.count(full_body),
+            0,
+            "the overview must not transfer a full release body"
+        );
     }
     page.update(cx, |p, cx| p.select_branch("feature/docs-polish", cx));
     settle(&page, cx, |p| {
@@ -61,12 +62,7 @@ fn overview_reads_once_and_branch_changes_keep_the_embedded_entity(cx: &mut Test
         overview.entity_id(),
         page.read_with(cx, |p, _| p.overview().unwrap().entity_id())
     );
-    for resource in [
-        "/releases?",
-        "/releases/latest",
-        "/contributors?",
-        "/languages",
-    ] {
+    for resource in ["RepositoryReleaseSummary", "/contributors?", "/languages"] {
         assert_eq!(fixture.transport.count(resource), 1, "{resource}");
     }
     assert!(fixture.transport.mismatches().is_empty());
@@ -116,19 +112,19 @@ fn scoped_retry_keeps_source_and_sibling_groups(cx: &mut TestAppContext) {
     );
     assert_eq!(fixture.transport.count("/languages"), 2);
     assert_eq!(fixture.transport.count("/contributors?"), 1);
-    assert_eq!(fixture.transport.count("/releases/latest"), 1);
+    assert_eq!(fixture.transport.count("RepositoryReleaseSummary"), 1);
 }
 #[gpui::test]
 fn releases_warning_mark_retries_only_that_group_and_disappears(cx: &mut TestAppContext) {
     let (fixture, page, cx) = ready(cx, Scene::ReleasesFailure);
     let overview = page.read_with(cx, |p, _| p.overview().unwrap().clone());
+    // The fixture fails exactly one bounded summary request; `ready` already drove that reply,
+    // so the section holds a retryable failure rather than a made-up empty value.
     assert!(
-        overview.read_with(cx, |v, _| v.releases().error().is_none()),
-        "the release list itself is still usable"
+        overview.read_with(cx, |v, _| v.releases().value().is_none()
+            && v.releases().failure().is_some()),
+        "a failed summary is a failure, not an empty release list"
     );
-    // Both independent reads started; the fixture failed only the latest request. Whether the
-    // retry mark is shown depends on the latest reply arriving after the list reply, so drive the
-    // UI queue until that specific reply has landed.
     for _ in 0..200 {
         page.update_in(cx, |p, w, cx| p.drain(w, cx));
         frames(cx);
@@ -139,18 +135,14 @@ fn releases_warning_mark_retries_only_that_group_and_disappears(cx: &mut TestApp
     }
     let mark = cx
         .debug_bounds("overview-retry-releases")
-        .expect("latest failure shows one compact warning mark");
-    let release_reads = fixture.transport.count("/releases?");
-    let latest_reads = fixture.transport.count("/releases/latest");
+        .expect("a failed summary shows one compact warning mark");
+    let summary_reads = fixture.transport.count("RepositoryReleaseSummary");
     let contributor_reads = fixture.transport.count("/contributors?");
     cx.simulate_click(mark.center(), Modifiers::none());
     for _ in 0..300 {
         page.update_in(cx, |p, w, cx| p.drain(w, cx));
         frames(cx);
-        if overview.read_with(cx, |v, _| {
-            v.latest_release()
-                .is_some_and(|state| state.value().is_some())
-        }) {
+        if overview.read_with(cx, |v, _| v.releases().value().is_some()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(3));
@@ -160,16 +152,17 @@ fn releases_warning_mark_retries_only_that_group_and_disappears(cx: &mut TestApp
         "recovery removes the warning mark"
     );
     assert!(cx.debug_bounds("overview-release-version").is_some());
-    assert_eq!(fixture.transport.count("/releases?"), release_reads + 1);
     assert_eq!(
-        fixture.transport.count("/releases/latest"),
-        latest_reads + 1
+        fixture.transport.count("RepositoryReleaseSummary"),
+        summary_reads + 1,
+        "one bounded summary read answers the scoped retry"
     );
     assert_eq!(
         fixture.transport.count("/contributors?"),
         contributor_reads,
         "the scoped retry does not touch Contributors"
     );
+    assert_eq!(fixture.transport.count("/releases?"), 0);
 }
 
 #[gpui::test]
@@ -226,18 +219,21 @@ fn partial_latest404_and_zero_keep_honest_independent_values(cx: &mut TestAppCon
             assert!(view.languages().value().is_some());
             assert!(view.releases().value().is_some());
             if scene == Scene::LatestUnavailable {
+                // GitHub reported releases but no latest: the count stays, the version is
+                // honestly absent. The bounded summary carries both in one observation.
+                assert_eq!(view.releases().value().unwrap().release_count(), Some(3));
                 assert!(
-                    view.latest_release()
-                        .unwrap()
+                    view.releases()
                         .value()
                         .unwrap()
-                        .release
-                        .is_none()
+                        .summary
+                        .as_ref()
+                        .is_some_and(|summary| summary.latest.is_none())
                 );
-                assert!(!view.releases().value().unwrap().list.releases.is_empty());
             }
             if scene == Scene::OverviewZero {
                 assert_eq!(view.languages().value().unwrap().total_bytes, 0);
+                assert_eq!(view.releases().value().unwrap().release_count(), Some(0));
             }
             if scene == Scene::OverviewPartial {
                 assert!(matches!(
@@ -346,7 +342,11 @@ fn counts_are_independent_and_star_is_a_real_action(cx: &mut TestAppContext) {
     let binding = page.read_with(cx, |p, _| p.repository_binding().unwrap());
     page.update(cx, |p, cx| p.deactivate(cx));
     page.update_in(cx, |p, w, cx| p.repository_action(false, binding, w, cx));
-    assert_eq!(fixture.transport.count("/graphql"), 1);
+    assert_eq!(
+        fixture.transport.count("/graphql"),
+        2,
+        "one counts query plus one bounded release summary; the stale action adds none"
+    );
 }
 #[gpui::test]
 fn count_badges_hide_unknown_fields_and_branch_changes_do_not_refetch(cx: &mut TestAppContext) {
@@ -366,7 +366,11 @@ fn count_badges_hide_unknown_fields_and_branch_changes_do_not_refetch(cx: &mut T
         p.reader_status() == &ReaderStatus::Showing
             && p.selected_branch() == Some("feature/docs-polish")
     });
-    assert_eq!(fixture.transport.count("/graphql"), 1);
+    assert_eq!(
+        fixture.transport.count("/graphql"),
+        2,
+        "counts and the bounded release summary are separate queries"
+    );
     let bar = cx.debug_bounds("overview-language-bar").unwrap();
     let root = cx.debug_bounds("repository-page-root").unwrap();
     assert!((bar.bottom() - root.bottom()).abs() < px(1.));
@@ -497,4 +501,61 @@ fn action_count_pills_are_inside_one_action_and_expire_with_binding(cx: &mut Tes
     frames(cx);
     assert!(cx.debug_bounds("repository-star-count").is_none());
     assert!(cx.debug_bounds("repository-fork-count").is_none());
+}
+
+#[gpui::test]
+fn repeated_overview_reads_only_the_bounded_summary(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    let (page, cx) = open(cx, &fixture, RepositoryNavigation::default());
+    activate(&page, cx);
+    settle(&page, cx, |p| p.reader_status() == &ReaderStatus::Showing);
+    let wait_releases =
+        |page: &Entity<RepositoryPage>, cx: &mut gpui::VisualTestContext, reads: usize| {
+            for _ in 0..300 {
+                page.update_in(cx, |p, w, cx| p.drain(w, cx));
+                frames(cx);
+                if fixture.transport.count("RepositoryReleaseSummary") >= reads
+                    && page.read_with(cx, |p, cx| {
+                        p.overview()
+                            .is_some_and(|v| !v.read(cx).releases().is_loading())
+                    })
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            panic!("release summary did not settle")
+        };
+    wait_releases(&page, cx, 1);
+    let first = fixture.transport.count("RepositoryReleaseSummary");
+    assert!(first >= 1, "the bounded summary was read");
+    for full_body in ["/releases?", "/releases/latest"] {
+        assert_eq!(
+            fixture.transport.count(full_body),
+            0,
+            "{full_body} is never part of the overview"
+        );
+    }
+    page.read_with(cx, |p, cx| {
+        let view = p.overview().unwrap().read(cx);
+        assert_eq!(
+            view.releases().value().unwrap().release_count(),
+            Some(12_345),
+            "the long scene's count is GitHub's own number, not a page length"
+        );
+    });
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+
+    // A manual refresh repeats exactly one bounded read: no oversized transfer is retried.
+    page.update(cx, |p, cx| p.refresh_repository(cx));
+    wait_releases(&page, cx, first + 1);
+    assert_eq!(
+        fixture.transport.count("RepositoryReleaseSummary"),
+        first + 1
+    );
+    for full_body in ["/releases?", "/releases/latest"] {
+        assert_eq!(fixture.transport.count(full_body), 0, "{full_body}");
+    }
+    assert!(fixture.transport.mismatches().is_empty());
 }

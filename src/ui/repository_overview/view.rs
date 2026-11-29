@@ -132,7 +132,7 @@ impl RepositoryOverview {
     ) -> bool {
         if !self.binding.matches(binding)
             || state.value().is_some_and(|data| {
-                data.list.repository != binding.repository
+                data.repository() != Some(&binding.repository)
                     || data
                         .latest
                         .as_ref()
@@ -238,7 +238,9 @@ impl RepositoryOverview {
             2 => self.contributors.value().is_some(),
             _ => self.languages.value().is_some(),
         };
-        if error && has_value {
+        // An authoritative refusal replaces the retained value: keeping it would show content the
+        // account was just denied. A transient failure keeps the usable value and flags it.
+        if error && has_value && !update.is_denied() {
             self.failures[index] = true;
             cx.notify();
             return true;

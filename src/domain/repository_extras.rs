@@ -15,6 +15,8 @@ pub enum RepositoryExtrasError {
     GitHub(#[from] GitHubError),
     #[error(transparent)]
     Repository(#[from] RepositoryError),
+    #[error(transparent)]
+    Summary(#[from] crate::domain::profile::ProfileError),
     #[error("invalid repository extras response: {message}")]
     InvalidResponse { message: &'static str },
     #[error("invalid repository extras limits: {0}")]
@@ -133,6 +135,38 @@ pub struct ReleasesOutcome {
     pub releases: Vec<Release>,
     pub completeness: ExtrasCompleteness,
     pub page_metadata: Vec<ResponseMetadata>,
+}
+
+/// One release's display metadata without its body, assets or raw JSON.
+///
+/// This is the projection of GitHub's metadata-only release summary, not a
+/// replacement for [`Release`]: the full REST list keeps every raw field. It
+/// exists so the compact overview can still name a version when full release
+/// bodies would exceed the bounded response size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSummary {
+    pub id: u64,
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub html_url: Option<String>,
+    pub created_at: Option<String>,
+    pub published_at: Option<String>,
+    pub draft: bool,
+    pub prerelease: bool,
+}
+
+/// Bounded metadata-only release observation for the repository overview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSummaryOutcome {
+    pub repository: RepositoryIdentity,
+    /// GitHub's own count of releases visible to this authorization, including
+    /// drafts the viewer may see. It is not derived from a list this app read,
+    /// so it stays authoritative when full release bodies are too large.
+    pub total_count: u64,
+    /// GitHub's `latestRelease` selection (its own latest published release),
+    /// never inferred from list order. `None` means GitHub reported no latest
+    /// release, not that the repository has none.
+    pub latest: Option<ReleaseSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -339,6 +339,15 @@ impl Transport for RefreshTransport {
                         }
                     })));
                 }
+                if body_str.contains("RepositoryReleaseSummary") {
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "fullDatabaseId": "10",
+                            "releases": { "totalCount": 0 },
+                            "latestRelease": null
+                        }
+                    })));
+                }
                 if body_str.contains("contributionsCollection") {
                     return Ok(graphql_ok(serde_json::json!({
                         "user": {

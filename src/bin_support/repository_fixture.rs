@@ -406,7 +406,7 @@ fn locator_path() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArmedFailure {
     Languages,
-    Releases,
+    ReleasesSummary,
     Branches,
     Root,
     Directory,
@@ -572,6 +572,13 @@ impl FixtureTransport {
                     },
                 ));
             }
+            if body["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("RepositoryReleaseSummary"))
+            {
+                self.record("RepositoryReleaseSummary");
+                return Ok(self.release_summary(&body["variables"], scene, url));
+            }
             if body["variables"]["owner"] != OWNER
                 || body["variables"]["name"] != NAME
                 || !body["query"].as_str().is_some_and(|query| {
@@ -691,6 +698,40 @@ impl FixtureTransport {
         json_response(200, &serde_json::json!({"data":{"repository":{"fullDatabaseId":"42","issues":{
             "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": total
         }}}}).to_string())
+    }
+
+    /// The bounded metadata-only release summary the overview actually reads.
+    ///
+    /// It answers only what the query asks for: a count and one release's scalar
+    /// fields. Any scene that wants a different shape (empty, no latest, long tag,
+    /// one scripted failure) changes this answer, not a release body.
+    fn release_summary(
+        &self,
+        variables: &serde_json::Value,
+        scene: Scene,
+        url: &str,
+    ) -> HttpResponse {
+        if variables["owner"] != OWNER || variables["name"] != NAME {
+            return self.mismatch(url);
+        }
+        if scene == Scene::ReleasesFailure && self.take_armed(ArmedFailure::ReleasesSummary) {
+            return json_response(503, "{}");
+        }
+        let (count, latest) = match scene {
+            Scene::OverviewZero => (0, serde_json::Value::Null),
+            Scene::LatestUnavailable => (3, serde_json::Value::Null),
+            Scene::OverviewLong => (12_345, release_summary_node(scene)),
+            _ => (1, release_summary_node(scene)),
+        };
+        json_response(
+            200,
+            &serde_json::json!({"data":{"repository":{
+                "fullDatabaseId":"42",
+                "releases":{"totalCount":count},
+                "latestRelease":latest
+            }}})
+            .to_string(),
+        )
     }
 
     fn pulls(&self, _query: &str, url: &str, scene: Scene) -> HttpResponse {
@@ -1111,7 +1152,6 @@ impl FixtureTransport {
         });
         let body = match resource {
             "/releases/latest" if matches!(scene, Scene::LatestUnavailable | Scene::OverviewZero) => return json_response(404,"{}"),
-            "/releases/latest" if scene == Scene::ReleasesFailure && self.take_armed(ArmedFailure::Releases) => return json_response(500,"{}"),
             "/releases/latest" => release,
             "/releases" => if scene == Scene::OverviewZero {serde_json::json!([])} else {serde_json::json!([release])},
             "/contributors" => serde_json::Value::Array((0..if scene == Scene::OverviewZero {0} else if scene == Scene::OverviewLong {35} else {4})
@@ -1151,7 +1191,7 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
         Scene::BranchesFailure => Some(ArmedFailure::Branches),
         Scene::RootFailure => Some(ArmedFailure::Root),
         Scene::OverviewError => Some(ArmedFailure::Languages),
-        Scene::ReleasesFailure => Some(ArmedFailure::Releases),
+        Scene::ReleasesFailure => Some(ArmedFailure::ReleasesSummary),
         Scene::FileFailure => Some(ArmedFailure::File),
         Scene::StarSummaryFailure => Some(ArmedFailure::StarSummary),
         Scene::PullPageFailure => Some(ArmedFailure::PullPage),
@@ -1213,6 +1253,26 @@ impl Transport for FixtureTransport {
             Ok(response)
         })
     }
+}
+
+/// One latest-release node in the metadata-only summary shape. The tag differs
+/// per scene so layout stress is visible without any release body.
+fn release_summary_node(scene: Scene) -> serde_json::Value {
+    let tag = if scene == Scene::OverviewLong {
+        "v1.0.0-ledger-preview-with-a-long-version-label"
+    } else {
+        "v1.0.0"
+    };
+    serde_json::json!({
+        "databaseId": 501,
+        "tagName": tag,
+        "name": "Ledger 1.0",
+        "url": format!("https://github.com/{OWNER}/{NAME}/releases/tag/{tag}"),
+        "isDraft": false,
+        "isPrerelease": false,
+        "createdAt": "2026-10-20T10:00:00Z",
+        "publishedAt": "2026-10-20T10:00:00Z"
+    })
 }
 
 // ---------------------------------------------------------------- repository --

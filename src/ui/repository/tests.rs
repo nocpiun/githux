@@ -1895,7 +1895,12 @@ fn retries_do_not_overlap_enumeration_or_reset_successful_repository_data(cx: &m
         overview,
         page.read_with(cx, |p, _| p.overview().unwrap().entity_id())
     );
-    assert_eq!(fixture.transport.count("/releases/latest"), 1);
+    assert_eq!(
+        fixture.transport.count("RepositoryReleaseSummary"),
+        1,
+        "the overview's one bounded release read is not repeated by a branch retry"
+    );
+    assert_eq!(fixture.transport.count("/releases?"), 0);
 }
 
 #[gpui::test]
@@ -1909,6 +1914,16 @@ fn uncertain_readme_retry_only_restarts_discovery(cx: &mut TestAppContext) {
     });
     let overview = page.read_with(cx, |p, _| p.overview().unwrap().entity_id());
     let root = page.read_with(cx, |p, _| p.tree("").unwrap().clone());
+    for _ in 0..300 {
+        page.update_in(cx, |p, w, cx| p.drain(w, cx));
+        if page.read_with(cx, |p, cx| {
+            p.overview()
+                .is_some_and(|v| v.read(cx).releases().value().is_some())
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
     fixture.switch_scene(Scene::Normal);
     frames(cx);
     let bounds = cx
@@ -1922,7 +1937,13 @@ fn uncertain_readme_retry_only_restarts_discovery(cx: &mut TestAppContext) {
     );
     assert_eq!(root, page.read_with(cx, |p, _| p.tree("").unwrap().clone()));
     assert_eq!(fixture.transport.count("/commits/"), 0);
-    assert_eq!(fixture.transport.count("/releases/latest"), 0);
+    // `switch_scene` clears the request log, so any release read here belongs to this retry.
+    assert_eq!(
+        fixture.transport.count("RepositoryReleaseSummary"),
+        0,
+        "retrying README discovery does not re-read the releases summary"
+    );
+    assert_eq!(fixture.transport.count("/releases?"), 0);
     assert_eq!(fixture.transport.count("/readme?"), 1);
 }
 

@@ -660,11 +660,7 @@ fn canceled_overview_has_a_terminal_state(
         OverviewSection::Releases => {
             assert!(
                 view.releases().error().is_some(),
-                "canceled releases must expose Retry rather than stay Loading"
-            );
-            assert!(
-                view.latest_release()
-                    .is_some_and(|state| state.error().is_some())
+                "a canceled release summary must expose Retry rather than stay Loading"
             );
             assert!(view.contributors().value().is_some());
         }
@@ -708,12 +704,7 @@ fn canceled_overview_has_a_terminal_state(
         page.overview_action(OverviewAction::Refresh { binding, section }, window, cx);
     });
     wait_overview(&page, &overview, cx, |view| match section {
-        OverviewSection::Releases => {
-            view.releases().value().is_some()
-                && view
-                    .latest_release()
-                    .is_some_and(|state| state.value().is_some())
-        }
+        OverviewSection::Releases => view.releases().value().is_some(),
         OverviewSection::Contributors => view.contributors().value().is_some(),
         _ => unreachable!(),
     });
@@ -747,7 +738,7 @@ fn wait_overview(
 
 #[gpui::test]
 fn continuity_canceled_releases_settle_when_summary_refresh_fails(cx: &mut TestAppContext) {
-    canceled_overview_has_a_terminal_state(cx, "/releases", OverviewSection::Releases, false);
+    canceled_overview_has_a_terminal_state(cx, "/graphql", OverviewSection::Releases, false);
 }
 
 #[gpui::test]
@@ -762,7 +753,7 @@ fn continuity_canceled_contributors_settle_when_summary_refresh_fails(cx: &mut T
 
 #[gpui::test]
 fn continuity_branch_switch_settles_canceled_releases(cx: &mut TestAppContext) {
-    canceled_overview_has_a_terminal_state(cx, "/releases", OverviewSection::Releases, true);
+    canceled_overview_has_a_terminal_state(cx, "/graphql", OverviewSection::Releases, true);
 }
 
 #[gpui::test]
@@ -821,7 +812,7 @@ fn continuity_canceled_directory_settles_when_summary_refresh_fails(cx: &mut Tes
 fn continuity_summary_failure_keeps_a_newer_overview_read_running(cx: &mut TestAppContext) {
     let fixture = CachedFixture::new(Scene::Normal);
     fixture.login(1);
-    *fixture.transport.failed_path.lock().unwrap() = Some("/releases".into());
+    *fixture.transport.failed_path.lock().unwrap() = Some("/graphql".into());
     let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     settle(&page, cx, |page| {
         page.reader_status() == &ReaderStatus::Showing
@@ -831,7 +822,7 @@ fn continuity_summary_failure_keeps_a_newer_overview_read_running(cx: &mut TestA
         view.releases().error().is_some()
     });
     fixture.transport.hold(true);
-    *fixture.transport.held_path.lock().unwrap() = Some("/releases".into());
+    *fixture.transport.held_path.lock().unwrap() = Some("/graphql".into());
     *fixture.transport.failed_path.lock().unwrap() = Some("/repos/octo/ledger".into());
     fixture
         .transport
@@ -866,9 +857,6 @@ fn continuity_summary_failure_keeps_a_newer_overview_read_running(cx: &mut TestA
     fixture.transport.tree_release.send_replace(true);
     wait_overview(&page, &overview, cx, |view| {
         view.releases().value().is_some()
-            && view
-                .latest_release()
-                .is_some_and(|state| state.value().is_some())
     });
 }
 
@@ -876,7 +864,7 @@ fn continuity_summary_failure_keeps_a_newer_overview_read_running(cx: &mut TestA
 fn continuity_failed_summary_settles_uncached_overview_previews(cx: &mut TestAppContext) {
     let mut fixture = CachedFixture::new(Scene::Normal);
     fixture.login(1);
-    *fixture.transport.held_path.lock().unwrap() = Some("/releases".into());
+    *fixture.transport.held_path.lock().unwrap() = Some("/graphql".into());
     {
         let (host, page, visual) = open_cached(cx, &fixture, RepositoryNavigation::default());
         settle(&page, visual, |page| {
@@ -897,9 +885,6 @@ fn continuity_failed_summary_settles_uncached_overview_previews(cx: &mut TestApp
     let overview = page.read_with(cx, |page, _| page.overview().unwrap().clone());
     wait_overview(&page, &overview, cx, |view| {
         view.releases().error().is_some()
-            && view
-                .latest_release()
-                .is_some_and(|state| state.error().is_some())
     });
     assert!(cx.debug_bounds("overview-retry-releases").is_some());
     assert!(reader_text(&page, cx).contains("Ledger"));

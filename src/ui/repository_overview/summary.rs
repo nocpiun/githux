@@ -3,7 +3,7 @@ use super::language_colors::linguist_color;
 use super::*;
 use crate::domain::repository_extras::{
     Contributor, ContributorKind, ContributorsState as DomainContributorsState, ExtrasCompleteness,
-    LanguagesOutcome, Release,
+    LanguagesOutcome, Release, ReleaseSummary,
 };
 use crate::ui::badge::Badge;
 use crate::ui::tooltip::ui_tooltip;
@@ -92,6 +92,40 @@ fn text(label: impl Into<String>, cx: &App) -> AnyElement {
         .child(Ellipsis::new(label.into()))
         .into_any_element()
 }
+/// One release as the compact row presents it. The full REST list and the
+/// metadata-only summary projection share this display shape.
+struct ReleaseLine<'a> {
+    id: u64,
+    tag: &'a str,
+    url: Option<&'a str>,
+    draft: bool,
+    prerelease: bool,
+}
+
+impl<'a> From<&'a Release> for ReleaseLine<'a> {
+    fn from(release: &'a Release) -> Self {
+        Self {
+            id: release.id,
+            tag: &release.tag_name,
+            url: release.html_url.as_deref(),
+            draft: release.draft,
+            prerelease: release.prerelease,
+        }
+    }
+}
+
+impl<'a> From<&'a ReleaseSummary> for ReleaseLine<'a> {
+    fn from(release: &'a ReleaseSummary) -> Self {
+        Self {
+            id: release.id,
+            tag: &release.tag_name,
+            url: release.html_url.as_deref(),
+            draft: release.draft,
+            prerelease: release.prerelease,
+        }
+    }
+}
+
 impl RepositoryOverview {
     fn retry(&self, section: OverviewSection, message: &str, cx: &App) -> AnyElement {
         let binding = self.binding.clone();
@@ -119,28 +153,77 @@ impl RepositoryOverview {
             cx,
         )
     }
+    /// A failure mark. A permanent size bound explains itself without a retry,
+    /// because the identical bounded request would fail the same way; transient
+    /// failures keep the single scoped retry.
+    fn failure_mark(
+        &self,
+        section: OverviewSection,
+        message: &str,
+        unavailable: bool,
+        denied: bool,
+        prefix: &'static str,
+        cx: &App,
+    ) -> AnyElement {
+        if !unavailable && !denied {
+            return self.retry(section, message, cx);
+        }
+        // Neither a permanent size bound nor a refused read is fixed by repeating the request.
+        // A refusal names the authorization problem; the size bound names the next useful step.
+        let id = format!("{prefix}-unavailable");
+        let (label, reason) = if denied {
+            (
+                format!("{} not available to this account", section.title()),
+                message.to_string(),
+            )
+        } else {
+            (
+                format!("{} unavailable", section.title()),
+                message.to_string(),
+            )
+        };
+        crate::ui::compact_status::failed(
+            gpui::ElementId::Name(id.clone().into()),
+            label,
+            reason,
+            None::<fn(&mut gpui::Window, &mut gpui::App)>,
+            Some(&id),
+            cx,
+        )
+    }
     /// Whether the supplied observations have established that this repository has no releases.
     ///
-    /// A complete (not partial) release list that was read successfully and holds zero entries is
-    /// authoritative, whichever provenance it carries. GitHub's list endpoint already includes
-    /// drafts and prereleases, so an exhausted empty page leaves nothing for the latest endpoint to
-    /// show either. Deciding on the list alone is what keeps the block out of the layout during
-    /// cache-first paint, background revalidation (`latest` still `Loading`), and offline fallback
-    /// (`latest` reduced to a historical empty value or an error) instead of drawing `Cached`,
-    /// spinner, warning or retry chrome for a section that has no content.
+    /// A bounded summary that GitHub itself reports as zero, or a complete (not partial) release
+    /// list read successfully with zero entries, is authoritative whichever provenance it carries.
+    /// GitHub's list endpoint already includes drafts and prereleases, so an exhausted empty page
+    /// leaves nothing for the latest endpoint to show either. Deciding on this observation alone is
+    /// what keeps the block out of the layout during cache-first paint, background revalidation
+    /// and offline fallback instead of drawing `Cached`, spinner, warning or retry chrome for a
+    /// section that has no content.
     ///
-    /// Still shown: no list observation at all (idle, cold loading, cold failure), a partial list
-    /// (unread pages may hold releases), and any non-empty list — including draft- or
-    /// prerelease-only repositories, whose `latest` is `None` but whose count, tag, `Cached` mark
-    /// and retry presentation stay. A latest value that *does* carry a release while the list says
-    /// none is two conflicting observations, so the block stays visible instead of trusting one.
+    /// Still shown: no observation at all (idle, cold loading, cold failure), a partial list
+    /// (unread pages may hold releases), a permanent size failure (unknown, never zero), and any
+    /// non-empty observation — including draft- or prerelease-only repositories, whose `latest` is
+    /// `None` but whose count, tag, `Cached` mark and retry presentation stay. A latest value that
+    /// *does* carry a release while the count says none is two conflicting observations, so the
+    /// block stays visible instead of trusting one.
     fn releases_confirmed_empty(&self) -> bool {
         let Some(data) = self.releases.value() else {
             return false;
         };
-        if self.releases.is_partial()
-            || matches!(data.list.completeness, ExtrasCompleteness::Partial { .. })
-            || !data.list.releases.is_empty()
+        if self.releases.is_partial() {
+            return false;
+        }
+        if let Some(summary) = &data.summary {
+            // GitHub's own count: zero is authoritative, but a latest release reported next to it
+            // is a contradiction, so the block stays.
+            return summary.total_count == 0 && summary.latest.is_none();
+        }
+        let Some(list) = &data.list else {
+            return false;
+        };
+        if matches!(list.completeness, ExtrasCompleteness::Partial { .. })
+            || !list.releases.is_empty()
         {
             return false;
         }
@@ -157,9 +240,11 @@ impl RepositoryOverview {
     }
     fn release_summary(&self, cx: &mut Context<Self>) -> AnyElement {
         let data = self.releases.value();
+        let summary = data.and_then(|data| data.summary.as_ref());
+        let list = data.and_then(|data| data.list.as_ref());
         let list_partial = self.releases.is_partial()
-            || data.is_some_and(|data| {
-                matches!(data.list.completeness, ExtrasCompleteness::Partial { .. })
+            || list.is_some_and(|list| {
+                matches!(list.completeness, ExtrasCompleteness::Partial { .. })
             });
         let list_historical =
             self.releases.is_historical() || data.is_some_and(|data| data.historical);
@@ -170,32 +255,49 @@ impl RepositoryOverview {
             .or_else(|| self.releases.sync_label())
             .or_else(|| data.and_then(|data| data.sync_label.as_deref()));
         let title = "Releases".into();
-        let (release, status): (Option<&Release>, &str) = match self.latest.as_ref() {
-            Some(
-                SectionState::Ready(value)
-                | SectionState::Historical { value, .. }
-                | SectionState::Partial { value, .. },
-            ) => (value.release.as_ref(), "No latest release"),
-            Some(SectionState::Loading) => (None, "Loading…"),
-            Some(SectionState::Error { .. }) => (None, "Latest unavailable"),
-            Some(SectionState::Idle) => (None, "Not loaded"),
-            None => match data {
-                Some(data) => (
-                    data.latest
-                        .as_ref()
-                        .and_then(|latest| latest.release.as_ref()),
-                    if data.latest.is_some() || data.latest_error.is_some() {
-                        "Latest unavailable"
-                    } else {
-                        "Latest not loaded"
-                    },
+        // A summary answered the count and the latest release through one bounded request, so its
+        // own latest selection wins and the separately read list/latest states are not consulted.
+        let (release, status): (Option<ReleaseLine<'_>>, &str) = match summary {
+            Some(summary) => match summary.latest.as_ref() {
+                Some(latest) => (Some(ReleaseLine::from(latest)), "No latest release"),
+                None => (None, "No latest release"),
+            },
+            None => match self.latest.as_ref() {
+                Some(
+                    SectionState::Ready(value)
+                    | SectionState::Historical { value, .. }
+                    | SectionState::Partial { value, .. },
+                ) => (
+                    value.release.as_ref().map(ReleaseLine::from),
+                    "No latest release",
                 ),
-                None if self.releases.is_loading() => (None, "Loading…"),
-                None => (None, "Not loaded"),
+                Some(SectionState::Loading) => (None, "Loading…"),
+                Some(
+                    SectionState::Error { .. }
+                    | SectionState::Unavailable { .. }
+                    | SectionState::Denied { .. },
+                ) => (None, "Latest unavailable"),
+                Some(SectionState::Idle) => (None, "Not loaded"),
+                None => match data {
+                    Some(data) => (
+                        data.latest
+                            .as_ref()
+                            .and_then(|latest| latest.release.as_ref())
+                            .map(ReleaseLine::from),
+                        if data.latest.is_some() || data.latest_error.is_some() {
+                            "Latest unavailable"
+                        } else {
+                            "Latest not loaded"
+                        },
+                    ),
+                    None if self.releases.is_loading() => (None, "Loading…"),
+                    None => (None, "Not loaded"),
+                },
             },
         };
-        let loading_row = matches!(self.latest.as_ref(), Some(SectionState::Loading))
-            || (self.latest.is_none() && self.releases.is_loading());
+        let loading_row = summary.is_none()
+            && (matches!(self.latest.as_ref(), Some(SectionState::Loading))
+                || (self.latest.is_none() && self.releases.is_loading()));
         let mut row = div().flex().items_center().gap_2().min_w_0();
         if release.is_none() && loading_row {
             row = row.child(crate::ui::compact_status::loading(
@@ -206,8 +308,8 @@ impl RepositoryOverview {
         }
         if let Some(release) = release {
             let id = release.id;
-            let tag = release.tag_name.clone();
-            let url = release.html_url.clone();
+            let tag = release.tag.to_string();
+            let url = release.url.map(str::to_string);
             let binding = self.binding.clone();
             let key_action = OverviewAction::OpenRelease {
                 binding: binding.clone(),
@@ -261,21 +363,27 @@ impl RepositoryOverview {
             } else {
                 version.into_any_element()
             });
-            // Historical snapshots are never promoted to a current verified Latest badge.
-            let trusted_latest = !self.failures[1]
-                && match self.latest.as_ref() {
-                    Some(SectionState::Ready(value)) => value.release.is_some(),
-                    None => data.is_some_and(|data| {
-                        !data.latest_historical
-                            && !data.historical
-                            && data.latest_error.is_none()
-                            && data
-                                .latest
-                                .as_ref()
-                                .is_some_and(|latest| latest.release.is_some())
-                    }),
-                    _ => false,
-                };
+            // Historical snapshots are never promoted to a current verified Latest badge. A
+            // metadata-only summary carries GitHub's own latest selection, so it is trusted
+            // without re-deriving it from list order.
+            let trusted_latest = if summary.is_some() {
+                true
+            } else {
+                !self.failures[1]
+                    && match self.latest.as_ref() {
+                        Some(SectionState::Ready(value)) => value.release.is_some(),
+                        None => data.is_some_and(|data| {
+                            !data.latest_historical
+                                && !data.historical
+                                && data.latest_error.is_none()
+                                && data
+                                    .latest
+                                    .as_ref()
+                                    .is_some_and(|latest| latest.release.is_some())
+                        }),
+                        _ => false,
+                    }
+            };
             if trusted_latest && !release.draft && !release.prerelease {
                 row = row.child(
                     div()
@@ -309,23 +417,47 @@ impl RepositoryOverview {
                 row = row.child(text(status, cx));
             }
         }
-        let list_failed = self.releases.error();
-        let latest_failed = self
-            .latest
-            .as_ref()
-            .and_then(SectionState::error)
-            .or_else(|| {
-                self.latest
-                    .is_none()
-                    .then(|| data.and_then(|data| data.latest_error.as_deref()))
-                    .flatten()
-            });
+        let list_failed = self.releases.failure();
+        let latest_failed = if summary.is_some() {
+            None
+        } else {
+            self.latest
+                .as_ref()
+                .and_then(SectionState::failure)
+                .or_else(|| {
+                    self.latest
+                        .is_none()
+                        .then(|| data.and_then(|data| data.latest_error.as_deref()))
+                        .flatten()
+                })
+        };
+        let latest_unavailable = summary.is_none()
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(SectionState::is_unavailable);
         if let Some(error) = list_failed {
-            row = row.child(self.retry(OverviewSection::Releases, error, cx));
+            row = row.child(self.failure_mark(
+                OverviewSection::Releases,
+                error,
+                self.releases.is_unavailable(),
+                self.releases.is_denied(),
+                "overview-releases",
+                cx,
+            ));
         } else if let Some(error) = latest_failed {
-            row = row.child(self.retry(OverviewSection::Releases, error, cx));
+            row = row.child(self.failure_mark(
+                OverviewSection::Releases,
+                error,
+                latest_unavailable,
+                false,
+                "overview-latest",
+                cx,
+            ));
         }
-        if list_partial || self.latest.as_ref().is_some_and(SectionState::is_partial) {
+        if summary.is_none()
+            && (list_partial || self.latest.as_ref().is_some_and(SectionState::is_partial))
+        {
             row = row.child(text("Partial", cx));
         }
         if (self.failures[0] && data.is_some())
@@ -344,7 +476,13 @@ impl RepositoryOverview {
                     .tooltip(ui_tooltip(tip))
                     .child(Badge::new("Cached").outline()),
             );
-            if list_failed.is_none() && latest_failed.is_none() {
+            // A retained value plus a permanent size failure cannot be refreshed by repeating the
+            // same bounded read, so only genuinely retryable failures keep that entry.
+            if list_failed.is_none()
+                && latest_failed.is_none()
+                && !self.releases.is_unavailable()
+                && !latest_unavailable
+            {
                 row = row.child(self.retry(
                     OverviewSection::Releases,
                     "Cached snapshot · refresh when online",
@@ -354,7 +492,8 @@ impl RepositoryOverview {
         }
         let count = data
             .filter(|_| !list_partial && !list_historical && !self.failures[0])
-            .map(|data| data.list.releases.len().to_string());
+            .and_then(|data| data.release_count())
+            .map(|count| count.to_string());
         group_with_count(
             "overview-releases",
             title,

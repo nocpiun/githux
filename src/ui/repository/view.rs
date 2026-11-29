@@ -57,28 +57,48 @@ pub(super) fn render(
     let body: AnyElement = match page.tab() {
         RepositoryTab::Issues => page.render_issues(window, cx),
         RepositoryTab::PullRequests => page.render_pulls(window, cx),
-        RepositoryTab::Code => match page.error().cloned() {
-            // A page-level failure replaces the browsing area: an empty tree
-            // would read as "no files", which a failed read never proves.
-            Some(error) if !browsing => {
-                failure_panel("repository-error", &error, page.is_active(), false, cx)
-            }
-            _ => {
-                let tree = tree_column(page, rows, window, cx);
-                let reader = reader_column(page, cx);
+        RepositoryTab::Code => {
+            let content = match page.error().cloned() {
+                // A page-level failure replaces the browsing area: an empty tree
+                // would read as "no files", which a failed read never proves.
+                Some(error) if !browsing => {
+                    failure_panel("repository-error", &error, page.is_active(), false, cx)
+                }
+                _ => {
+                    let tree = tree_column(page, rows, window, cx);
+                    let reader = reader_column(page, cx);
+                    div()
+                        .debug_selector(|| "repository-body".to_string())
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(tree)
+                        .child(reader)
+                        .into_any_element()
+                }
+            };
+            if browsing {
+                // The branch selector scopes exactly this content, so it lives in a Code toolbar
+                // instead of the tab strip: it is absent on every other tab and cannot wrap under
+                // the tabs and cut through their underline at narrow widths.
                 div()
-                    .debug_selector(|| "repository-body".to_string())
+                    .debug_selector(|| "repository-code".to_string())
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .w_full()
-                    .overflow_hidden()
-                    .child(tree)
-                    .child(reader)
+                    .child(code_toolbar(page, cx))
+                    .child(content)
                     .into_any_element()
+            } else {
+                content
             }
-        },
+        }
         _ => div()
             .debug_selector(|| "repository-tab-empty".to_string())
             .flex_1()
@@ -514,6 +534,24 @@ fn repository_actions(
         .into_any_element()
 }
 
+/// Branch selection belongs to the Code content it scopes, not to every tab's
+/// header. Keeping it out of the tab strip also keeps that strip single-line at
+/// narrow widths, so the active tab's underline never wraps through the header.
+fn code_toolbar(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
+    div()
+        .debug_selector(|| "repository-code-toolbar".to_string())
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .px_5()
+        .pb_2()
+        .child(branch_picker(page, cx))
+        .into_any_element()
+}
+
 /// The branch picker, plus an honest line about incomplete branch listings.
 fn branch_picker(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
     let theme = cx.theme();
@@ -616,7 +654,7 @@ fn branch_picker(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> Any
         .debug_selector(|| "repository-branch".to_string())
         .flex()
         .flex_col()
-        .items_end()
+        .items_start()
         .gap_1()
         .flex_none()
         .w(px(220.0))
@@ -636,7 +674,8 @@ fn tab_strip(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElem
     let border = colors.border;
     let small = theme.text_size(TextSize::Sm);
     let active = page.tab();
-    let picker = branch_picker(page, cx);
+    // The branch selector is not part of the tab strip: only Code is branch-scoped and it draws
+    // its own toolbar inside the Code content. The strip therefore no longer needs a picker slot.
     // The band is the shared strip presentation: the selected tab only supplies its measured
     // bounds, so a change moves and resizes one object instead of swapping two.
     let active_index = RepositoryTab::ALL
@@ -667,7 +706,8 @@ fn tab_strip(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElem
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .flex_none()
+                .flex_shrink(1.0)
+                .min_w_0()
                 .px_2()
                 .py_2()
                 .cursor_pointer()
@@ -676,8 +716,9 @@ fn tab_strip(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElem
                 .hover(|style| style.text_color(colors.fg))
                 .child(Icon::new(tab.icon()).size(IconSize::Xs).color(fg))
                 // Width is the active-weight width in both states, so selecting a tab moves no
-                // neighbour and the shared band measures one stable box.
-                .child(crate::ui::tab_underline::TabUnderline::label(
+                // neighbour and the shared band measures one stable box. The label truncates
+                // instead of wrapping the strip when the window is too narrow for every tab.
+                .child(crate::ui::tab_underline::TabUnderline::fitted_label(
                     tab.label(),
                     is_active,
                 ))
@@ -714,27 +755,28 @@ fn tab_strip(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElem
     div()
         .debug_selector(|| "repository-tabs".to_string())
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_2()
         .flex_none()
         .w_full()
+        .min_w_0()
         .px_5()
         .border_b_1()
         .border_color(border)
         .child(
+            // One line, no wrapping: the shared band sits on the selected tab's
+            // own bottom edge, which is also this strip's border. A wrapped strip
+            // would draw that underline between two tab rows instead.
             div()
                 .relative()
                 .flex()
                 .items_center()
+                .flex_1()
                 .min_w_0()
-                .flex_wrap()
                 .gap_2()
                 .children(tabs)
                 .child(band),
         )
-        .child(div().flex_1())
-        .child(picker)
         .into_any_element()
 }
 

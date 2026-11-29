@@ -26,7 +26,7 @@ use crate::domain::account::AccountKey;
 use crate::domain::repository::RepositoryIdentity;
 use crate::domain::repository_extras::{
     ContributorsOutcome, ExtrasIncompleteReason, LanguagesOutcome, LatestReleaseOutcome,
-    ReleasesOutcome,
+    ReleaseSummaryOutcome, ReleasesOutcome,
 };
 use gpui::{App, Window};
 
@@ -84,14 +84,21 @@ impl OverviewBinding {
     }
 }
 
-/// The two Releases observations, kept separate because a 404 latest result is not a list result.
+/// The Releases observations, kept separate because a 404 latest result is not a list result.
+///
+/// Exactly one of `list` and `summary` describes where the count came from: the full REST list
+/// (which also carries every raw release) or the bounded metadata-only summary used when a full
+/// release body exceeds the REST response bound. The summary names the authoritative count that
+/// GitHub reports, so it is never rendered as `Partial` or as zero unless GitHub says zero.
 ///
 /// `latest` is the exact GitHub latest response supplied by the host. The component never infers
 /// latest by sorting the list. `latest_error` is set when the latest request failed while the list
-/// observation is still usable; it does not erase the list.
+/// observation is still usable; it does not erase the list. When a summary is present its own
+/// `latest` wins: the summary answered the same question through one bounded request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleasesData {
-    pub list: ReleasesOutcome,
+    pub list: Option<ReleasesOutcome>,
+    pub summary: Option<ReleaseSummaryOutcome>,
     pub latest: Option<LatestReleaseOutcome>,
     pub latest_error: Option<String>,
     pub historical: bool,
@@ -102,8 +109,22 @@ pub struct ReleasesData {
 impl ReleasesData {
     pub fn new(list: ReleasesOutcome, latest: Option<LatestReleaseOutcome>) -> Self {
         Self {
-            list,
+            list: Some(list),
+            summary: None,
             latest,
+            latest_error: None,
+            historical: false,
+            latest_historical: false,
+            sync_label: None,
+        }
+    }
+
+    /// A metadata-only observation, used when the full list body exceeded the response bound.
+    pub fn from_summary(summary: ReleaseSummaryOutcome) -> Self {
+        Self {
+            list: None,
+            summary: Some(summary),
+            latest: None,
             latest_error: None,
             historical: false,
             latest_historical: false,
@@ -113,13 +134,39 @@ impl ReleasesData {
 
     pub fn with_latest_error(list: ReleasesOutcome, latest_error: impl Into<String>) -> Self {
         Self {
-            list,
+            list: Some(list),
+            summary: None,
             latest: None,
             latest_error: Some(latest_error.into()),
             historical: false,
             latest_historical: false,
             sync_label: None,
         }
+    }
+
+    /// The repository these observations belong to, whichever source produced them.
+    pub fn repository(&self) -> Option<&RepositoryIdentity> {
+        self.summary
+            .as_ref()
+            .map(|summary| &summary.repository)
+            .or_else(|| self.list.as_ref().map(|list| &list.repository))
+            .or_else(|| self.latest.as_ref().map(|latest| &latest.repository))
+    }
+
+    /// The authoritative release count, or `None` when this observation cannot claim one.
+    ///
+    /// A summary count is GitHub's own total for the visible set. A REST list count is only the
+    /// number of entries actually read, so it is reported only for a complete observation.
+    pub fn release_count(&self) -> Option<u64> {
+        if let Some(summary) = &self.summary {
+            return Some(summary.total_count);
+        }
+        self.list
+            .as_ref()
+            .filter(|list| {
+                list.completeness == crate::domain::repository_extras::ExtrasCompleteness::Complete
+            })
+            .map(|list| list.releases.len() as u64)
     }
 
     pub fn with_provenance(
@@ -156,6 +203,21 @@ pub enum SectionState<T, P> {
     Error {
         message: String,
     },
+    /// A read that cannot succeed by repeating the same request: a response larger
+    /// than the fixed safety bound, or an answer the client could not read. It is an
+    /// unknown observation, never a zero or an empty result, and it offers no retry.
+    /// The message explains what happened and the useful next step instead of
+    /// exposing implementation limits.
+    Unavailable {
+        message: String,
+    },
+    /// An authoritative refusal: rejected credential, missing permission or a
+    /// repository this account cannot see. Unlike a transient failure this must
+    /// replace any previously retained value, because that value describes content
+    /// the account was just denied.
+    Denied {
+        message: String,
+    },
 }
 
 impl<T, P> SectionState<T, P> {
@@ -173,6 +235,26 @@ impl<T, P> SectionState<T, P> {
             Self::Error { message } => Some(message),
             _ => None,
         }
+    }
+
+    /// Any failed read, whether or not repeating it could help.
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Error { message } | Self::Unavailable { message } | Self::Denied { message } => {
+                Some(message)
+            }
+            _ => None,
+        }
+    }
+
+    /// A failure that a retry cannot resolve.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
+
+    /// An authoritative refusal that must not keep an older value on screen.
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Denied { .. })
     }
 
     pub fn is_loading(&self) -> bool {
@@ -232,10 +314,18 @@ impl OverviewUpdate {
     }
     pub(crate) fn has_error(&self) -> bool {
         match self {
-            Self::Releases(s) => s.error().is_some(),
-            Self::LatestRelease(s) => s.error().is_some(),
-            Self::Contributors(s) => s.error().is_some(),
-            Self::Languages(s) => s.error().is_some(),
+            Self::Releases(s) => s.failure().is_some(),
+            Self::LatestRelease(s) => s.failure().is_some(),
+            Self::Contributors(s) => s.failure().is_some(),
+            Self::Languages(s) => s.failure().is_some(),
+        }
+    }
+    pub(crate) fn is_denied(&self) -> bool {
+        match self {
+            Self::Releases(s) => s.is_denied(),
+            Self::LatestRelease(s) => s.is_denied(),
+            Self::Contributors(s) => s.is_denied(),
+            Self::Languages(s) => s.is_denied(),
         }
     }
     pub(crate) fn is_historical(&self) -> bool {

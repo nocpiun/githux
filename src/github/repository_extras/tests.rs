@@ -5,8 +5,8 @@ use crate::domain::repository_extras::{
 };
 use crate::github::client::GitHubConfig;
 use crate::network::test_server::{LocalHttpServer, ScriptedResponse};
+use crate::network::transport::{HttpMethod, MockFailure, MockTransport, ReqwestTransport};
 use crate::network::transport::{HttpRequest, Transport, TransportError};
-use crate::network::transport::{MockFailure, MockTransport, ReqwestTransport};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1009,4 +1009,208 @@ async fn contributors_do_not_gain_the_releases_canonical_continuation() {
             if reasons.contains(&ExtrasIncompleteReason::InvalidPagination)
     ));
     assert_eq!(mock.recorded().await.len(), 1);
+}
+
+// ------------------------------------------------ metadata-only release summary --
+
+fn summary_body(count: u64, latest: serde_json::Value) -> String {
+    summary_body_for(42, count, latest)
+}
+
+fn summary_body_for(repository_id: u64, count: u64, latest: serde_json::Value) -> String {
+    serde_json::json!({"data":{"repository":{
+        "fullDatabaseId": repository_id.to_string(),
+        "releases": {"totalCount": count},
+        "latestRelease": latest
+    }}})
+    .to_string()
+}
+
+fn summary_latest(id: u64, tag: &str) -> serde_json::Value {
+    serde_json::json!({
+        "databaseId": id,
+        "tagName": tag,
+        "name": "A release",
+        "url": format!("https://github.com/owner/repo/releases/tag/{tag}"),
+        "isDraft": false,
+        "isPrerelease": false,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "publishedAt": "2026-01-02T00:00:00Z"
+    })
+}
+
+/// The bounded summary asks only for a count and one release's scalar fields. It
+/// must not request bodies or assets, and it carries no write operation.
+#[tokio::test]
+async fn release_summary_asks_for_metadata_only_and_reads_count_and_latest() {
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &summary_body(66, summary_latest(900, "v2.2.12")),
+    )))
+    .await;
+    let outcome = fetch_release_summary(
+        &client(mock.clone()),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.repository, repository());
+    assert_eq!(outcome.total_count, 66);
+    let latest = outcome.latest.expect("the supplied latest release");
+    assert_eq!(latest.id, 900);
+    assert_eq!(latest.tag_name, "v2.2.12");
+    assert!(!latest.draft && !latest.prerelease);
+    let sent = mock.recorded_requests().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, HttpMethod::Post);
+    assert!(sent[0].url.ends_with("/graphql"));
+    let body = sent[0].body.as_deref().unwrap_or_default();
+    for required in [
+        "RepositoryReleaseSummary",
+        "totalCount",
+        "latestRelease",
+        "tagName",
+        "isPrerelease",
+    ] {
+        assert!(body.contains(required), "{required} must be requested");
+    }
+    for forbidden in ["mutation", "assets", "body"] {
+        assert!(
+            !body.contains(forbidden),
+            "{forbidden} must not be requested"
+        );
+    }
+}
+
+#[tokio::test]
+async fn release_summary_null_latest_keeps_an_authoritative_count() {
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &summary_body_for(repository().id(), 3, serde_json::Value::Null),
+    )))
+    .await;
+    let outcome = fetch_release_summary(
+        &client(mock),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.total_count, 3, "a count is not a latest release");
+    assert!(outcome.latest.is_none());
+}
+
+#[tokio::test]
+async fn release_summary_rejects_another_repository_and_graphql_errors() {
+    // Wrong numeric identity: the answer belongs to another repository.
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &summary_body_for(43, 0, serde_json::Value::Null),
+    )))
+    .await;
+    let error = fetch_release_summary(
+        &client(mock),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RepositoryExtrasError::InvalidResponse { .. }
+    ));
+
+    // A GraphQL error leaves the count untrustworthy: it is a failure, never zero.
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &serde_json::json!({
+            "data": null,
+            "errors": [{"type": "FORBIDDEN", "path": ["repository", "releases"]}]
+        })
+        .to_string(),
+    )))
+    .await;
+    let error = fetch_release_summary(
+        &client(mock),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap_err();
+    // An authoritative refusal stays a typed GitHub error, not an empty or size answer.
+    assert_eq!(error, RepositoryExtrasError::GitHub(GitHubError::Forbidden));
+    assert!(!is_response_limit(&error));
+}
+
+#[tokio::test]
+async fn release_summary_response_limit_is_a_permanent_failure_not_an_empty_result() {
+    let mut huge = summary_body_for(repository().id(), 7, serde_json::Value::Null);
+    // Pad past the 128 KiB receive bound with an unknown field, not a release body.
+    huge.push_str(&" ".repeat(super::release_summary::RELEASE_SUMMARY_RESPONSE_BYTES + 1));
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(200, &huge))).await;
+    let error = fetch_release_summary(
+        &client(mock),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(is_response_limit(&error), "{error:?}");
+}
+
+/// The repository identity is a GraphQL `BigInt` string, so a numeric id above
+/// `i32::MAX` must match exactly instead of being truncated through an `Int`.
+#[tokio::test]
+async fn release_summary_identity_stays_exact_above_i32_max() {
+    let large = RepositoryIdentity {
+        id: 4_294_967_311,
+        locator: RepositoryLocator::new("owner", "repo").unwrap(),
+    };
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &summary_body_for(large.id(), 2, serde_json::Value::Null),
+    )))
+    .await;
+    let outcome = fetch_release_summary(
+        &client(mock.clone()),
+        &token(),
+        &large,
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.repository.id, large.id);
+    assert_eq!(outcome.total_count, 2);
+
+    // The same answer for a different numeric repository is rejected.
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(response(
+        200,
+        &summary_body_for(large.id(), 2, serde_json::Value::Null),
+    )))
+    .await;
+    let error = fetch_release_summary(
+        &client(mock),
+        &token(),
+        &repository(),
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RepositoryExtrasError::InvalidResponse { .. }
+    ));
 }

@@ -1,6 +1,6 @@
 # 仓库顶部资料 low-level API
 
-更新：2026-11-27（Releases 规范续页）；其余内容截至 2026-10-25。已实现 R4 顶部信息栏的独立 Releases、Contributors、Languages REST 读取；源码为 `src/github/repository_extras/**` 与 `src/domain/repository_extras.rs`。它们是后续顶部资料的真实数据入口，**不是已接入 data/auth context 或 UI 的业务服务**。本切片没有 Packages、Environments、Release 管理写操作、顶部栏布局、缓存、数据库或高频轮询。
+更新：2026-11-29（概念性的有界 Release 摘要，overview 的正常读取路径）；其余内容截至 2026-11-27。已实现 R4 顶部信息栏的独立 Releases、Contributors、Languages REST 读取；源码为 `src/github/repository_extras/**` 与 `src/domain/repository_extras.rs`。它们是后续顶部资料的真实数据入口，**不是已接入 data/auth context 或 UI 的业务服务**。本切片没有 Packages、Environments、Release 管理写操作、顶部栏布局、缓存、数据库或高频轮询。
 
 ## 方法与返回
 
@@ -44,6 +44,32 @@ let languages = fetch_languages(
 `Link` 只允许同源且留在本资源 path 的绝对 URL；userinfo、fragment、跨源、端口/scheme 变化、循环或畸形链接停止并标 Partial。仓库 locator 沿用已有独立 segment 编码与校验。`build_get` 只对受信源注入 PAT，既有传输只跟随同源重定向；没有跟随响应体里的 URL。
 
 Releases 额外接受 GitHub 的真实续页形状：初始 `GET /repos/{owner}/{repo}/releases` 的 `rel="next"` 可能指向 `/repositories/{repository_id}/releases`（公开观测见 `cli/cli` 等仓库）。只放行由**当前读取的仓库 id** 与同一资源 `releases` 生成的规范 path，其余 id、其他资源、`/repositories/{id}` 本身及跨源/userinfo/fragment 仍判 `InvalidPagination` 或 `UntrustedPagination`。该 allowlist 只传给 Releases；Contributors/latest/languages 仍要求与初始 path 完全一致，等真实观测到同类续页再单独放行。
+
+## 有界 Release 摘要（overview 正常路径）
+
+`fetch_release_summary(&client, &pat, &repository, cancel)` 是仓库概览 Releases 段的**正常读取**：
+单次只读 GraphQL 查询，取 `repository.fullDatabaseId`、`releases(first:1){totalCount}` 和
+`latestRelease{databaseId tagName name url isDraft isPrerelease createdAt publishedAt}`。响应上限
+`RELEASE_SUMMARY_RESPONSE_BYTES = 128 KiB`（`ProfileLimits.response_bytes`），只请求标量字段，
+不取正文、资产或 raw 对象。
+
+- 计数语义：`totalCount` 是 GitHub 自己报告的、本次授权可见的 Release 总数；不是本地翻页长度。
+- latest 语义：用 GitHub 的 `latestRelease` 选择，不从列表顺序推断；`null` 只表示没有可用 latest。
+- 身份：`fullDatabaseId` 是 GraphQL BigInt 字符串，按 `u64` 精确解析并与 `RepositoryIdentity.id`
+  比较，`src/github/repository_issues.rs` 已是同一契约；`Release` 本身没有 `fullDatabaseId`，
+  版本标识仍用它自己的数值 `databaseId`。
+- 错误分类沿用既有 GraphQL 规则：Unauthorized/Forbidden/NotFound/SSO 落为 typed `GitHubError`
+  （权威拒绝），限流归类为可重试；未知类型是 `InvalidResponse`。`RepositoryExtrasError::Summary`
+  保留传输层 GraphQL 错误，`is_response_limit` 识别固定大小上限。
+- 边界：本函数不改变 `fetch_releases`/`fetch_latest_release` 的完整 raw REST 契约，它们继续服务
+  自己的调用方；摘要只是概览所需的投影，不写、不跟随重定向、不下载资产。
+- 持久化：摘要以独立缓存键 `repository-release-summary-v1` 记录其 HTTP exchange。旧版本保存的
+  `repository-releases`/`repository-latest-release` 快照不被删除，离线仍按历史值回放；新在线读取
+  只写摘要键，因此一个已知过大的完整列表不会在每次打开/刷新时被重复传输。
+
+测试使用合成 GraphQL 响应与 MockTransport：查询形状（只要 count/latest 标量、无 mutation/正文/
+资产）、`null` latest、身份不符、GraphQL 拒绝分类、以及超过 128 KiB 的合成响应（`is_response_limit`
+为真，绝不返回空值）。真实账户、私有可见性与线上 schema 变化仍需单独联调。
 
 ## 刷新验证器与后续 data/UI 整合
 
