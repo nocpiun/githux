@@ -119,13 +119,14 @@ Markdown 阅读使用 `src/ui/reader/markdown/` 内由 Githux 单独维护的组
 README 中常见的原始 HTML 由本地 `src/ui/reader/markdown/html.rs` 规范化后交给同一套 `Block`/`Inline` 渲染，不再作为惰性文本显示。规则按 WHATWG HTML 的语法/分词章节实现，不引入 HTML 解析依赖；解析只产生节点树，URL 从不在这里解析。
 
 - 注释（`<!-- ... -->`，含跨行、行内）与 `<!doctype>`、处理指令一律丢弃，不进入可见正文、文档模型或复制文本。
-- 容器与结构：`div`/`section`/`article`/`p`/`center`/`details`/`summary`/`figure` 等展开为段落；`h1`–`h6` 成为标题并进入导航索引；`ul`/`ol`/`li` 成为真实列表；`blockquote`、`hr`、`br` 分别成为引用、分隔线、换行。
+- 容器与结构：`div`/`section`/`article`/`p`/`center`/`figure` 等展开为段落；`h1`–`h6` 成为标题并进入导航索引；`ul`/`ol`/`li` 成为真实列表；`blockquote`、`hr`、`br` 分别成为引用、分隔线、换行。
+- 折叠披露（`<details>` / `<summary>`，2026-11-30）：`<details>` 映射为 `Block::Details`（按先序遍历分配稳定文档内 `id`，嵌套深度上限 32 层，超深展平），默认折叠，仅在存在 HTML 布尔属性 `open` 时默认展开。支持单块 HTML 与跨空行混合 Markdown（段落、GFM 表格、链接、emoji、列表及嵌套 `<details>`，如 Codex Review Summary 评论形态）；`<summary>` 保留原有行内格式（不强制整行加粗），缺失或为空时回退为 `"Details"`；未闭合标签在容器（引用/列表项/脚注）或文档末尾自动闭合，孤立 `</details>` 忽略，孤立 `<summary>` 退化为普通段落，`<script>`/`<style>`/`<template>` 内的 `<details>` 整段丢弃且事件属性忽略。渲染器在 summary 左侧绘制折叠三角（`▸`/`▾`），点击或键盘焦点（`Tab` + `Enter`/`Space`）独立切换对应披露而不影响兄弟或嵌套状态；点击 summary 内的链接只导航不切换，拖选 summary 文本不触发切换。`DocText` 与渲染器共用同一份展开状态，折叠正文不进入选区与复制文本；切换时在虚拟列表（`Default`/`Repository`）调用 `remeasure_items`、在自然高度（`Flow`/`FlushFlow`）经 `on_layout_changed` 通知宿主重算滚动范围。普通重绘保持展开状态，文档切换（`reset` / `ReaderView::show`）清空旧状态，不跨文档串态。
 - 行内语义：`strong`/`b`、`em`/`i`、`del`/`s`、`code`/`kbd`/`samp`、`a href`、`img src` 映射为与 Markdown 相同的样式、链接和图片块（非 Ready 图片不绘制，与 Markdown 图片一致）。`<img>` 只产生 `Block::Image`，URL 仍由 `links::resolve` 与图片管线判定；`width`/`height` 属性解析为可选尺寸提示（仅正整像素，百分比/单位忽略）随图片块传递到渲染层。
 - 图片呈现：纯图片段落保留为可换行的同一行组，空行分隔各组；图片成功时保留 alpha 与原生/作者请求大小，不强制 alt 图注；任何非 Ready 项先登记需求再从可见图片行移除，不为其保留 gap、占位或面板。常见 `align="center"` 容器对段落和图片行生效，随后仍按段落分为独立虚拟项，标题/选择的顶层块映射随之重建。混合文字与图片的行盒布局仍有下文限制。
 - 表格：`table`/`thead`/`tbody`/`tr`/`th`/`td` 转成 `Block::Table`；首行全为 `th` 时作为表头，否则第一行提升为表头；`align` 属性或 `style="text-align:..."` 决定列对齐；单元格内的块级内容按行内文本展平。补齐空单元格前检查总预算（含表头最多 65,536 格），超宽×超长的表格回退为按行文本，避免二次内存膨胀。
 - 代码：`pre`/`code` 成为围栏代码块（`class="language-x"` 取语言）；Markdown 行内代码与围栏代码中的 HTML 原样保留，因为它们是 `Code`/`CodeBlock` 事件而非 HTML 事件。
 - 安全：`script`/`style`/`template`/`iframe`/`object`/`embed`/`head`/`title`/`textarea` 等整段丢弃（含开闭标签之间作为独立事件到达的正文，也含空行把块级 HTML 截断后继续出现的 Markdown 内容；丢弃元素前后的可见内容仍保留，列表/引用开闭正常平衡），事件处理属性只被忽略，绝不回写原始 HTML；实体按常见命名引用与数值引用解码，未知或畸形实体保留字面文本，`&nbsp;` 等 Unicode 空白不会被折叠成普通空格。
-- 明确不支持：除上述居中子集外的 HTML/CSS 页面布局；`colspan`/`rowspan`；直接嵌入 Markdown HTML 树中的 SVG/MathML（图片响应的受限 SVG 解码另见 README 图片契约）；`<details>` 的折叠交互（默认全部展开）；未闭合标签按容错规则丢弃或展开。元素树嵌套深度上限 256 层，更深的标签被展平（文本保留、额外标签丢弃），以避免小体积输入触发递归栈溢出。复杂嵌套或表格跨度会退化为内容保留的近似排版。
+- 明确不支持：除上述居中子集外的 HTML/CSS 页面布局；`colspan`/`rowspan`；直接嵌入 Markdown HTML 树中的 SVG/MathML（图片响应的受限 SVG 解码另见 README 图片契约）；未闭合标签按容错规则丢弃或展开。元素树嵌套深度上限 256 层，更深的标签被展平（文本保留、额外标签丢弃），以避免小体积输入触发递归栈溢出。复杂嵌套或表格跨度会退化为内容保留的近似排版。
 
 ## 滚动条（共享核心）
 
