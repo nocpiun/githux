@@ -61,6 +61,8 @@ pub mod repository;
 pub mod repository_overview;
 pub mod repository_pulls;
 pub(crate) mod scroll;
+// Explicit Latin/CJK font runs for code-styled text (exactly one family per run).
+pub(crate) mod script_runs;
 pub(crate) mod settings;
 pub(crate) mod shell_refresh;
 mod sidebar;

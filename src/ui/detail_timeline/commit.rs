@@ -11,6 +11,7 @@ use crate::domain::issue_detail::{IssueAuthor, TimelineEvent};
 use crate::ui::{
     avatar::{AvatarShape, AvatarSlot},
     badge::Badge,
+    script_runs,
     tooltip::ui_tooltip,
 };
 
@@ -24,6 +25,9 @@ pub(super) fn render(
     let theme = cx.theme();
     let text_size = theme.text_size(TextSize::Xs);
     let mono = theme.mono_family.clone();
+    // The CJK half of a subject must come from the bundled app family itself, not from the
+    // theme's UI family name resolved against the system collection.
+    let ui = gpui::SharedString::from(crate::platform::fonts::UI_FAMILY);
     let muted = theme.colors.fg_muted;
     let foreground = theme.colors.fg;
     // Older snapshots only have the Git author name and subject.
@@ -51,6 +55,12 @@ pub(super) fn render(
         cx,
     );
     let subject = event.detail.as_deref().unwrap_or("Commit");
+    // A commit subject is code-styled, but GitHub subjects mix Latin and Chinese. GPUI's Windows
+    // fallback list only reads the system collection, so Chinese would come from an installed OS
+    // face instead of the bundled UI font. Shape each script with its own explicit run: Google
+    // Sans Code for Latin/code text, Githux UI for Han and CJK punctuation. The surrounding text
+    // style still supplies size, line height and native truncation.
+    let runs = script_runs::runs(subject, &ui, &mono, foreground);
     let subject_id = format!("{id}-subject");
     let verified_id = format!("{id}-verified");
     div()
@@ -77,7 +87,7 @@ pub(super) fn render(
                 .font_family(mono)
                 .text_color(foreground)
                 .tooltip(ui_tooltip(subject.to_owned()))
-                .child(subject.to_owned()),
+                .child(gpui::StyledText::new(subject.to_owned()).with_runs(runs)),
         )
         .when(
             event.commit.as_ref().and_then(|commit| commit.verified) == Some(true),

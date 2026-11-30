@@ -500,3 +500,140 @@ fn row_acceptance_bundled_native_fonts() {
     );
     check_rendered_rows(&mut cx, Some(native_text));
 }
+
+fn hex_of(color: gpui::Hsla) -> u32 {
+    let rgba = gpui::Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+}
+
+/// The selected row's own `active` fill must reach its left edge, and no narrow quad may be
+/// painted on top of that edge. The removed Home marker was a 2.5px accent bar there, so this
+/// reads the painted frame instead of trusting the deleted style call.
+fn assert_selection_fill_owns_left_edge(
+    cx: &mut VisualTestContext,
+    row: gpui::Bounds<gpui::Pixels>,
+    active: gpui::Hsla,
+) {
+    let scale = cx.update(|window, _| window.scale_factor());
+    let row = row.scale(scale);
+    let active_hex = hex_of(active);
+    let mut fill_painted = false;
+    cx.update(|window, _| {
+        for quad in window.painted_quads() {
+            let bounds = quad.bounds;
+            let visible = bounds.intersect(&quad.content_mask.bounds);
+            if visible.size.width <= gpui::ScaledPixels(0.0)
+                || visible.size.height <= gpui::ScaledPixels(0.0)
+            {
+                continue;
+            }
+            if bounds.top() >= row.bottom() || bounds.bottom() <= row.top() {
+                continue;
+            }
+            if (bounds.left().0 - row.left().0).abs() > 1.0 {
+                continue;
+            }
+            assert!(
+                bounds.size.width.0 > 3.0 * scale,
+                "selected row paints a narrow left-edge marker: {bounds:?}"
+            );
+            if let Some(background) = quad.background.as_solid()
+                && background.a > 0.0
+                && hex_of(background) == active_hex
+                && bounds.size.width.0 >= row.size.width.0 - 1.0
+            {
+                fill_painted = true;
+            }
+        }
+    });
+    assert!(
+        fill_painted,
+        "the selected row's own fill must reach its left edge"
+    );
+}
+
+/// Owner items 6 and 13: no selection marker at the Home row's left edge, and the label pill gains
+/// the same 2 logical px per side as the shared detail chip while keeping its 17px height.
+#[gpui::test]
+fn selected_home_row_has_no_edge_marker_and_label_pills_gain_two_side_pixels(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    cx.update(|cx| {
+        bundled_fonts::register(cx).unwrap();
+        ely_core::theme::Theme::update(cx, |theme| {
+            theme.font_family = bundled_fonts::UI_FAMILY.into();
+            theme.mono_family = bundled_fonts::CODE_FAMILY.into();
+        });
+    });
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        ThemedHome(cx.new(|cx| HomeView::new(binding(), 1, window, cx)))
+    });
+    let view = host.read_with(cx, |host, _| host.0.clone());
+    cx.update(|window, _| window.activate_window());
+    let mut item = home_item(0, HomeItemKind::PullRequest);
+    item.title = "Panel support".into();
+    item.number = 594;
+    item.metadata.labels = Some(vec![crate::domain::work_item::RowLabel {
+        name: "enhancement".into(),
+        color: Some("0e8a16".into()),
+    }]);
+    view.update(cx, |view, cx| {
+        assert!(view.apply_home(
+            &binding(),
+            1,
+            home_outcome(vec![item], HomeReadiness::Complete),
+            cx
+        ));
+    });
+    cx.simulate_resize(size(px(1180.0), px(700.0)));
+    cx.run_until_parked();
+    cx.update(|window, cx| view.update(cx, |view, cx| view.select(Column::Home, 0, window, cx)));
+    cx.run_until_parked();
+
+    let row = bounds("home-item-row-0", cx);
+    assert_eq!(row.size.height, px(56.0));
+    let active = cx.update(|_, cx| cx.theme().colors.active);
+    assert_selection_fill_owns_left_edge(cx, row, active);
+
+    let chip = bounds("home-item-row-0-label-0", cx);
+    assert_eq!(
+        chip.size.height,
+        px(17.0),
+        "the list pill keeps its existing height"
+    );
+    let label = "enhancement";
+    let shaped = cx.update(|window, cx| {
+        let run = gpui::TextRun {
+            len: label.len(),
+            font: gpui::Font {
+                family: bundled_fonts::UI_FAMILY.into(),
+                weight: gpui::FontWeight::MEDIUM,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        window
+            .text_system()
+            .layout_line(
+                label,
+                cx.theme()
+                    .text_size(TextSize::Xs)
+                    .to_pixels(window.rem_size()),
+                &[run],
+                None,
+            )
+            .width
+    });
+    // 1px border on each side, then the 0.375rem (6px) side padding: 0.25rem before, plus 2px.
+    let padding = (chip.size.width - shaped - px(2.0)) / 2.0;
+    assert!(
+        (padding - px(6.0)).abs() <= px(0.5),
+        "label pill side padding must be 6 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+    );
+    assert!(
+        (chip.center().y - bounds("home-item-row-0", cx).center().y).abs() <= px(17.0),
+        "label pill stays inside its row"
+    );
+}

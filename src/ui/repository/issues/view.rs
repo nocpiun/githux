@@ -384,7 +384,6 @@ fn issue_row(
             updated_tooltip,
             aria: format!("Issue #{number} {}, {}", item.title, status.label),
             selected,
-            show_selected_bar: false,
             on_row_click: None,
             on_title_click: Some(Rc::new(move |_, window, cx| open(window, cx))),
         },

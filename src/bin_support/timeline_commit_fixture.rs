@@ -8,6 +8,17 @@ pub const AVATAR_ID: u64 = 41898282;
 pub const AVATAR_URL: &str = "https://avatars.githubusercontent.com/in/15368?v=4";
 pub const UNSIGNED_NODE: &str = "fixture-unsigned-commit";
 const UNSIGNED_SHA: &str = "1111111111111111111111111111111111111111";
+/// Mixed Chinese/Latin subject: the timeline must shape the Han text with the bundled UI family
+/// and the Latin text with the code family, without either of them falling back to an OS font.
+pub const UNSIGNED_SUBJECT_HEAD: &str = "docs: 描述 timeline 的中英文混排提交标题";
+
+pub fn unsigned_subject() -> String {
+    format!(
+        "{} {}",
+        UNSIGNED_SUBJECT_HEAD,
+        "with a long subject ".repeat(20)
+    )
+}
 
 pub fn signed() -> Value {
     json!({
@@ -23,7 +34,7 @@ pub fn unsigned() -> Value {
     json!({
         "event": "committed", "node_id": UNSIGNED_NODE, "sha": UNSIGNED_SHA,
         "author": {"name": "Fixture Contributor"},
-        "message": format!("docs: describe the timeline {}", "with a long subject ".repeat(20)),
+        "message": unsigned_subject(),
         "verification": {"verified": false, "reason": "unsigned"}
     })
 }
