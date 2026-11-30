@@ -401,7 +401,7 @@ fn hex_of(color: gpui::Hsla) -> u32 {
 /// The actual state chip paints one solid quad whose border color equals its background fill.
 fn assert_state_chip_paints_one_solid_fill(
     cx: &mut VisualTestContext,
-    selector: &str,
+    selector: &'static str,
     visual: crate::ui::work_item_visuals::StateVisual,
 ) {
     let bounds = cx
@@ -562,10 +562,40 @@ fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestApp
         name: "widgets".into(),
         number: 3226,
     };
+    macro_rules! selectors {
+        ($prefix:literal) => {
+            (
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-0-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-reference-avatar"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-state"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-1-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-login"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-state"),
+                ],
+                [
+                    concat!($prefix, "-event-referenced-referenced:852"),
+                    concat!($prefix, "-event-referenced-referenced:852-login"),
+                    concat!($prefix, "-event-referenced-referenced:852-title"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-3-unavailable"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-state"),
+                ],
+            )
+        };
+    }
     let mut tabs = None;
-    for (prefix, origin) in [
+    for (selectors, origin) in [
         (
-            "issue",
+            selectors!("issue"),
             Route::Issue {
                 namespace: "alice".into(),
                 name: "demo".into(),
@@ -573,7 +603,7 @@ fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestApp
             },
         ),
         (
-            "pr",
+            selectors!("pr"),
             Route::PullRequest {
                 namespace: "alice".into(),
                 name: "demo".into(),
@@ -588,63 +618,76 @@ fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestApp
             cx.run_until_parked();
         };
         navigate(origin.clone(), cx);
-        let first = format!("{prefix}-event-cross-referenced-page-1-0");
-        let second = format!("{prefix}-event-cross-referenced-page-1-1");
-        let bounds = |cx: &mut VisualTestContext, selector: &str| {
+        let (
+            [
+                issue_title,
+                issue_metadata,
+                issue_number,
+                issue_avatar,
+                issue_badge,
+            ],
+            [pr_title, pr_metadata, pr_number, pr_actor, pr_badge],
+            [commit, commit_login, commit_title],
+            [unavailable, unavailable_title, unavailable_state],
+        ) = selectors;
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
             cx.debug_bounds(selector)
                 .unwrap_or_else(|| panic!("missing {selector}"))
         };
-        wait_for_bounds(
-            cx,
-            if prefix == "issue" {
-                "issue-event-cross-referenced-page-1-0-title"
-            } else {
-                "pr-event-cross-referenced-page-1-0-title"
-            },
-        );
-        let title = bounds(cx, &format!("{first}-title"));
-        let metadata = bounds(cx, &format!("{first}-metadata"));
-        let number = bounds(cx, &format!("{first}-number"));
-        let avatar = bounds(cx, &format!("{first}-reference-avatar"));
-        let badge = bounds(cx, &format!("{first}-state"));
+        wait_for_bounds(cx, issue_title);
+        let title = bounds(cx, issue_title);
+        let metadata = bounds(cx, issue_metadata);
+        let number = bounds(cx, issue_number);
+        let avatar = bounds(cx, issue_avatar);
+        let badge = bounds(cx, issue_badge);
         assert!(metadata.bottom() < title.top() && number.top() >= title.bottom());
         assert!(avatar.left() >= metadata.left() && avatar.bottom() <= metadata.bottom());
         assert!(title.right() < badge.left());
-        assert!(number.bottom() < bounds(cx, &format!("{second}-metadata")).top());
-        let commit = format!("{prefix}-event-referenced-referenced:852");
-        assert!(bounds(cx, &format!("{second}-number")).bottom() < bounds(cx, &commit).top());
-        assert!(cx.debug_bounds(&format!("{commit}-login")).is_some());
-        assert!(cx.debug_bounds(&format!("{commit}-title")).is_none());
-        let absent = format!("{prefix}-event-cross-referenced-page-1-3");
-        assert!(bounds(cx, &format!("{absent}-unavailable")).top() > bounds(cx, &commit).bottom());
-        assert!(cx.debug_bounds(&format!("{absent}-title")).is_none());
-        assert!(cx.debug_bounds(&format!("{absent}-state")).is_none());
-        for (row, visual) in [
-            (&first, crate::ui::work_item_visuals::StateVisual::Completed),
-            (&second, crate::ui::work_item_visuals::StateVisual::Open),
-        ] {
-            assert_state_chip_paints_one_solid_fill(cx, &format!("{row}-state"), visual);
-        }
-        let mut opened = Vec::new();
-        for (selector, target) in [
-            (format!("{first}-title"), &issue),
-            (format!("{second}-title"), &pr),
-        ] {
-            let target_bounds = bounds(cx, &selector);
-            cx.simulate_click(target_bounds.center(), gpui::Modifiers::none());
-            cx.run_until_parked();
-            assert_eq!(&shell.read_with(cx, |shell, _| shell.route()), target);
-            wait_for_bounds(
-                cx,
-                if target == &issue {
-                    "issue-detail-body"
-                } else {
-                    "pr-conversation-body"
-                },
-            );
-            opened.push(shell.read_with(cx, |shell, _| shell.active_tab_id()));
-            navigate(origin.clone(), cx);
-        }
+        assert!(number.bottom() < bounds(cx, pr_metadata).top());
+        assert!(bounds(cx, pr_number).bottom() < bounds(cx, commit).top());
+        assert!(cx.debug_bounds(commit_title).is_none());
+        assert!(bounds(cx, unavailable).top() > bounds(cx, commit).bottom());
+        assert!(cx.debug_bounds(unavailable_title).is_none());
+        assert!(cx.debug_bounds(unavailable_state).is_none());
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            issue_badge,
+            crate::ui::work_item_visuals::StateVisual::Completed,
+        );
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            pr_badge,
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+
+        click_selector(cx, commit_login);
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::profile("bob", None)
+        );
+        navigate(origin.clone(), cx);
+        click_selector(cx, issue_title);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), issue);
+        wait_for_bounds(cx, "issue-detail-body");
+        let issue_tab = shell.read_with(cx, |shell, _| shell.active_tab_id());
+        navigate(origin.clone(), cx);
+
+        // Focus the adjacent actor without clicking through, then use the next Tab stop.
+        let actor = bounds(cx, pr_actor).center();
+        let number = bounds(cx, pr_number).center();
+        cx.simulate_mouse_down(actor, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(number, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), origin);
+        assert!(bounds(cx, pr_title).bottom() <= number.y);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr);
+        wait_for_bounds(cx, "pr-conversation-body");
+        let opened = (
+            issue_tab,
+            shell.read_with(cx, |shell, _| shell.active_tab_id()),
+        );
         if let Some(tabs) = &tabs {
             assert_eq!(tabs, &opened);
         } else {
@@ -1035,7 +1078,9 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContext) {
+fn pr_cached_refresh_failure_surfaces_above_body_and_replays_timeline_references(
+    cx: &mut TestAppContext,
+) {
     setup(cx);
     let temp = tempfile::tempdir().unwrap();
     let clock = tokio::runtime::Builder::new_current_thread()
@@ -1083,13 +1128,13 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
             );
         });
-        wait_for_bounds(cx, "pr-comment-701");
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
     }
     clock.block_on(first.accounts.close()).unwrap();
 
@@ -1108,7 +1153,7 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
@@ -1123,6 +1168,21 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
         assert!(
             failure.bottom() <= body.top(),
             "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
+        );
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            "pr-event-cross-referenced-page-1-1-state",
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+        click_selector(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::PullRequest {
+                namespace: "fork".into(),
+                name: "widgets".into(),
+                number: 3226
+            }
         );
     }
     clock.block_on(second.accounts.close()).unwrap();
