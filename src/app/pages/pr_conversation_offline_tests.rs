@@ -443,7 +443,10 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
 fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
     use crate::data::pr_conversation::ConversationSession;
     use crate::domain::{
-        issue_detail::IssueLocator, pr_conversation::Target, repository::RepositoryLocator,
+        issue_detail::{IssueLocator, TimelineEntry},
+        pr_conversation::Target,
+        reactions::Reaction,
+        repository::RepositoryLocator,
     };
     use crate::github::issue_detail::IssueDetailLimits;
 
@@ -478,22 +481,40 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
             )
         };
         let first = refresh_comments(None).await.result.unwrap();
-        assert!(matches!(&cached().await.unwrap().comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
+        let assert_first_page = |entries: &[TimelineEntry]| {
+            let [
+                TimelineEntry::Comment(comment),
+                TimelineEntry::Event(review),
+                TimelineEntry::Event(unavailable),
+            ] = entries
+            else {
+                panic!("unexpected first-page activity: {entries:?}");
+            };
+            assert_eq!(comment.id, 501);
+            assert_eq!(comment.reactions[&Reaction::Eyes], 6);
+            assert_eq!(review.reactions[&Reaction::Rocket], 17);
+            assert!(unavailable.reactions.is_empty());
+        };
+        assert_first_page(&cached().await.unwrap().comments.unwrap().entries);
 
         let continuation = |mode| {
             harness.transport.mode.store(mode, Ordering::Release);
             conversation.refresh_comments(
-                scope.clone(), first.collection, first.page.value.next.clone(),
-                IssueDetailLimits::default(), CancellationToken::default(), true,
+                scope.clone(),
+                first.collection,
+                first.page.value.next.clone(),
+                IssueDetailLimits::default(),
+                CancellationToken::default(),
+                true,
             )
         };
         assert!(continuation(ONLINE).await.result.is_ok());
-        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 5);
+        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 6);
         let no_store_append = continuation(NO_STORE_FAILURE).await;
         assert!(no_store_append.no_store && no_store_append.result.is_err());
         let retained = cached().await.unwrap().comments.unwrap();
         assert!(retained.partial);
-        assert_eq!(retained.entries.len(), 2);
+        assert_first_page(&retained.entries);
 
         harness.transport.mode.store(UPDATED, Ordering::Release);
         let replacement = refresh_comments(first.collection).await.result.unwrap();
@@ -503,7 +524,7 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
                 .entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    crate::domain::issue_detail::TimelineEntry::Comment(comment) => Some(comment.id),
+                    TimelineEntry::Comment(comment) => Some(comment.id),
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
@@ -572,6 +593,6 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
         );
         let restored = conversation.cached(limits, cancel).await.unwrap();
         assert_eq!(restored.reading.body.as_deref(), Some("Original PR body"));
-        assert!(matches!(&restored.comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
+        assert_first_page(&restored.comments.unwrap().entries);
     });
 }
