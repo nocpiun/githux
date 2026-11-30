@@ -47,6 +47,21 @@ const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, 
   }
 }";
 
+const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, last: $last, before: $before) {
+      nodes {
+        number title state updatedAt stateReason author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
+      pageInfo { hasPreviousPage startCursor }
+      totalCount
+    }
+  }
+}";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IssueFilter {
     #[default]
@@ -75,8 +90,15 @@ pub(crate) struct IssueCursor {
     repository: RepositoryIdentity,
     filter: IssueFilter,
     endpoint: String,
-    after: String,
+    position: IssuePosition,
     page: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub(crate) enum IssuePosition {
+    After(String),
+    Before { cursor: String, count: u64 },
+    Tail(u64),
 }
 
 impl IssueCursor {
@@ -84,8 +106,20 @@ impl IssueCursor {
         self.page
     }
 
-    pub(crate) fn after(&self) -> &str {
-        &self.after
+    pub(crate) fn position(&self) -> &IssuePosition {
+        &self.position
+    }
+
+    pub(crate) fn is_backward(&self) -> bool {
+        !matches!(self.position, IssuePosition::After(_))
+    }
+
+    fn at(&self, page: usize, position: IssuePosition) -> Self {
+        Self {
+            page,
+            position,
+            ..self.clone()
+        }
     }
 }
 
@@ -105,6 +139,8 @@ pub(crate) struct IssueRow {
 pub(crate) struct IssuePage {
     pub rows: Vec<IssueRow>,
     pub next: Option<IssueCursor>,
+    pub previous: Option<IssueCursor>,
+    pub tail: Option<IssueCursor>,
     pub partial: bool,
     pub total_count: Option<u64>,
 }
@@ -157,8 +193,10 @@ struct Count {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
-    has_next_page: bool,
+    has_next_page: Option<bool>,
     end_cursor: Option<String>,
+    has_previous_page: Option<bool>,
+    start_cursor: Option<String>,
 }
 
 pub(crate) async fn fetch(
@@ -209,18 +247,37 @@ async fn fetch_projection(
             field: "issue cursor identity",
         });
     }
-    let after = cursor.map(IssueCursor::after);
+    let (after, before, expected_count, size) = match cursor.map(IssueCursor::position) {
+        Some(IssuePosition::After(after)) => (Some(after.as_str()), None, None, PER_PAGE),
+        Some(IssuePosition::Before { cursor, count }) => {
+            (None, Some(cursor.as_str()), Some(*count), PER_PAGE)
+        }
+        Some(IssuePosition::Tail(count)) => {
+            let size = ((*count - 1) % PER_PAGE as u64 + 1) as usize;
+            (None, None, Some(*count), size)
+        }
+        None => (None, None, None, PER_PAGE),
+    };
+    let backward = cursor.is_some_and(IssueCursor::is_backward);
+    let mut variables = json!({
+        "owner": repository.locator().owner(),
+        "name": repository.locator().name(),
+        "states": [filter.state()],
+    });
+    let projection = if backward {
+        variables["last"] = json!(size);
+        variables["before"] = json!(before);
+        BACKWARD_QUERY
+    } else {
+        variables["first"] = json!(size);
+        variables["after"] = json!(after);
+        projection
+    };
     let outcome = run_query(
         client,
         token,
         projection,
-        &json!({
-            "owner": repository.locator().owner(),
-            "name": repository.locator().name(),
-            "states": [filter.state()],
-            "first": PER_PAGE,
-            "after": after,
-        }),
+        &variables,
         &ProfileLimits {
             response_bytes: 256 * 1024,
             ..Default::default()
@@ -278,11 +335,18 @@ async fn fetch_projection(
         .map_err(|_| invalid_response("invalid issues connection response"))?;
     let result = result.ok_or(GitHubError::NotFound)?;
     if result.full_database_id.parse::<u64>() != Ok(repository.id())
-        || result.issues.nodes.len() > PER_PAGE
+        || result.issues.nodes.len() > size
     {
         return Err(invalid_response(
             "invalid issues connection identity or size",
         ));
+    }
+    if expected_count.is_some_and(|expected| expected != result.issues.total_count)
+        || (backward && result.issues.nodes.len() != size)
+    {
+        return Err(RepositoryError::InvalidInput {
+            field: "changed issue count",
+        });
     }
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
@@ -311,7 +375,15 @@ async fn fetch_projection(
         return Err(invalid_response("inconsistent issues connection count"));
     }
     let info = result.issues.page_info;
-    let next = if info.has_next_page {
+    let total = result.issues.total_count;
+    let page = cursor.map_or(1, IssueCursor::page);
+    let has_next = if backward {
+        false
+    } else {
+        info.has_next_page
+            .ok_or_else(|| invalid_response("missing issue continuation status"))?
+    };
+    let next = if has_next {
         let after = info
             .end_cursor
             .filter(|value| !value.is_empty() && Some(value.as_str()) != after && !rows.is_empty())
@@ -320,20 +392,52 @@ async fn fetch_projection(
             repository: repository.clone(),
             filter,
             endpoint: endpoint.clone(),
-            after,
-            page: cursor
-                .map_or(1, IssueCursor::page)
+            position: IssuePosition::After(after),
+            page: page
                 .checked_add(1)
                 .ok_or_else(|| invalid_response("issue pagination overflow"))?,
         })
     } else {
         None
     };
+    let previous = if let Some(cursor) = cursor.filter(|_| backward) {
+        // Page one has a canonical first request, so only keep reverse cursors for page 2 onward.
+        if page > 2 {
+            let start = info
+                .start_cursor
+                .filter(|value| {
+                    info.has_previous_page == Some(true)
+                        && !value.is_empty()
+                        && Some(value.as_str()) != before
+                })
+                .ok_or_else(|| invalid_response("invalid reverse issues continuation"))?;
+            Some(cursor.at(
+                page - 1,
+                IssuePosition::Before {
+                    cursor: start,
+                    count: total,
+                },
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tail = next
+        .as_ref()
+        .filter(|_| cursor.is_none())
+        .and_then(|cursor| {
+            let last = usize::try_from(total.div_ceil(PER_PAGE as u64)).ok()?;
+            (last >= 2).then(|| cursor.at(last, IssuePosition::Tail(total)))
+        });
     Ok(IssuePage {
         rows,
         next,
+        previous,
+        tail,
         partial: false,
-        total_count: Some(result.issues.total_count),
+        total_count: Some(total),
     })
 }
 

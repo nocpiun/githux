@@ -5,7 +5,7 @@ use super::{
 use crate::data::Scoped;
 use crate::domain::error::GitHubError;
 use crate::domain::repository::{RepositoryError, RepositoryIdentity};
-use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage};
+use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage, IssuePosition};
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{AccessEvent, CacheError};
 
@@ -75,7 +75,7 @@ impl CachedPageReadSession {
         repository: &RepositoryIdentity,
         filter: IssueFilter,
         cancel: CancellationToken,
-    ) -> Option<Vec<IssuePage>> {
+    ) -> Option<(Vec<IssuePage>, Option<CollectionGeneration>)> {
         let first = self
             .repository_issue_page(
                 PageReadMode::Offline,
@@ -120,7 +120,31 @@ impl CachedPageReadSession {
             };
             pages.push(value);
         }
-        Some(pages)
+        Some((pages, collection))
+    }
+
+    pub(crate) async fn repository_issues_cached_page(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: IssueFilter,
+        cursor: &IssueCursor,
+        collection: CollectionGeneration,
+        cancel: CancellationToken,
+    ) -> Result<Option<IssuePage>, PageCacheError<RepositoryError>> {
+        let result = self
+            .repository_issue_page(
+                PageReadMode::Offline,
+                repository,
+                filter,
+                Some(cursor),
+                Some(collection),
+                cancel,
+            )
+            .await?;
+        Ok(match result.value {
+            PageValue::Value { value, .. } => Some(value),
+            PageValue::Miss(_) => None,
+        })
     }
 
     async fn repository_issue_page(
@@ -145,7 +169,10 @@ impl CachedPageReadSession {
                 .expect("array parameters")
                 .extend([
                     serde_json::json!(cursor.page()),
-                    serde_json::json!(cursor.after()),
+                    match cursor.position() {
+                        IssuePosition::After(after) => serde_json::json!(after),
+                        position => serde_json::json!(position),
+                    },
                     serde_json::json!(generation.suffix()),
                 ]);
             "repository-issues-page"

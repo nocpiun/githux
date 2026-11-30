@@ -30,7 +30,7 @@ Assigned 不包含仅 author、mention、commenter 或 review-requested 的条�
 
 成功、无未取页、无 partial 且没有错误的零行结果显示 No results。空的 Assigned PR 列表提供 Show created pull requests 按钮，由用户主动切换，保留状态筛选。初载失败、取消、SSO/截断返回零行都不冒充空集合。`HomePartialReason` 复用共享完整性词汇；ResultLimit、IncompleteResults、SsoPartial 和分页异常保留在列表状态，页面用小图标及 tooltip 呈现。后续页错误保留 `WorkItemError` / `GitHubError` 原类型，不降为普通字符串或空页。
 
-Search 最多可访问 1,000 个位置，默认最后一页至多返回 10 个位置。分页栏分别显示 API 报告的匹配数和 1,000 个位置的可访问上限，有 incomplete、SSO 或分页异常时隐藏不确定的总数。连续 Next 链接和 Last 链接分别验证。直达范围以 Last 证据、安全的搜索上限和完整性为准；匹配数本身不提供直达页。updated 排序随服务端变化，去重不能保证无漏项。
+Search 最多可访问 1,000 个位置，默认最后一页至多返回 10 个位置。分页栏分别显示 API 报告的匹配数和 1,000 个位置的可访问上限，有 incomplete、SSO 或分页异常时隐藏不确定的总数。连续 Next 链接和 Last 链接分别验证。直达范围以 Last 证据、安全的搜索上限和完整性为准。五页以内首屏显示全部页码，更长的列表使用首尾、邻近页与省略号。范围未知时，有效 Next 链接提供下一页号码。updated 排序随服务端变化，去重不能保证无漏项。
 
 ## 共享工作条目组件
 

@@ -96,15 +96,19 @@ pub(crate) fn pager(
     };
     let mut pages = BTreeSet::from([current]);
     if let Some(last) = last {
-        pages.extend([1, last]);
-        pages.extend(current.saturating_sub(1).max(1)..=current.saturating_add(1).min(last));
-        if current == 1 {
-            pages.extend(1..=3.min(last));
+        if last <= 5 {
+            pages.extend(1..=last);
+        } else {
+            pages.extend([1, last]);
+            pages.extend(current.saturating_sub(1).max(1)..=current.saturating_add(1).min(last));
+            if current == 1 {
+                pages.extend(1..=3);
+            }
         }
     } else {
         pages.extend(history.ranges.keys().take(1).copied());
         pages.extend(previous_page);
-        pages.extend(following_page.filter(|page| history.contains(*page)));
+        pages.extend(following_page);
         pages.extend(history.ranges.keys().next_back().copied());
     }
     let navigate = Rc::new(navigate);
@@ -195,13 +199,7 @@ pub(crate) fn pager(
             ),
         );
     }
-    let coverage = if partial {
-        Some("Partial results")
-    } else if next && last.is_none() {
-        Some("Known pages")
-    } else {
-        None
-    };
+    let coverage = partial.then_some("Partial results");
     let status = match (coverage, summary) {
         (Some(coverage), Some(summary)) => Some(format!("{summary} · {coverage}")),
         (Some(coverage), None) => Some(coverage.into()),

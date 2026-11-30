@@ -3,6 +3,123 @@ use super::*;
 use gpui::{Modifiers, TestAppContext};
 use std::{cell::RefCell, rc::Rc};
 
+fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let control = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(control.center(), Modifiers::none());
+}
+
+#[gpui::test]
+fn issue_page_numbers_open_real_rows_in_bounded_requests(cx: &mut TestAppContext) {
+    use crate::repository_modules::fixture::Scene;
+
+    let (fixture, page, cx) = normal(cx);
+    for (scene, last, count, destination) in [
+        (Scene::NumberedIssues, 5, 142, "pager-page-5"),
+        (Scene::LargeIssueList, 667, 20_000, "pager-page-667"),
+    ] {
+        fixture.switch_scene(scene);
+        page.update(cx, |page, cx| {
+            page.issues.clear();
+            page.select_tab(RepositoryTab::Issues, cx);
+            page.sync_issues(cx);
+        });
+        settle(&page, cx, |page| {
+            page.issues.history.current() == 1 && !page.issues.busy()
+        });
+        assert_eq!(fixture.transport.count("RepositoryIssueList"), 1);
+        assert!(cx.debug_bounds("pager-page-3").is_some());
+        assert_eq!(cx.debug_bounds("pager-page-4").is_some(), last == 5);
+        assert_eq!(cx.debug_bounds("pager-gap").is_some(), last > 5);
+        click(cx, destination);
+        settle(&page, cx, |page| {
+            page.issues.history.current() == last && !page.issues.busy()
+        });
+        page.read_with(cx, |page, _| {
+            let visible = page.issues.history.range();
+            let expected: Vec<_> = (1..=count % 30).rev().map(|n| n * 2).collect();
+            assert_eq!(
+                page.issues.rows[visible]
+                    .iter()
+                    .map(|row| row.number)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(page.issues.total_count, Some(count));
+        });
+        assert_eq!(fixture.transport.count("RepositoryIssueList"), 2);
+        if last == 5 {
+            click(cx, "pager-page-2");
+            settle(&page, cx, |page| {
+                page.issues.history.current() == 2 && !page.issues.busy()
+            });
+            assert!(cx.debug_bounds("repository-issue-title-224").is_some());
+            click(cx, destination);
+            frames(cx);
+            assert!(cx.debug_bounds("repository-issue-title-44").is_some());
+            assert_eq!(fixture.transport.count("RepositoryIssueList"), 3);
+        } else {
+            click(cx, "pager-previous");
+            settle(&page, cx, |page| {
+                page.issues.history.current() == last - 1 && !page.issues.busy()
+            });
+            assert!(cx.debug_bounds("repository-issue-title-100").is_some());
+            assert_eq!(fixture.transport.count("RepositoryIssueList"), 3);
+        }
+    }
+}
+
+#[gpui::test]
+fn an_unvisited_issue_jump_keeps_the_original_rows_and_retries_the_destination(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssueJumpFailure);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    // Page two supplies the cursor to page three, where this fixture fails once.
+    click(cx, "pager-page-3");
+    settle(&page, cx, |page| {
+        assert_eq!(page.issues.history.current(), 1);
+        page.issues.failure.is_some() && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-284").is_some());
+    assert!(cx.debug_bounds("repository-issue-title-224").is_none());
+    page.read_with(cx, |page, _| {
+        assert!(page.issues.history.contains(2));
+        assert_eq!(page.issues.history.current(), 1);
+    });
+    click(cx, "repository-issues-retry");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 3 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-164").is_some());
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 4);
+}
+
+#[gpui::test]
+fn a_numbered_next_page_is_visible_without_a_total(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    page.update(cx, |page, cx| {
+        page.issues.tail = None;
+        page.issues.total_count = None;
+        cx.notify();
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    click(cx, "pager-page-2");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-69").is_some());
+    assert_eq!(fixture.transport.count("RepositoryIssueList"), 2);
+}
+
 #[gpui::test]
 fn repository_issue_open_preserves_filter_pages_and_scroll_on_workspace_suspend(
     cx: &mut TestAppContext,
@@ -159,18 +276,23 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
         request.network = network;
         (disk, online)
     });
-    disk.send(Some(vec![IssuePage {
-        rows: vec![IssueRow {
-            number: 42,
-            title: "Cached issue".into(),
-            state_reason: None,
-            metadata: Default::default(),
-            updated_at: "2026-11-01T12:00:00Z".into(),
+    disk.send(Some((
+        vec![IssuePage {
+            rows: vec![IssueRow {
+                number: 42,
+                title: "Cached issue".into(),
+                state_reason: None,
+                metadata: Default::default(),
+                updated_at: "2026-11-01T12:00:00Z".into(),
+            }],
+            next: None,
+            previous: None,
+            tail: None,
+            total_count: None,
+            partial: false,
         }],
-        next: None,
-        total_count: None,
-        partial: false,
-    }]))
+        None,
+    )))
     .unwrap();
     page.update(cx, |page, cx| page.drain_issues(cx));
     frames(cx);
@@ -215,7 +337,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
         && page.issues.failure.is_none()));
 
     let denied = page.update(cx, |page, cx| {
-        page.request_issues(true, cx);
+        page.request_issues(cx);
         let (send, network) = mpsc::channel();
         page.issues.request.as_mut().unwrap().network = network;
         send
@@ -234,42 +356,32 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
 #[gpui::test]
 fn repository_issue_filter_and_account_changes_retire_previous_delivery(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssues);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
     let open = page.update(cx, |page, cx| {
-        page.select_tab(RepositoryTab::Issues, cx);
+        page.go_to_issue_page(5, cx);
         let (send, network) = mpsc::channel();
-        page.issues.request.as_mut().unwrap().network = network;
+        let request = page.issues.request.as_mut().unwrap();
+        assert_eq!(request.target, 5);
+        request.network = network;
         page.filter_issues(IssueFilter::Closed, cx);
         send
     });
-    assert!(
-        open.send(Ok(IssuePage {
-            rows: vec![],
-            next: None,
-            total_count: None,
-            partial: false,
-        }))
-        .is_err()
-    );
+    assert!(open.send(Ok(None)).is_err());
     settle(&page, cx, |page| {
         page.issues.rows.first().is_some_and(|row| row.number == 42)
     });
     let closed = page.update(cx, |page, cx| {
-        page.request_issues(true, cx);
+        page.request_issues(cx);
         let (send, network) = mpsc::channel();
         page.issues.request.as_mut().unwrap().network = network;
         send
     });
     fixture.login_as(2, "other-user");
     page.update_in(cx, |page, window, cx| page.drain(window, cx));
-    assert!(
-        closed
-            .send(Ok(IssuePage {
-                rows: vec![],
-                next: None,
-                total_count: None,
-                partial: false,
-            }))
-            .is_err()
-    );
+    assert!(closed.send(Ok(None)).is_err());
     page.read_with(cx, |page, _| assert!(page.issues.rows.is_empty()));
 }
