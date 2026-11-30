@@ -458,7 +458,7 @@ fn wait_for_context(
     }
 }
 
-fn press_context_key(cx: &mut gpui::VisualTestContext, key: &str) {
+fn press_context_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
     // GPUI maps the release, following a focused key-down, to a button click.
     cx.simulate_keystrokes(key);
     cx.simulate_event(gpui::KeyUpEvent {
@@ -550,6 +550,12 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     press_context_key(cx, "space");
     assert!(has_line(cx, 67) && has_line(cx, 86) && !has_line(cx, 87));
 
+    view.update(cx, |view, cx| {
+        view.diff_scroll
+            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        cx.notify();
+    });
+    paint(cx);
     click(cx, "pr-expand-context-0");
     assert!(has_line(cx, 1) && has_line(cx, 20) && !has_line(cx, 21));
     assert_eq!(blobs(), 3);
