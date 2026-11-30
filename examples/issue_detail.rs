@@ -51,6 +51,9 @@ mod ui;
 #[allow(dead_code)]
 mod workspace;
 
+#[path = "../src/bin_support/timeline_commit_fixture.rs"]
+mod commit_fixture;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -220,6 +223,18 @@ impl Transport for IssueDetailPreviewTransport {
                     if request
                         .body
                         .as_deref()
+                        .is_some_and(|body| body.contains("query TimelineCommitAuthors")) =>
+                {
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                    Ok(json_ok(
+                        json!({"data": commit_fixture::authors(&body["variables"]["ids"])}),
+                    ))
+                }
+                "/graphql"
+                    if request
+                        .body
+                        .as_deref()
                         .is_some_and(|body| body.contains("RepositoryOpenCounts")) =>
                 {
                     let body: serde_json::Value =
@@ -257,6 +272,9 @@ impl Transport for IssueDetailPreviewTransport {
                     {"event":"review_requested","id":9501,"actor":{"login":"alice"},"requested_reviewer":{"login":"bob"},"created_at":"2026-11-16T09:00:00Z"},
                     {"event":"commented","id":9502,"user":{"login":"carol"},"body":"The issue route now uses the same reading column.","created_at":"2026-11-16T10:00:00Z"},
                     {"event":"reviewed","id":9503,"user":{"login":"bob"},"body":"Checked the *narrow* layout and the scroll position.","state":"approved","submitted_at":"2026-11-16T11:00:00Z"},
+                    commit_fixture::signed(),
+                    commit_fixture::unsigned(),
+                    commit_fixture::unknown(),
                     {"event":"commented","id":9504,"user":{"login":"alice"},"body":"Thanks for checking both routes.","created_at":"2026-11-16T12:00:00Z"},
                     {"event":"merged","id":9505,"actor":{"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"}
                 ]))),

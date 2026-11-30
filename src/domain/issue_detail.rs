@@ -224,6 +224,15 @@ pub struct TimelineEvent {
     pub review_state: Option<String>,
     pub state_reason: Option<IssueStateReason>,
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<TimelineCommit>,
+}
+
+/// Verification reported by the REST timeline for this exact Git commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineCommit {
+    pub oid: Option<String>,
+    pub verified: Option<bool>,
 }
 
 /// GitHub supplies stable IDs for most events. Anonymous records retain their source
