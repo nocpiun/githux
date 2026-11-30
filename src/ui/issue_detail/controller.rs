@@ -20,7 +20,7 @@ use crate::github::issue_detail::{
     commit_authors::{CommitAuthors, CommitIdentity},
 };
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
-use crate::network::executor::BackgroundExecutor;
+use crate::network::executor::BackgroundExecutorHandle;
 use crate::storage::cache::CacheAuthorization;
 
 /// Provenance of the currently displayed issue snapshot.
@@ -520,7 +520,7 @@ impl Controller {
         &mut self,
         request: &CommentsRequest,
         page: &Scoped<IssueCommentsPage>,
-        executor: &BackgroundExecutor,
+        executor: &BackgroundExecutorHandle,
     ) {
         if !self.matches_comments(request) || &page.context != self.context() {
             return;

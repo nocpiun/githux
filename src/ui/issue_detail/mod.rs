@@ -383,8 +383,11 @@ impl IssueDetailView {
                     if self.controller.reading_is_authorized()
                         && let Ok(live) = &refresh.result
                     {
-                        self.controller
-                            .load_commit_authors(&request, &live.page, &self.executor);
+                        self.controller.load_commit_authors(
+                            &request,
+                            &live.page,
+                            &self.executor.handle(),
+                        );
                     }
                     self.controller.finish_issue_comments(&request, refresh)
                 }

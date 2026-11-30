@@ -742,7 +742,7 @@ impl IssueDetailSession {
         let reply = self
             .repository
             .read(cancel.clone(), |pat, cancel| async move {
-                issue_detail::commit_authors::fetch(&client, &pat, commits, cancel).await
+                issue_detail::commit_authors::fetch(client, &pat, commits, cancel).await
             })
             .await;
         if let Err(ProfileError::GitHub(GitHubError::Unauthorized)) = &reply {
