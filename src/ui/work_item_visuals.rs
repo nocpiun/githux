@@ -434,11 +434,12 @@ mod tests {
     /// its height. The chip is rendered through the production builder; the measurement compares
     /// its real bounds with the shaped label width from the same text system.
     #[gpui::test]
-    fn detail_label_chip_keeps_its_height_and_gains_two_side_pixels(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn detail_label_chip_keeps_its_height_and_gains_two_side_pixels(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             ely_core::init_for_tests(cx);
+            // The chip text is measured with the bundled families, so they must be registered in
+            // this app context; an unresolved family would report unrelated advances.
+            crate::platform::fonts::register(cx).expect("bundled fonts");
             ely_core::theme::Theme::update(cx, |theme| {
                 theme.font_family = crate::platform::fonts::UI_FAMILY.into();
                 theme.mono_family = crate::platform::fonts::CODE_FAMILY.into();
@@ -451,7 +452,9 @@ mod tests {
                 _: &mut gpui::Window,
                 cx: &mut gpui::Context<Self>,
             ) -> impl gpui::IntoElement {
-                gpui::div().p_4().child(
+                // A flex row keeps the pill at its own content width; a block parent would
+                // stretch it to the maximum width instead.
+                gpui::div().p_4().flex().child(
                     label_chip("detail-chip", "enhancement", Some("0e8a16"), None, cx)
                         .debug_selector(|| "detail-chip".into()),
                 )
@@ -480,13 +483,16 @@ mod tests {
                 )
                 .width
         });
-        let expected_height = cx.update(|_, cx| {
+        let expected_height = cx.update(|window, cx| {
             use ely_core::theme::{ActiveTheme, ControlSize};
-            cx.theme().control_height(ControlSize::Sm) * 0.78
+            (cx.theme().control_height(ControlSize::Sm) * 0.78).to_pixels(window.rem_size())
         });
-        assert_eq!(
-            chip.size.height, expected_height,
-            "pill height is unchanged"
+        // The pill keeps `control_height(Sm) * 0.78`; layout snaps that value to the nearest
+        // half pixel, so compare within the snap tolerance instead of the unrounded rem value.
+        assert!(
+            (chip.size.height - expected_height).abs() <= gpui::px(0.5),
+            "pill height must stay {expected_height:?}, got {:?}",
+            chip.size.height
         );
         // 1px border per side, then the widened 0.625rem (10px) padding: 8px + 2px.
         let padding = (chip.size.width - shaped - gpui::px(2.0)) / 2.0;

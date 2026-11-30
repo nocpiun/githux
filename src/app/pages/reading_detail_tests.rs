@@ -1481,6 +1481,14 @@ mod shaped_subject_fonts {
             TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, recorder);
         let transport = Arc::new(ReadingDetailTransport::new());
         let (shell, accounts, cx) = open_reading_shell(&mut app, transport.clone());
+        // Production startup pins these two families; the test theme otherwise keeps Ely's
+        // defaults, which would shape the code run with an unrelated installed face.
+        cx.update(|_, cx| {
+            ely_core::theme::Theme::update(cx, |theme| {
+                theme.font_family = crate::platform::fonts::UI_FAMILY.into();
+                theme.mono_family = crate::platform::fonts::CODE_FAMILY.into();
+            })
+        });
         cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
         login(&accounts, cx);
         wait_until(&accounts, cx, |accounts| {
@@ -1507,9 +1515,12 @@ mod shaped_subject_fonts {
         assert!(subject_bounds.size.width > gpui::px(0.0));
 
         let subject = commit_fixture::unsigned_subject();
-        let ui_family = cx.update(|_, cx| cx.theme().font_family.clone());
+        // The row truncates the long fixture subject, so the shaped text is a prefix of it with
+        // an ellipsis. Match the distinctive mixed head instead of the whole subject.
+        let head = commit_fixture::UNSIGNED_SUBJECT_HEAD;
+        let ui_family = crate::platform::fonts::UI_FAMILY;
         let ui_id = native
-            .font_id(&gpui::font(ui_family.clone()))
+            .font_id(&gpui::font(ui_family))
             .expect("bundled UI family");
         let code_id = native
             .font_id(&gpui::font(crate::platform::fonts::CODE_FAMILY))
@@ -1520,13 +1531,14 @@ mod shaped_subject_fonts {
         let shaped = shaping
             .iter()
             .rev()
-            .find(|entry| entry.text == subject)
+            .find(|entry| entry.text.starts_with(head))
             .expect("the rendered commit subject must have been shaped");
+        let shaped_text = shaped.text.clone();
         let mut latin = 0usize;
         let mut chinese = 0usize;
         for run in &shaped.runs {
             for &index in &run.glyphs {
-                let ch = subject[index..].chars().next().expect("glyph index");
+                let ch = shaped_text[index..].chars().next().expect("glyph index");
                 match crate::ui::script_runs::script_of(ch) {
                     crate::ui::script_runs::Script::Ui => {
                         assert_eq!(
@@ -1550,6 +1562,14 @@ mod shaped_subject_fonts {
         assert!(
             latin > 0 && chinese > 0,
             "the fixture subject must paint both scripts (latin={latin}, chinese={chinese})"
+        );
+        assert!(
+            shaped_text.len() < subject.len(),
+            "the long fixture subject must still be truncated: {shaped_text:?}"
+        );
+        assert!(
+            shaped_text.ends_with('…'),
+            "native truncation must keep its ellipsis: {shaped_text:?}"
         );
     }
 }

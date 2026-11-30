@@ -20,7 +20,9 @@ pub(super) fn render(
     let theme = cx.theme();
     let text_size = theme.text_size(TextSize::Xs);
     let mono = theme.mono_family.clone();
-    let ui = theme.font_family.clone();
+    // The CJK half of a subject must come from the bundled app family itself, not from the
+    // theme's UI family name resolved against the system collection.
+    let ui = gpui::SharedString::from(crate::platform::fonts::UI_FAMILY);
     let muted = theme.colors.fg_muted;
     let foreground = theme.colors.fg;
     // Older snapshots only have the Git author name and subject.
