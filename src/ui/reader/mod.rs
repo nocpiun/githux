@@ -45,7 +45,9 @@ pub use crate::content::images::{
     DecodedImage, ImageCompletion, ImageFailure, ImageFormat, ImageKey, ImageLimits, ImageProvider,
     ImageRefusal, ImageRenderOptions, ImageRequest, ImageScope, ImageSink, ImageTarget,
 };
-pub use links::{LinkTarget, RepositoryLink};
+pub use links::LinkTarget;
+#[cfg(test)]
+pub use links::RepositoryLink;
 pub use source::SourceView;
 
 use std::{cell::Cell, rc::Rc, time::Instant};
