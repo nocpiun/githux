@@ -1513,6 +1513,8 @@ fn visited_repository_content_reads_after_restart_without_network(cx: &mut TestA
         text.contains("A tiny double-entry ledger"),
         "the README body comes from the cached blob: {text}"
     );
+    // The cached reader can paint before summary revalidation reports its failure.
+    settle(&page, cx, |page| page.cache_failures[0]);
     frames(cx);
     assert!(
         cx.debug_bounds("repository-cached-badge").is_some(),
