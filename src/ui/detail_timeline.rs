@@ -27,8 +27,11 @@ use super::{
     work_item_visuals::{StateVisual, state_ink},
 };
 
-const NODE_SIZE: f32 = 32.;
+const NODE_LANE_WIDTH: f32 = 32.;
+const EVENT_NODE_SIZE: f32 = 24.;
+const COMMENT_NODE_SIZE: f32 = 32.;
 const RAIL_WIDTH: f32 = 2.;
+const TIMELINE_TOP_LEAD: f32 = 16.;
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
     div()
@@ -121,28 +124,45 @@ fn author_link(
     id: &str,
     author: Option<&IssueAuthor>,
     fallback: &str,
+    emphasized: bool,
     profile: &impl Fn(String) -> LinkCallback,
     cx: &App,
 ) -> AnyElement {
-    let colors = &cx.theme().colors;
+    let theme = cx.theme();
+    let colors = &theme.colors;
+    let weight = if emphasized {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+    let name_size = theme.text_size(if emphasized {
+        TextSize::Sm
+    } else {
+        TextSize::Xs
+    });
     let Some(author) = author else {
         return div()
-            .font_weight(FontWeight::MEDIUM)
+            .text_size(name_size)
+            .font_weight(weight)
+            .text_color(colors.fg)
             .child(fallback.to_owned())
             .into_any_element();
     };
     let selector = format!("{id}-login");
-    render_text_link(
-        SharedString::from(selector.clone()),
-        selector,
-        author.login.clone(),
-        format!("Open profile {}", author.login),
-        colors.fg,
-        colors.fg,
-        FontWeight::MEDIUM,
-        profile(author.login.clone()),
-        cx,
-    )
+    div()
+        .text_size(name_size)
+        .child(render_text_link(
+            SharedString::from(selector.clone()),
+            selector,
+            author.login.clone(),
+            format!("Open profile {}", author.login),
+            colors.fg,
+            colors.fg,
+            weight,
+            profile(author.login.clone()),
+            cx,
+        ))
+        .into_any_element()
 }
 
 pub(super) fn render_timeline(
@@ -161,6 +181,8 @@ pub(super) fn render_timeline(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
+            let is_comment_card =
+                matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some();
             let (id, author, fallback, action, timestamp, association, node) = match entry {
                 TimelineEntry::Comment(comment) => {
                     let id = format!("{prefix}-comment-{}", comment.id);
@@ -175,11 +197,11 @@ pub(super) fn render_timeline(
                             &avatar_id,
                             &author.login,
                             key,
-                            AvatarSlot::Size(AvatarSize::Sm),
+                            AvatarSlot::Size(AvatarSize::Md),
                             cx,
                         );
                         div()
-                            .size(cx.theme().avatar_size(AvatarSize::Sm))
+                            .size(cx.theme().avatar_size(AvatarSize::Md))
                             .rounded_full()
                             .bg(colors.surface)
                             .child(face)
@@ -239,7 +261,14 @@ pub(super) fn render_timeline(
                     .gap_2()
                     .text_size(text_size)
                     .text_color(colors.fg_muted)
-                    .child(author_link(&id, author, fallback, &profile, cx))
+                    .child(author_link(
+                        &id,
+                        author,
+                        fallback,
+                        is_comment_card,
+                        &profile,
+                        cx,
+                    ))
                     .child(div().max_w_full().min_w_0().child(action))
                     .children(timestamp)
             };
@@ -247,7 +276,14 @@ pub(super) fn render_timeline(
             let line_id = format!("{id}-rail");
             let is_first = index == 0;
             let is_last = index + 1 == entries.len();
-            let content = if matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some() {
+            let node_height = if is_comment_card {
+                COMMENT_NODE_SIZE
+            } else {
+                EVENT_NODE_SIZE
+            };
+            let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. };
+            let node_center_y = top_lead + node_height / 2.;
+            let content = if is_comment_card {
                 render_comment_card(
                     &id,
                     metadata.into_any_element(),
@@ -259,7 +295,7 @@ pub(super) fn render_timeline(
             } else {
                 div()
                     .debug_selector(move || id.clone())
-                    .min_h(px(NODE_SIZE))
+                    .min_h(px(EVENT_NODE_SIZE))
                     .flex()
                     .items_center()
                     .child(metadata)
@@ -272,24 +308,25 @@ pub(super) fn render_timeline(
                 .flex()
                 .items_start()
                 .gap_3()
-                .when(!is_last, |row| row.pb_3())
-                .when(entries.len() > 1, |row| {
-                    row.child(
-                        div()
-                            .debug_selector(move || line_id.clone())
-                            .absolute()
-                            .left(px((NODE_SIZE - RAIL_WIDTH) / 2.))
-                            .w(px(RAIL_WIDTH))
-                            .bg(border)
-                            .top(px(if is_first { NODE_SIZE / 2. } else { 0. }))
-                            .when(is_last, |rail| rail.h(px(NODE_SIZE / 2.)))
-                            .when(!is_last, |rail| rail.bottom_0()),
-                    )
-                })
+                .when(is_first, |row| row.pt(px(TIMELINE_TOP_LEAD)))
+                .when(!is_last && !is_comment_card, |row| row.pb_2())
+                .when(!is_last && is_comment_card, |row| row.pb_3())
+                .child(
+                    div()
+                        .debug_selector(move || line_id.clone())
+                        .absolute()
+                        .left(px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.))
+                        .w(px(RAIL_WIDTH))
+                        .bg(border)
+                        .top_0()
+                        .when(is_last, |rail| rail.h(px(node_center_y)))
+                        .when(!is_last, |rail| rail.bottom_0()),
+                )
                 .child(
                     div()
                         .debug_selector(move || slot_id.clone())
-                        .size(px(NODE_SIZE))
+                        .w(px(NODE_LANE_WIDTH))
+                        .h(px(node_height))
                         .flex_none()
                         .flex()
                         .items_center()

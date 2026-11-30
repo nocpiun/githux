@@ -1006,6 +1006,17 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub(crate) fn issue_detail_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Entity<issue_detail::IssueDetailView>> {
+        match self.pages.get(&self.workspace.active_id())? {
+            crate::app::pages::MountedPage::IssueDetail(page) => page.read(cx).view_for_test(),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn pull_request_conversation_for_test(
         &self,
         cx: &App,

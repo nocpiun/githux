@@ -32,6 +32,11 @@ pub struct IssueDetailPage {
 }
 
 impl IssueDetailPage {
+    #[cfg(test)]
+    pub(crate) fn view_for_test(&self) -> Option<Entity<IssueDetailView>> {
+        self.view.clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         namespace: &str,

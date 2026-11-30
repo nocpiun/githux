@@ -467,6 +467,16 @@ impl ConversationView {
         self.comment_readers.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn body_first_block_bounds(&self, cx: &App) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.reader
+            .as_ref()?
+            .read(cx)
+            .markdown()?
+            .read(cx)
+            .painted_content_bounds(0)
+    }
+
     fn create_reader(
         &self,
         text: String,
@@ -490,7 +500,7 @@ impl ConversationView {
                 window,
                 cx,
             );
-            reader.set_markdown_layout(MarkdownLayout::Flow, cx);
+            reader.set_markdown_layout(MarkdownLayout::FlushFlow, cx);
             reader.set_image_provider(images, cx);
             reader.on_layout_changed(Rc::new(move |_, cx| {
                 let _ = view.update(cx, |_, cx| cx.notify());
@@ -616,59 +626,89 @@ impl Render for ConversationView {
                 cx,
             );
             div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap_4()
                 .min_w_0()
-                .child(body_card)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                        .mx_auto()
+                        .px(px(PAGE_GUTTER + 8.0))
+                        .pt_4()
+                        .pb_4()
+                        .min_w_0()
+                        .child(body_card),
+                )
                 .child(separator(cx))
-                .child(self.render_comments(cx))
-                .into_any_element()
-        } else if let Some(error) = &self.error {
-            let view = cx.entity().downgrade();
-            let label = "Could not read this pull request";
-            div()
-                .w_full()
-                .py_12()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(colors.fg_subtle)
-                .child(compact_status::failed(
-                    "pr-conversation-error",
-                    label,
-                    error.to_string(),
-                    Some(move |window: &mut Window, cx: &mut App| {
-                        let _ = view.update(cx, |view, cx| view.refresh(window, cx));
-                    }),
-                    None,
-                    cx,
-                ))
-                .child(label)
-                .into_any_element()
-        } else if self.is_refreshing() {
-            div()
-                .w_full()
-                .py_12()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(compact_status::loading(
-                    "pr-conversation-loading",
-                    "Loading pull request",
-                    cx,
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                        .mx_auto()
+                        .px(px(PAGE_GUTTER + 8.0))
+                        .pb(px(PAGE_BOTTOM + 24.0))
+                        .min_w_0()
+                        .child(self.render_comments(cx)),
+                )
                 .into_any_element()
         } else {
+            let inner: AnyElement = if let Some(error) = &self.error {
+                let view = cx.entity().downgrade();
+                let label = "Could not read this pull request";
+                div()
+                    .w_full()
+                    .py_12()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_color(colors.fg_subtle)
+                    .child(compact_status::failed(
+                        "pr-conversation-error",
+                        label,
+                        error.to_string(),
+                        Some(move |window: &mut Window, cx: &mut App| {
+                            let _ = view.update(cx, |view, cx| view.refresh(window, cx));
+                        }),
+                        None,
+                        cx,
+                    ))
+                    .child(label)
+                    .into_any_element()
+            } else if self.is_refreshing() {
+                div()
+                    .w_full()
+                    .py_12()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(compact_status::loading(
+                        "pr-conversation-loading",
+                        "Loading pull request",
+                        cx,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .py_12()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(colors.fg_subtle)
+                    .child("Pull request could not be loaded.")
+                    .into_any_element()
+            };
             div()
                 .w_full()
-                .py_12()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(colors.fg_subtle)
-                .child("Pull request could not be loaded.")
+                .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                .mx_auto()
+                .px(px(PAGE_GUTTER + 8.0))
+                .pt_4()
+                .pb(px(PAGE_BOTTOM + 24.0))
+                .child(inner)
                 .into_any_element()
         };
 
@@ -736,16 +776,7 @@ impl Render for ConversationView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
-                            .mx_auto()
-                            .px(px(PAGE_GUTTER + 8.0))
-                            .pt_4()
-                            .pb(px(PAGE_BOTTOM + 24.0))
-                            .child(body_content),
-                    ),
+                    .child(div().w_full().min_w_0().child(body_content)),
             )
             .child(scroll::wheel_overlay_with(
                 "pr-conversation-wheel",

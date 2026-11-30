@@ -254,13 +254,23 @@ pub enum MarkdownLayout {
     /// wheel input and does not clip the document. Use this when the reader is
     /// one section of a larger scrolling page (a profile README, an article).
     Flow,
+    /// Natural height with no reader-owned outer horizontal or vertical padding,
+    /// so the host controls alignment with surrounding column headers or card
+    /// borders (Issue/PR descriptions and timeline comments).
+    FlushFlow,
 }
 
 impl MarkdownLayout {
     /// Whether the reader reports the document's natural height instead of
     /// scrolling inside a bounded viewport.
     pub fn is_flow(self) -> bool {
-        matches!(self, Self::Flow)
+        matches!(self, Self::Flow | Self::FlushFlow)
+    }
+
+    /// Whether the host owns outer horizontal and vertical insets around the
+    /// Markdown blocks.
+    pub(crate) fn is_flush(self) -> bool {
+        matches!(self, Self::FlushFlow)
     }
 }
 

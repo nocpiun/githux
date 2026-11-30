@@ -193,6 +193,7 @@ impl ConversationView {
             .when(!status.is_empty(), |section| {
                 section.child(
                     div()
+                        .pt_3()
                         .flex()
                         .items_center()
                         .flex_wrap()
@@ -200,34 +201,36 @@ impl ConversationView {
                         .children(status),
                 )
             })
-            .child(render_timeline(
-                "pr",
-                &self.comments.activity,
-                self.now,
-                &self.avatars,
-                |key| {
-                    self.comment_readers
-                        .get(&key)
-                        .map(|(_, reader)| reader.clone())
-                },
-                move |login| {
-                    let weak = weak.clone();
-                    let context = context.clone();
-                    Rc::new(move |window, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.emit_action(
-                                ConversationAction::Author {
-                                    context: context.clone(),
-                                    login: login.clone(),
-                                },
-                                window,
-                                cx,
-                            )
-                        });
-                    })
-                },
-                cx,
-            ));
+            .when(!self.comments.activity.is_empty(), |section| {
+                section.child(render_timeline(
+                    "pr",
+                    &self.comments.activity,
+                    self.now,
+                    &self.avatars,
+                    |key| {
+                        self.comment_readers
+                            .get(&key)
+                            .map(|(_, reader)| reader.clone())
+                    },
+                    move |login| {
+                        let weak = weak.clone();
+                        let context = context.clone();
+                        Rc::new(move |window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.emit_action(
+                                    ConversationAction::Author {
+                                        context: context.clone(),
+                                        login: login.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            });
+                        })
+                    },
+                    cx,
+                ))
+            });
 
         if self.pending.is_some() {
             return content;
@@ -237,13 +240,18 @@ impl ConversationView {
                 CommentsRequestMode::Replace => "Loading activity",
                 CommentsRequestMode::Append => "Loading more activity",
             };
-            content = content.child(compact_status::loading("pr-comments-loading", label, cx));
+            content = content.child(
+                div()
+                    .when(self.comments.activity.is_empty(), |wrap| wrap.pt_4())
+                    .child(compact_status::loading("pr-comments-loading", label, cx)),
+            );
         } else if self.cached_comments_partial != Some(true)
             && self.comments.activity_confirmed_empty()
         {
             content = content.child(
                 div()
                     .debug_selector(|| "pr-comments-empty".into())
+                    .pt_4()
                     .text_size(text_sm)
                     .text_color(subtle)
                     .child("No activity yet."),
