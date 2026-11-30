@@ -153,6 +153,20 @@ pub struct IssueAuthor {
     pub id: Option<u64>,
     pub login: String,
     pub avatar_url: Option<String>,
+    /// Upstream GitHub account classification (`REST user.type == "Bot"` or GraphQL
+    /// `Actor.__typename == "Bot"`). `None` for older snapshots or payloads without a type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_bot: Option<bool>,
+}
+
+impl IssueAuthor {
+    /// Whether this author is a GitHub Bot account.
+    ///
+    /// Prefers the recorded upstream REST/GraphQL classification and falls back to GitHub's
+    /// `[bot]` login suffix only when the payload or legacy cache omitted it.
+    pub fn is_bot(&self) -> bool {
+        self.is_bot.unwrap_or_else(|| self.login.ends_with("[bot]"))
+    }
 }
 
 /// Label attached to an issue.
@@ -430,5 +444,42 @@ mod tests {
         );
         assert_eq!(IssueStateReason::NotPlanned.label(), Some("Not planned"));
         assert_eq!(IssueStateReason::Other("custom".into()).label(), None);
+    }
+
+    #[test]
+    fn issue_author_bot_classification_prefers_upstream_type_and_keeps_legacy_fallback() {
+        let graphql_bot = IssueAuthor {
+            id: Some(199175422),
+            login: "chatgpt-codex-connector".into(),
+            avatar_url: None,
+            is_bot: Some(true),
+        };
+        assert!(graphql_bot.is_bot());
+
+        let human = IssueAuthor {
+            id: Some(7),
+            login: "octocat".into(),
+            avatar_url: None,
+            is_bot: Some(false),
+        };
+        assert!(!human.is_bot());
+
+        let legacy_bot: IssueAuthor = serde_json::from_value(serde_json::json!({
+            "id": 167837488,
+            "login": "pkg-pr-new[bot]",
+            "avatar_url": null
+        }))
+        .unwrap();
+        assert_eq!(legacy_bot.is_bot, None);
+        assert!(legacy_bot.is_bot());
+
+        let legacy_human: IssueAuthor = serde_json::from_value(serde_json::json!({
+            "id": 8,
+            "login": "alice",
+            "avatar_url": null
+        }))
+        .unwrap();
+        assert_eq!(legacy_human.is_bot, None);
+        assert!(!legacy_human.is_bot());
     }
 }

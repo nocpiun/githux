@@ -21,6 +21,7 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
     pullRequest(number: $number) {
       number title state isDraft createdAt
       author {
+        __typename
         login
         avatarUrl
         ... on User { databaseId }
@@ -84,6 +85,8 @@ struct PullRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Author {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
     login: String,
     #[serde(default)]
     avatar_url: Option<String>,
@@ -197,13 +200,27 @@ fn decode(
         (None, _) => SourceBranch::Unavailable,
         _ => return Err(invalid_response()),
     };
-    let (author, author_id, author_avatar_url) = match pr.author {
-        Some(author) if !author.login.trim().is_empty() => (
-            Some(author.login),
-            author.database_id.filter(|id| *id > 0),
-            author.avatar_url.filter(|url| !url.trim().is_empty()),
-        ),
-        _ => (None, None, None),
+    let (author, author_id, author_avatar_url, author_is_bot) = match pr.author {
+        Some(author) if !author.login.trim().is_empty() => {
+            let is_bot = match author
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+            {
+                Some(kind) if kind.eq_ignore_ascii_case("Bot") => Some(true),
+                Some(_) if author.login.ends_with("[bot]") => Some(true),
+                Some(_) => Some(false),
+                None => None,
+            };
+            (
+                Some(author.login),
+                author.database_id.filter(|id| *id > 0),
+                author.avatar_url.filter(|url| !url.trim().is_empty()),
+                is_bot,
+            )
+        }
+        _ => (None, None, None, None),
     };
     let labels = pr
         .labels
@@ -227,6 +244,7 @@ fn decode(
             author,
             author_id,
             author_avatar_url,
+            author_is_bot,
             created_at: pr.created_at.filter(|ts| !ts.trim().is_empty()),
             labels,
             comments_count: pr.comments.map(|c| c.total_count),
@@ -301,6 +319,7 @@ mod tests {
                     "isDraft": false,
                     "createdAt": "2026-11-20T09:30:00Z",
                     "author": {
+                        "__typename": "User",
                         "login": "bob",
                         "avatarUrl": "https://avatars.githubusercontent.com/u/42",
                         "databaseId": 42
@@ -335,6 +354,8 @@ mod tests {
         assert_eq!(reading.state, State::Merged);
         assert_eq!(reading.author.as_deref(), Some("bob"));
         assert_eq!(reading.author_id, Some(42));
+        assert_eq!(reading.author_is_bot, Some(false));
+        assert!(!reading.issue_author().unwrap().is_bot());
         assert_eq!(
             reading.author_avatar_url.as_deref(),
             Some("https://avatars.githubusercontent.com/u/42")
@@ -391,5 +412,37 @@ mod tests {
         assert_eq!(reading.changed_files, None);
         assert_eq!(reading.additions, None);
         assert_eq!(reading.deletions, None);
+    }
+
+    #[test]
+    fn decode_identifies_graphql_bot_author_even_without_bot_suffix() {
+        let data = serde_json::json!({
+            "repository": {
+                "nameWithOwner": "alice/demo",
+                "databaseId": 10,
+                "pullRequest": {
+                    "number": 5,
+                    "title": "Automated release PR",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "author": {
+                        "__typename": "Bot",
+                        "login": "chatgpt-codex-connector",
+                        "avatarUrl": "https://avatars.githubusercontent.com/in/1144995?v=4",
+                        "databaseId": 199175422
+                    },
+                    "body": "Automated update.",
+                    "baseRefName": "main",
+                    "headRefName": "bot/update",
+                    "headRef": null,
+                    "headRepository": null
+                }
+            }
+        });
+        let (_, reading) = decode(target(), data).unwrap();
+        assert_eq!(reading.author_is_bot, Some(true));
+        let author = reading.issue_author().unwrap();
+        assert_eq!(author.login, "chatgpt-codex-connector");
+        assert!(author.is_bot());
     }
 }

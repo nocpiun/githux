@@ -39,7 +39,7 @@ use gpui::{
     WindowBounds, WindowOptions, div, img, px, rems, rgb, size,
 };
 use std::{io::Cursor, sync::Arc};
-use ui::avatar::{AvatarSlot, AvatarView, avatar};
+use ui::avatar::{AvatarShape, AvatarSlot, AvatarView, avatar};
 
 struct Probe {
     image: ImageSource,
@@ -69,6 +69,7 @@ impl Render for Probe {
                         image: (index != 5).then(|| self.image.clone()),
                         name: "Round Avatar",
                         slot: AvatarSlot::Rems(rems(diameter / 16.0)),
+                        shape: AvatarShape::Circle,
                     },
                     cx,
                 )
@@ -82,6 +83,7 @@ impl Render for Probe {
                 image: Some(self.image.clone()),
                 name: "Disjoint Mask",
                 slot: AvatarSlot::Rems(rems(2.0)),
+                shape: AvatarShape::Circle,
             },
             cx,
         );
@@ -168,6 +170,7 @@ impl Render for Probe {
                                             image: Some(self.image.clone()),
                                             name: "Square Image",
                                             slot: AvatarSlot::Rems(rems(1.5)),
+                                            shape: AvatarShape::Circle,
                                         },
                                         cx,
                                     ))

@@ -59,6 +59,8 @@ struct RawUser {
     #[serde(default)]
     login: String,
     avatar_url: Option<String>,
+    #[serde(rename = "type", default)]
+    user_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,10 +164,22 @@ fn map_author(raw: Option<RawUser>) -> Option<IssueAuthor> {
         if login.is_empty() {
             return None;
         }
+        let is_bot = match user
+            .user_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+        {
+            Some(kind) if kind.eq_ignore_ascii_case("Bot") => Some(true),
+            Some(_) if login.ends_with("[bot]") => Some(true),
+            Some(_) => Some(false),
+            None => None,
+        };
         Some(IssueAuthor {
             id: user.id,
             login,
             avatar_url: user.avatar_url.filter(|url| !url.trim().is_empty()),
+            is_bot,
         })
     })
 }
@@ -1053,5 +1067,85 @@ mod tests {
             page2.value.next.is_none(),
             "untrusted host next link must be ignored"
         );
+    }
+
+    #[tokio::test]
+    async fn timeline_classifies_rest_bot_and_human_authors_from_user_type() {
+        let transport = MockTransport::new(vec![Ok(json_response(
+            200,
+            r#"[
+                {
+                    "event": "commented",
+                    "id": 901,
+                    "user": {
+                        "id": 167837488,
+                        "login": "pkg-pr-new[bot]",
+                        "type": "Bot",
+                        "avatar_url": "https://avatars.githubusercontent.com/in/883463?v=4"
+                    },
+                    "body": "Preview build ready.",
+                    "created_at": "2026-11-21T10:00:00Z",
+                    "updated_at": "2026-11-21T10:00:00Z"
+                },
+                {
+                    "event": "commented",
+                    "id": 902,
+                    "user": {
+                        "id": 199175422,
+                        "login": "chatgpt-codex-connector[bot]",
+                        "type": "Bot",
+                        "avatar_url": "https://avatars.githubusercontent.com/in/1144995?v=4"
+                    },
+                    "body": "Codex Review Summary: Completed",
+                    "created_at": "2026-11-21T10:05:00Z",
+                    "updated_at": "2026-11-21T10:05:00Z"
+                },
+                {
+                    "event": "commented",
+                    "id": 903,
+                    "user": {
+                        "id": 8,
+                        "login": "alice",
+                        "type": "User",
+                        "avatar_url": "https://avatars.githubusercontent.com/u/8"
+                    },
+                    "body": "Looks good.",
+                    "created_at": "2026-11-21T10:10:00Z",
+                    "updated_at": "2026-11-21T10:10:00Z"
+                }
+            ]"#,
+            &[],
+        ))]);
+        let locator = IssueLocator::new("cloudflare", "vinext", 3768).unwrap();
+        let page = fetch_timeline_page(
+            &client(transport),
+            &pat(),
+            &locator,
+            None,
+            &IssueDetailLimits::default(),
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap()
+        .value;
+        let [
+            TimelineEntry::Comment(pkg_pr_new),
+            TimelineEntry::Comment(codex),
+            TimelineEntry::Comment(human),
+        ] = &page.entries[..]
+        else {
+            panic!("expected 3 comments");
+        };
+        let pkg_author = pkg_pr_new.author.as_ref().unwrap();
+        assert_eq!(pkg_author.is_bot, Some(true));
+        assert!(pkg_author.is_bot());
+
+        let codex_author = codex.author.as_ref().unwrap();
+        assert_eq!(codex_author.is_bot, Some(true));
+        assert!(codex_author.is_bot());
+
+        let human_author = human.author.as_ref().unwrap();
+        assert_eq!(human_author.is_bot, Some(false));
+        assert!(!human_author.is_bot());
     }
 }

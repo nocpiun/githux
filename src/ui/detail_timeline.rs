@@ -21,7 +21,7 @@ use crate::domain::issue_detail::{
 };
 
 use super::{
-    avatar::AvatarSlot,
+    avatar::{AvatarShape, AvatarSlot, rounded_square_radius},
     reader::ReaderView,
     relative_time,
     tooltip::ui_tooltip,
@@ -39,6 +39,7 @@ const EVENT_NODE_SIZE: f32 = 24.;
 const COMMENT_NODE_SIZE: f32 = 32.;
 const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
+pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
     div()
@@ -111,19 +112,26 @@ fn event_state(event: &TimelineEvent) -> StateVisual {
     }
 }
 
-fn icon_node(icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
+fn icon_node(selector: String, icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
     let colors = &cx.theme().colors;
     div()
-        .size(px(24.))
+        .debug_selector(move || selector.clone())
+        .size(px(EVENT_NODE_SIZE))
         .rounded_full()
-        .bg(colors.surface)
-        .border_1()
-        .border_color(colors.border)
+        .bg(colors.hover)
         .flex()
         .justify_center()
         .items_center()
         .child(Icon::new(icon).size(IconSize::Xs).color(ink))
         .into_any_element()
+}
+
+fn entry_is_icon_circle(entry: &TimelineEntry) -> bool {
+    !matches!(entry, TimelineEntry::Comment(comment) if comment.author.is_some())
+}
+
+fn entry_is_comment_card(entry: &TimelineEntry) -> bool {
+    matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some()
 }
 
 fn author_link(
@@ -187,8 +195,8 @@ pub(super) fn render_timeline(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let is_comment_card =
-                matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some();
+            let is_comment_card = entry_is_comment_card(entry);
+            let is_icon_circle = entry_is_icon_circle(entry);
             let cross_reference = match entry {
                 TimelineEntry::Event(event) if event.kind == "cross-referenced" => Some(event),
                 _ => None,
@@ -202,22 +210,40 @@ pub(super) fn render_timeline(
                             .zip(author.avatar_url.as_ref())
                             .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
                         let avatar_id = format!("{id}-avatar");
-                        let face = avatars.element(
+                        let shape = if author.is_bot() {
+                            AvatarShape::RoundedSquare
+                        } else {
+                            AvatarShape::Circle
+                        };
+                        let face = avatars.element_with_shape(
                             &avatar_id,
                             &avatar_id,
                             &author.login,
                             key,
                             AvatarSlot::Size(AvatarSize::Md),
+                            shape,
                             cx,
                         );
-                        div()
+                        let wrap = div()
                             .size(cx.theme().avatar_size(AvatarSize::Md))
-                            .rounded_full()
                             .bg(colors.surface)
-                            .child(face)
-                            .into_any_element()
+                            .child(face);
+                        match shape {
+                            AvatarShape::Circle => wrap.rounded_full().into_any_element(),
+                            AvatarShape::RoundedSquare => wrap
+                                .rounded(rounded_square_radius(
+                                    AvatarSlot::Size(AvatarSize::Md),
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        }
                     } else {
-                        icon_node(IconName::MessageSquare, colors.fg_muted, cx)
+                        icon_node(
+                            format!("{id}-circle"),
+                            IconName::MessageSquare,
+                            colors.fg_muted,
+                            cx,
+                        )
                     };
                     (
                         id,
@@ -245,7 +271,12 @@ pub(super) fn render_timeline(
                     } else {
                         event_presentation(event)
                     };
-                    let node = icon_node(icon, state_ink(event_state(event), &colors), cx);
+                    let node = icon_node(
+                        format!("{id}-circle"),
+                        icon,
+                        state_ink(event_state(event), &colors),
+                        cx,
+                    );
                     (
                         id,
                         event.actor.as_ref(),
@@ -309,6 +340,8 @@ pub(super) fn render_timeline(
             };
             let slot_id = format!("{id}-node");
             let line_id = format!("{id}-rail");
+            let line_top_id = format!("{id}-rail-top");
+            let line_bottom_id = format!("{id}-rail-bottom");
             let is_first = index == 0;
             let is_last = index + 1 == entries.len();
             let node_height = if is_comment_card {
@@ -318,6 +351,59 @@ pub(super) fn render_timeline(
             };
             let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. };
             let node_center_y = top_lead + node_height / 2.;
+            let next_needs_bottom_gap = entries
+                .get(index + 1)
+                .is_some_and(|next| entry_is_icon_circle(next) && !entry_is_comment_card(next));
+            let next_gap = if next_needs_bottom_gap {
+                EVENT_RAIL_GAP
+            } else {
+                0.
+            };
+            let rail_left = px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.);
+            let mut rails = Vec::new();
+            if is_icon_circle {
+                let circle_top = top_lead + (node_height - EVENT_NODE_SIZE) / 2.;
+                let circle_bottom = circle_top + EVENT_NODE_SIZE;
+                if circle_top > EVENT_RAIL_GAP {
+                    rails.push(
+                        div()
+                            .debug_selector(move || line_top_id.clone())
+                            .absolute()
+                            .left(rail_left)
+                            .w(px(RAIL_WIDTH))
+                            .bg(border)
+                            .top_0()
+                            .h(px(circle_top - EVENT_RAIL_GAP))
+                            .into_any_element(),
+                    );
+                }
+                if !is_last {
+                    rails.push(
+                        div()
+                            .debug_selector(move || line_bottom_id.clone())
+                            .absolute()
+                            .left(rail_left)
+                            .w(px(RAIL_WIDTH))
+                            .bg(border)
+                            .top(px(circle_bottom + EVENT_RAIL_GAP))
+                            .bottom(px(next_gap))
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                rails.push(
+                    div()
+                        .debug_selector(move || line_id.clone())
+                        .absolute()
+                        .left(rail_left)
+                        .w(px(RAIL_WIDTH))
+                        .bg(border)
+                        .top_0()
+                        .when(is_last, |rail| rail.h(px(node_center_y)))
+                        .when(!is_last, |rail| rail.bottom(px(next_gap)))
+                        .into_any_element(),
+                );
+            }
             let content = if let Some(event) = cross_reference {
                 reference::render(&id, event, metadata, &navigate, cx)
             } else if is_comment_card {
@@ -352,17 +438,7 @@ pub(super) fn render_timeline(
                 .when(is_first, |row| row.pt(px(TIMELINE_TOP_LEAD)))
                 .when(!is_last && !is_comment_card, |row| row.pb_2())
                 .when(!is_last && is_comment_card, |row| row.pb_3())
-                .child(
-                    div()
-                        .debug_selector(move || line_id.clone())
-                        .absolute()
-                        .left(px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.))
-                        .w(px(RAIL_WIDTH))
-                        .bg(border)
-                        .top_0()
-                        .when(is_last, |rail| rail.h(px(node_center_y)))
-                        .when(!is_last, |rail| rail.bottom_0()),
-                )
+                .children(rails)
                 .child(
                     div()
                         .debug_selector(move || slot_id.clone())
