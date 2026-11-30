@@ -132,6 +132,7 @@ impl Source {
             }
             Direction::Down => {}
         }
+        Ok(rows)
     }
 }
 

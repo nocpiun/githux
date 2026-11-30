@@ -523,7 +523,14 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     assert_eq!(blobs(), 0);
     assert!(!has_line(cx, 50));
     assert!(has_line(cx, 46) && has_line(cx, 994));
-    assert!(cx.debug_bounds("pr-expand-context-11").is_some());
+    let expand_down = cx.debug_bounds("pr-expand-context-11").unwrap();
+    let sash = cx.debug_bounds("pr-files-sash").unwrap();
+    let sash_over_gap = gpui::point(sash.center().x, expand_down.center().y);
+    assert!(expand_down.contains(&sash_over_gap));
+    cx.simulate_click(sash_over_gap, gpui::Modifiers::none());
+    paint(cx);
+    assert_eq!(blobs(), 0);
+    assert!(!has_line(cx, 50));
 
     // A completed response for a previously selected file cannot replace its
     // rows or warm the source after selecting away and returning.

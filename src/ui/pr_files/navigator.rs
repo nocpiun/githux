@@ -537,6 +537,7 @@ impl FilesView {
             .left(width)
             .w(px(5.))
             .h_full()
+            .block_mouse_except_scroll()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .border_l_1()
             .border_color(colors.border)
