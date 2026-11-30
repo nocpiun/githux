@@ -18,7 +18,7 @@ use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{IssueDetail, IssueDetailError};
 use crate::ui::avatar::AvatarSlot;
 use crate::ui::compact_status;
-use crate::ui::detail_timeline::{render_timeline, separator};
+use crate::ui::detail_timeline::{TimelineNavigation, render_timeline, separator};
 use crate::ui::page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP};
 use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
@@ -607,19 +607,24 @@ impl IssueDetailView {
                         .get(&key)
                         .map(|reader| reader.view.clone())
                 },
-                move |login| {
+                move |destination| {
                     let weak = weak.clone();
                     let context = context.clone();
                     Rc::new(move |window, cx| {
                         let _ = weak.update(cx, |view, cx| {
-                            view.emit(
-                                IssueDetailAction::Author {
+                            let action = match &destination {
+                                TimelineNavigation::Author(login) => IssueDetailAction::Author {
                                     context: context.clone(),
                                     login: login.clone(),
                                 },
-                                window,
-                                cx,
-                            )
+                                TimelineNavigation::Reference(target) => {
+                                    IssueDetailAction::Reference {
+                                        context: context.clone(),
+                                        target: target.clone(),
+                                    }
+                                }
+                            };
+                            view.emit(action, window, cx);
                         });
                     })
                 },

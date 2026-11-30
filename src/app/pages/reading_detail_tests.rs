@@ -117,7 +117,25 @@ impl Transport for ReadingDetailTransport {
                         }
                     })));
                 }
-                let (title, state, draft, body, comments_total) = if number == 22 {
+                if number == 3226 {
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "nameWithOwner": "fork/widgets", "databaseId": 11,
+                            "pullRequest": {"number": 3226, "title": "Preserve explicit resolver overrides", "state": "OPEN",
+                                "isDraft": false, "body": "The cross-repository PR destination.", "baseRefName": "main", "headRefName": "resolve",
+                                "headRef": null, "headRepository": null}
+                        }
+                    })));
+                }
+                let (title, state, draft, body, comments_total) = if number == 26 {
+                    (
+                        "Reference timeline",
+                        "OPEN",
+                        false,
+                        "Discussion about route changes.".to_owned(),
+                        0,
+                    )
+                } else if number == 22 {
                     ("Empty body draft PR", "OPEN", true, "   ".to_string(), 0)
                 } else if number == 24 {
                     (
@@ -221,6 +239,44 @@ impl Transport for ReadingDetailTransport {
                         {"event":"merged","id":713,"actor":{"login":"alice"},"created_at":"2026-11-22T12:00:00Z"}
                     ]),
                 ));
+            }
+            if request.url.contains("/repos/alice/demo/issues/26/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"cross-referenced","actor":{"id":42,"login":"bob"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3956,"title":"App Router: preserve smooth scrolling across route changes","state":"closed","state_reason":"completed","html_url":"https://github.com/alice/demo/issues/3956"}}},
+                        {"event":"cross-referenced","actor":{"id":22,"login":"carol"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3226,"title":"Preserve explicit resolver overrides","state":"open","pull_request":{"merged_at":null},"repository_url":"https://api.github.com/repos/fork/widgets"}}},
+                        {"event":"referenced","id":852,"actor":{"login":"bob"},"commit_id":"abc123","created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"cross-referenced","source":{"type":"issue","issue":null}}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/26")
+                || request.url.ends_with("/repos/alice/demo/issues/3956")
+            {
+                let source = request.url.ends_with("/3956");
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": if source {3957} else {27},
+                        "number": if source {3956} else {26},
+                        "title": if source {"The referenced issue"} else {"Reference timeline"},
+                        "state": if source {"closed"} else {"open"},
+                        "body":"Discussion about route changes.", "comments":0, "labels":[],
+                        "created_at":"2026-11-21T10:00:00Z", "updated_at":"2026-11-21T10:00:00Z"
+                    }),
+                ));
+            }
+            if request
+                .url
+                .contains("/repos/alice/demo/issues/3956/timeline")
+                || request
+                    .url
+                    .contains("/repos/fork/widgets/issues/3226/timeline")
+            {
+                return Ok(json(200, serde_json::json!([])));
             }
             if request.url.contains("/repos/alice/demo/issues/22/timeline") {
                 return Ok(json(200, serde_json::json!([])));
@@ -489,6 +545,155 @@ fn assert_timeline_geometry(
             );
         }
         previous_bottom = rail.bottom();
+    }
+}
+
+#[gpui::test]
+fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestAppContext) {
+    let (shell, accounts, cx) = open_reading_shell(cx, Arc::new(ReadingDetailTransport::new()));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    login(&accounts, cx);
+    let issue = Route::Issue {
+        namespace: "alice".into(),
+        name: "demo".into(),
+        number: 3956,
+    };
+    let pr = Route::PullRequest {
+        namespace: "fork".into(),
+        name: "widgets".into(),
+        number: 3226,
+    };
+    macro_rules! selectors {
+        ($prefix:literal) => {
+            (
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-0-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-reference-avatar"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-state"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-1-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-login"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-state"),
+                ],
+                [
+                    concat!($prefix, "-event-referenced-referenced:852"),
+                    concat!($prefix, "-event-referenced-referenced:852-login"),
+                    concat!($prefix, "-event-referenced-referenced:852-title"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-3-unavailable"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-state"),
+                ],
+            )
+        };
+    }
+    let mut tabs = None;
+    for (selectors, origin) in [
+        (
+            selectors!("issue"),
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+        (
+            selectors!("pr"),
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+    ] {
+        let navigate = |route, cx: &mut VisualTestContext| {
+            cx.update_window_entity(&shell, |shell, window, cx| {
+                shell.navigate(route, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        navigate(origin.clone(), cx);
+        let (
+            [
+                issue_title,
+                issue_metadata,
+                issue_number,
+                issue_avatar,
+                issue_badge,
+            ],
+            [pr_title, pr_metadata, pr_number, pr_actor, pr_badge],
+            [commit, commit_login, commit_title],
+            [unavailable, unavailable_title, unavailable_state],
+        ) = selectors;
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"))
+        };
+        wait_for_bounds(cx, issue_title);
+        let title = bounds(cx, issue_title);
+        let metadata = bounds(cx, issue_metadata);
+        let number = bounds(cx, issue_number);
+        let avatar = bounds(cx, issue_avatar);
+        let badge = bounds(cx, issue_badge);
+        assert!(metadata.bottom() < title.top() && number.top() >= title.bottom());
+        assert!(avatar.left() >= metadata.left() && avatar.bottom() <= metadata.bottom());
+        assert!(title.right() < badge.left());
+        assert!(number.bottom() < bounds(cx, pr_metadata).top());
+        assert!(bounds(cx, pr_number).bottom() < bounds(cx, commit).top());
+        assert!(cx.debug_bounds(commit_title).is_none());
+        assert!(bounds(cx, unavailable).top() > bounds(cx, commit).bottom());
+        assert!(cx.debug_bounds(unavailable_title).is_none());
+        assert!(cx.debug_bounds(unavailable_state).is_none());
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            issue_badge,
+            crate::ui::work_item_visuals::StateVisual::Completed,
+        );
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            pr_badge,
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+
+        click_selector(cx, commit_login);
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::profile("bob", None)
+        );
+        navigate(origin.clone(), cx);
+        click_selector(cx, issue_title);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), issue);
+        wait_for_bounds(cx, "issue-detail-body");
+        let issue_tab = shell.read_with(cx, |shell, _| shell.active_tab_id());
+        navigate(origin.clone(), cx);
+
+        // Focus the adjacent actor without clicking through, then use the next Tab stop.
+        let actor = bounds(cx, pr_actor).center();
+        let number = bounds(cx, pr_number).center();
+        cx.simulate_mouse_down(actor, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(number, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), origin);
+        assert!(bounds(cx, pr_title).bottom() <= number.y);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr);
+        wait_for_bounds(cx, "pr-conversation-body");
+        let opened = (
+            issue_tab,
+            shell.read_with(cx, |shell, _| shell.active_tab_id()),
+        );
+        if let Some(tabs) = &tabs {
+            assert_eq!(tabs, &opened);
+        } else {
+            tabs = Some(opened);
+        }
     }
 }
 
@@ -874,7 +1079,9 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContext) {
+fn pr_cached_refresh_failure_surfaces_above_body_and_replays_timeline_references(
+    cx: &mut TestAppContext,
+) {
     setup(cx);
     let temp = tempfile::tempdir().unwrap();
     let clock = tokio::runtime::Builder::new_current_thread()
@@ -922,13 +1129,13 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
             );
         });
-        wait_for_bounds(cx, "pr-comment-701");
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
     }
     clock.block_on(first.accounts.close()).unwrap();
 
@@ -947,7 +1154,7 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
@@ -962,6 +1169,21 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
         assert!(
             failure.bottom() <= body.top(),
             "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
+        );
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            "pr-event-cross-referenced-page-1-1-state",
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+        click_selector(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::PullRequest {
+                namespace: "fork".into(),
+                name: "widgets".into(),
+                number: 3226
+            }
         );
     }
     clock.block_on(second.accounts.close()).unwrap();
