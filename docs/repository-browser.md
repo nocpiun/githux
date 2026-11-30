@@ -1,6 +1,6 @@
 # 仓库浏览页面（repository-browser）
 
-更新：2026-11-30（分支选择器成为页内 Tabs 的尾部配件、移除独立选择器行；Tabs 改由共享 `ui::content_tabs` 绘制；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
+更新：2026-11-30（分支选择器成为页内 Tabs 的尾部配件、移除独立选择器行，且实际按钮本体停在页头尾部留白而不是保留空槽位；Tabs 改由共享 `ui::content_tabs` 绘制；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
 
 ## 统一页面与 overview 服务组合
 
@@ -124,13 +124,17 @@ let page = cx.new(|cx| {
 页内 Tabs 不再由仓库页自行拼装，也与 PR 详情页共用同一个控件 [`ui::content_tabs`](../src/ui/content_tabs.rs)：一行 tab（icon + label + 可选计数 pill）、一个共享动效下划线（[`ui::tab_underline`](../src/ui/tab_underline.rs)）落在选中 tab 自己的底边，以及一条 1px 基线。仓库页与 PR Conversation / Files changed 因此不再是两个形似的实现。调用方仍各自持有数据、选中状态与点击语义；共享模块只管呈现与键盘行为。
 
 - **分支选择器是 Tabs 的尾部配件，不是独立一行。** 之前 Code 内容上方有一整行只放选择器（标签条与 Files 表头之间），现已删除：`Code` 被选中且已解析出分支时，选择器作为 `Strip.accessory` 固定在 tab 行右端，浏览区（文件树/阅读器表头）直接从标签条基线开始。`Issues`/`Pull requests`/`Releases`/`Settings` 不含选择器，只返回目录意图的分支已消失时也不画。
-- **窄窗退化是收缩，不是换行。** 页面用自身实测宽度（`canvas` 报告 `RepositoryPage.width`，此前一帧用窗口宽度）判断：低于 `NARROW_SECTION_TABS = 760` 时选择器改为紧凑宽度 132（否则 220），tab 视口始终可收缩（标签以省略号结束），因此 tab 行永远单行，下划线不会落到两行之间。选择器仍完整可点、可键盘展开，tooltip 给出完整分支名。
+- **选择器本体停在页头的尾部留白上，不是留出一个空槽位。** Ely `Select` 的触发框没有自身宽度，所以在固定 220/132 宽的 `flex_col` + `items_start` 里只有文字那么宽，剩下的槽位一直空到右侧：截图 7 中绘制的 `main` 按钮距离页面右边缘还有两百多像素，而旧测试只量了那层空槽位。现在槽位是块盒（内容宽度，`max_w` 为上限）且触发框填满它，所以实际可点按钮的右边缘与仓库页头 `px_5`（20px）的侧留白对齐，与 Star/Fork/Refresh 同一列；分支名长短只改变按钮宽度上限内的测量值，不移动右边缘。
+- **尾随顺序是“标记在前、选择器最后”。** 缓存/不完整标记排在选择器左侧，因此选择器永远是配件行最后一个子元素，失败状态下右边缘也不跳动。
+- **窄窗退化是收缩，不是换行。** 页面用自身实测宽度（`canvas` 报告 `RepositoryPage.width`，此前一帧用窗口宽度）判断：低于 `NARROW_SECTION_TABS = 760` 时选择器宽度上限为 132（否则 220），超过上限的分支名在按钮内省略，tab 视口始终可收缩（标签以省略号结束），因此 tab 行永远单行，下划线不会落到两行之间。选择器仍完整可点、可键盘展开，tooltip 给出完整分支名。
 - **分支列表不完整与缓存回退改为紧凑标记。** 原先它们会在选择器下方各占一行文字，把选择器撑高、把下划线推离标签条边框。现在两者都收进配件行：不完整用 warning 图标 + `aria_label`/tooltip 的完整句子（`repository-branches-incomplete`），保留的缓存分支列表用 `compact_status::cached`（`repository-branches-cached`）。加载中与枚举失败仍使用同一槽位（`repository-branches-loading`、`repository-branch-fallback` + 单次 `repository-retry-branches`），因此一次失败不会凭空增加一行。
 - **交互契约不变**：选择分支仍经 `select_branch`（丢弃旧树/正文并重新解析固定快照），重试仍只重试分支枚举，切走再切回 Code 仍复核授权；渲染期不发请求。
 
 ## 验证
 
 页面测试（`tests/repository.rs` → `src/ui/repository/tests.rs`）与预览使用同一 fixture，覆盖：正常首屏（摘要、Code Tab、真实 README、真实路径单一选中、无伪文件行）、两层嵌套目录展开/收起/再展开与只请求一次、同文件重复打开 3 次、README→源码→README、分支真实差异与切回、目录行与 chevron 单次切换且不清空正文、键盘导航不吞修改键、README 相对链接跟随与外部链接只报告、页内 Tab 切换清空/恢复 Code、目录失败/文件失败的作用域与单次重试、无 README / 不确定 / 409 / 空分支列表 / 截断树 / 长树、场景重置后恢复正常浏览、Back to README 的显示条件、慢旧请求不覆盖新选择、授权变化与 A→B→A、失活、rebind、两页独立。
+
+分支选择器的几何不再量槽位：`header_tests` 用 Ely 自己注册的 `field-root` debug selector 读取**实际绘制**的触发框，并断言它等于 `repository-branch` 槽位（即按钮填满槽位）、右边缘与页头 `repository-refresh-all` 相同的内缩、短名（`main`）落在上限之内、长名在上限处省略且右边缘不动；同一组还验证配件行仍是单行、band 落在标签条边框、切到 Issues/Pull requests 时选择器消失。点击/键盘用例在触发框右边缘内侧 6px 处按下，断言共享浮层 `option-list` 出现、随后 `down enter` 真正切到 `feature/docs-polish`；在标签条自己的尾部留白（按钮之外）按下则不出现浮层也不改变分支。
 
 
 ## 2026-10-28 四项布局修订与只读计数
