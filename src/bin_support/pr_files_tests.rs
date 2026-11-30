@@ -445,6 +445,7 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     });
 }
 
+#[track_caller]
 fn wait_for_context(
     cx: &mut gpui::VisualTestContext,
     mut ready: impl FnMut(&mut gpui::VisualTestContext) -> bool,
@@ -457,9 +458,19 @@ fn wait_for_context(
     }
 }
 
+fn press_context_key(cx: &mut gpui::VisualTestContext, key: &str) {
+    // GPUI maps the release, following a focused key-down, to a button click.
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    paint(cx);
+}
+
 #[gpui::test]
 fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &mut TestAppContext) {
     use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
     let runtime = runtime();
     let fixture = runtime.block_on(Fixture::new());
     let session = fixture.session(ONE_PAGE);
@@ -524,7 +535,8 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     // Focus the Retry control and dispatch normal keyboard activation.
     let middle = view.read_with(cx, |view, _| view.diff.context.focus.borrow()[&11].clone());
     cx.update(|window, cx| window.focus(&middle, cx));
-    cx.simulate_keystrokes("enter");
+    paint(cx);
+    press_context_key(cx, "enter");
     wait_for_context(cx, |cx| has_line(cx, 50));
     assert_eq!(blobs(), 3);
     assert!(has_line(cx, 66) && !has_line(cx, 67));
@@ -535,8 +547,7 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
             (Some(46), RowKind::Context, fixture::CONTEXT_LINE)
         );
     });
-    cx.simulate_keystrokes("space");
-    paint(cx);
+    press_context_key(cx, "space");
     assert!(has_line(cx, 67) && has_line(cx, 86) && !has_line(cx, 87));
 
     click(cx, "pr-expand-context-0");
@@ -552,7 +563,10 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     let line_selector = Box::leak(format!("pr-diff-row-{long_row}").into_boxed_str());
     let code_selector = Box::leak(format!("pr-diff-code-{long_row}").into_boxed_str());
     view.update(cx, |view, cx| {
-        view.diff.wrapped_list.scroll_to_reveal_item(long_row);
+        view.diff.wrapped_list.scroll_to(gpui::ListOffset {
+            item_ix: long_row,
+            offset_in_item: Pixels::ZERO,
+        });
         cx.notify();
     });
     paint(cx);
@@ -589,6 +603,7 @@ fn files_changed_blob_denial_clears_source_only_when_files_access_is_denied(
     cx: &mut TestAppContext,
 ) {
     use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
     let fixture = runtime().block_on(Fixture::new());
     let session = fixture.session(ONE_PAGE);
     cx.update(ely_core::init_for_tests);
