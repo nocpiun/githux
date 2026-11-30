@@ -511,6 +511,15 @@ impl ProfileView {
         }
     }
 
+    /// Scrolls the page flow to its end. A test needs the last README block
+    /// inside the real viewport before clicking a link there.
+    #[cfg(test)]
+    pub(crate) fn scroll_page_to_bottom_for_test(&self) {
+        let max = self.page_scroll.max_offset().y;
+        self.page_motion
+            .set_offset(gpui::point(gpui::px(0.0), -max));
+    }
+
     /// Alternate raw-body entry point using ReaderView's existing stable API.
     /// Fixed-content hosts should prefer [`Self::update_readme`]; this is useful
     /// to standalone previews that do not have a service-produced blob identity.

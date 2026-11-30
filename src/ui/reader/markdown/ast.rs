@@ -463,15 +463,35 @@ impl Building {
             {
                 // Trimmed bytes shift the run's offsets, so a run glued to
                 // preceding inline HTML is not scanned for mentions.
+                self.revalidate_mentions_at_end(trimmed);
                 self.inline.text.push_str(trimmed);
                 return;
             }
         }
+        // An inline HTML comment or dropped tag glues the surrounding text
+        // runs. A mention recognised at the end of the previous run must see
+        // this continuation before it stays a link: `@scope<!-- -->/pkg` is
+        // still one scoped-package token.
+        self.revalidate_mentions_at_end(text);
         let start = self.inline.text.len();
         self.inline.text.push_str(text);
         if let Some(escaped) = escaped {
             self.note_mentions(start, text, escaped);
         }
+    }
+
+    /// Drops a mention that ended at the current text end when `next` proves it
+    /// was not the whole token. A continuation byte cannot be re-scanned here,
+    /// so the conservative result is plain text rather than a wrong profile.
+    fn revalidate_mentions_at_end(&mut self, next: &str) {
+        let end = self.inline.text.len();
+        let after = next.chars().next();
+        if mention_ends_after(after) && !looks_like_domain(next) {
+            return;
+        }
+        self.inline
+            .links
+            .retain(|(range, url)| !(url.starts_with(links::MENTION_SCHEME) && range.end == end));
     }
 
     /// Records a link for every GitHub user mention in the run just appended.
@@ -488,11 +508,14 @@ impl Building {
         {
             return;
         }
-        if self
-            .html
-            .iter()
-            .any(|open| matches!(open.kind, HtmlKind::Link(_)))
-        {
+        // Text between inline HTML tags arrives as ordinary text events, so an
+        // open `<code>`/`<kbd>`/`<samp>` or HTML link also owns this run.
+        if self.html.iter().any(|open| {
+            matches!(
+                open.kind,
+                HtmlKind::Link(_) | HtmlKind::Style(Style::Code | Style::Math)
+            )
+        }) {
             return;
         }
         let mut from = 0;
@@ -2474,6 +2497,12 @@ mod tests {
         assert_eq!(found("@james-elicx's review"), vec!["@james-elicx"]);
         assert_eq!(found("ping @a and @B"), vec!["@a", "@B"]);
         assert_eq!(found("请 @james-elicx 看一下"), vec!["@james-elicx"]);
+        // An inline comment glues text but a following space still ends the
+        // mention normally.
+        assert_eq!(
+            found("@james-elicx<!-- --> when free"),
+            vec!["@james-elicx"]
+        );
     }
 
     #[test]
@@ -2489,6 +2518,11 @@ mod tests {
             "@scope/pkg",
             "@org/team",
             "@user.com",
+            "<code>@james-elicx</code>",
+            "<kbd>@james-elicx</kbd>",
+            "<samp>@james-elicx</samp>",
+            "@scope<!-- -->/pkg",
+            "@fake<!-- -->user",
             "@@james-elicx",
             "@-user",
             "@user-",
