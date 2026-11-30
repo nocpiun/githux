@@ -531,9 +531,12 @@ impl FilesView {
         div()
             .id("pr-files-sash")
             .debug_selector(|| "pr-files-sash".into())
+            // Overlay the start of the diff so the resize hit area does not consume layout width.
+            .absolute()
+            .top_0()
+            .left(width)
             .w(px(5.))
             .h_full()
-            .flex_shrink_0()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
             .border_l_1()
             .border_color(colors.border)

@@ -222,7 +222,22 @@ fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppCont
     });
     paint(cx);
 
-    let sash = cx.debug_bounds("pr-files-sash").unwrap().center();
+    let assert_seam = |cx: &mut gpui::VisualTestContext| {
+        let tree = cx.debug_bounds("pr-files-navigator").unwrap();
+        let sash = cx.debug_bounds("pr-files-sash").unwrap();
+        let diff = cx.debug_bounds("pr-diff-viewport").unwrap();
+        let row = cx.debug_bounds("pr-diff-row-0").unwrap();
+        let file_header = cx.debug_bounds("pr-diff-file-header").unwrap();
+        let filter = cx.debug_bounds("pr-files-filter").unwrap();
+        assert_eq!(sash.size.width, px(5.));
+        assert_eq!(tree.right(), sash.left());
+        assert_eq!(tree.right(), diff.left());
+        assert_eq!(diff.left(), row.left());
+        assert_eq!(diff.left(), file_header.left());
+        assert_eq!(file_header.bottom(), filter.bottom());
+        sash.center()
+    };
+    let sash = assert_seam(cx);
     let before = cx.debug_bounds("pr-files-navigator").unwrap().size.width;
     let after = sash + gpui::point(px(65.), px(0.));
     cx.simulate_mouse_down(sash, gpui::MouseButton::Left, gpui::Modifiers::none());
@@ -235,6 +250,7 @@ fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppCont
     cx.simulate_mouse_up(after, gpui::MouseButton::Left, gpui::Modifiers::none());
     paint(cx);
     assert!(cx.debug_bounds("pr-files-navigator").unwrap().size.width > before + px(40.));
+    assert!(assert_seam(cx).x > sash.x + px(40.));
 
     let navigator = cx.debug_bounds("pr-files-navigator");
     let tree = cx.debug_bounds("pr-files-tree");
@@ -469,6 +485,7 @@ fn press_context_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
 
 #[gpui::test]
 fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &mut TestAppContext) {
+    use crate::github::pr_files::patch::Direction;
     use std::sync::atomic::Ordering;
     cx.executor().allow_parking();
     let runtime = runtime();
@@ -533,7 +550,11 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     assert_eq!(blobs(), 2);
 
     // Focus the Retry control and dispatch normal keyboard activation.
-    let middle = view.read_with(cx, |view, _| view.diff.context.focus.borrow()[&11].clone());
+    let middle = view.read_with(cx, |view, _| {
+        view.diff.context.focus.borrow()[&11]
+            .button(Direction::Down)
+            .clone()
+    });
     cx.update(|window, cx| window.focus(&middle, cx));
     paint(cx);
     press_context_key(cx, "enter");
@@ -551,13 +572,55 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
     assert!(has_line(cx, 67) && has_line(cx, 86) && !has_line(cx, 87));
 
     view.update(cx, |view, cx| {
+        let gap = view
+            .rows()
+            .iter()
+            .position(|row| matches!(row.kind, RowKind::Gap(gap) if gap.id == 11))
+            .unwrap();
+        view.diff_scroll
+            .scroll_to_item_strict(gap, gpui::ScrollStrategy::Top);
+        cx.notify();
+    });
+    paint(cx);
+    click(cx, "pr-expand-context-up-11");
+    assert!(!has_line(cx, 973) && has_line(cx, 974) && has_line(cx, 993));
+    let last_revealed = view.read_with(cx, |view, _| {
+        let rows = view.rows();
+        let index = rows.iter().position(|row| row.new == Some(993)).unwrap();
+        assert_eq!(
+            (rows[index].old, rows[index].kind),
+            (Some(989), RowKind::Context)
+        );
+        assert_eq!(rows[index + 1].kind, RowKind::Header);
+        index
+    });
+    let row_bounds = |cx: &mut gpui::VisualTestContext, index| {
+        cx.debug_bounds(Box::leak(format!("pr-diff-row-{index}").into_boxed_str()))
+            .unwrap()
+    };
+    view.update(cx, |view, cx| {
+        view.diff_scroll
+            .scroll_to_item_strict(last_revealed + 1, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    });
+    paint(cx);
+    let revealed = row_bounds(cx, last_revealed);
+    let lower_hunk = row_bounds(cx, last_revealed + 1);
+    assert_eq!(revealed.bottom(), lower_hunk.top());
+    assert_eq!(revealed.left(), lower_hunk.left());
+
+    view.update(cx, |view, cx| {
         view.diff_scroll
             .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
         cx.notify();
     });
     paint(cx);
-    click(cx, "pr-expand-context-0");
-    assert!(has_line(cx, 1) && has_line(cx, 20) && !has_line(cx, 21));
+    assert!(cx.debug_bounds("pr-expand-context-0").is_none());
+    click(cx, "pr-expand-context-up-0");
+    assert!(!has_line(cx, 16) && has_line(cx, 17) && has_line(cx, 36));
+    click(cx, "pr-expand-context-up-0");
+    assert!(has_line(cx, 1) && has_line(cx, 16));
+    assert!(cx.debug_bounds("pr-context-gap-0").is_none());
     assert_eq!(blobs(), 3);
     click(cx, "pr-diff-wrap");
     let long_row = view.read_with(cx, |view, _| {
@@ -635,7 +698,7 @@ fn files_changed_blob_denial_clears_source_only_when_files_access_is_denied(
 
     let transport = &fixture.transport;
     transport.context_status_once.store(404, Ordering::Release);
-    click(cx, "pr-expand-context-0");
+    click(cx, "pr-expand-context-up-0");
     wait_for_context(cx, |cx| {
         view.read_with(cx, |view, _| view.diff.context.failures.contains_key(&0))
     });
