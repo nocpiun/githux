@@ -100,11 +100,21 @@ fn code_header_borders_stay_aligned_through_loading_failure_and_retry(cx: &mut T
     assert!(fixture.transport.mismatches().is_empty());
 }
 
+/// Ely registers the **painted** `Select` trigger under this debug selector. The Code tab draws
+/// exactly one field, so these bounds are the actual clickable branch control rather than the
+/// wrapper that used to reserve its width.
+const BRANCH_TRIGGER: &str = "field-root";
+
 /// The branch selector scopes only Code, so it is the section tabs' trailing accessory there and
 /// absent on every other tab. One row, one baseline: the browsing columns start directly under the
 /// strip, no row exists only for the selector, and the shared band rests on the strip's border.
+///
+/// The geometry is measured on the painted trigger itself: it must end on the same trailing inset
+/// as the header's own actions, and that inset must not move with the branch label's width.
 #[gpui::test]
-fn the_branch_selector_trails_the_tabs_and_the_strip_stays_one_row(cx: &mut gpui::TestAppContext) {
+fn the_branch_selector_paints_at_the_header_inset_and_the_strip_stays_one_row(
+    cx: &mut gpui::TestAppContext,
+) {
     let (_fixture, page, cx) = normal(cx);
     const TABS: [&str; 5] = [
         "repository-tab-code",
@@ -113,17 +123,51 @@ fn the_branch_selector_trails_the_tabs_and_the_strip_stays_one_row(cx: &mut gpui
         "repository-tab-releases",
         "repository-tab-settings",
     ];
-    for width in [1240.0, 900.0, 680.0, 560.0] {
+    let mut short_widths: Vec<(f32, f32)> = Vec::new();
+    for width in [1240.0, 900.0, 760.0, 680.0, 560.0] {
         cx.simulate_resize(gpui::size(px(width), px(720.0)));
         frames(cx);
         let strip = cx.debug_bounds("repository-tabs").expect("tab strip");
-        let picker = cx
+        let trigger = cx
+            .debug_bounds(BRANCH_TRIGGER)
+            .expect("the painted branch trigger is drawn for Code");
+        let slot = cx
             .debug_bounds("repository-branch")
             .expect("the branch selector is drawn for Code");
+        // The header's own rightmost control carries the same `px_5` side inset.
+        let header_action = cx
+            .debug_bounds("repository-refresh-all")
+            .expect("the header's trailing action");
+        // The painted control is its own box: no empty wrapper widens the measurement below.
+        for (edge, trigger_edge, slot_edge) in [
+            ("left", trigger.left(), slot.left()),
+            ("right", trigger.right(), slot.right()),
+            ("top", trigger.top(), slot.top()),
+            ("bottom", trigger.bottom(), slot.bottom()),
+        ] {
+            assert!(
+                (trigger_edge - slot_edge).abs() <= px(0.5),
+                "{width}: the trigger's {edge} is the slot's ({trigger_edge:?} vs {slot_edge:?})"
+            );
+        }
+        // The clickable control ends on the same side inset as the rest of the repository header.
+        assert!(
+            (trigger.right() - header_action.right()).abs() <= px(0.5),
+            "{width}: the selector shares the header's trailing inset \
+             ({trigger:?} vs {header_action:?})"
+        );
+        // Wide and narrow modes only bound the selector; the painted control hugs its own label.
+        let cap = if width < 760.0 { 132.0 } else { 220.0 };
+        let painted = f32::from(trigger.size.width);
+        assert!(
+            painted <= cap + 0.5,
+            "{width}: the selector stays within the compact cap ({painted} vs {cap})"
+        );
+        short_widths.push((width, painted));
         // No row exists only for the selector: it shares the tab strip's own row.
         assert!(
-            picker.top() >= strip.top() && picker.bottom() <= strip.bottom(),
-            "{width}: the selector shares the tab row ({picker:?} in {strip:?})"
+            trigger.top() >= strip.top() && trigger.bottom() <= strip.bottom(),
+            "{width}: the selector shares the tab row ({trigger:?} in {strip:?})"
         );
         // There is no separate toolbar row between the strip and the browsing area.
         assert!(
@@ -135,16 +179,11 @@ fn the_branch_selector_trails_the_tabs_and_the_strip_stays_one_row(cx: &mut gpui
             (tree.top() - strip.bottom()).abs() <= px(0.5),
             "{width}: Code starts at the strip's baseline ({tree:?} vs {strip:?})"
         );
-        // The selector stays inside the window and after every tab, at both widths.
-        assert!(
-            picker.right() <= px(width) + px(0.5),
-            "{width}: the selector stays inside the window"
-        );
         for tab in TABS {
             let bounds = cx.debug_bounds(tab).expect("every tab is drawn");
             assert!(
-                bounds.right() <= picker.left() + px(0.5),
-                "{width}: {tab} precedes the trailing selector ({bounds:?} vs {picker:?})"
+                bounds.right() <= trigger.left() + px(0.5),
+                "{width}: {tab} precedes the trailing selector ({bounds:?} vs {trigger:?})"
             );
         }
         // No tab draws a border in any state, so the shared band (derived from the tab's own box)
@@ -178,16 +217,68 @@ fn the_branch_selector_trails_the_tabs_and_the_strip_stays_one_row(cx: &mut gpui
                 "{width}: {tab} stays on the single tab row"
             );
         }
-        // The compact form exists so five labels survive beside the selector; it is still the same
-        // one selector, not a second control.
-        let compact = width < 760.0;
-        let expect = if compact { 132.0 } else { 220.0 };
+    }
+    // The short label really is a hugging control, not a fixed reserve: at every width it stops
+    // short of the cap, so the inset above is the control's own trailing edge.
+    for (width, painted) in &short_widths {
+        let cap = if *width < 760.0 { 132.0 } else { 220.0 };
         assert!(
-            (f32::from(picker.size.width) - expect).abs() <= 0.5,
-            "{width}: selector width follows the compact rule ({} vs {expect})",
-            picker.size.width
+            *painted <= cap - 8.0,
+            "{width}: a short branch name must not fill the cap ({painted} vs {cap})"
         );
     }
+    // Layout-only stress: the same real page, list and painted trigger with a long branch label.
+    // It clamps at the cap instead of pushing the tabs or sliding the trailing edge.
+    let long = "feature/a-very-long-branch-name-for-narrow-window-and-tooltip-acceptance";
+    page.update(cx, |page, cx| {
+        let outcome = page.branches.as_mut().expect("the fixture listed branches");
+        let head = outcome.branches[0].observed_commit.clone();
+        outcome.branches.push(crate::domain::repository::Branch {
+            name: crate::domain::repository::DynamicRef::new(long).expect("valid ref"),
+            observed_commit: head,
+            protected: false,
+        });
+        page.branch.as_mut().expect("a resolved branch").name = long.to_string();
+        cx.notify();
+    });
+    for width in [1240.0, 560.0] {
+        cx.simulate_resize(gpui::size(px(width), px(720.0)));
+        frames(cx);
+        let strip = cx.debug_bounds("repository-tabs").expect("tab strip");
+        let trigger = cx
+            .debug_bounds(BRANCH_TRIGGER)
+            .expect("the painted trigger keeps drawing the long label");
+        let header_action = cx
+            .debug_bounds("repository-refresh-all")
+            .expect("the header's trailing action");
+        assert!(
+            (trigger.right() - header_action.right()).abs() <= px(0.5),
+            "{width}: a long branch name must not move the trailing inset \
+             ({trigger:?} vs {header_action:?})"
+        );
+        let cap = if width < 760.0 { 132.0 } else { 220.0 };
+        assert!(
+            (f32::from(trigger.size.width) - cap).abs() <= 0.5,
+            "{width}: a long branch name ellipsizes at the cap ({} vs {cap})",
+            trigger.size.width
+        );
+        assert!(
+            trigger.top() >= strip.top() && trigger.bottom() <= strip.bottom(),
+            "{width}: the long label stays on the single tab row"
+        );
+        for tab in ["repository-tab-code", "repository-tab-settings"] {
+            let bounds = cx.debug_bounds(tab).expect("every tab is drawn");
+            assert!(
+                bounds.right() <= trigger.left() + px(0.5),
+                "{width}: {tab} is not covered by the long label"
+            );
+        }
+    }
+    page.update(cx, |page, _| {
+        page.branch.as_mut().expect("a resolved branch").name = "main".to_string();
+    });
+    cx.simulate_resize(gpui::size(px(1240.0), px(720.0)));
+    frames(cx);
     // Issues and Pull requests are not branch-scoped, so the selector is absent there.
     page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
     frames(cx);
@@ -202,6 +293,52 @@ fn the_branch_selector_trails_the_tabs_and_the_strip_stays_one_row(cx: &mut gpui
     page.update(cx, |page, cx| page.select_tab(RepositoryTab::Code, cx));
     frames(cx);
     assert!(cx.debug_bounds("repository-branch").is_some());
+    assert!(cx.debug_bounds(BRANCH_TRIGGER).is_some());
+}
+
+/// The trailing edge of the painted control is a real hit target: pressing there opens the shared
+/// picker, and the keyboard that follows still selects a branch. The strip's own padding beside it
+/// is not part of the control, so nothing opens there.
+#[gpui::test]
+fn the_painted_branch_trigger_takes_click_and_keyboard_at_its_trailing_edge(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_fixture, page, cx) = normal(cx);
+    cx.simulate_resize(gpui::size(px(1240.0), px(720.0)));
+    frames(cx);
+    let strip = cx.debug_bounds("repository-tabs").expect("tab strip");
+    let trigger = cx
+        .debug_bounds(BRANCH_TRIGGER)
+        .expect("the painted branch trigger");
+    // The strip's trailing padding sits between the control and the page border.
+    assert!(strip.right() - trigger.right() >= px(19.0));
+    let padding = gpui::point(strip.right() - px(6.0), trigger.center().y);
+    cx.simulate_click(padding, gpui::Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("option-list").is_none(),
+        "the strip's padding is not part of the control"
+    );
+    cx.simulate_keystrokes("down enter");
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "a press outside the control selects nothing"
+    );
+    // Six pixels inside the painted control's right edge: the actual button, not a wrapper.
+    let inside = gpui::point(trigger.right() - px(6.0), trigger.center().y);
+    cx.simulate_click(inside, gpui::Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("option-list").is_some(),
+        "the far right of the painted control opens the picker"
+    );
+    cx.simulate_keystrokes("down enter");
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
 }
 
 /// A retained branch snapshot after a failed revalidation is a compact mark beside the selector.
@@ -265,6 +402,24 @@ fn a_cached_branch_failure_stays_a_compact_mark_inside_the_tab_row(cx: &mut gpui
         assert!(
             accessory.right() <= strip.right() + px(0.5),
             "{width}: the accessory stays inside the strip ({accessory:?} vs {strip:?})"
+        );
+        // The selector is the accessory's trailing child: the marks sit before it, so the painted
+        // control keeps the header's own trailing inset while they are shown.
+        let trigger = cx
+            .debug_bounds(BRANCH_TRIGGER)
+            .expect("the painted control is still drawn beside the marks");
+        let header_action = cx
+            .debug_bounds("repository-refresh-all")
+            .expect("the header's trailing action");
+        assert!(
+            (trigger.right() - accessory.right()).abs() <= px(0.5)
+                && (trigger.right() - header_action.right()).abs() <= px(0.5),
+            "{width}: the cached mark must not move the selector off the trailing inset \
+             ({trigger:?} vs {accessory:?} / {header_action:?})"
+        );
+        assert!(
+            cached.right() <= trigger.left() + px(0.5) && retry.right() <= trigger.left() + px(0.5),
+            "{width}: the marks precede the selector ({cached:?} {retry:?} vs {trigger:?})"
         );
         for selector in [
             "repository-tab-code",
