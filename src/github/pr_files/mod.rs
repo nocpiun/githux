@@ -1,11 +1,13 @@
 //! Read one bounded page of GitHub's pull request files representation.
+pub(crate) mod context;
 pub(crate) mod patch;
 pub use patch::Patch;
 
 use crate::auth::token::Pat;
 use crate::domain::{
+    blob::BlobLimits,
     error::GitHubError,
-    repository::{RepositoryError, RepositoryLocator},
+    repository::{ObjectSha, RepositoryError, RepositoryLocator},
 };
 use crate::github::{
     GitHubClient,
@@ -50,6 +52,7 @@ pub struct File {
     pub additions: u64,
     pub deletions: u64,
     pub patch: Patch,
+    pub blob: Option<ObjectSha>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +77,7 @@ impl Page {
 
 #[derive(Deserialize)]
 struct RawFile {
+    sha: Option<String>,
     filename: String,
     previous_filename: Option<String>,
     status: Status,
@@ -162,13 +166,30 @@ pub async fn fetch_page(
     };
     let files = raw
         .into_iter()
-        .map(|file| File {
-            filename: file.filename,
-            previous_filename: file.previous_filename.filter(|name| !name.is_empty()),
-            status: file.status,
-            additions: file.additions,
-            deletions: file.deletions,
-            patch: Patch::from_api(file.patch.as_deref(), file.additions, file.deletions),
+        .map(|file| {
+            let blob = file
+                .sha
+                .filter(|_| {
+                    matches!(
+                        file.status,
+                        Status::Modified | Status::Renamed | Status::Copied
+                    )
+                })
+                .and_then(|sha| ObjectSha::new(sha).ok())
+                .filter(|sha| sha.as_str() != "0000000000000000000000000000000000000000");
+            let mut patch = Patch::from_api(file.patch.as_deref(), file.additions, file.deletions);
+            if blob.is_some() {
+                patch.add_gaps();
+            }
+            File {
+                filename: file.filename,
+                previous_filename: file.previous_filename.filter(|name| !name.is_empty()),
+                status: file.status,
+                additions: file.additions,
+                deletions: file.deletions,
+                patch,
+                blob,
+            }
         })
         .collect();
     Ok(Page {
@@ -176,6 +197,29 @@ pub async fn fetch_page(
         files,
         end,
     })
+}
+
+pub(crate) async fn fetch_context(
+    client: &GitHubClient,
+    pat: &Pat,
+    target: &Target,
+    sha: &ObjectSha,
+    rows: &[patch::Row],
+    cancel: CancellationToken,
+) -> Result<context::Source, RepositoryError> {
+    // The files response describes the comparison against the PR merge base.
+    // Its postimage blob is addressed in the base repository's PR network,
+    // including fork PRs. No response URL or later PR head lookup is needed.
+    let body = crate::github::blob::fetch_object(
+        client,
+        pat,
+        &target.repository,
+        sha,
+        &BlobLimits::default(),
+        cancel,
+    )
+    .await?;
+    context::Source::new(body, sha, rows)
 }
 
 fn validate_next(

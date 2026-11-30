@@ -22,12 +22,51 @@ pub const LONG_LINE_SUFFIX: &str = "end_of_long_line";
 pub const FIRST: u64 = 1;
 pub const EMPTY: u64 = 2;
 pub const ONE_PAGE: u64 = 5;
+pub const CONTEXT_LINE: &str = "pub mod issue_detail;";
+
+fn context_fixture() -> (String, String, String) {
+    use std::fmt::Write as _;
+    let mut source = String::new();
+    let mut patch = String::new();
+    for number in 1..=1020 {
+        if number == 37 {
+            patch.push_str("@@ -37,6 +37,10 @@ pub mod avatar;");
+        } else if number == 994 {
+            patch.push_str("\n@@ -990,6 +994,17 @@ impl Shell {");
+        }
+        let line = match number {
+            50 => CONTEXT_LINE.to_owned(),
+            51 => format!(
+                "// {}",
+                "a long unchanged line for wrap and copy. ".repeat(16)
+            ),
+            _ => format!("// Source line {number}"),
+        };
+        writeln!(source, "{line}").unwrap();
+        let kind = match number {
+            37..=39 | 44..=46 | 994..=996 | 1008..=1010 => ' ',
+            40..=43 | 997..=1007 => '+',
+            _ => continue,
+        };
+        write!(patch, "\n{kind}{line}").unwrap();
+    }
+    let mut hash = sha1_smol::Sha1::new();
+    hash.update(format!("blob {}\0", source.len()).as_bytes());
+    hash.update(source.as_bytes());
+    (source, patch, hash.digest().to_string())
+}
 
 #[derive(Debug)]
 pub struct FilesTransport {
     #[cfg(test)]
     pub paths: std::sync::Mutex<Vec<String>>,
     fail_next_page: AtomicBool,
+    #[cfg(test)]
+    pub context_status_once: std::sync::atomic::AtomicU16,
+    #[cfg(test)]
+    pub files_status_once: std::sync::atomic::AtomicU16,
+    #[cfg(test)]
+    pub hold_context_once: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl FilesTransport {
@@ -115,16 +154,50 @@ impl FilesTransport {
                 response.body = FILES.into();
                 response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/2/files?per_page=30&page=2>; rel=\"next\"".into()));
             }
+            (path, None) if path.starts_with("/repos/example/project/git/blobs/") => {
+                let (text, _, sha) = context_fixture();
+                if path.ends_with(&sha) {
+                    #[cfg(test)]
+                    {
+                        let status = self.context_status_once.swap(200, Ordering::AcqRel);
+                        if status != 200 {
+                            response.status = status;
+                            return response;
+                        }
+                    }
+                    use base64::Engine as _;
+                    response.status = 200;
+                    response.body = serde_json::json!({
+                        "sha": sha,
+                        "encoding": "base64",
+                        "size": text.len(),
+                        "content": base64::engine::general_purpose::STANDARD.encode(text),
+                    })
+                    .to_string();
+                }
+            }
             ("/repos/example/project/pulls/5/files", Some("per_page=30&page=1")) => {
+                #[cfg(test)]
+                {
+                    let status = self.files_status_once.swap(200, Ordering::AcqRel);
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
+                let (_, patch, sha) = context_fixture();
                 response.status = 200;
                 response.body = serde_json::json!([
                     {
                         "filename": "src/ui/pr_files/mod.rs",
                         "status": "modified",
-                        "additions": 3,
-                        "deletions": 2,
-                        "changes": 5,
-                        "patch": "@@ -220,9 +220,10 @@ impl Render for FilesView {\n     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {\n         let theme = cx.theme();\n-        let root = div().size_full().min_h_0().flex().flex_col();\n+        let text_sm = theme.text_size(TextSize::Sm);\n+        let root = div().size_full().min_h_0().flex().flex_col().text_size(text_sm);\n         if !self.active {\n             return root;\n         }\n@@ -310,4 +311,4 @@ impl Render for FilesView {\n-        // Very old comment with a super long diagnostic line that explains why horizontal scroll and wrap both matter when reading wide Rust expressions in a diff viewer\n+        // Updated toolbar hierarchy keeps page controls separate from per-file diff context and preserves horizontal scroll plus wrap toggling for long expressions\n         root.child(toolbar)\n     }\n }"
+                        "sha": sha,
+                        "contents_url": "https://example.invalid/unused-contents-url",
+                        "blob_url": "https://example.invalid/unused-blob-url",
+                        "additions": 15,
+                        "deletions": 0,
+                        "changes": 15,
+                        "patch": patch
                     },
                     {
                         "filename": "src/ui/pr_files/navigator.rs",
@@ -242,7 +315,15 @@ impl Transport for FilesTransport {
             if cancel.is_cancelled() {
                 return Err(TransportError::Cancelled);
             }
-            Ok(self.respond(&request))
+            let response = self.respond(&request);
+            #[cfg(test)]
+            if request.url.contains("/git/blobs/") {
+                let hold = self.hold_context_once.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
+            }
+            Ok(response)
         })
     }
 }
@@ -262,6 +343,12 @@ impl Fixture {
             #[cfg(test)]
             paths: std::sync::Mutex::new(Vec::new()),
             fail_next_page: AtomicBool::new(true),
+            #[cfg(test)]
+            context_status_once: std::sync::atomic::AtomicU16::new(200),
+            #[cfg(test)]
+            files_status_once: std::sync::atomic::AtomicU16::new(200),
+            #[cfg(test)]
+            hold_context_once: std::sync::Mutex::new(None),
         });
         let executor = Arc::new(BackgroundExecutor::new(4));
         let accounts = AccountService::open(

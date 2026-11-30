@@ -3,7 +3,9 @@
 use crate::auth::token::Pat;
 use crate::domain::GitHubError;
 use crate::domain::blob::{BlobBody, BlobIdentity, BlobLimits, BlobRead};
-use crate::domain::repository::{ObjectSha, RepositoryError, RepositoryResponseMetadata};
+use crate::domain::repository::{
+    ObjectSha, RepositoryError, RepositoryLocator, RepositoryResponseMetadata,
+};
 use crate::github::client::GitHubClient;
 use crate::github::error::classify_transport;
 use crate::github::repository::{check_single, endpoint, invalid_response, response_metadata};
@@ -44,21 +46,59 @@ pub async fn fetch_blob_with_metadata(
     conditional: Option<&RepositoryResponseMetadata>,
     cancel: CancellationToken,
 ) -> Result<(Option<BlobRead>, RepositoryResponseMetadata), RepositoryError> {
+    let (body, metadata) = fetch_body(
+        client,
+        token,
+        identity.repository().locator(),
+        identity.blob(),
+        identity.size(),
+        limits,
+        conditional,
+        cancel,
+    )
+    .await?;
+    Ok((
+        body.map(|body| BlobRead {
+            identity: identity.clone(),
+            body,
+        }),
+        metadata,
+    ))
+}
+
+/// Read an immutable object when the caller already knows its SHA from a
+/// representation other than a repository tree (e.g. a pull request file).
+pub(crate) async fn fetch_object(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryLocator,
+    sha: &ObjectSha,
+    limits: &BlobLimits,
+    cancel: CancellationToken,
+) -> Result<BlobBody, RepositoryError> {
+    let (body, _) = fetch_body(client, token, repository, sha, None, limits, None, cancel).await?;
+    body.ok_or_else(|| invalid_response("unexpected conditional blob response"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_body(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryLocator,
+    sha: &ObjectSha,
+    size: Option<u64>,
+    limits: &BlobLimits,
+    conditional: Option<&RepositoryResponseMetadata>,
+    cancel: CancellationToken,
+) -> Result<(Option<BlobBody>, RepositoryResponseMetadata), RepositoryError> {
     let local_metadata = RepositoryResponseMetadata::default();
     if cancel.is_cancelled() {
         return Err(GitHubError::Cancelled.into());
     }
-    if let Some(size) = identity
-        .size()
-        .filter(|size| *size > limits.decoded_bytes as u64)
-    {
-        return Ok((Some(too_large(identity, size, limits)), local_metadata));
+    if let Some(size) = size.filter(|size| *size > limits.decoded_bytes as u64) {
+        return Ok((Some(too_large(size, limits)), local_metadata));
     }
-    let url = endpoint(
-        client,
-        identity.repository().locator(),
-        &["git", "blobs", identity.blob().as_str()],
-    )?;
+    let url = endpoint(client, repository, &["git", "blobs", sha.as_str()])?;
     // Force JSON even if the generic client was configured for raw media.
     let mut request = client.build_get(url.as_str(), token);
     request
@@ -103,17 +143,17 @@ pub async fn fetch_blob_with_metadata(
     let mut raw: BlobResponse =
         serde_json::from_str(&response.body).map_err(|_| invalid_response("invalid blob JSON"))?;
     drop(response);
-    if ObjectSha::new(&raw.sha).ok().as_ref() != Some(identity.blob()) {
+    if ObjectSha::new(&raw.sha).ok().as_ref() != Some(sha) {
         return Err(invalid_response("blob SHA does not match request"));
     }
     if raw.encoding != "base64" {
         return Err(invalid_response("unsupported blob API encoding"));
     }
-    if identity.size().is_some_and(|size| size != raw.size) {
+    if size.is_some_and(|size| size != raw.size) {
         return Err(invalid_response("blob size differs from descriptor"));
     }
     if raw.size > limits.decoded_bytes as u64 {
-        return Ok((Some(too_large(identity, raw.size, limits)), metadata));
+        return Ok((Some(too_large(raw.size, limits)), metadata));
     }
     // GitHub wraps base64 with newlines. Compact in-place, avoiding an extra
     // full encoded copy. Reject all other whitespace through the strict decoder.
@@ -130,10 +170,7 @@ pub async fn fetch_blob_with_metadata(
         .saturating_mul(3)
         .saturating_sub(padding);
     if decoded_size > limits.decoded_bytes {
-        return Ok((
-            Some(too_large(identity, decoded_size as u64, limits)),
-            metadata,
-        ));
+        return Ok((Some(too_large(decoded_size as u64, limits)), metadata));
     }
     let mut bytes = vec![0; decoded_size];
     let written = STANDARD
@@ -148,22 +185,13 @@ pub async fn fetch_blob_with_metadata(
     if cancel.is_cancelled() {
         return Err(GitHubError::Cancelled.into());
     }
-    Ok((
-        Some(BlobRead {
-            identity: identity.clone(),
-            body: BlobBody::Bytes(bytes),
-        }),
-        metadata,
-    ))
+    Ok((Some(BlobBody::Bytes(bytes)), metadata))
 }
 
-fn too_large(identity: &BlobIdentity, size: u64, limits: &BlobLimits) -> BlobRead {
-    BlobRead {
-        identity: identity.clone(),
-        body: BlobBody::TooLarge {
-            size,
-            limit: limits.decoded_bytes,
-        },
+fn too_large(size: u64, limits: &BlobLimits) -> BlobBody {
+    BlobBody::TooLarge {
+        size,
+        limit: limits.decoded_bytes,
     }
 }
 

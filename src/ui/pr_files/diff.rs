@@ -1,5 +1,6 @@
 use super::{
     File, FilesView, Patch, RowKind, Status,
+    context::Expansion,
     navigator::copy_path,
     scroll_region,
     selection::{Selection, TextId},
@@ -27,11 +28,12 @@ pub(super) struct Diff {
     pub(super) focus: OnceCell<FocusHandle>,
     pub(super) selection: Option<Selection>,
     pub(super) dragging: bool,
+    pub(super) context: Expansion,
     wrap: bool,
-    wrapped_list: ListState,
-    height_hint: std::cell::Cell<Option<(Pixels, Pixels)>>,
+    pub(super) wrapped_list: ListState,
+    pub(super) height_hint: std::cell::Cell<Option<(Pixels, Pixels)>>,
     pub(super) wrapped_motion: Motion<ListState>,
-    digits: usize,
+    pub(super) digits: usize,
 }
 
 impl Diff {
@@ -41,6 +43,7 @@ impl Diff {
             focus: OnceCell::new(),
             selection: None,
             dragging: false,
+            context: Expansion::default(),
             wrap: false,
             wrapped_motion: Motion::new(wrapped_list.clone()),
             wrapped_list,
@@ -50,6 +53,7 @@ impl Diff {
     }
 
     fn reset(&mut self, count: usize, digits: usize) {
+        self.context = Expansion::default();
         self.digits = digits;
         self.selection = None;
         self.dragging = false;
@@ -92,7 +96,7 @@ impl FilesView {
         self.diff.reset(rows.len(), max.ilog10() as usize + 1);
     }
 
-    fn rows(&self) -> &[Row] {
+    pub(super) fn rows(&self) -> &[Row] {
         match self.file().map(|file| &file.patch) {
             Some(Patch::Text { rows, .. }) => rows,
             _ => &[],
@@ -499,12 +503,16 @@ impl FilesView {
             return div().into_any_element();
         };
         let row = &rows[index];
+        if let RowKind::Gap(gap) = row.kind {
+            return self.gap_row(gap, index, metrics.line_height, metrics.viewport_width, cx);
+        }
         let colors = cx.theme().colors.clone();
         let (accent, background) = match row.kind {
             RowKind::Addition => (colors.success, colors.success.opacity(0.13)),
             RowKind::Deletion => (colors.danger, colors.danger.opacity(0.13)),
             RowKind::Header => (colors.fg_muted, colors.info_subtle.opacity(0.65)),
             RowKind::Note | RowKind::Context => (colors.fg_subtle, gpui::transparent_black()),
+            RowKind::Gap(_) => unreachable!("gap rows are rendered separately"),
         };
         let number = |line: Option<u64>, divider: bool| {
             div()
