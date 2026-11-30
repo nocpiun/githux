@@ -20,14 +20,15 @@ use diff::Diff;
 use ely_core::{
     buttons::{Button, ButtonVariant},
     motion::Spinner,
-    theme::{ActiveTheme, ControlSize},
+    primitives::{Icon, IconName, Tooltip},
+    theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
     Context, IntoElement, Pixels, Render, ScrollHandle, Task, UniformListScrollHandle, Window, div,
     prelude::*, px,
 };
 use navigator::Navigator;
-use std::{rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc, time::Instant};
 
 pub struct FilesView {
     session: FilesSession,
@@ -44,6 +45,9 @@ pub struct FilesView {
     file_scroll: UniformListScrollHandle,
     diff_motion: Motion<ScrollHandle>,
     file_motion: Motion<ScrollHandle>,
+    file_bars: scroll::Bars,
+    diff_bars: scroll::Bars,
+    clock_origin: Instant,
     diff: Diff,
     navigator: Navigator,
     body_width: Pixels,
@@ -70,10 +74,17 @@ impl FilesView {
             file_scroll,
             diff_motion,
             file_motion,
+            file_bars: scroll::Bars::new(),
+            diff_bars: scroll::Bars::new(),
+            clock_origin: Instant::now(),
             diff: Diff::new(),
             navigator: Navigator::new(),
             body_width: px(560.),
         }
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock_origin.elapsed().as_millis() as u64
     }
 
     // The offline preview reuses one entity while the Shell mounts one per PR.
@@ -199,8 +210,8 @@ impl FilesView {
         }
         self.receiver = None;
         self.diff.cancel();
-        self.diff_motion.cancel();
-        self.file_motion.cancel();
+        scroll::cancel_region(&mut self.diff_bars, &self.diff_motion);
+        scroll::cancel_region(&mut self.file_bars, &self.file_motion);
     }
 
     fn reset_selection(&mut self, cx: &mut Context<Self>) {
@@ -227,14 +238,19 @@ impl Drop for FilesView {
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let text_sm = theme.text_size(TextSize::Sm);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let toolbar_height = theme.control_height(ControlSize::Sm) + gpui::rems(0.5);
         let root = div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(theme.colors.surface)
-            .text_color(theme.colors.fg)
+            .bg(colors.surface)
+            .text_color(colors.fg)
+            .text_size(text_sm)
             .font_family(theme.font_family.clone());
         if !self.active {
             return root;
@@ -242,28 +258,47 @@ impl Render for FilesView {
         if !self.session.verify() {
             return root.child(
                 div()
-                    .p_3()
+                    .p_4()
+                    .text_size(text_sm)
+                    .text_color(colors.fg_muted)
                     .child("Files are unavailable for the current account."),
             );
         }
         let now = cx.background_executor().now();
+        let now_ms = self.now_ms();
         let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
         let files_moving = self.file_motion.tick(now, reduced);
         let diff_moving = self.diff_motion.tick(now, reduced);
         let wrapped_moving = self.diff.wrapped_motion.tick(now, reduced);
-        if files_moving || diff_moving || wrapped_moving {
+        if self.file_bars.dragging().is_some() && !cx.has_active_drag() {
+            let motion = self.file_motion.clone();
+            self.file_bars.settle(&motion, now_ms, reduced);
+        }
+        if self.diff_bars.dragging().is_some() && !cx.has_active_drag() {
+            if self.diff.is_wrapped() {
+                let motion = self.diff.wrapped_motion.clone();
+                self.diff_bars.settle(&motion, now_ms, reduced);
+            } else {
+                let motion = self.diff_motion.clone();
+                self.diff_bars.settle(&motion, now_ms, reduced);
+            }
+        }
+        if files_moving
+            || diff_moving
+            || wrapped_moving
+            || self.file_bars.is_animating()
+            || self.diff_bars.is_animating()
+        {
             window.request_animation_frame();
         }
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .p_2()
-            .flex_shrink_0();
+
+        // Page-scoped toolbar: file tree visibility on the left, page scope and pagination on the right.
+        let mut left_group = div().flex().items_center().gap_2().min_w_0();
+        let mut right_group = div().flex().items_center().flex_wrap().gap_2().min_w_0();
+
         if let Some(page) = &self.page {
             if !page.files.is_empty() {
-                actions = actions.child(
+                left_group = left_group.child(
                     Button::new(
                         "pr-toggle-navigator",
                         if self.navigator.shown {
@@ -272,6 +307,7 @@ impl Render for FilesView {
                             "Show files"
                         },
                     )
+                    .icon(IconName::PanelLeft)
                     .size(ControlSize::Sm)
                     .variant(ButtonVariant::Ghost)
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -281,58 +317,164 @@ impl Render for FilesView {
                     })),
                 );
             }
-            if page.number > 1 {
-                actions = actions.child(page_button(
-                    "pr-files-prev",
-                    "Previous",
-                    page.number - 1,
-                    self.is_loading(),
-                    cx,
-                ));
-            }
-            let mut page_label = format!("Page {}", page.number);
+
+            let multi_page = page.number > 1 || page.end != PageEnd::Complete;
+            let mut page_selector = format!("Page {}", page.number);
             if !page.files.is_empty() {
-                page_label.push_str(&format!(
+                page_selector.push_str(&format!(
                     " · Files {}–{}",
                     page.offset() + 1,
                     page.offset() + page.files.len() as u32
                 ));
             }
-            actions = actions.child(
-                div()
-                    .debug_selector({
-                        let label = page_label.clone();
-                        move || label.clone()
-                    })
-                    .child(page_label),
-            );
-            if page.end == PageEnd::More {
-                actions = actions.child(page_button(
-                    "pr-files-next",
-                    "Next",
-                    page.number + 1,
-                    self.is_loading(),
-                    cx,
-                ));
-            }
-            if page.end == PageEnd::FileLimit {
-                actions =
-                    actions.child(format!("GitHub lists at most {FILE_LIMIT} changed files."));
+
+            if multi_page {
+                let range_label = if page.files.is_empty() {
+                    format!("Page {}", page.number)
+                } else {
+                    format!(
+                        "Page {} · {}–{}",
+                        page.number,
+                        page.offset() + 1,
+                        page.offset() + page.files.len() as u32
+                    )
+                };
+                if page.end == PageEnd::FileLimit {
+                    right_group = right_group.child(
+                        div()
+                            .id("pr-files-limit-note")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(text_xs)
+                            .text_color(colors.warning)
+                            .tooltip(Tooltip::text(format!(
+                                "GitHub lists at most {FILE_LIMIT} changed files per pull request."
+                            )))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(IconSize::Xs)
+                                    .color(colors.warning),
+                            )
+                            .child(format!("Limit: {FILE_LIMIT} files")),
+                    );
+                }
+                right_group = right_group
+                    .child(
+                        div()
+                            .debug_selector(move || page_selector.clone())
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child(range_label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                page_button(
+                                    "pr-files-prev",
+                                    "Previous",
+                                    page.number.saturating_sub(1).max(1),
+                                    self.is_loading() || page.number <= 1,
+                                    cx,
+                                )
+                                .icon(IconName::ChevronLeft)
+                                .variant(ButtonVariant::Ghost),
+                            )
+                            .child(
+                                page_button(
+                                    "pr-files-next",
+                                    "Next",
+                                    page.number + 1,
+                                    self.is_loading() || page.end != PageEnd::More,
+                                    cx,
+                                )
+                                .trailing_icon(IconName::ChevronRight)
+                                .variant(ButtonVariant::Ghost),
+                            ),
+                    );
+            } else if !page.files.is_empty() {
+                let count_label = if page.files.len() == 1 {
+                    "1 file on this page".to_string()
+                } else {
+                    format!("{} files", page.files.len())
+                };
+                right_group = right_group.child(
+                    div()
+                        .debug_selector(move || page_selector.clone())
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child(count_label),
+                );
+            } else {
+                right_group = right_group.child(
+                    div()
+                        .debug_selector(move || page_selector.clone())
+                        .text_size(text_xs)
+                        .text_color(colors.fg_subtle)
+                        .child("0 files"),
+                );
             }
         }
         if self.is_loading() {
-            actions = actions.child(Spinner::new("pr-files-loading"));
+            left_group = left_group.child(Spinner::new("pr-files-loading"));
         }
-        if let Some((page, error)) = &self.failure {
-            actions = actions.child(error_message(error)).child(page_button(
-                "pr-files-retry",
-                "Retry",
-                *page,
-                false,
-                cx,
-            ));
-        }
-        let root = root.child(actions);
+
+        let toolbar = div()
+            .debug_selector(|| "pr-files-toolbar".into())
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .min_h(toolbar_height)
+            .px_3()
+            .py_1()
+            .flex_shrink_0()
+            .bg(colors.bg)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(left_group)
+            .child(right_group);
+
+        let failure_banner = self.failure.as_ref().map(|(page_num, error)| {
+            div()
+                .debug_selector(|| "pr-files-failure-banner".into())
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .flex_shrink_0()
+                .bg(colors.danger_subtle)
+                .border_b_1()
+                .border_color(colors.border)
+                .text_size(text_xs)
+                .text_color(colors.fg)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(IconSize::Xs)
+                                .color(colors.danger),
+                        )
+                        .child(error_message(error)),
+                )
+                .child(
+                    page_button("pr-files-retry", "Retry", *page_num, false, cx)
+                        .variant(ButtonVariant::Outline),
+                )
+        });
+
+        let root = root.child(toolbar).children(failure_banner);
         let Some(page) = &self.page else {
             return root;
         };
@@ -340,7 +482,13 @@ impl Render for FilesView {
             return root.child(
                 div()
                     .debug_selector(|| "pr-files-empty".into())
-                    .p_3()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .text_size(text_sm)
+                    .text_color(colors.fg_muted)
                     .child(if page.number == 1 && page.end == PageEnd::Complete {
                         "No changed files."
                     } else {
@@ -372,7 +520,7 @@ impl Render for FilesView {
                         .h(self.navigator.stacked_height())
                         .max_h(gpui::relative(0.38))
                         .border_b_1()
-                        .border_color(cx.theme().colors.border),
+                        .border_color(colors.border),
                 );
             } else {
                 body = body
@@ -383,7 +531,7 @@ impl Render for FilesView {
         let entity = cx.entity().downgrade();
         root.child(body.child(self.render_diff(window, cx)))
             .on_children_prepainted(move |bounds, window, cx| {
-                if let Some(body) = bounds.get(1) {
+                if let Some(body) = bounds.last() {
                     let changed = entity
                         .update(cx, |view, _| {
                             if view.body_width == body.size.width {
@@ -406,6 +554,8 @@ fn scroll_region<T: ScrollTarget + Clone + 'static>(
     motion: &Motion<T>,
     name: &'static str,
     axes: WheelAxes,
+    opacity: f32,
+    is_file_tree: bool,
     cx: &Context<FilesView>,
 ) -> gpui::Div {
     use gpui::Axis::{Horizontal, Vertical};
@@ -421,11 +571,25 @@ fn scroll_region<T: ScrollTarget + Clone + 'static>(
     let after_layout = motion.clone();
     let entity = cx.entity().downgrade();
     let drag_motion = motion.clone();
-    let on_drag: OnDragging = Rc::new(move |_, _, _, cx| {
-        drag_motion.cancel();
-        let _ = entity.update(cx, |_, cx| cx.notify());
+    let on_drag: OnDragging = Rc::new(move |axis, dragging, _, cx| {
+        let _ = entity.update(cx, |view, cx| {
+            let now_ms = view.now_ms();
+            let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+            let bars = if is_file_tree {
+                &mut view.file_bars
+            } else {
+                &mut view.diff_bars
+            };
+            if bars.drag(&drag_motion, axis, dragging, now_ms, reduced) {
+                cx.notify();
+            }
+        });
     });
-    let placement = Placement::overlay(1.5, 8.0);
+    let placement = if is_file_tree {
+        Placement::overlay(2.5, 8.0)
+    } else {
+        Placement::overlay(1.5, 8.0)
+    };
     let bar = |axis, id, placement| {
         Bar {
             target: motion,
@@ -436,38 +600,59 @@ fn scroll_region<T: ScrollTarget + Clone + 'static>(
             },
             placement,
             style: Style::DEFAULT,
-            opacity: 1.0,
+            opacity,
             on_drag: on_drag.clone(),
         }
         .render(cx)
     };
     let entity = cx.entity().downgrade();
+    let hover_entity = cx.entity().downgrade();
     let clock = cx.background_executor().clone();
     div()
         .size_full()
         .min_h_0()
-        .debug_selector(move || format!("{name}-viewport"))
-        .relative()
-        .overflow_hidden()
-        .child(list)
-        .child(scroll::wheel_overlay_with(
-            name,
-            axes,
-            motion.clone(),
-            move || clock.now(),
-        ))
-        .child(bar(
-            Vertical,
-            name,
-            if horizontal {
-                placement.clear_of(&placement, 0.0)
-            } else {
-                placement
-            },
-        ))
-        .when(horizontal, |el| {
-            el.child(bar(Horizontal, "pr-diff-horizontal", placement))
-        })
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{name}-viewport")))
+                .size_full()
+                .min_h_0()
+                .debug_selector(move || format!("{name}-viewport"))
+                .relative()
+                .overflow_hidden()
+                .on_hover(move |hovered, _, cx| {
+                    let _ = hover_entity.update(cx, |view, cx| {
+                        let now_ms = view.now_ms();
+                        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                        let bars = if is_file_tree {
+                            &mut view.file_bars
+                        } else {
+                            &mut view.diff_bars
+                        };
+                        if bars.hover(*hovered, now_ms, reduced) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(list)
+                .child(scroll::wheel_overlay_with(
+                    name,
+                    axes,
+                    motion.clone(),
+                    move || clock.now(),
+                ))
+                .child(bar(
+                    Vertical,
+                    name,
+                    if horizontal {
+                        placement.clear_of(&placement, 0.0)
+                    } else {
+                        placement
+                    },
+                ))
+                .when(horizontal, |el| {
+                    el.child(bar(Horizontal, "pr-diff-horizontal", placement))
+                }),
+        )
         .on_children_prepainted(move |_, _, cx| {
             if before != metrics(&after_layout) {
                 let _ = entity.update(cx, |_, cx| cx.notify());

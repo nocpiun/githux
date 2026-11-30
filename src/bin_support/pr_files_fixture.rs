@@ -21,6 +21,7 @@ pub const LARGE_FILE: &str = "src/review/shared_prefix_large.rs";
 pub const LONG_LINE_SUFFIX: &str = "end_of_long_line";
 pub const FIRST: u64 = 1;
 pub const EMPTY: u64 = 2;
+pub const ONE_PAGE: u64 = 5;
 
 #[derive(Debug)]
 pub struct FilesTransport {
@@ -113,6 +114,85 @@ impl FilesTransport {
                 response.status = 200;
                 response.body = FILES.into();
                 response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/2/files?per_page=30&page=2>; rel=\"next\"".into()));
+            }
+            ("/repos/example/project/pulls/5/files", Some("per_page=30&page=1")) => {
+                response.status = 200;
+                response.body = serde_json::json!([
+                    {
+                        "filename": "src/ui/pr_files/mod.rs",
+                        "status": "modified",
+                        "additions": 3,
+                        "deletions": 2,
+                        "changes": 5,
+                        "patch": "@@ -220,9 +220,10 @@ impl Render for FilesView {\n     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {\n         let theme = cx.theme();\n-        let root = div().size_full().min_h_0().flex().flex_col();\n+        let text_sm = theme.text_size(TextSize::Sm);\n+        let root = div().size_full().min_h_0().flex().flex_col().text_size(text_sm);\n         if !self.active {\n             return root;\n         }\n@@ -310,4 +311,4 @@ impl Render for FilesView {\n-        // Very old comment with a super long diagnostic line that explains why horizontal scroll and wrap both matter when reading wide Rust expressions in a diff viewer\n+        // Updated toolbar hierarchy keeps page controls separate from per-file diff context and preserves horizontal scroll plus wrap toggling for long expressions\n         root.child(toolbar)\n     }\n }"
+                    },
+                    {
+                        "filename": "src/ui/pr_files/navigator.rs",
+                        "status": "modified",
+                        "additions": 2,
+                        "deletions": 1,
+                        "changes": 3,
+                        "patch": "@@ -1,2 +1,3 @@\n+use ely_core::forms::Input;\n const TREE_ROW_HEIGHT: f32 = 26.0;\n-const FILE_ROW_REMS: f32 = 2.5;\n+const INDENT: f32 = 14.0;"
+                    },
+                    {
+                        "filename": "src/ui/repository/mod.rs",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -92,1 +92,2 @@ pub const TREE_WIDTH: f32 = 268.0;\n pub const TREE_ROW_HEIGHT: f32 = 26.0;\n+// Shared tree density reference"
+                    },
+                    {
+                        "filename": "src/app/pages/mod.rs",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -1,1 +1,2 @@\n pub mod pull_request;\n+pub mod files_changed;"
+                    },
+                    {
+                        "filename": "src/ui/pr_files/toolbar_helpers_with_a_very_long_descriptive_filename.rs",
+                        "status": "added",
+                        "additions": 3,
+                        "deletions": 0,
+                        "changes": 3,
+                        "patch": "@@ -0,0 +1,3 @@\n+pub fn format_page_scope(page: u32, count: usize) -> String {\n+    format!(\"Page {page} · {count} files\")\n+}"
+                    },
+                    {
+                        "filename": "src/ui/pr_files/diff_header.rs",
+                        "previous_filename": "src/ui/pr_files/legacy_header.rs",
+                        "status": "renamed",
+                        "additions": 3,
+                        "deletions": 1,
+                        "changes": 4,
+                        "patch": "@@ -1,1 +1,3 @@\n-fn legacy_header() {}\n+fn diff_header() {\n+    // Compact single-line header\n+}"
+                    },
+                    {
+                        "filename": "src/ui/pr_files/unused_old_styles.rs",
+                        "status": "removed",
+                        "additions": 0,
+                        "deletions": 2,
+                        "changes": 2,
+                        "patch": "@@ -1,2 +0,0 @@\n-const OLD_ROW_HEIGHT: f32 = 40.0;\n-const OLD_TRIANGLE: &str = \"▾\";"
+                    },
+                    {
+                        "filename": "docs/pr-files-changed.md",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -5,1 +5,2 @@\n 文件导航按目录分组。\n+工具栏按页面与文件作用域分层。"
+                    },
+                    {
+                        "filename": "README.md",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 1,
+                        "changes": 2,
+                        "patch": "@@ -10,1 +10,1 @@\n-Old note\n+Updated note"
+                    }
+                ])
+                .to_string();
             }
             _ => {}
         }

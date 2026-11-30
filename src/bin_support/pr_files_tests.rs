@@ -3,7 +3,7 @@ use crate::auth::token::Pat;
 use gpui::TestAppContext;
 #[path = "pr_files_fixture.rs"]
 pub(crate) mod fixture;
-use fixture::{EMPTY, FIRST, Fixture};
+use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -359,4 +359,74 @@ fn files_changed_wraps_long_lines_and_keeps_large_patch_selection_on_scroll(
             fixture::LONG_LINE_SUFFIX
         )
     );
+}
+
+#[gpui::test]
+fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
+    cx: &mut TestAppContext,
+) {
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(ONE_PAGE);
+    let page = runtime.block_on(session.page(1, CancellationToken::default()));
+    cx.update(ely_core::init_for_tests);
+    let (harness, cx) = cx.add_window_view(|_, cx| FilesHarness {
+        files: cx.new(|_| FilesView::new(session.clone(), fixture.executor.clone())),
+        focus: cx.focus_handle(),
+    });
+    let view = harness.read_with(cx, |harness, _| harness.files.clone());
+    cx.simulate_resize(gpui::size(px(1000.), px(720.)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, page, cx);
+    });
+    paint(cx);
+
+    // Single-page PR omits pagination controls while keeping toolbar and page scope.
+    let toolbar = cx.debug_bounds("pr-files-toolbar").unwrap();
+    let file_header = cx.debug_bounds("pr-diff-file-header").unwrap();
+    let diff_viewport = cx.debug_bounds("pr-diff-viewport").unwrap();
+    assert!(cx.debug_bounds("Page 1 · Files 1–9").is_some());
+    assert!(cx.debug_bounds("pr-files-prev").is_none());
+    assert!(cx.debug_bounds("pr-files-next").is_none());
+    assert!(file_header.top() >= toolbar.bottom());
+    assert!(diff_viewport.top() >= file_header.bottom());
+
+    // Compact repository-style tree rows (26px nominal, single-line even for long filenames).
+    let mod_row = cx.debug_bounds("pr-file-0").unwrap();
+    let long_name_row = cx.debug_bounds("pr-file-4").unwrap();
+    assert!(
+        mod_row.size.height <= px(28.0),
+        "expected compact tree row height near 26px, got {:?}",
+        mod_row.size.height
+    );
+    assert_eq!(
+        mod_row.size.height, long_name_row.size.height,
+        "long filename must stay single-line and truncate with ellipsis"
+    );
+
+    // Nested same-name mod.rs files are all distinct under their respective directories.
+    assert!(cx.debug_bounds("pr-dir-src/app/pages").is_some());
+    assert!(cx.debug_bounds("pr-dir-src/ui/pr_files").is_some());
+    assert!(cx.debug_bounds("pr-dir-src/ui/repository").is_some());
+    assert!(cx.debug_bounds("pr-file-0").is_some());
+    assert!(cx.debug_bounds("pr-file-2").is_some());
+    assert!(cx.debug_bounds("pr-file-3").is_some());
+
+    // Code line height matches SourceView (~19px at 12px code text), not the old 23px scale.
+    let code_row = cx.debug_bounds("pr-diff-row-1").unwrap();
+    assert!(
+        code_row.size.height <= px(20.0),
+        "expected compact code row height near 19px, got {:?}",
+        code_row.size.height
+    );
+
+    // Filtering by shared filename shows all three mod.rs entries in flat results.
+    click(cx, "pr-files-filter");
+    cx.simulate_input("mod.rs");
+    paint(cx);
+    assert!(cx.debug_bounds("pr-file-0").is_some());
+    assert!(cx.debug_bounds("pr-file-2").is_some());
+    assert!(cx.debug_bounds("pr-file-3").is_some());
+    assert!(cx.debug_bounds("pr-file-1").is_none());
 }
