@@ -470,8 +470,6 @@ impl ConversationSession {
                 .then(|| self.comments_key(scope, limits.comments_per_page, page, collection))
                 .flatten();
             let scope = scope.clone();
-            let session = self.clone();
-            let per_page = limits.comments_per_page;
             tokio::task::spawn_blocking(move || {
                 let route_key = route_key?;
                 if load::<ReadingScope>(&cache, &route_key).as_ref() != Some(&scope) {
@@ -483,11 +481,7 @@ impl ConversationSession {
                     .authorization(cache.scope(), Some(scope.repository))?;
                 let ticket =
                     page_key.and_then(|key| cache.store().begin_write(cache.scope(), &key).ok());
-                let first_page = (page > 1)
-                    .then(|| session.comments_key(&scope, per_page, 1, None))
-                    .flatten()
-                    .and_then(|key| cache.store().begin_write(cache.scope(), &key).ok());
-                Some((cache, route, ticket, first_page, authorization))
+                Some((cache, route, ticket, authorization))
             })
             .await
             .ok()
@@ -532,8 +526,8 @@ impl ConversationSession {
         } else {
             collection
         };
-        let authorization = write.as_ref().map(|(_, _, _, _, stamp)| stamp.clone());
-        if let Some((cache, route, ticket, first_page, stamp)) = write {
+        let authorization = write.as_ref().map(|(_, _, _, stamp)| stamp.clone());
+        if let Some((cache, route, ticket, stamp)) = write {
             let snapshot = result.as_ref().ok().and_then(|reply| {
                 Some(CommentsSnapshot {
                     collection: collection?,
@@ -549,9 +543,6 @@ impl ConversationSession {
                 }
                 if denied {
                     discard(&cache, route);
-                }
-                if no_store && let Some(first_page) = first_page {
-                    discard(&cache, first_page);
                 }
                 if let Some(ticket) = ticket {
                     if denied || no_store {

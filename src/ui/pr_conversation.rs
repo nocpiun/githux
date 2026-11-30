@@ -399,10 +399,11 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         self.pending = None;
-        if !self.cache_is_authorized() {
+        let authorized = self.cache_is_authorized();
+        if !authorized {
             self.clear_conversation();
         }
-        let result = if self.is_current() {
+        let result = if self.is_current() && authorized {
             refresh.result
         } else {
             Err(GitHubError::StaleContext)
@@ -415,9 +416,6 @@ impl ConversationView {
                 self.repository = live.repository;
                 self.cache_scope = live.cache_scope;
                 self.cached_body_at_ms = None;
-                if self.cached_comments_partial.is_none() {
-                    self.cache_authorization = None;
-                }
                 self.set_summary(live.conversation, window, cx);
             }
             Err(error) => {

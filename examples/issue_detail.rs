@@ -1,4 +1,4 @@
-//! Standalone interactive preview for the Global Issues -> Issue Detail flow inside the real Shell.
+//! Standalone interactive preview for Issue and PR timelines inside the real Shell.
 //!
 //! Run the repository flow with `node scripts/verify.mjs -- cargo build --locked --example issue_detail`,
 //! then `target/debug/examples/issue_detail.exe --repository`. Select `acme/widgets` in the
@@ -6,7 +6,7 @@
 //! Open has a full page, a PR-only page, then #42 and #43. Closed fails once and retries to empty.
 //! `acme/other` has an empty Closed list and a distinct #42 under Open.
 //!
-//! Without `--repository`, the preview starts at the Issue detail example.
+//! With no arguments the preview opens Issue #42. Pass `--pr` to open the merged PR #5 fixture.
 //!
 //! Opens the real product `Shell` backed by an in-memory credential store, a temporary SQLite
 //! directory + `CacheStore`, and a deterministic fixture transport so the reviewer can:
@@ -190,6 +190,36 @@ impl Transport for IssueDetailPreviewTransport {
                     if request
                         .body
                         .as_deref()
+                        .is_some_and(|body| body.contains("query PRConversation")) =>
+                {
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                    if body["variables"]["owner"] != "acme"
+                        || body["variables"]["name"] != "widgets"
+                        || body["variables"]["number"] != 5
+                    {
+                        return Ok(json_status(
+                            599,
+                            json!({"message":"Unmodelled Conversation preview request"}),
+                        ));
+                    }
+                    Ok(json_ok(json!({"data":{"repository":{
+                        "databaseId":10,
+                        "nameWithOwner":"acme/widgets",
+                        "pullRequest":{
+                            "number":5,"title":"Keep the reading column aligned","state":"MERGED","isDraft":false,
+                            "body":"## Reading column\n\nThe same **Markdown** and activity layout now applies to issues and pull requests.\n\n- Keep discussion and state changes together.\n- Preserve the profile links and readable spacing.",
+                            "author":{"login":"alice","databaseId":12},"createdAt":"2026-11-16T08:00:00Z",
+                            "baseRefName":"main","headRefName":"reading-column","headRef":{"name":"reading-column"},
+                            "headRepository":{"nameWithOwner":"acme/widgets"},
+                            "comments":{"totalCount":2},"changedFiles":2,"additions":45,"deletions":18
+                        }
+                    }}})))
+                }
+                "/graphql"
+                    if request
+                        .body
+                        .as_deref()
                         .is_some_and(|body| body.contains("RepositoryOpenCounts")) =>
                 {
                     let body: serde_json::Value =
@@ -223,6 +253,13 @@ impl Transport for IssueDetailPreviewTransport {
                 "/repos/acme/widgets/issues"
                 | "/repositories/10/issues"
                 | "/repos/acme/other/issues" => Ok(self.repository_issues(&url)),
+                "/repos/acme/widgets/issues/5/timeline" => Ok(json_ok(json!([
+                    {"event":"review_requested","id":9501,"actor":{"login":"alice"},"requested_reviewer":{"login":"bob"},"created_at":"2026-11-16T09:00:00Z"},
+                    {"event":"commented","id":9502,"user":{"login":"carol"},"body":"The issue route now uses the same reading column.","created_at":"2026-11-16T10:00:00Z"},
+                    {"event":"reviewed","id":9503,"user":{"login":"bob"},"body":"Checked the *narrow* layout and the scroll position.","state":"approved","submitted_at":"2026-11-16T11:00:00Z"},
+                    {"event":"commented","id":9504,"user":{"login":"alice"},"body":"Thanks for checking both routes.","created_at":"2026-11-16T12:00:00Z"},
+                    {"event":"merged","id":9505,"actor":{"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"}
+                ]))),
                 "/repos/acme/widgets/issues/42" => Ok(json_ok(json!({
                     "id": 4201,
                     "number": 42,
@@ -460,55 +497,62 @@ fn sample_number(path: &str) -> Option<u64> {
         .filter(|number| (101..=130).contains(number))
 }
 
-/// Wait for the real signed-in account workspace to become active (handling async account
-/// directory restoration without fixed sleeps or altering product default Home), then open
-/// `Route::Issues` followed by `acme/widgets #42` exactly once.
+/// Wait for the signed-in workspace to become active before opening the selected detail fixture.
 fn install_preview_bootstrap(
-    controller: &gpui::Entity<Accounts>,
     shell: &gpui::Entity<Shell>,
+    route: Route,
     window: &mut gpui::Window,
     cx: &mut App,
 ) {
-    let shell_weak = shell.downgrade();
-    let window_handle = window.window_handle();
-    let mut opened = false;
-    let mut maybe_open = move |accounts: gpui::Entity<Accounts>, cx: &mut App| {
-        if opened || accounts.read(cx).snapshot().active.is_none() {
-            return;
-        }
-        opened = true;
-        let shell_weak = shell_weak.clone();
-        let _ = window_handle.update(cx, move |_, window, cx| {
-            // Defer one turn so Shell's own Accounts observer has already run `sync_accounts`
-            // and switched to the signed-in account's workspace.
-            window.defer(cx, move |window, cx| {
-                let _ = shell_weak.update(cx, |shell, cx| {
-                    // Open Global Issues first so closing the detail tab returns to it as the
-                    // left neighbour, then open `acme/widgets #42` directly for out-of-box review.
-                    shell.navigate(Route::Issues, window, cx);
-                    shell.navigate(
-                        Route::Issue {
-                            namespace: "acme".into(),
-                            name: "widgets".into(),
-                            number: 42,
-                        },
-                        window,
-                        cx,
-                    );
+    let shell = shell.downgrade();
+    window
+        .spawn(cx, async move |cx| {
+            for _ in 0..120 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let result = cx.update(|window, cx| {
+                    shell
+                        .update(cx, |shell, cx| {
+                            if !shell.active_refresh_state(cx).is_ready() {
+                                return false;
+                            }
+                            let title = if matches!(route, Route::Issue { .. }) {
+                                shell.navigate(Route::Issues, window, cx);
+                                "Githux — Issue #42 Timeline Preview"
+                            } else {
+                                "Githux — PR #5 Timeline Preview"
+                            };
+                            shell.navigate(route.clone(), window, cx);
+                            window.set_window_title(title);
+                            true
+                        })
+                        .unwrap_or(true)
                 });
-            });
-        });
-    };
-
-    maybe_open(controller.clone(), cx);
-    cx.observe(controller, move |accounts, cx| {
-        maybe_open(accounts, cx);
-    })
-    .detach();
+                if !matches!(result, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
 }
 
 fn main() {
-    let repository_preview = std::env::args().any(|arg| arg == "--repository");
+    let preview_route = if std::env::args().any(|arg| arg == "--repository") {
+        None
+    } else if std::env::args().any(|arg| arg == "--pr") {
+        Some(Route::PullRequest {
+            namespace: "acme".into(),
+            name: "widgets".into(),
+            number: 5,
+        })
+    } else {
+        Some(Route::Issue {
+            namespace: "acme".into(),
+            name: "widgets".into(),
+            number: 42,
+        })
+    };
     let temp = tempfile::tempdir().expect("temp dir");
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -563,10 +607,10 @@ fn main() {
                 },
                 move |window, cx| {
                     let controller = cx.new(|cx| Accounts::new(Some(runtime.clone()), window, cx));
-                    cx.set_global(AccountsHandle(controller.clone()));
+                    cx.set_global(AccountsHandle(controller));
                     let shell = cx.new(|cx| Shell::new(window, cx));
-                    if !repository_preview {
-                        install_preview_bootstrap(&controller, &shell, window, cx);
+                    if let Some(route) = preview_route {
+                        install_preview_bootstrap(&shell, route, window, cx);
                     }
                     shell
                 },

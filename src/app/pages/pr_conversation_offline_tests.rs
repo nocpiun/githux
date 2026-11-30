@@ -415,6 +415,21 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
         let first = refresh_comments(None).await.result.unwrap();
         assert!(matches!(&cached().await.unwrap().comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
 
+        let continuation = |mode| {
+            harness.transport.mode.store(mode, Ordering::Release);
+            conversation.refresh_comments(
+                scope.clone(), first.collection, first.page.value.next.clone(),
+                IssueDetailLimits::default(), CancellationToken::default(), true,
+            )
+        };
+        assert!(continuation(ONLINE).await.result.is_ok());
+        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 5);
+        let no_store_append = continuation(NO_STORE_FAILURE).await;
+        assert!(no_store_append.no_store && no_store_append.result.is_err());
+        let retained = cached().await.unwrap().comments.unwrap();
+        assert!(retained.partial);
+        assert_eq!(retained.entries.len(), 2);
+
         harness.transport.mode.store(UPDATED, Ordering::Release);
         let replacement = refresh_comments(first.collection).await.result.unwrap();
         let saved = cached().await.unwrap().comments.unwrap();
