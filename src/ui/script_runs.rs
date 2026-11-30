@@ -35,7 +35,7 @@ pub(crate) fn split(text: &str) -> Vec<(Range<usize>, Script)> {
         let script = cluster
             .chars()
             .next()
-            .map_or(Script::Code, |base| script_of(base));
+            .map_or(Script::Code, script_of);
         match current {
             Some((_, run_script)) if run_script == script => {}
             Some((run_start, run_script)) => {
