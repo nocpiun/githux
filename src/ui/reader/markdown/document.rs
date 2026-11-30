@@ -1254,7 +1254,7 @@ impl MarkdownView {
             .when(centered, |block| {
                 block.w_full().flex().flex_col().items_center()
             })
-            .px_3()
+            .when(!self.layout.is_flush(), |block| block.px_3())
             .when(!hidden_images, |block| block.pt(pad_top).pb(pad_bottom))
             .when(hidden_images, |block| {
                 block.h(gpui::px(0.0)).overflow_hidden()
@@ -2223,7 +2223,12 @@ impl MarkdownView {
     /// the virtualized viewport. Only the sizing differs.
     fn render_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.tick_code_bar(window, cx);
-        let horizontal = window.rem_size() * 0.5;
+        let flush = self.layout.is_flush();
+        let horizontal = if flush {
+            gpui::px(0.0)
+        } else {
+            window.rem_size() * 0.5
+        };
         self.visible_units.borrow_mut().clear();
         self.picture_hits.borrow_mut().clear();
         let blocks = self.parsed.blocks.len();
@@ -2243,7 +2248,7 @@ impl MarkdownView {
             // document paints none and the surrounding section shows through. Code fences,
             // inline code and quotes keep their own semantic fills.
             .px(horizontal)
-            .py_3()
+            .when(!flush, |root| root.py_3())
             .child(column)
             .on_mouse_down(
                 MouseButton::Left,

@@ -14,6 +14,7 @@ use ely_core::{
 use gpui::{
     AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     Modifiers, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
 
 use crate::ui::{badge::Badge, reader::ReaderView};
@@ -73,8 +74,9 @@ pub(crate) fn render_text_link(
         .into_any_element()
 }
 
-/// Render the description directly in the reading flow. The Reader's own padding and
-/// the empty description's inset align their text on the same edge.
+/// Render the description flush with the shared reading column. The reader uses
+/// `MarkdownLayout::FlushFlow` so actual Markdown text and images start on the same edge as the
+/// page header and empty-description message.
 pub(crate) fn render_description(
     selector: &'static str,
     empty_selector: &'static str,
@@ -90,15 +92,13 @@ pub(crate) fn render_description(
             .debug_selector(move || selector.to_string())
             .w_full()
             .min_w_0()
-            .px_2()
             .child(reader)
             .into_any_element()
     } else {
         div()
             .debug_selector(move || empty_selector.to_string())
             .w_full()
-            .px_4()
-            .py_3()
+            .py_2()
             .text_size(text_sm)
             .text_color(colors.fg_subtle)
             .italic()
@@ -107,8 +107,7 @@ pub(crate) fn render_description(
     }
 }
 
-/// Render a bordered comment card whose header (`px_4`) aligns with its Markdown body (`px_2` +
-/// reader's internal `0.5rem` = `px_4`).
+/// Render a timeline comment with borderless metadata sitting above a bordered Markdown body card.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_comment_card(
     row_id: &str,
@@ -126,10 +125,9 @@ pub(crate) fn render_comment_card(
     let body_selector = format!("{row_id}-body");
     let mut header = div()
         .debug_selector(move || header_selector.clone())
-        .px_4()
-        .py_2()
-        .border_b_1()
-        .border_color(colors.border)
+        .w_full()
+        .min_w_0()
+        .min_h(px(28.0))
         .flex()
         .items_center()
         .flex_wrap()
@@ -146,13 +144,21 @@ pub(crate) fn render_comment_card(
             .debug_selector(move || body_selector.clone())
             .w_full()
             .min_w_0()
-            .px_2()
+            .rounded(radius)
+            .border_1()
+            .border_color(colors.border)
+            .px_4()
+            .py_3()
             .child(reader)
             .into_any_element()
     } else {
         div()
             .debug_selector(move || body_selector.clone())
             .w_full()
+            .min_w_0()
+            .rounded(radius)
+            .border_1()
+            .border_color(colors.border)
             .px_4()
             .py_3()
             .text_size(text_sm)
@@ -168,11 +174,9 @@ pub(crate) fn render_comment_card(
         .debug_selector(move || row_id.clone())
         .w_full()
         .min_w_0()
-        .rounded(radius)
-        .border_1()
-        .border_color(colors.border)
         .flex()
         .flex_col()
+        .gap_1p5()
         .child(header)
         .child(body)
         .into_any_element()
