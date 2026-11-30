@@ -20,7 +20,8 @@
 - `examples/issue_detail.rs` 的 #42 fixture 增加同句提及与三个反例，供原生窗口验收。
 - rebase 到 `6c9ce98` 后在 head 上重跑：`cargo test --locked --bins --tests` 1785 项通过（runner `7185895e`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（runner `39bb0eb4`）；`ui::reader::markdown::` 111 项通过，包含 `a_mention_inside_a_disclosure_opens_after_expanding` 与全部 disclosure 用例（runner `97b8e15b`）。
 - 折叠正文验收：`disclosure_tests::a_mention_inside_a_disclosure_opens_after_expanding` 断言折叠时该提及没有 hitbox，点击 summary 展开后出现 1 个绘制矩形并解析为 `LinkTarget::User`；正式 Shell 的 `mentions_in_real_issue_and_pr_pages_open_the_profile` 在 Issue #42 的 `<details>` 上做同样的收起/展开/点击，并落到 `Route::UserProfile`。
-- 未完成：Windows 原生窗口的视觉/光标/命中截图。CI 与 Codex 审查按 PR 最新提交核验。
+- 原生窗口：构建 `issue_detail` example（runner `a74d8b22`），以 Win32 `PrintWindow` 取真实窗口帧（1600×1150）。Issue #42 正文中 `@james-elicx` 呈链接色，同一句里的 `@acme/widgets`（团队片段）保持普通文字；反例与说明同段可见。截图仅本地 `.agents/output/`，未提交。原生鼠标命中与光标外观未单独注入验证，路由/命中由 Shell 测试覆盖，边界按 L002 记。`issue_detail` example 的 body fixture 只加了提及/反例；折叠正文的提及放在测试 fixture 中验证。
+- 待核验：CI 与 Codex 审查按 PR 最新提交；`pending`/`blocked` 标签状态以 GitHub 为准。
 
 ## 后续
 
