@@ -683,7 +683,11 @@ impl FixtureTransport {
             serde_json::json!({
                 "number": number, "title": format!("Fixture issue {number}"),
                 "state": state, "updatedAt": "2026-11-01T12:00:00Z",
-                "stateReason": (state == "CLOSED").then_some("NOT_PLANNED"),
+                "stateReason": match (state, number) {
+                    ("CLOSED", 42) => Some("NOT_PLANNED"),
+                    ("CLOSED", 41) => Some("COMPLETED"),
+                    _ => None,
+                },
                 "author": {"login": "fixture-issue-author"},
                 "comments": {"totalCount": 0},
                 "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
@@ -763,7 +767,9 @@ impl FixtureTransport {
                 }
                 (vec![row(68, "OPEN")], None, 32)
             }
-            (Some("CLOSED"), after) if after.is_null() => (vec![row(42, "CLOSED")], None, 1),
+            (Some("CLOSED"), after) if after.is_null() => {
+                (vec![row(42, "CLOSED"), row(41, "CLOSED")], None, 2)
+            }
             _ => return self.mismatch(url),
         };
         json_response(200, &serde_json::json!({"data":{"repository":{"fullDatabaseId":"42","issues":{

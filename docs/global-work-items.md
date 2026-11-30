@@ -38,6 +38,20 @@ Home Involved、全局 Issues/PR 和仓库 Issues/PR 使用 `src/ui/work_item_ro
 
 支持详情的行从整行响应 pointer，包括标题、图标、编号和其余留白。聚焦标题或列表所选行时，Enter 打开同一详情。仓库和作者链接仅占显示文字宽度，点击或聚焦后 Enter 只打开各自目标。Home 的 owner/name 保留两个链接，斜杠两侧无额外布局 gap。列表持有筛选、选择、滚动和 typed navigation。
 
+### 状态来源与中性回退
+
+| 位置 | 状态证据 |
+| --- | --- |
+| Home Involved | Search 适配器校验每行的 `state=open`，PR 使用同一响应的 `draft`。 |
+| Feed | 合并贡献的事件分类已确认合并，卡片使用 Merged glyph。星标和仓库创建是各自的活动 glyph。 |
+| 仓库 Issues | GraphQL 校验每行与 Open/Closed 筛选一致，`stateReason` 区分完成、未计划、重复。旧快照缺少关闭原因时，显示中性的 Closed glyph。 |
+| 仓库 Pull requests | 仓库列表 REST 行的 `state`、`draft` 和 `merged_at` 区分 Open、Draft、Closed、Merged。 |
+| 全局 Issues / PR | Search 的 `state`、`state_reason`、`draft` 和 `pull_request.merged_at`。缺少关闭原因或合并证据时使用中性色。 |
+| Issue / PR 详情及工作区标签、命令面板 | Issue 详情的 `state` 与 `state_reason`，PR Conversation 的 `state` 与 `isDraft`。工作区标签、拖拽预览和命令面板复用已加载且仍授权的状态，等待详情时使用中性的类别 glyph。 |
+| Notifications、侧栏入口、仓库分类 Tabs 和命令面板的页面入口 | 通知 subject 提供类型和目标标识。各导航入口代表分类。类别 glyph 保持中性。 |
+
+已重新打开的 Issue 使用 Open 绿色。关闭原因缺失或未识别时保留 Closed 文案及中性色。状态 glyph 使用 [主题语义色](theme.md#信号代码与数据色)，在已加载数据上求值，绘制不触发逐条网络读取。
+
 ## Shell 接入契约
 
 ```rust,ignore

@@ -242,8 +242,7 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
     let tiny = theme.text_size(TextSize::Xs);
     let mono = theme.mono_family.clone();
     let body = theme.text_size(TextSize::Base);
-    let icon = row.status.icon;
-    let color = work_item_visuals::state_ink(row.status.visual, &colors);
+    let icon = row.status.glyph(IconSize::Sm, &colors);
     let primary = row.on_title_click.clone();
     let selectors = row.selectors.clone();
 
@@ -492,7 +491,7 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(Icon::new(icon).size(IconSize::Sm).color(color));
+                .child(icon);
             if let Some(debug) = selectors.icon.clone() {
                 icon_slot = icon_slot.debug_selector(move || debug);
             }

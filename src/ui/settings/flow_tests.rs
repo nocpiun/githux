@@ -787,6 +787,28 @@ fn submit_text_keeps_aa_contrast_in_both_palettes() {
     }
 }
 
+#[gpui::test]
+fn saved_accounts_mark_only_the_current_identity_in_both_themes(cx: &mut TestAppContext) {
+    use crate::ui::work_item_visuals::wcag_contrast_ratio;
+    use ely_core::theme::{ActiveTheme, Mode, Theme};
+
+    let fixture = Fixture::open(Scenario::Pending);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    for mode in [Mode::Dark, Mode::Light] {
+        cx.update(|_, cx| {
+            crate::app::theme::install(cx);
+            Theme::set_mode_now(mode, cx);
+            let colors = &cx.theme().colors;
+            assert!(wcag_contrast_ratio(colors.success, colors.surface) >= 4.5);
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("settings-account-2").is_some());
+        assert!(cx.debug_bounds("settings-current-1").is_some());
+        assert!(cx.debug_bounds("settings-current-2").is_none());
+    }
+}
+
 /// The open form, its help links and its submit fit a narrow host without horizontal overflow.
 #[gpui::test]
 fn the_open_form_fits_a_narrow_host(cx: &mut TestAppContext) {

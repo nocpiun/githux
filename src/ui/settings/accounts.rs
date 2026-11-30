@@ -143,7 +143,8 @@ fn identity(
                                 div()
                                     .flex_none()
                                     .text_size(px(12.0))
-                                    .text_color(cx.theme().colors.fg_muted)
+                                    .debug_selector(move || format!("settings-current-{id}"))
+                                    .text_color(cx.theme().colors.success)
                                     .child("✓ Current"),
                             )
                         }),

@@ -984,7 +984,7 @@ impl Shell {
         cx: &'a App,
     ) -> Option<&'a crate::domain::pr_conversation::Conversation> {
         match self.pages.get(&self.workspace.active_id())? {
-            crate::app::pages::MountedPage::PullRequest(page) => page.read(cx).summary_for_test(cx),
+            crate::app::pages::MountedPage::PullRequest(page) => page.read(cx).summary(cx),
             _ => None,
         }
     }
@@ -1730,7 +1730,8 @@ impl Shell {
                     known_title: self
                         .pages
                         .get(&session.id())
-                        .and_then(|page| page.known_title(cx)),
+                        .and_then(|page| page.work_item(cx))
+                        .map(|(title, _)| title.to_owned()),
                 }),
                 _ => None,
             })
@@ -2587,8 +2588,10 @@ impl Shell {
                 let id = session.id();
                 // The shell only reads a title the mounted page has already loaded; an unopened or
                 // still loading page leaves the number-only identity in place.
-                let known_title = pages.get(&id).and_then(|page| page.known_title(cx));
-                let label = session.route().tab_label(known_title.as_deref());
+                let item = pages.get(&id).and_then(|page| page.work_item(cx));
+                let label = session
+                    .route()
+                    .tab_label(item.as_ref().map(|(title, _)| *title));
                 let select_this = this.clone();
                 let select = Rc::new(move |window: &mut Window, cx: &mut App| {
                     select_this.update(cx, |shell, cx| shell.activate_tab(id, window, cx));
@@ -2604,6 +2607,7 @@ impl Shell {
                     number: label.number,
                     description: label.description,
                     icon: tabs::route_icon(session.route()),
+                    status: item.map(|(_, status)| status),
                     active: id == active,
                     focus: session.state().strip_focus.clone(),
                     select,
@@ -3002,6 +3006,16 @@ impl Shell {
             smooth: session.smooth.clone(),
             cursor: session.cursor,
             commands: session.commands.clone(),
+            open_states: self
+                .workspace
+                .sessions()
+                .iter()
+                .filter_map(|session| {
+                    let key = palette::open_value(session.route())?;
+                    let (_, status) = self.pages.get(&session.id())?.work_item(cx)?;
+                    Some((key, status))
+                })
+                .collect(),
             on_close: close,
             on_move: moved,
             on_pick: picked,

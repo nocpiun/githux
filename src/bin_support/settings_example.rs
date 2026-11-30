@@ -6,7 +6,7 @@ use crate::{
 };
 use ely_core::{
     buttons::Button,
-    theme::{ActiveTheme, ControlSize},
+    theme::{ActiveTheme, ControlSize, Mode, Theme},
 };
 use gpui::{
     App, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window, div,
@@ -156,6 +156,18 @@ impl Render for SettingsPreview {
                 }
                 cx.notify();
             })),
+        );
+        controls = controls.child(
+            Button::new("settings-preview-theme", "Light / Dark")
+                .size(ControlSize::Sm)
+                .on_click(|_, _, cx| {
+                    let mode = if cx.theme().is_dark() {
+                        Mode::Light
+                    } else {
+                        Mode::Dark
+                    };
+                    Theme::set_mode(mode, cx);
+                }),
         );
         div().size_full().flex().flex_col().bg(cx.theme().colors.bg).text_color(cx.theme().colors.fg)
             .child(controls)
