@@ -16,6 +16,12 @@ pub enum RowKind {
     Gap(Gap),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Direction {
+    Down,
+    Up,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gap {
     pub id: usize,
@@ -25,6 +31,14 @@ pub struct Gap {
 }
 
 impl Gap {
+    pub(crate) fn directions(self) -> &'static [Direction] {
+        match (self.id, self.new_end) {
+            (_, None) => &[Direction::Down],
+            (0, Some(_)) => &[Direction::Up],
+            _ => &[Direction::Down, Direction::Up],
+        }
+    }
+
     pub(super) fn row(self) -> Row {
         Row {
             kind: RowKind::Gap(self),
