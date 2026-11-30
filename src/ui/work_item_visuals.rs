@@ -137,36 +137,98 @@ pub(crate) fn pull_request_state_chip(state: PullRequestState, draft: bool) -> S
     }
 }
 
+/// Semantic purple for `Completed` Issues and `Merged` PRs.
+///
+/// This is a state token, deliberately separate from the decorative `chart` purple and the
+/// monochrome `accent`. The dark value is deep enough to stay legible on every row surface
+/// while no longer reading as the pale 25%-foreground wash the rows used before; the light
+/// value is GitHub's light emphasis purple.
+const SEMANTIC_PURPLE_DARK: u32 = 0xab7df8;
+const SEMANTIC_PURPLE_LIGHT: u32 = 0x8250df;
+
+/// White icon/label ink shared by the solid semantic chip fills.
+const ON_SOLID_NOTICE: u32 = 0xffffff;
+
+/// Solid GitHub emphasis fill for a known state; `None` keeps the neutral unknown fallback.
+fn solid_state_fill(visual: StateVisual, dark: bool) -> Option<u32> {
+    match visual {
+        StateVisual::Open => Some(if dark { 0x238636 } else { 0x1a7f37 }),
+        StateVisual::Completed | StateVisual::Merged => {
+            Some(if dark { 0x8957e5 } else { 0x8250df })
+        }
+        StateVisual::Closed => Some(if dark { 0xda3633 } else { 0xcf222e }),
+        // GitHub keeps Draft and Not planned on the neutral emphasis gray.
+        StateVisual::Draft | StateVisual::NotPlanned => Some(0x6e7781),
+        StateVisual::Unknown => None,
+    }
+}
+
+/// Background, border and content ink for one detail state chip.
+///
+/// Every chip the page actually renders keeps one measured box whose border is the same color
+/// as its background: known states use the solid GitHub emphasis fill with white content, and the
+/// unknown fallback uses the theme's neutral hover surface with the muted ink that is legible on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChipPalette {
+    pub(crate) fill: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) ink: Hsla,
+}
+
+pub(crate) fn state_chip_palette(
+    visual: StateVisual,
+    colors: &ely_core::theme::Palette,
+) -> ChipPalette {
+    match solid_state_fill(visual, is_dark_palette(colors)) {
+        Some(hex) => {
+            // White is GitHub's emphasis foreground in both modes.
+            let fill = rgb(hex).into();
+            ChipPalette {
+                fill,
+                border: fill,
+                ink: rgb(ON_SOLID_NOTICE).into(),
+            }
+        }
+        None => ChipPalette {
+            fill: colors.hover,
+            border: colors.hover,
+            ink: colors.fg_muted,
+        },
+    }
+}
+
 pub(crate) fn state_ink(visual: StateVisual, colors: &ely_core::theme::Palette) -> Hsla {
     match visual {
         StateVisual::Open => colors.success,
-        // Keep the theme’s purple hue and bring it toward foreground contrast, especially
-        // on Ely light list selections and the tinted detail chip.
         StateVisual::Completed | StateVisual::Merged => {
-            composite_over(colors.fg.opacity(0.25), colors.chart[4])
+            let hex = if is_dark_palette(colors) {
+                SEMANTIC_PURPLE_DARK
+            } else {
+                SEMANTIC_PURPLE_LIGHT
+            };
+            rgb(hex).into()
         }
         StateVisual::Closed => colors.danger,
         StateVisual::Draft | StateVisual::NotPlanned | StateVisual::Unknown => colors.fg_muted,
     }
 }
 
-/// Render an accessible state pill with icon, text and semantic tint.
+/// Whether these palette tokens describe the dark ground.
+///
+/// The locked Ely `Palette` carries no mode flag, so the opaque window ground decides which
+/// side of the semantic tokens applies. Both installed themes keep it unambiguous.
+fn is_dark_palette(colors: &ely_core::theme::Palette) -> bool {
+    relative_luminance(colors.bg) < 0.5
+}
+
+/// Render an accessible state pill with a solid GitHub-like semantic fill.
 pub(crate) fn render_state_chip(
     spec: &StateChipSpec,
     selector: &'static str,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let colors = &theme.colors;
-    let ink = state_ink(spec.visual, colors);
-    let (fill, border) = match spec.visual {
-        StateVisual::Open | StateVisual::Completed | StateVisual::Merged | StateVisual::Closed => {
-            (ink.opacity(0.10), ink.opacity(0.32))
-        }
-        StateVisual::Draft | StateVisual::NotPlanned | StateVisual::Unknown => {
-            (colors.hover, colors.border)
-        }
-    };
+    let palette = state_chip_palette(spec.visual, &theme.colors);
     let height = theme.control_height(ControlSize::Sm) * 0.85;
     div()
         .id(selector)
@@ -180,12 +242,12 @@ pub(crate) fn render_state_chip(
         .px_2()
         .rounded_full()
         .border_1()
-        .border_color(border)
-        .bg(fill)
+        .border_color(palette.border)
+        .bg(palette.fill)
         .text_size(theme.text_size(TextSize::Xs))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(ink)
-        .child(spec.glyph(IconSize::Xs, colors))
+        .text_color(palette.ink)
+        .child(Icon::new(spec.icon).size(IconSize::Xs).color(palette.ink))
         .child(spec.label.clone())
         .into_any_element()
 }
@@ -448,6 +510,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A palette token's 0xRRGGBB, for locking the semantic state values.
+    fn hex_of(color: Hsla) -> u32 {
+        let rgba = color.to_rgb();
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+    }
+
+    #[test]
+    fn completed_and_merged_row_glyphs_use_the_deeper_semantic_purple() {
+        let dark = Palette::dark(false);
+        let light = Palette::light(false);
+        // The previous value was a 25% foreground wash over the decorative chart purple,
+        // which read pale in Geek Neutral. The semantic token is a deeper, separate hue.
+        assert_eq!(hex_of(state_ink(StateVisual::Completed, &dark)), 0xab7df8);
+        assert_eq!(hex_of(state_ink(StateVisual::Merged, &dark)), 0xab7df8);
+        assert_eq!(hex_of(state_ink(StateVisual::Completed, &light)), 0x8250df);
+        assert_ne!(state_ink(StateVisual::Completed, &dark), dark.chart[4]);
+        assert_ne!(state_ink(StateVisual::Merged, &light), light.chart[4]);
+    }
+
+    #[test]
+    fn detail_state_chips_keep_one_fill_and_border_color_for_every_rendered_state() {
+        for colors in [Palette::dark(false), Palette::light(false)] {
+            let mut fills = Vec::new();
+            for visual in [
+                StateVisual::Open,
+                StateVisual::Completed,
+                StateVisual::Merged,
+                StateVisual::Closed,
+                StateVisual::Draft,
+                StateVisual::NotPlanned,
+                StateVisual::Unknown,
+            ] {
+                let chip = state_chip_palette(visual, &colors);
+                assert_eq!(chip.fill, chip.border, "{visual:?} border equals its fill");
+                assert_eq!(chip.fill.a, 1.0, "{visual:?} fill is opaque");
+                assert!(
+                    wcag_contrast_ratio(chip.ink, chip.fill) >= 4.5,
+                    "{visual:?} content ink must stay legible on its own fill"
+                );
+                fills.push(chip.fill);
+            }
+            let completed = fills[1];
+            let merged = fills[2];
+            assert_eq!(completed, merged, "Completed and Merged share the purple");
+            let rgb = completed.to_rgb();
+            assert!(
+                rgb.b > rgb.r && rgb.r > rgb.g,
+                "the shared fill stays purple"
+            );
+            for (visual, fill) in [
+                (StateVisual::Open, fills[0]),
+                (StateVisual::Closed, fills[3]),
+                (StateVisual::Draft, fills[4]),
+                (StateVisual::NotPlanned, fills[5]),
+                (StateVisual::Unknown, fills[6]),
+            ] {
+                assert_ne!(fill, completed, "{visual:?} must not borrow the purple");
+            }
+
+            // The unknown fallback is what actually renders for an unreported state: the same
+            // measured pill with the neutral hover surface as both background and border, and
+            // the muted ink that stays legible on it instead of the white known-state content.
+            let unknown = state_chip_palette(StateVisual::Unknown, &colors);
+            assert_eq!(unknown.fill, colors.hover);
+            assert_eq!(unknown.border, colors.hover);
+            assert_eq!(unknown.ink, colors.fg_muted);
+            assert!(wcag_contrast_ratio(unknown.ink, unknown.fill) >= 4.5);
+        }
+
+        // White content is only used where the solid fill actually carries it.
+        let dark_unknown = state_chip_palette(StateVisual::Unknown, &Palette::dark(false));
+        assert_ne!(dark_unknown.ink, rgb(ON_SOLID_NOTICE).into());
     }
 
     #[test]
