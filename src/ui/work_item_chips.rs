@@ -17,7 +17,8 @@ use gpui::{
     px,
 };
 
-use crate::ui::{badge::Badge, reader::ReaderView};
+use crate::domain::reactions::Reactions;
+use crate::ui::{badge::Badge, reaction_chips, reader::ReaderView};
 
 pub(crate) use super::work_item_visuals::{
     issue_state_chip, pull_request_state_chip, render_label_chip, render_state_chip,
@@ -82,6 +83,7 @@ pub(crate) fn render_description(
     empty_selector: &'static str,
     reader: Option<Entity<ReaderView>>,
     empty_text: &'static str,
+    reactions: &Reactions,
     cx: &App,
 ) -> AnyElement {
     let colors = &cx.theme().colors;
@@ -93,6 +95,7 @@ pub(crate) fn render_description(
             .w_full()
             .min_w_0()
             .child(reader)
+            .children(reaction_chips::render(selector, reactions, cx))
             .into_any_element()
     } else {
         div()
@@ -101,8 +104,8 @@ pub(crate) fn render_description(
             .py_2()
             .text_size(text_sm)
             .text_color(colors.fg_subtle)
-            .italic()
-            .child(empty_text)
+            .child(div().italic().child(empty_text))
+            .children(reaction_chips::render(selector, reactions, cx))
             .into_any_element()
     }
 }
@@ -115,6 +118,7 @@ pub(crate) fn render_comment_card(
     author_association: Option<&str>,
     reader: Option<Entity<ReaderView>>,
     empty_text: &'static str,
+    reactions: &Reactions,
     cx: &App,
 ) -> AnyElement {
     let colors = &cx.theme().colors;
@@ -139,34 +143,26 @@ pub(crate) fn render_comment_card(
         header = header.child(Badge::new(format_author_association(assoc)).tone(Tone::Neutral));
     }
 
-    let body: AnyElement = if let Some(reader) = reader {
-        div()
-            .debug_selector(move || body_selector.clone())
-            .w_full()
-            .min_w_0()
-            .rounded(radius)
-            .border_1()
-            .border_color(colors.border)
-            .px_4()
-            .py_3()
-            .child(reader)
-            .into_any_element()
-    } else {
-        div()
-            .debug_selector(move || body_selector.clone())
-            .w_full()
-            .min_w_0()
-            .rounded(radius)
-            .border_1()
-            .border_color(colors.border)
-            .px_4()
-            .py_3()
+    let content = match reader {
+        Some(reader) => reader.into_any_element(),
+        None => div()
             .text_size(text_sm)
             .text_color(colors.fg_subtle)
             .italic()
             .child(empty_text)
-            .into_any_element()
+            .into_any_element(),
     };
+    let body = div()
+        .debug_selector(move || body_selector.clone())
+        .w_full()
+        .min_w_0()
+        .rounded(radius)
+        .border_1()
+        .border_color(colors.border)
+        .px_4()
+        .py_3()
+        .child(content)
+        .children(reaction_chips::render(row_id, reactions, cx));
 
     let row_id = row_id.to_owned();
     div()

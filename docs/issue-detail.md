@@ -14,4 +14,6 @@ The cache retains a contiguous prefix of up to ten loaded pages and caps the ser
 
 While a refresh runs, the page keeps authorized content visible and shows a compact spinner. Regular refresh uses the Shell tab bar. A transient failure with saved content shows **Cached** and the corresponding retry. A retry hides the badge for the section being refreshed. Denial, missing resources and repository invalidation clear the previous reading. A `no-store` reply invalidates the affected durable snapshot, including on failed reads. Successful online reads remain available when persistence is unavailable. [Cache strategy](cache-strategy.md)
 
+The description and ordinary timeline comments show the positive counts GitHub reports in their REST `reactions` aggregates. Each footer uses GitHub's order (👍, 👎, 😄, 🎉, 😕, ❤️, 🚀, 👀) and gives each chip an accessible name and exact count. Missing, unknown and zero counts leave no chip. Reaction counts travel with the corresponding body or activity page through authorized cache replay and refresh, and older snapshots without reaction fields still open. [GitHub Reactions REST API](https://docs.github.com/en/rest/reactions/reactions)
+
 Issue detail shares its ~920px reading column, accessible state chips, theme-adapted GitHub labels, metadata links and activity layout with [PR Conversation](pr-conversation.md).

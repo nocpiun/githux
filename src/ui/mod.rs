@@ -76,6 +76,7 @@ pub(crate) mod tooltip;
 // lists. It is a UI module (no service, controller or account state) so every caller keeps its
 // own data model and typed navigation.
 mod detail_timeline;
+mod reaction_chips;
 pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
 pub(crate) mod work_item_visuals;

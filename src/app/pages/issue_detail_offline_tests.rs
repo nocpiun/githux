@@ -132,6 +132,33 @@ fn assert_page_order(view: &mut VisualTestContext) {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "unexpected event order: {positions:?}"
     );
+    assert_reaction_order(
+        view,
+        &[
+            "issue-detail-body-reaction-thumbs-up",
+            "issue-detail-body-reaction-thumbs-down",
+            "issue-detail-body-reaction-laugh",
+            "issue-detail-body-reaction-hooray",
+            "issue-detail-body-reaction-confused",
+            "issue-detail-body-reaction-heart",
+            "issue-detail-body-reaction-rocket",
+            "issue-detail-body-reaction-eyes",
+        ],
+    );
+    assert_reaction_order(
+        view,
+        &[
+            "issue-comment-301-reaction-laugh",
+            "issue-comment-301-reaction-heart",
+        ],
+    );
+    assert_reaction_order(
+        view,
+        &[
+            "issue-comment-302-reaction-thumbs-up",
+            "issue-comment-302-reaction-rocket",
+        ],
+    );
     assert!(
         view.debug_bounds("issue-comment-301-login").is_some(),
         "the original user remains on a repeated comment ID"
@@ -230,6 +257,7 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
         view.debug_bounds("issue-event-assigned-assigned:312")
             .is_none()
     );
+    assert!(view.debug_bounds("issue-comment-401-reactions").is_none());
     assert!(view.debug_bounds("issue-detail-comments-partial").is_none());
 
     transport.offline.store(true, Ordering::Release);

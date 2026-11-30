@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{error::GitHubError, repository::RepositoryLocator};
+use super::{error::GitHubError, reactions::Reactions, repository::RepositoryLocator};
 
 /// Validated identity of a single Issue inside a repository.
 ///
@@ -175,6 +175,7 @@ pub struct IssueDetail {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    pub reactions: Reactions,
     pub comments_count: u64,
     pub labels: Vec<IssueLabel>,
     pub created_at: String,
@@ -198,6 +199,8 @@ pub struct IssueComment {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     pub created_at: String,
     pub updated_at: String,
     pub author_association: Option<String>,
@@ -224,6 +227,8 @@ pub struct TimelineEvent {
     pub review_state: Option<String>,
     pub state_reason: Option<IssueStateReason>,
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<TimelineCommit>,
 }

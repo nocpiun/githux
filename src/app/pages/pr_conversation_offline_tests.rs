@@ -92,10 +92,41 @@ impl Transport for ConversationTransport {
                             "pullRequest": {"number": 5, "title": "Conversation fixture",
                                 "state": "OPEN", "isDraft": false, "author": null, "body": body,
                                 "baseRefName": "main", "headRefName": "change", "headRef": null,
-                                "headRepository": null}
+                                "headRepository": null,
+                                "reactionGroups": if mode == UPDATED {
+                                    serde_json::json!(null)
+                                } else {
+                                    serde_json::json!([
+                                        {"content":"HEART","reactors":{"totalCount":23}},
+                                        {"content":"THUMBS_DOWN","reactors":{"totalCount":0}},
+                                        {"content":"THUMBS_UP","reactors":{"totalCount":u64::MAX}}
+                                    ])
+                                }}
                         }})))
                     }
                 };
+            }
+            if request
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains("query TimelineReviewReactions"))
+            {
+                let query: serde_json::Value =
+                    serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    query["variables"]["ids"],
+                    serde_json::json!(["review-553", "hidden-555"])
+                );
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "data": {"nodes": [
+                            {"id":"review-553","reactionGroups":[{"content":"ROCKET","reactors":{"totalCount":17}}]},
+                            null
+                        ]},
+                        "errors": [{"type":"FORBIDDEN","path":["nodes",1,"reactionGroups"]}]
+                    }),
+                ));
             }
             if request.url.contains("/repos/alice/demo/issues/5/timeline") {
                 if mode == OFFLINE {
@@ -115,6 +146,7 @@ impl Transport for ConversationTransport {
                 let mut items = vec![serde_json::json!({
                     "event": "commented",
                     "id": id, "user": {"login": "bob"}, "body": format!("Comment {id}"),
+                    "reactions": if mode == UPDATED { serde_json::json!({}) } else { serde_json::json!({"eyes": if second { 9 } else { 6 }, "laugh": 4}) },
                     "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
                 })];
                 if mode != UPDATED {
@@ -122,7 +154,8 @@ impl Transport for ConversationTransport {
                         items.insert(0, serde_json::json!({"event":"committed","sha":"fixture2","author":{"name":"Fixture author"},"committer":{"date":"2026-10-28T10:00:00Z"},"message":"Commit subject"}));
                         items.push(serde_json::json!({"event":"merged","id":554,"actor":{"login":"alex"},"created_at":"2026-10-28T12:00:00Z"}));
                     } else {
-                        items.push(serde_json::json!({"event":"reviewed","id":553,"user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
+                        items.push(serde_json::json!({"event":"reviewed","id":553,"node_id":"review-553","user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
+                        items.push(serde_json::json!({"event":"reviewed","id":555,"node_id":"hidden-555","user":{"login":"bob"},"state":"commented","body":"Review with unavailable reaction counts."}));
                     }
                 }
                 let mut response = json(200, serde_json::json!(items));
@@ -234,7 +267,7 @@ fn body(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
 fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
     let rows = [
         "pr-comment-501",
-        "pr-event-reviewed-reviewed:553",
+        "pr-event-reviewed-node:review-553",
         "pr-event-committed-committed:fixture2",
         "pr-comment-502",
         "pr-event-merged-merged:554",
@@ -247,6 +280,36 @@ fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "unexpected PR event order: {positions:?}"
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-conversation-body-reaction-thumbs-up",
+            "pr-conversation-body-reaction-heart",
+        ],
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-comment-501-reaction-laugh",
+            "pr-comment-501-reaction-eyes",
+        ],
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-comment-502-reaction-laugh",
+            "pr-comment-502-reaction-eyes",
+        ],
+    );
+    assert_reaction_order(cx, &["pr-event-reviewed-node:review-553-reaction-rocket"]);
+    assert!(
+        cx.debug_bounds("pr-conversation-body-reaction-thumbs-down")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("pr-event-reviewed-node:hidden-555-reactions")
+            .is_none()
     );
 }
 
@@ -348,6 +411,8 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         harness.transport.release_body.add_permits(1);
         wait_for_bounds(cx, "pr-comment-601");
         assert_eq!(body(&shell, cx).as_deref(), Some("Fresh PR body"));
+        assert!(cx.debug_bounds("pr-conversation-body-reactions").is_none());
+        assert!(cx.debug_bounds("pr-comment-601-reactions").is_none());
         assert!(cx.debug_bounds("pr-comment-501").is_none());
         assert!(cx.debug_bounds("pr-comment-502").is_none());
         assert!(cx.debug_bounds("pr-event-merged-merged:554").is_none());
