@@ -21,6 +21,11 @@
 - rebase 到 `6c9ce98` 后在 head 上重跑：`cargo test --locked --bins --tests` 1785 项通过（runner `7185895e`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（runner `39bb0eb4`）；`ui::reader::markdown::` 111 项通过，包含 `a_mention_inside_a_disclosure_opens_after_expanding` 与全部 disclosure 用例（runner `97b8e15b`）。
 - 折叠正文验收：`disclosure_tests::a_mention_inside_a_disclosure_opens_after_expanding` 断言折叠时该提及没有 hitbox，点击 summary 展开后出现 1 个绘制矩形并解析为 `LinkTarget::User`；正式 Shell 的 `mentions_in_real_issue_and_pr_pages_open_the_profile` 在 Issue #42 的 `<details>` 上做同样的收起/展开/点击，并落到 `Route::UserProfile`。
 - 原生窗口：构建 `issue_detail` example（runner `a74d8b22`），以 Win32 `PrintWindow` 取真实窗口帧（1600×1150）。Issue #42 正文中 `@james-elicx` 呈链接色，同一句里的 `@acme/widgets`（团队片段）保持普通文字；反例与说明同段可见。截图仅本地 `.agents/output/`，未提交。原生鼠标命中与光标外观未单独注入验证，路由/命中由 Shell 测试覆盖，边界按 L002 记。`issue_detail` example 的 body fixture 只加了提及/反例；折叠正文的提及放在测试 fixture 中验证。
+- 审查修复轮（已 rebase 到 `276531f`）：
+  - P2 Profile README 死链：`ProfileActionKind::Readme(_)` 以前直接丢弃 `LinkTarget::User`。抽出 `readme_link_navigation` 映射 External/Repository/User，User 经同一 `Route::profile` 在当前活动账户下打开；仓库/Profile/Issue/PR 四个 reader 宿主均已接入。新增 `readme_mention_click_navigates_under_the_active_account`：真实 Profile 页面滚到 README，点击唯一绘制矩形，断言导航记录出现用户 Profile 路由；另有纯映射单测保留 External/Repository/Anchor 行为。
+  - P2 行内 HTML 代码：文本事件位于已打开的 `HtmlKind::Style(Code)`（`<code>`/`<kbd>`/`<samp>`）时不再识别提及，`<code>@alice</code>` 保持字面量。
+  - P2 跨事件边界：`<!-- -->` 会把相邻文本事件粘成同一渲染 token；新增 `revalidate_mentions_at_end`，下一段紧邻文本继续 token（字母/数字/`_`/`-`/`@`/`/`/`\` 或域名式 `.x`）时撤销先前的提及链接。`@scope<!-- -->/pkg` 与 `@fake<!-- -->user` 退回普通文字，`@james-elicx<!-- --> when free` 仍保持提及。
+  - P1 文档：主题文档与开发日志已在上一轮提交补齐，本轮继续更新。
 - 待核验：CI 与 Codex 审查按 PR 最新提交；`pending`/`blocked` 标签状态以 GitHub 为准。
 
 ## 后续

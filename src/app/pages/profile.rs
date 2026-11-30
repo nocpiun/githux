@@ -2429,7 +2429,7 @@ mod tests {
         ));
         assert!(matches!(
             readme_link_navigation(
-                &ReaderAction::Link(LinkTarget::Repository(links::RepositoryLink {
+                &ReaderAction::Link(LinkTarget::Repository(crate::ui::reader::RepositoryLink {
                     owner: "alice".into(),
                     name: "demo".into(),
                     commit: "abc".into(),
