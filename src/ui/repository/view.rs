@@ -522,9 +522,13 @@ fn repository_actions(
         .into_any_element()
 }
 
-/// The width of the branch selector as the section tabs' trailing accessory.
+/// The widest the branch selector may be as the section tabs' trailing accessory.
+///
+/// This bounds the painted control, not an empty wrapper: the selector is as wide as its own
+/// branch label up to this cap, so a short name draws a small control and a long name ellipsizes
+/// at the cap. Its right edge always rests on the same trailing inset as the rest of the header.
 const BRANCH_ACCESSORY_WIDTH: f32 = 220.0;
-/// Its compact width once the page is too narrow for a full-width selector beside five tab labels.
+/// The compact cap once the page is too narrow for a full-width selector beside five tab labels.
 const BRANCH_ACCESSORY_COMPACT_WIDTH: f32 = 132.0;
 /// Below this page width the branch selector is drawn compact.
 pub(super) const NARROW_SECTION_TABS: f32 = 760.0;
@@ -634,18 +638,21 @@ fn branch_accessory(
                     })
                     .into_any_element()
             };
+            // The Ely trigger has no width of its own, so this slot must not reserve a fixed
+            // width around it: an `items_start` column left the painted button hugging its text
+            // while 220px of empty slot ran on to the trailing edge (owner figure 7). As a block
+            // box the slot is as wide as the trigger's own content, capped by the compact rule,
+            // and the trigger fills it — so the clickable control itself ends on the same side
+            // inset as the rest of the repository header for short and long branch names alike.
             div()
                 .id("repository-branch-container")
                 .tooltip(ui_tooltip(
                     page.selected_branch().unwrap_or("Branch").to_string(),
                 ))
                 .debug_selector(|| "repository-branch".to_string())
-                .flex()
-                .flex_col()
-                .items_start()
                 .flex_none()
-                .w(px(width))
                 .min_w_0()
+                .max_w(px(width))
                 .child(control)
                 .into_any_element()
         }
@@ -728,9 +735,11 @@ fn branch_accessory(
         // The accessory never wraps and never draws outside the strip: its own marks shrink and
         // clip first, so the five tab labels keep the remaining width.
         .overflow_hidden()
-        .child(slot)
+        // The selector itself is the trailing child, so the marks never sit between the painted
+        // control and the strip's trailing inset: its right edge stays put in every state.
         .children(incomplete)
         .children(cached)
+        .child(slot)
         .into_any_element()
 }
 
