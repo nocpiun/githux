@@ -858,6 +858,8 @@ fn online_cache_reopens_and_offline_reads_the_same_home_feed_and_older_page(
 
 #[gpui::test]
 fn offline_miss_partial_and_refresh_replacement_are_distinct(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut fixture = runtime.block_on(Fixture::new(true));
     runtime.block_on(fixture.warm());
@@ -865,7 +867,6 @@ fn offline_miss_partial_and_refresh_replacement_are_distinct(cx: &mut TestAppCon
         fixture.network_error().await;
         fixture.network_error().await;
     });
-    let mock = fixture.mock.clone();
     let (page, cx) = open_page(&mut fixture, cx);
     settle(&page, cx);
     // Cached first page remains historical; an uncached page never looks like a normal end.
@@ -899,29 +900,52 @@ fn offline_miss_partial_and_refresh_replacement_are_distinct(cx: &mut TestAppCon
             .feed_append_state()
             .clone())
     );
-    runtime.block_on(async {
-        mock.enqueue(Ok(events("fresh", None))).await;
-        mock.enqueue(Ok(response(200, r#"[{"id":7,"login":"bob"}]"#)))
-            .await;
-    });
+    // Feed description enrichment can still reach the transport after the Feed retry settles.
+    // Hold the next Home search until enrichment returns to exercise this ordering every time.
+    fixture.gate.online_responses.store(true, SeqCst);
+    fixture.gate.pause_search.store(true, SeqCst);
+    let [home_request, feed_request] = page.read_with(cx, |page, _| page.requests);
     cx.update_window_entity(&page, |page, _, cx| page.expire_feed_cooldown_for_test(cx));
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
     let retry_feed = cx.debug_bounds("feed-retry").unwrap();
     cx.simulate_click(retry_feed.center(), gpui::Modifiers::none());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.requests),
+        [home_request, feed_request + 1],
+        "the Feed retry click must start only a Feed read"
+    );
     settle(&page, cx);
     assert_eq!(home_title(&page, cx).as_deref(), Some("cached home"));
-    assert_eq!(feed_ids(&page, cx), ["fresh"]);
+    assert_eq!(feed_ids(&page, cx), ["online"]);
+    assert!(page.read_with(cx, |page, cx| {
+        let view = page.view.read(cx);
+        view.provenance(Column::Home).is_some() && view.provenance(Column::Feed).is_none()
+    }));
 
-    runtime.block_on(mock.enqueue(Ok(response(200, &home("fresh home")))));
     let retry_home = cx.debug_bounds("home-retry").unwrap();
     cx.simulate_click(retry_home.center(), gpui::Modifiers::none());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.requests),
+        [home_request + 1, feed_request + 1],
+        "the Home retry click must start only a Home read"
+    );
+    pump_until(&page, cx, |page, cx| {
+        fixture.gate.search_entered.load(SeqCst)
+            && page.read_with(cx, |page, _| {
+                page.description_for_test("octo/repo").as_deref() == Some("online description")
+            })
+    });
+    assert_eq!(home_title(&page, cx).as_deref(), Some("cached home"));
+    assert_eq!(feed_ids(&page, cx), ["online"]);
+    fixture.gate.release.notify_one();
     settle(&page, cx);
-    assert_eq!(home_title(&page, cx).as_deref(), Some("fresh home"));
-    assert_eq!(feed_ids(&page, cx), ["fresh"]);
+    assert_eq!(home_title(&page, cx).as_deref(), Some("online only"));
+    assert_eq!(feed_ids(&page, cx), ["online"]);
     assert!(page.read_with(cx, |page, cx| {
-        page.view.read(cx).provenance(Column::Feed).is_none()
+        let view = page.view.read(cx);
+        view.provenance(Column::Home).is_none() && view.provenance(Column::Feed).is_none()
     }));
 }
 
