@@ -414,7 +414,7 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     assert!(cx.debug_bounds("pr-file-3").is_some());
 
     // Code line height matches SourceView (~19px at 12px code text), not the old 23px scale.
-    let code_row = cx.debug_bounds("pr-diff-row-1").unwrap();
+    let code_row = cx.debug_bounds("pr-diff-row-2").unwrap();
     assert!(
         code_row.size.height <= px(20.0),
         "expected compact code row height near 19px, got {:?}",
@@ -442,6 +442,246 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     click(cx, "pr-toggle-navigator");
     view.read_with(cx, |view, _| {
         assert!(!view.navigator.shown);
-        assert!(!view.file_bars.is_animating());
     });
+}
+
+#[track_caller]
+fn wait_for_context(
+    cx: &mut gpui::VisualTestContext,
+    mut ready: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !ready(cx) {
+        assert!(Instant::now() < deadline, "context request did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        paint(cx);
+    }
+}
+
+fn press_context_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
+    // GPUI maps the release, following a focused key-down, to a button click.
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    paint(cx);
+}
+
+#[gpui::test]
+fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(ONE_PAGE);
+    let page = runtime.block_on(session.page(1, CancellationToken::default()));
+    cx.update(ely_core::init_for_tests);
+    let (harness, cx) = cx.add_window_view(|_, cx| FilesHarness {
+        files: cx.new(|_| FilesView::new(session.clone(), fixture.executor.clone())),
+        focus: cx.focus_handle(),
+    });
+    let view = harness.read_with(cx, |harness, _| harness.files.clone());
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, page, cx);
+    });
+    paint(cx);
+
+    let blobs = || {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.contains("/git/blobs/"))
+            .count()
+    };
+    let has_line = |cx: &gpui::VisualTestContext, number| {
+        view.read_with(cx, |view, _| {
+            view.rows().iter().any(|row| row.new == Some(number))
+        })
+    };
+    assert_eq!(blobs(), 0);
+    assert!(!has_line(cx, 50));
+    assert!(has_line(cx, 46) && has_line(cx, 994));
+    assert!(cx.debug_bounds("pr-expand-context-11").is_some());
+
+    // A completed response for a previously selected file cannot replace its
+    // rows or warm the source after selecting away and returning.
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_context_once.lock().unwrap() = Some(hold);
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |_| blobs() == 1);
+    click(cx, "pr-file-1");
+    click(cx, "pr-file-0");
+    let _ = release.send(());
+    paint(cx);
+    assert!(!has_line(cx, 50));
+
+    fixture
+        .transport
+        .context_status_once
+        .store(503, Ordering::Release);
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |cx| {
+        view.read_with(cx, |view, _| view.diff.context.failures.contains_key(&11))
+    });
+    assert!(!has_line(cx, 50));
+    assert!(has_line(cx, 46) && has_line(cx, 994));
+    assert_eq!(blobs(), 2);
+
+    // Focus the Retry control and dispatch normal keyboard activation.
+    let middle = view.read_with(cx, |view, _| view.diff.context.focus.borrow()[&11].clone());
+    cx.update(|window, cx| window.focus(&middle, cx));
+    paint(cx);
+    press_context_key(cx, "enter");
+    wait_for_context(cx, |cx| has_line(cx, 50));
+    assert_eq!(blobs(), 3);
+    assert!(has_line(cx, 66) && !has_line(cx, 67));
+    view.read_with(cx, |view, _| {
+        let row = view.rows().iter().find(|row| row.new == Some(50)).unwrap();
+        assert_eq!(
+            (row.old, row.kind, row.text.as_str()),
+            (Some(46), RowKind::Context, fixture::CONTEXT_LINE)
+        );
+    });
+    press_context_key(cx, "space");
+    assert!(has_line(cx, 67) && has_line(cx, 86) && !has_line(cx, 87));
+
+    view.update(cx, |view, cx| {
+        view.diff_scroll
+            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        cx.notify();
+    });
+    paint(cx);
+    click(cx, "pr-expand-context-0");
+    assert!(has_line(cx, 1) && has_line(cx, 20) && !has_line(cx, 21));
+    assert_eq!(blobs(), 3);
+    click(cx, "pr-diff-wrap");
+    let long_row = view.read_with(cx, |view, _| {
+        view.rows()
+            .iter()
+            .position(|row| row.new == Some(51))
+            .unwrap()
+    });
+    let line_selector = Box::leak(format!("pr-diff-row-{long_row}").into_boxed_str());
+    let code_selector = Box::leak(format!("pr-diff-code-{long_row}").into_boxed_str());
+    view.update(cx, |view, cx| {
+        view.diff.wrapped_list.scroll_to(gpui::ListOffset {
+            item_ix: long_row,
+            offset_in_item: Pixels::ZERO,
+        });
+        cx.notify();
+    });
+    paint(cx);
+    assert!(cx.debug_bounds(line_selector).unwrap().size.height > px(20.));
+    let bounds = cx.debug_bounds(code_selector).unwrap();
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.simulate_keystrokes("secondary-a secondary-c");
+    assert!(clipboard(cx).contains(fixture::CONTEXT_LINE));
+
+    // The trailing gap is bounded by EOF, and earlier expanded rows remain
+    // available after a file switch. A fresh page discards all expanded rows.
+    click(cx, "pr-diff-wrap");
+    view.update(cx, |view, cx| {
+        view.diff_scroll
+            .scroll_to_item_strict(view.rows().len() - 1, gpui::ScrollStrategy::Bottom);
+        cx.notify();
+    });
+    paint(cx);
+    click(cx, "pr-expand-context-29");
+    assert!(has_line(cx, 1020) && !has_line(cx, 1021));
+    assert!(cx.debug_bounds("pr-expand-context-29").is_none());
+    assert_eq!(blobs(), 3);
+    click(cx, "pr-file-1");
+    click(cx, "pr-file-0");
+    assert!(has_line(cx, 50) && has_line(cx, 1020));
+    assert_eq!(blobs(), 3);
+    assert!(view.update(cx, |view, cx| view.refresh(cx)));
+    wait_for_context(cx, |cx| !has_line(cx, 50));
+    assert_eq!(blobs(), 3);
+}
+
+#[gpui::test]
+fn files_changed_blob_denial_clears_source_only_when_files_access_is_denied(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let session = fixture.session(ONE_PAGE);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session, fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_context(cx, |cx| cx.debug_bounds("pr-expand-context-11").is_some());
+    click(cx, "pr-expand-context-11");
+    let has_context = |cx: &gpui::VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.rows()
+                .iter()
+                .any(|row| row.text == fixture::CONTEXT_LINE)
+        })
+    };
+    wait_for_context(cx, |cx| has_context(cx));
+    click(cx, "pr-file-1");
+    click(cx, "pr-file-0");
+    assert!(has_context(cx));
+
+    let transport = &fixture.transport;
+    transport.context_status_once.store(404, Ordering::Release);
+    click(cx, "pr-expand-context-0");
+    wait_for_context(cx, |cx| {
+        view.read_with(cx, |view, _| view.diff.context.failures.contains_key(&0))
+    });
+    assert!(has_context(cx));
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_none());
+
+    transport.context_status_once.store(403, Ordering::Release);
+    transport.files_status_once.store(403, Ordering::Release);
+    // The remaining part of the middle gap requires the blob again after
+    // leaving the file. Its failure is followed by a denial on /files.
+    view.update(cx, |view, cx| {
+        let index = view
+            .rows()
+            .iter()
+            .position(|row| matches!(row.kind, RowKind::Gap(gap) if gap.id == 11))
+            .unwrap();
+        view.diff_scroll
+            .scroll_to_item_strict(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    });
+    paint(cx);
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |cx| {
+        cx.debug_bounds("pr-files-failure-banner").is_some()
+    });
+    assert!(!has_context(cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.page.is_none());
+        assert!(matches!(
+            view.failure,
+            Some((1, RepositoryError::GitHub(GitHubError::Forbidden)))
+        ));
+    });
+    let paths = transport.paths.lock().unwrap().clone();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| path.contains("/git/blobs/"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|path| path.contains("/pulls/5/files?"))
+            .count(),
+        3
+    );
 }

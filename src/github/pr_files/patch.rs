@@ -1,8 +1,10 @@
 //! Bounded unified patch segments from the pull request files endpoint.
 
+use std::sync::Arc;
+
 const MAX_PATCH_BYTES: usize = 256 * 1024;
 const MAX_PATCH_ROWS: usize = 8_000;
-const MAX_LINE_BYTES: usize = 8 * 1024;
+pub(super) const MAX_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
@@ -11,6 +13,26 @@ pub enum RowKind {
     Addition,
     Deletion,
     Note,
+    Gap(Gap),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gap {
+    pub id: usize,
+    pub old_start: u64,
+    pub new_start: u64,
+    pub new_end: Option<u64>,
+}
+
+impl Gap {
+    pub(super) fn row(self) -> Row {
+        Row {
+            kind: RowKind::Gap(self),
+            old: None,
+            new: None,
+            text: String::new(),
+        }
+    }
 }
 
 impl RowKind {
@@ -19,12 +41,12 @@ impl RowKind {
             Self::Addition => "+",
             Self::Deletion => "-",
             Self::Context => " ",
-            Self::Header | Self::Note => "",
+            Self::Header | Self::Note | Self::Gap(_) => "",
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub kind: RowKind,
     pub old: Option<u64>,
@@ -35,7 +57,7 @@ pub struct Row {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Patch {
     Unavailable,
-    Text { rows: Vec<Row>, partial: bool },
+    Text { rows: Arc<Vec<Row>>, partial: bool },
 }
 
 #[derive(Debug)]
@@ -56,6 +78,12 @@ impl Range {
             start,
             end: start.checked_add(count)?,
         })
+    }
+
+    fn bounds(&self) -> Option<(u64, u64)> {
+        // A zero-count range names the preceding line (zero at the start).
+        let shift = u64::from(!self.has_lines());
+        Some((self.start.checked_add(shift)?, self.end.checked_add(shift)?))
     }
 
     fn advance(&mut self) -> u64 {
@@ -92,6 +120,64 @@ impl Hunk {
 }
 
 impl Patch {
+    pub(super) fn add_gaps(&mut self) {
+        let Self::Text { rows, partial } = self else {
+            return;
+        };
+        if *partial {
+            return;
+        }
+        let mut gaps = Vec::new();
+        let (mut old, mut new) = (1_u64, 1_u64);
+        for (index, row) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind == RowKind::Header)
+        {
+            let hunk = Hunk::parse(&row.text).expect("parsed hunk header");
+            let next = hunk.old.bounds().zip(hunk.new.bounds());
+            let Some(((_, old_end), (new_start, new_end))) =
+                next.filter(|((old_start, _), (new_start, _))| {
+                    old_start
+                        .checked_sub(old)
+                        .is_some_and(|len| Some(len) == new_start.checked_sub(new))
+                })
+            else {
+                *partial = true;
+                return;
+            };
+            if new < new_start {
+                gaps.push((
+                    index,
+                    Gap {
+                        id: index,
+                        old_start: old,
+                        new_start: new,
+                        new_end: Some(new_start),
+                    },
+                ));
+            }
+            (old, new) = (old_end, new_end);
+        }
+        let tail = Gap {
+            id: rows.len(),
+            old_start: old,
+            new_start: new,
+            new_end: None,
+        };
+        let rows = Arc::make_mut(rows);
+        let mut gaps = gaps.into_iter().peekable();
+        let original = std::mem::take(rows);
+        rows.reserve(original.len() + gaps.len() + 1);
+        for (index, row) in original.into_iter().enumerate() {
+            if gaps.peek().is_some_and(|(position, _)| *position == index) {
+                rows.push(gaps.next().expect("gap at this position").1.row());
+            }
+            rows.push(row);
+        }
+        rows.push(tail.row());
+    }
+
     pub(super) fn from_api(patch: Option<&str>, additions: u64, deletions: u64) -> Self {
         let Some(patch) = patch.filter(|patch| !patch.is_empty()) else {
             return Self::Unavailable;
@@ -172,13 +258,51 @@ impl Patch {
         partial |= hunk.is_none_or(|hunk| !hunk.complete())
             || seen_additions != additions
             || seen_deletions != deletions;
-        Self::Text { rows, partial }
+        Self::Text {
+            rows: Arc::new(rows),
+            partial,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_changed_zero_count_hunks_leave_exact_gaps_and_reject_overlaps() {
+        let mut patch = Patch::from_api(
+            Some("@@ -2,0 +3 @@\n+inserted\n@@ -5 +5,0 @@\n-deleted"),
+            1,
+            1,
+        );
+        patch.add_gaps();
+        let Patch::Text {
+            rows,
+            partial: false,
+        } = patch
+        else {
+            panic!("expected complete text")
+        };
+        let gaps = rows
+            .iter()
+            .filter_map(|row| match row.kind {
+                RowKind::Gap(gap) => Some((gap.old_start, gap.new_start, gap.new_end)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(gaps, [(1, 1, Some(3)), (3, 4, Some(6)), (6, 6, None)]);
+
+        let mut patch = Patch::from_api(
+            Some("@@ -3 +3 @@\n-before\n+after\n@@ -3 +3 @@\n-before\n+after"),
+            2,
+            2,
+        );
+        patch.add_gaps();
+        assert!(
+            matches!(patch, Patch::Text { rows, partial: true } if rows.iter().all(|row| !matches!(row.kind, RowKind::Gap(_))))
+        );
+    }
 
     #[test]
     fn files_changed_preserves_complete_rows_before_a_local_patch_limit() {

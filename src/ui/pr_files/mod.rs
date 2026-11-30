@@ -1,4 +1,5 @@
 //! Read-only Files changed pane. Its host activates it only on demand.
+mod context;
 mod diff;
 mod navigator;
 mod selection;
@@ -6,7 +7,10 @@ mod selection;
 #[path = "../../bin_support/pr_files_tests.rs"]
 pub(crate) mod tests;
 mod words;
-use crate::data::{Scoped, pr_files::FilesSession};
+use crate::data::{
+    Scoped,
+    pr_files::{FilesSession, is_files_access_denial},
+};
 use crate::domain::{error::GitHubError, repository::RepositoryError};
 use crate::github::pr_files::{FILE_LIMIT, File, Page, PageEnd, Patch, Status, patch::RowKind};
 use crate::network::{
@@ -129,6 +133,7 @@ impl FilesView {
             return false;
         }
         self.failure = None;
+        self.diff.context.cancel();
         let session = self.session.clone();
         let (token, source) = CancellationToken::new();
         let worker_token = token.clone();
@@ -185,23 +190,17 @@ impl FilesView {
                     },
                 ))
             }
-            Err(error) => {
-                if matches!(
-                    error,
-                    RepositoryError::GitHub(
-                        GitHubError::Unauthorized
-                            | GitHubError::Forbidden
-                            | GitHubError::NotFound
-                            | GitHubError::SsoRequired { .. }
-                    )
-                ) {
-                    self.page = None;
-                    self.reset_selection(cx);
-                }
-                self.failure = Some((number, error));
-            }
+            Err(error) => self.fail_page(number, error, cx),
         }
         cx.notify();
+    }
+
+    fn fail_page(&mut self, number: u32, error: RepositoryError, cx: &mut Context<Self>) {
+        if is_files_access_denial(&error) {
+            self.page = None;
+            self.reset_selection(cx);
+        }
+        self.failure = Some((number, error));
     }
 
     fn cancel(&mut self) {
@@ -209,6 +208,7 @@ impl FilesView {
             source.cancel();
         }
         self.receiver = None;
+        self.diff.context.cancel();
         self.diff.cancel();
         scroll::cancel_region(&mut self.diff_bars, &self.diff_motion);
         scroll::cancel_region(&mut self.file_bars, &self.file_motion);
@@ -439,7 +439,7 @@ impl Render for FilesView {
             .px_3()
             .py_1()
             .flex_shrink_0()
-            .bg(colors.bg)
+            .bg(colors.surface)
             .border_b_1()
             .border_color(colors.border)
             .child(left_group)

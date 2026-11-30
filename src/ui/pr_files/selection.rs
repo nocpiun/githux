@@ -1,4 +1,4 @@
-use super::{FilesView, Patch, append_visible_char};
+use super::{FilesView, append_visible_char};
 use ely_core::theme::ActiveTheme;
 use gpui::{
     Context, CursorStyle, HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent, StyledText,
@@ -21,6 +21,17 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn splice_gap(&mut self, index: usize, count: usize) {
+        if !matches!(self.source, TextId::Code(_)) {
+            return;
+        }
+        for point in [&mut self.anchor, &mut self.head] {
+            if point.0 > index {
+                point.0 = point.0 - 1 + count;
+            }
+        }
+    }
+
     fn accepts(self, target: TextId) -> bool {
         self.source == target || matches!((self.source, target), (TextId::Code(_), TextId::Code(_)))
     }
@@ -159,9 +170,7 @@ impl FilesView {
             TextId::PreviousPath => file.previous_filename.as_deref(),
             TextId::CurrentPath => Some(file.filename.as_str()),
             TextId::Code(_) => {
-                let Patch::Text { rows, .. } = &file.patch else {
-                    return None;
-                };
+                let rows = self.rows();
                 let (start, end) = (
                     selection.anchor.min(selection.head),
                     selection.anchor.max(selection.head),
@@ -201,9 +210,7 @@ impl FilesView {
                 (0, file.previous_filename.as_ref().map_or(0, String::len)),
             ),
             TextId::Code(_) => {
-                let Patch::Text { rows, .. } = &file.patch else {
-                    return;
-                };
+                let rows = self.rows();
                 let Some(first) = rows.iter().position(|row| super::diff::is_code(row.kind)) else {
                     return;
                 };
