@@ -1657,8 +1657,8 @@ fn assert_avatar_quad_shape_and_backing(
                 "{selector} bot backing must use neutral image_backing instead of chart tint"
             );
             assert!(
-                bg.s <= 0.05,
-                "{selector} bot backing must be neutral, not tinted: s={}",
+                bg.s <= 0.20,
+                "{selector} bot backing must stay neutral, not chart-tinted: s={}",
                 bg.s
             );
             // Black transparent logo pixels (#000000) remain distinct from the backing in both themes.

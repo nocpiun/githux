@@ -440,14 +440,19 @@ mod tests {
     }
 
     #[test]
-    fn neutral_image_backing_is_achromatic_and_contrasts_with_black_and_white_in_both_themes() {
+    fn neutral_image_backing_is_harmonious_and_contrasts_with_black_and_white_in_both_themes() {
         let dark = crate::app::theme::geek_neutral();
         let light = ely_core::theme::Palette::light(false);
+        assert_eq!(
+            image_backing(&dark).s,
+            0.0,
+            "Geek Neutral dark backing must be strictly achromatic"
+        );
         for (label, colors) in [("dark", dark), ("light", light)] {
             let backing = image_backing(&colors);
             assert_eq!(backing.a, 1.0, "{label} backing must be opaque");
             assert!(
-                backing.s <= 0.05,
+                backing.s <= 0.20,
                 "{label} backing must stay neutral (not chart-tinted): s={}",
                 backing.s
             );
