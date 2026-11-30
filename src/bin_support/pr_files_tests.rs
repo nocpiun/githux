@@ -429,4 +429,19 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     assert!(cx.debug_bounds("pr-file-2").is_some());
     assert!(cx.debug_bounds("pr-file-3").is_some());
     assert!(cx.debug_bounds("pr-file-1").is_none());
+
+    // Hiding the navigator while its scrollbar fade is animating cancels the fade
+    // so it cannot keep requesting animation frames indefinitely.
+    view.update(cx, |view, cx| {
+        let now_ms = view.now_ms();
+        view.file_bars.hover(true, now_ms, false);
+        assert!(view.file_bars.is_animating());
+        cx.notify();
+    });
+    paint(cx);
+    click(cx, "pr-toggle-navigator");
+    view.read_with(cx, |view, _| {
+        assert!(!view.navigator.shown);
+        assert!(!view.file_bars.is_animating());
+    });
 }

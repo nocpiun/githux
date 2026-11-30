@@ -283,6 +283,10 @@ impl Render for FilesView {
                 self.diff_bars.settle(&motion, now_ms, reduced);
             }
         }
+        // Advance both scrollbar fades unconditionally so hidden panes, empty
+        // filter states, or unavailable patches never strand `is_animating()`.
+        let _ = self.file_bars.opacity(now_ms);
+        let _ = self.diff_bars.opacity(now_ms);
         if files_moving
             || diff_moving
             || wrapped_moving
@@ -299,22 +303,24 @@ impl Render for FilesView {
         if let Some(page) = &self.page {
             if !page.files.is_empty() {
                 left_group = left_group.child(
-                    Button::new(
-                        "pr-toggle-navigator",
-                        if self.navigator.shown {
-                            "Hide files"
-                        } else {
-                            "Show files"
-                        },
-                    )
-                    .icon(IconName::PanelLeft)
-                    .size(ControlSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.navigator.shown = !view.navigator.shown;
-                        view.file_motion.cancel();
-                        cx.notify();
-                    })),
+                    div().debug_selector(|| "pr-toggle-navigator".into()).child(
+                        Button::new(
+                            "pr-toggle-navigator",
+                            if self.navigator.shown {
+                                "Hide files"
+                            } else {
+                                "Show files"
+                            },
+                        )
+                        .icon(IconName::PanelLeft)
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.navigator.shown = !view.navigator.shown;
+                            scroll::cancel_region(&mut view.file_bars, &view.file_motion);
+                            cx.notify();
+                        })),
+                    ),
                 );
             }
 

@@ -77,6 +77,7 @@ pub(super) fn is_code(kind: RowKind) -> bool {
 
 impl FilesView {
     pub(super) fn reset_diff(&mut self) {
+        crate::ui::scroll::cancel_region(&mut self.diff_bars, &self.diff_motion);
         self.diff_scroll = UniformListScrollHandle::new();
         self.diff_motion = Motion::new(self.diff_scroll.0.borrow().base_handle.clone());
         self.widest_row = None;
