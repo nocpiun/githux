@@ -1,14 +1,15 @@
 //! Durable, account-bound reading snapshots for the PR Conversation route.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::HashSet, sync::Arc, time::SystemTime};
+use std::{sync::Arc, time::SystemTime};
 
-use super::{AccountCache, RepositorySession, Scoped};
+use super::{AccountCache, RepositorySession, Scoped, issue_detail::SavedTimeline};
 use crate::domain::{
     cache::{CacheCompleteness, CacheMetadata},
     error::GitHubError,
     issue_detail::{
-        IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetailError, IssueLocator,
+        IssueCommentsCursor, IssueCommentsPage, IssueDetailError, IssueLocator, TimelineEntry,
+        extend_timeline,
     },
     pr_conversation::{Conversation, ConversationReading, Target, access_denied},
     repository::RepositoryError,
@@ -39,7 +40,8 @@ pub(crate) type CommentCollection = [u8; 16];
 #[derive(Serialize, Deserialize)]
 struct CommentsSnapshot {
     collection: CommentCollection,
-    comments: Vec<IssueComment>,
+    #[serde(flatten)]
+    timeline: SavedTimeline,
     has_next: bool,
 }
 
@@ -52,7 +54,7 @@ pub(crate) struct CachedConversation {
 }
 
 pub(crate) struct CachedComments {
-    pub comments: Vec<IssueComment>,
+    pub entries: Vec<TimelineEntry>,
     pub partial: bool,
 }
 
@@ -70,6 +72,7 @@ pub(crate) struct LiveConversation {
 pub(crate) struct LiveComments {
     pub page: Scoped<IssueCommentsPage>,
     pub collection: Option<CommentCollection>,
+    pub authorization: Option<CacheAuthorization>,
 }
 
 #[derive(Clone)]
@@ -172,7 +175,7 @@ impl ConversationSession {
             let reading = serde_json::from_slice(&body.bytes).ok()?;
             let mut cached_comments = None;
             let mut collection = None;
-            let mut seen = HashSet::new();
+            let mut legacy = false;
             for page in 1..=MAX_REPLAY_PAGES {
                 if token.is_cancelled() || !authorization.is_current() || !route_auth.is_current() {
                     return None;
@@ -187,16 +190,12 @@ impl ConversationSession {
                 }
                 collection = Some(snapshot.collection);
                 let comments = cached_comments.get_or_insert_with(|| CachedComments {
-                    comments: Vec::new(),
+                    entries: Vec::new(),
                     partial: true,
                 });
-                comments.comments.extend(
-                    snapshot
-                        .comments
-                        .into_iter()
-                        .filter(|comment| seen.insert(comment.id)),
-                );
-                comments.partial = snapshot.has_next;
+                legacy |= snapshot.timeline.is_legacy();
+                extend_timeline(&mut comments.entries, snapshot.timeline.into_entries());
+                comments.partial = snapshot.has_next || legacy;
                 if !snapshot.has_next {
                     break;
                 }
@@ -477,9 +476,12 @@ impl ConversationSession {
                     return None;
                 }
                 let route = cache.store().begin_write(cache.scope(), &route_key).ok()?;
+                let authorization = cache
+                    .store()
+                    .authorization(cache.scope(), Some(scope.repository))?;
                 let ticket =
                     page_key.and_then(|key| cache.store().begin_write(cache.scope(), &key).ok());
-                Some((cache, route, ticket))
+                Some((cache, route, ticket, authorization))
             })
             .await
             .ok()
@@ -491,7 +493,7 @@ impl ConversationSession {
         let result = self
             .session
             .read(cancel.clone(), |pat, cancel| async move {
-                issue_detail::fetch_comments_page(
+                issue_detail::fetch_timeline_page(
                     &client,
                     &pat,
                     &self.locator,
@@ -517,23 +519,26 @@ impl ConversationSession {
                 .credential_rejected(self.session.context())
                 .await;
         }
-        let collection = if page == 1 {
+        let collection = if no_store {
+            None
+        } else if page == 1 {
             Some(uuid::Uuid::new_v4().into_bytes())
         } else {
             collection
         };
-        if let Some((cache, route, ticket)) = write {
+        let authorization = write.as_ref().map(|(_, _, _, stamp)| stamp.clone());
+        if let Some((cache, route, ticket, stamp)) = write {
             let snapshot = result.as_ref().ok().and_then(|reply| {
                 Some(CommentsSnapshot {
                     collection: collection?,
-                    comments: reply.value.value.comments.clone(),
+                    timeline: SavedTimeline::new(reply.value.value.entries.clone()),
                     has_next: reply.value.value.next.is_some(),
                 })
             });
             let session = self.clone();
             let token = cancel.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                if session.check(&token).is_err() {
+                if session.check(&token).is_err() || !stamp.is_current() {
                     return;
                 }
                 if denied {
@@ -545,7 +550,7 @@ impl ConversationSession {
                     } else if persist && let Some(snapshot) = snapshot {
                         let completeness = if snapshot.has_next {
                             CacheCompleteness::Partial {
-                                reason: "more comments available".into(),
+                                reason: "more activity available".into(),
                             }
                         } else {
                             CacheCompleteness::Complete
@@ -561,12 +566,22 @@ impl ConversationSession {
                 .check(&cancel)
                 .map_err(IssueDetailError::from)
                 .and(result)
+                .and_then(|reply| {
+                    if authorization
+                        .as_ref()
+                        .is_some_and(|stamp| !stamp.is_current())
+                    {
+                        return Err(GitHubError::StaleContext.into());
+                    }
+                    Ok(reply)
+                })
                 .map(|reply| LiveComments {
                     page: Scoped {
                         context: reply.context,
                         value: reply.value.value,
                     },
                     collection,
+                    authorization,
                 }),
             no_store,
         }

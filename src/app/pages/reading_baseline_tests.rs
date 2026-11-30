@@ -321,6 +321,7 @@ impl BaselineFixture {
         let make_comments = |start: u64, count: u64| {
             serde_json::json!((start..start + count)
                 .map(|id| serde_json::json!({
+                    "event": "commented",
                     "id": id,
                     "user": { "login": "bob", "id": 2, "avatar_url": "" },
                     "body": format!("Comment {id}: Deterministic synthetic discussion entry for reading baseline measurement."),
@@ -329,7 +330,14 @@ impl BaselineFixture {
                 }))
                 .collect::<Vec<_>>())
         };
-        let issue_42_comments_p1_json = make_comments(4201, 25);
+        let mut issue_42_comments_p1_json = make_comments(4201, 25);
+        issue_42_comments_p1_json.as_array_mut().unwrap().insert(
+            1,
+            serde_json::json!({
+                "event": "assigned", "id": 42101, "actor": {"login": "alice"},
+                "assignee": {"login": "bob"}, "created_at": "2026-11-25T10:00:00Z"
+            }),
+        );
         let issue_42_comments_p2_json = serde_json::json!([]);
 
         let pr_5_json = serde_json::json!({
@@ -353,7 +361,11 @@ impl BaselineFixture {
             "created_at": "2026-11-21T09:00:00Z",
             "updated_at": "2026-11-27T09:30:00Z"
         });
-        let pr_5_comments_p1_json = make_comments(501, 20);
+        let mut pr_5_comments_p1_json = make_comments(501, 20);
+        pr_5_comments_p1_json.as_array_mut().unwrap().insert(1, serde_json::json!({
+            "event": "reviewed", "id": 50101, "user": {"login": "alice"},
+            "state": "approved", "submitted_at": "2026-11-25T10:00:00Z", "body": "Verified the baseline."
+        }));
         let pr_5_comments_p2_json = serde_json::json!([]);
         let pr_5_files_json = serde_json::json!((0..15)
             .map(|i| serde_json::json!({
@@ -664,7 +676,7 @@ impl Transport for BaselineTransport {
             if url.ends_with("/repos/alice/demo/issues/42") {
                 return Ok(json(200, self.fixture.issue_42_json.clone()));
             }
-            if url.contains("/repos/alice/demo/issues/42/comments") {
+            if url.contains("/repos/alice/demo/issues/42/timeline") {
                 let page2 = url.contains("page=2");
                 return Ok(json(
                     200,
@@ -678,7 +690,7 @@ impl Transport for BaselineTransport {
             if url.ends_with("/repos/alice/demo/pulls/5") {
                 return Ok(json(200, self.fixture.pr_5_json.clone()));
             }
-            if url.contains("/repos/alice/demo/issues/5/comments") {
+            if url.contains("/repos/alice/demo/issues/5/timeline") {
                 let page2 = url.contains("page=2");
                 return Ok(json(
                     200,
@@ -1116,7 +1128,12 @@ fn windows_reading_baseline_harness() {
             &cold_transport,
             "issue-detail-body",
             Duration::from_secs(15),
-            |_, _| true,
+            |_, cx| {
+                cx.debug_bounds("issue-comment-4201").is_some()
+                    && cx
+                        .debug_bounds("issue-event-assigned-assigned:42101")
+                        .is_some()
+            },
         );
         issue_detail_ms.push(issue_complete.as_secs_f64() * 1000.0);
 
@@ -1140,7 +1157,12 @@ fn windows_reading_baseline_harness() {
             &cold_transport,
             "pr-conversation-body",
             Duration::from_secs(15),
-            |_, _| true,
+            |_, cx| {
+                cx.debug_bounds("pr-comment-501").is_some()
+                    && cx
+                        .debug_bounds("pr-event-reviewed-reviewed:50101")
+                        .is_some()
+            },
         );
         let files_t0 = Instant::now();
         if let Some(files_tab) = vcx.debug_bounds("pr-tab-files-changed") {

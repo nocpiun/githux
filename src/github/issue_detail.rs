@@ -1,14 +1,12 @@
-//! Read-only GitHub REST API adapters for a single Issue and its paginated plain comments.
+//! Read-only GitHub REST adapters for a single Issue and the shared Issue/PR timeline.
 //!
 //! Endpoints:
 //! - `GET /repos/{owner}/{repo}/issues/{issue_number}`
-//! - `GET /repos/{owner}/{repo}/issues/{issue_number}/comments?per_page={n}&page={p}`
+//! - `GET /repos/{owner}/{repo}/issues/{issue_number}/timeline?per_page={n}&page={p}`
 //!
 //! Every request is validated through `reqwest::Url` and [`GitHubClient::url_is_trusted`] (L007).
 //! Pull-request payloads returned by GitHub's issues endpoint (`pull_request: Some(_)`) are
 //! rejected as [`IssueDetailError::NotAnIssue`].
-
-use std::collections::HashSet;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -17,7 +15,8 @@ use crate::auth::token::Pat;
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
     IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail,
-    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason,
+    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineEntry,
+    TimelineEvent, TimelineEventIdentity, extend_timeline,
 };
 use crate::github::{
     client::GitHubClient,
@@ -53,6 +52,7 @@ pub struct IssueResponse<T> {
 #[derive(Deserialize)]
 struct RawUser {
     id: Option<u64>,
+    #[serde(default)]
     login: String,
     avatar_url: Option<String>,
 }
@@ -97,8 +97,10 @@ struct RawComment {
     user: Option<RawUser>,
     #[serde(default)]
     body: Option<String>,
-    created_at: String,
-    updated_at: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
     #[serde(default)]
     author_association: Option<String>,
     #[serde(default)]
@@ -108,7 +110,7 @@ struct RawComment {
 fn build_issue_url(
     client: &GitHubClient,
     locator: &IssueLocator,
-    comments: bool,
+    timeline: bool,
 ) -> Result<Url, IssueDetailError> {
     let mut url = Url::parse(&client.config().base_url)
         .map_err(|_| IssueDetailError::InvalidInput { field: "API base" })?;
@@ -122,8 +124,8 @@ fn build_issue_url(
         segments.push(locator.name());
         segments.push("issues");
         segments.push(&locator.number().to_string());
-        if comments {
-            segments.push("comments");
+        if timeline {
+            segments.push("timeline");
         }
     }
     if !client.url_is_trusted(url.as_str()) {
@@ -302,8 +304,68 @@ pub async fn fetch_issue(
     })
 }
 
-/// Fetch one bounded page of plain comments for a single Issue.
-pub async fn fetch_comments_page(
+fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) -> TimelineEvent {
+    let review = kind == "reviewed";
+    let commit = kind == "committed";
+    let text = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let actor = serde_json::from_value(raw[if review { "user" } else { "actor" }].clone())
+        .ok()
+        .and_then(map_author);
+    let occurred_at = if review {
+        text(&raw["submitted_at"])
+    } else if commit {
+        text(&raw["committer"]["date"])
+    } else {
+        text(&raw["created_at"])
+    };
+    let detail = match kind {
+        "labeled" | "unlabeled" => text(&raw["label"]["name"]),
+        "assigned" | "unassigned" => text(&raw["assignee"]["login"]),
+        "milestoned" | "demilestoned" => text(&raw["milestone"]["title"]),
+        "review_requested" | "review_request_removed" => text(&raw["requested_reviewer"]["login"])
+            .or_else(|| text(&raw["requested_team"]["slug"])),
+        "cross-referenced" => text(&raw["source"]["issue"]["title"]),
+        "renamed" => text(&raw["rename"]["to"]),
+        "committed" => {
+            text(&raw["message"]).and_then(|message| message.lines().next().map(str::to_owned))
+        }
+        _ => None,
+    };
+    let upstream_id = text(&raw["node_id"])
+        .map(|node| format!("node:{node}"))
+        .or_else(|| raw["id"].as_u64().map(|id| format!("{kind}:{id}")))
+        .or_else(|| text(&raw["sha"]).map(|sha| format!("{kind}:{sha}")));
+    TimelineEvent {
+        identity: upstream_id.map_or(
+            TimelineEventIdentity::Position { page, index },
+            TimelineEventIdentity::Upstream,
+        ),
+        kind: kind.to_owned(),
+        actor,
+        actor_name: if commit {
+            text(&raw["author"]["name"])
+        } else {
+            None
+        },
+        occurred_at,
+        detail,
+        review_state: if review {
+            text(&raw["state"]).map(|state| state.to_ascii_lowercase())
+        } else {
+            None
+        },
+        state_reason: raw["state_reason"].as_str().map(IssueStateReason::parse),
+        body: if review { text(&raw["body"]) } else { None },
+    }
+}
+
+/// Fetch one bounded page of the GitHub Issue or PR timeline.
+pub async fn fetch_timeline_page(
     client: &GitHubClient,
     pat: &Pat,
     locator: &IssueLocator,
@@ -365,51 +427,66 @@ pub async fn fetch_comments_page(
     }
     check_http_status(&response)?;
 
-    let raw_comments: Vec<RawComment> =
+    let raw_items: Vec<serde_json::Value> =
         serde_json::from_str(&response.body).map_err(|error| GitHubError::Parse {
             message: error.to_string(),
         })?;
-    if raw_comments.len() > limits.comments_per_page as usize {
+    if raw_items.len() > limits.comments_per_page as usize {
         return Err(IssueDetailError::InvalidResponse {
-            message: "oversized issue comments page".into(),
+            message: "oversized timeline page".into(),
         });
     }
 
-    let mut seen = HashSet::new();
-    let mut comments = Vec::with_capacity(raw_comments.len());
-    for raw in raw_comments {
-        if !seen.insert(raw.id) {
+    let mut entries = Vec::with_capacity(raw_items.len());
+    for (index, raw) in raw_items.into_iter().enumerate() {
+        let kind = raw["event"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| IssueDetailError::InvalidResponse {
+                message: "timeline item has no event type".into(),
+            })?;
+        if kind != "commented" {
+            entries.push(TimelineEntry::Event(timeline_event(
+                &raw, kind, page, index,
+            )));
             continue;
         }
-        comments.push(IssueComment {
+        let raw: RawComment = serde_json::from_value(raw).map_err(|error| GitHubError::Parse {
+            message: error.to_string(),
+        })?;
+        entries.push(TimelineEntry::Comment(IssueComment {
             id: raw.id,
             author: map_author(raw.user),
             body: normalize_body(raw.body),
-            created_at: raw.created_at,
-            updated_at: raw.updated_at,
+            created_at: raw.created_at.unwrap_or_default(),
+            updated_at: raw.updated_at.unwrap_or_default(),
             author_association: raw
                 .author_association
                 .filter(|assoc| !assoc.trim().is_empty() && !assoc.eq_ignore_ascii_case("NONE")),
             html_url: raw.html_url.filter(|s| !s.trim().is_empty()),
-        });
+        }));
     }
+    let mut unique_entries = Vec::with_capacity(entries.len());
+    extend_timeline(&mut unique_entries, entries);
 
     let mut next = None;
     if let Some(target) = parse_link_next(response.header("link"))
         && client.url_is_trusted(&target)
         && let Ok(parsed) = Url::parse(&target)
-        && parsed.path() == endpoint_url.path()
+        && timeline_link_path(&parsed, &endpoint_url, locator.number())
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.fragment().is_none()
     {
-        let pages: Vec<_> = parsed
-            .query_pairs()
-            .filter(|(key, _)| key == "page")
-            .collect();
-        if pages.len() == 1
-            && let Ok(next_page) = pages[0].1.parse::<u32>()
-            && next_page == page.saturating_add(1)
+        let mut pages = parsed.query_pairs().filter(|(key, _)| key == "page");
+        let mut sizes = parsed.query_pairs().filter(|(key, _)| key == "per_page");
+        if let Some((_, next_page)) = pages.next()
+            && pages.next().is_none()
+            && let Some((_, per_page)) = sizes.next()
+            && sizes.next().is_none()
+            && per_page.parse::<u32>().ok() == Some(limits.comments_per_page)
+            && let Ok(next_page) = next_page.parse::<u32>()
+            && page.checked_add(1) == Some(next_page)
         {
             next = Some(IssueCommentsCursor {
                 locator: locator.clone(),
@@ -422,12 +499,31 @@ pub async fn fetch_comments_page(
 
     Ok(IssueResponse {
         value: IssueCommentsPage {
-            comments,
+            entries: unique_entries,
             next,
             page,
         },
         no_store: response_no_store(&response),
     })
+}
+
+// The numeric route in GitHub's Link is only a pagination hint. The cursor retains
+// the original named endpoint, and subsequent requests always rebuild its URL.
+fn timeline_link_path(parsed: &Url, endpoint: &Url, number: u64) -> bool {
+    if parsed.path() == endpoint.path() {
+        return true;
+    }
+    let Some((base, _)) = endpoint.path().rsplit_once("/repos/") else {
+        return false;
+    };
+    parsed
+        .path()
+        .strip_prefix(base)
+        .and_then(|path| path.strip_prefix("/repositories/"))
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(id, tail)| {
+            id.parse::<u64>().is_ok_and(|id| id > 0) && tail == format!("issues/{number}/timeline")
+        })
 }
 
 #[cfg(test)]
@@ -649,11 +745,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginates_comments_and_rejects_mismatched_cursor_or_untrusted_link() {
+    async fn keeps_mixed_source_order_and_distinct_anonymous_events_across_pages() {
+        let first = r#"[
+          {"event":"labeled","id":101,"created_at":"2026-11-01T12:00:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}},
+          {"event":"commented","id":101,"created_at":"2026-11-01T12:00:00Z","user":{"login":"reporter"},"body":"first"},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"title":"Reference A"}}},
+          {"event":"committed","sha":"abc","author":{"name":"Git author"},"committer":{"date":"2026-10-31T12:00:00Z"},"message":"Commit subject\nBody"}
+        ]"#;
+        let second = r#"[
+          {"event":"commented","id":101,"created_at":"2026-11-01T12:00:00Z","user":{"login":"reporter"},"body":"first"},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"title":"Reference A"}}},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":78,"title":"Reference B"}}},
+          {"event":"future_event","actor":null},
+          {"event":"reviewed","id":203,"user":{"login":"reviewer"},"state":"APPROVED","submitted_at":"2026-11-01T12:00:01Z","body":"Looks **good**"},
+          {"event":"merged","id":304,"actor":{"login":"merger"},"created_at":"2026-11-01T12:00:02Z"},
+          {"event":"merged","id":304,"actor":{"login":"merger"},"created_at":"2026-11-01T12:00:02Z"},
+          {"event":"commented","id":102,"user":null,"created_at":null}
+        ]"#;
+        let gh = client(MockTransport::new(vec![
+            Ok(json_response(
+                200,
+                first,
+                &[(
+                    "link",
+                    r#"<https://api.github.com/repositories/10/issues/42/timeline?per_page=8&page=2>; rel="next""#,
+                )],
+            )),
+            Ok(json_response(200, second, &[])),
+        ]));
+        let limits = IssueDetailLimits {
+            comments_per_page: 8,
+            ..Default::default()
+        };
+        let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+        let mut first = fetch_timeline_page(
+            &gh,
+            &pat(),
+            &locator,
+            None,
+            &limits,
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap()
+        .value;
+        let second = fetch_timeline_page(
+            &gh,
+            &pat(),
+            &locator,
+            first.next.as_ref(),
+            &limits,
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap()
+        .value;
+        extend_timeline(&mut first.entries, second.entries);
+        let [
+            TimelineEntry::Event(label),
+            TimelineEntry::Comment(comment),
+            TimelineEntry::Event(ref_a),
+            TimelineEntry::Event(commit),
+            TimelineEntry::Event(ref_a_again),
+            TimelineEntry::Event(ref_b),
+            TimelineEntry::Event(unknown),
+            TimelineEntry::Event(review),
+            TimelineEntry::Event(merge),
+            TimelineEntry::Comment(ghost),
+        ] = &first.entries[..]
+        else {
+            panic!("unexpected source order: {:?}", first.entries);
+        };
+        assert_eq!(label.kind, "labeled");
+        assert_eq!(comment.author.as_ref().unwrap().login, "reporter");
+        assert_eq!(ref_a.detail.as_deref(), Some("Reference A"));
+        assert_ne!(ref_a.identity, ref_a_again.identity);
+        assert_eq!(ref_a_again.detail, ref_a.detail);
+        assert_eq!(ref_b.detail.as_deref(), Some("Reference B"));
+        assert_eq!(commit.occurred_at.as_deref(), Some("2026-10-31T12:00:00Z"));
+        assert_eq!(commit.actor_name.as_deref(), Some("Git author"));
+        assert_eq!(commit.detail.as_deref(), Some("Commit subject"));
+        assert!(unknown.occurred_at.is_none());
+        assert_eq!(review.actor.as_ref().unwrap().login, "reviewer");
+        assert_eq!(review.review_state.as_deref(), Some("approved"));
+        assert_eq!(review.body.as_deref(), Some("Looks **good**"));
+        assert_eq!(merge.actor.as_ref().unwrap().login, "merger");
+        assert!(ghost.author.is_none() && ghost.created_at.is_empty());
+        assert!(second.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn paginates_timeline_and_rejects_mismatched_cursor_or_untrusted_link() {
         let transport = MockTransport::new(vec![
             Ok(json_response(
                 200,
                 r#"[{
+                    "event": "commented",
                     "id": 101,
                     "user": { "id": 8, "login": "alice" },
                     "body": "First comment",
@@ -663,12 +850,13 @@ mod tests {
                 }]"#,
                 &[(
                     "link",
-                    r#"<https://api.github.com/repos/acme/widgets/issues/42/comments?per_page=1&page=2>; rel="next""#,
+                    r#"<https://api.github.com/repositories/12345/issues/42/timeline?per_page=1&page=2>; rel="next""#,
                 )],
             )),
             Ok(json_response(
                 200,
                 r#"[{
+                    "event": "commented",
                     "id": 102,
                     "user": { "id": 9, "login": "bob" },
                     "body": "Second comment",
@@ -678,7 +866,7 @@ mod tests {
                 }]"#,
                 &[(
                     "link",
-                    r#"<https://evil.example/repos/acme/widgets/issues/42/comments?per_page=1&page=3>; rel="next""#,
+                    r#"<https://evil.example/repos/acme/widgets/issues/42/timeline?per_page=1&page=3>; rel="next""#,
                 )],
             )),
         ]);
@@ -688,9 +876,9 @@ mod tests {
             comments_per_page: 1,
             response_bytes: 1024 * 1024,
         };
-        let gh = client(transport);
+        let gh = client(transport.clone());
 
-        let page1 = fetch_comments_page(
+        let page1 = fetch_timeline_page(
             &gh,
             &pat(),
             &locator,
@@ -700,16 +888,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(page1.value.comments.len(), 1);
-        assert_eq!(
-            page1.value.comments[0].author_association.as_deref(),
-            Some("CONTRIBUTOR")
-        );
+        let [TimelineEntry::Comment(comment)] = &page1.value.entries[..] else {
+            panic!("expected one comment")
+        };
+        assert_eq!(comment.author_association.as_deref(), Some("CONTRIBUTOR"));
         let cursor = page1.value.next.clone().expect("page 2 cursor");
         assert_eq!(cursor.page(), 2);
 
         // Cursor from acme/widgets #42 cannot be used on acme/other #42.
-        let mismatch = fetch_comments_page(
+        let mismatch = fetch_timeline_page(
             &gh,
             &pat(),
             &other,
@@ -726,7 +913,7 @@ mod tests {
             }
         );
 
-        let page2 = fetch_comments_page(
+        let page2 = fetch_timeline_page(
             &gh,
             &pat(),
             &locator,
@@ -736,8 +923,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(page2.value.comments.len(), 1);
-        assert_eq!(page2.value.comments[0].author_association, None);
+        let [TimelineEntry::Comment(comment)] = &page2.value.entries[..] else {
+            panic!("expected one comment")
+        };
+        assert_eq!(comment.author_association, None);
+        assert_eq!(
+            transport.recorded()[1].url,
+            "https://api.github.com/repos/acme/widgets/issues/42/timeline?per_page=1&page=2"
+        );
         assert!(
             page2.value.next.is_none(),
             "untrusted host next link must be ignored"

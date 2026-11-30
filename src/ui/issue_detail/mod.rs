@@ -88,7 +88,7 @@ pub struct IssueDetailView {
     drain_task: Option<Task<()>>,
 
     body_reader: Option<CachedReader>,
-    comment_readers: HashMap<u64, CachedReader>,
+    comment_readers: HashMap<crate::domain::issue_detail::TimelineKey, CachedReader>,
 
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -264,7 +264,7 @@ impl IssueDetailView {
             return;
         }
         if self.fixed_now
-            || (self.controller.issue.is_none() && self.controller.comments.is_empty())
+            || (self.controller.issue.is_none() && self.controller.activity.is_empty())
         {
             self.time_task = None;
             return;
@@ -483,25 +483,29 @@ impl IssueDetailView {
             }
         }
 
-        let live_ids: std::collections::HashSet<u64> =
-            self.controller.comments.iter().map(|c| c.id).collect();
-        self.comment_readers.retain(|id, _| live_ids.contains(id));
+        let documents: Vec<_> = self
+            .controller
+            .activity
+            .iter()
+            .filter_map(|entry| {
+                let text = entry.body().filter(|text| !text.trim().is_empty())?;
+                Some((entry.key(), text))
+            })
+            .collect();
+        let live_ids: std::collections::HashSet<_> = documents.iter().map(|(key, _)| key).collect();
+        self.comment_readers.retain(|key, _| live_ids.contains(key));
 
-        for comment in &self.controller.comments {
-            let Some(text) = comment.body.as_deref().filter(|t| !t.trim().is_empty()) else {
-                self.comment_readers.remove(&comment.id);
-                continue;
-            };
+        for (key, text) in documents {
             let digest = body_digest(text);
             let needs_rebuild = self
                 .comment_readers
-                .get(&comment.id)
+                .get(&key)
                 .is_none_or(|cached| cached.digest != digest);
             if needs_rebuild {
-                let path = format!("comment-{}.md", comment.id);
-                let view = self.build_markdown_reader(&owner, &name, &path, text, window, cx);
+                let view =
+                    self.build_markdown_reader(&owner, &name, "activity.md", text, window, cx);
                 self.comment_readers
-                    .insert(comment.id, CachedReader { digest, view });
+                    .insert(key, CachedReader { digest, view });
             }
         }
     }

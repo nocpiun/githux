@@ -51,7 +51,7 @@ impl Transport for IssueTransport {
     {
         Box::pin(async move {
             let url = request.url.clone();
-            assert!(!url.contains("/demo/issues/21/comments?per_page=30&page=3"));
+            assert!(!url.contains("/demo/issues/21/timeline?per_page=30&page=3"));
             if self.hold_body.load(Ordering::Acquire) && url.ends_with("/demo/issues/21") {
                 tokio::select! {
                     permit = self.release.acquire() => permit.unwrap().forget(),
@@ -63,19 +63,20 @@ impl Transport for IssueTransport {
                     message: "synthetic offline".into(),
                 });
             }
-            if self.refreshed.load(Ordering::Acquire) && url.contains("/demo/issues/21/comments") {
+            if self.refreshed.load(Ordering::Acquire) && url.contains("/demo/issues/21/timeline") {
                 assert!(url.ends_with("&page=1"));
                 return Ok(json(
                     200,
                     serde_json::json!([{
+                        "event": "commented",
                         "id": 401, "body": "Replacement comment", "created_at": "2026-11-20T00:00:00Z",
                         "updated_at": "2026-11-20T00:00:00Z"
                     }]),
                 ));
             }
             let mut response = self.base.execute(request, cancel).await?;
-            if url.contains("/demo/issues/21/comments") && url.ends_with("&page=2") {
-                response.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/21/comments?per_page=30&page=3>; rel=\"next\"".into()));
+            if url.contains("/demo/issues/21/timeline") && url.ends_with("&page=2") {
+                response.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/21/timeline?per_page=30&page=3>; rel=\"next\"".into()));
             }
             Ok(response)
         })
@@ -112,6 +113,29 @@ fn navigate(shell: &Entity<Shell>, cx: &mut VisualTestContext, repo: &str) {
             cx,
         );
     });
+}
+
+fn assert_page_order(view: &mut VisualTestContext) {
+    let rows = [
+        "issue-event-labeled-labeled:311",
+        "issue-comment-301",
+        "issue-event-cross-referenced-page-1-2",
+        "issue-event-assigned-assigned:312",
+        "issue-comment-302",
+    ];
+    let positions = rows.map(|row| {
+        view.debug_bounds(row)
+            .unwrap_or_else(|| panic!("missing {row}"))
+            .top()
+    });
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "unexpected event order: {positions:?}"
+    );
+    assert!(
+        view.debug_bounds("issue-comment-301-login").is_some(),
+        "the original user remains on a repeated comment ID"
+    );
 }
 
 #[gpui::test]
@@ -156,6 +180,7 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     let more = view.debug_bounds("issue-detail-load-more").unwrap();
     view.simulate_click(more.center(), gpui::Modifiers::none());
     wait_for_bounds(view, "issue-comment-302");
+    assert_page_order(view);
     assert!(view.debug_bounds("issue-detail-load-more").is_some());
     view.update_window_entity(&shell, |_, window, _| window.remove_window());
     clock.block_on(online.accounts.close()).unwrap();
@@ -167,6 +192,7 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     let (shell, view) = mount(cx, reopened.clone());
     wait_for_bounds(view, "issue-detail-body");
     wait_for_bounds(view, "issue-comment-302");
+    assert_page_order(view);
     assert!(view.debug_bounds("issue-comment-301").is_some());
     assert!(view.debug_bounds("issue-detail-load-more").is_none());
     assert!(view.debug_bounds("issue-detail-comments-partial").is_some());
@@ -200,6 +226,10 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     wait_for_bounds(view, "issue-comment-401");
     assert!(view.debug_bounds("issue-comment-301").is_none());
     assert!(view.debug_bounds("issue-comment-302").is_none());
+    assert!(
+        view.debug_bounds("issue-event-assigned-assigned:312")
+            .is_none()
+    );
     assert!(view.debug_bounds("issue-detail-comments-partial").is_none());
 
     transport.offline.store(true, Ordering::Release);

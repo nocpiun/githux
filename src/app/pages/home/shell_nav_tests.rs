@@ -242,10 +242,11 @@ impl Transport for NavTransport {
                     }),
                 ));
             }
-            if url.contains("/repos/alice/demo/issues/21/comments") {
+            if url.contains("/repos/alice/demo/issues/21/timeline") {
                 return Ok(json(
                     200,
                     serde_json::json!([{
+                        "event": "commented",
                         "id": 301,
                         "user": {"id": 2, "login": "bob", "avatar_url": null},
                         "body": "Confirmed while reviewing the navigation change.",
@@ -255,7 +256,7 @@ impl Transport for NavTransport {
                     }]),
                 ));
             }
-            if url.contains("/repos/alice/other/issues/21/comments") {
+            if url.contains("/repos/alice/other/issues/21/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
             if url.ends_with("/repos/alice/demo/issues/21") {
@@ -273,10 +274,11 @@ impl Transport for NavTransport {
                     }),
                 ));
             }
-            if url.contains("/repos/alice/demo/issues/7/comments") {
+            if url.contains("/repos/alice/demo/issues/7/timeline") {
                 return Ok(json(
                     200,
                     serde_json::json!([{
+                        "event": "commented",
                         "id": 501,
                         "user": {"id": 2, "login": "bob", "avatar_url": null},
                         "body": "Pull request conversation comment.",
@@ -286,10 +288,11 @@ impl Transport for NavTransport {
                     }]),
                 ));
             }
-            if url.contains("/repos/alice/demo/issues/5/comments") {
+            if url.contains("/repos/alice/demo/issues/5/timeline") {
                 return Ok(json(
                     200,
                     serde_json::json!([{
+                        "event": "commented",
                         "id": 601,
                         "user": {"id": 2, "login": "bob", "avatar_url": null},
                         "body": "Merged pull request conversation comment.",

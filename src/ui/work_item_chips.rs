@@ -1,5 +1,5 @@
 //! Shared work-item reading presentation: state chips, theme-adapted GitHub label chips,
-//! keyboard-accessible metadata links, and aligned Markdown/comment cards.
+//! keyboard-accessible metadata links, and aligned Markdown reading surfaces.
 //!
 //! Used by both Issue detail and PR Conversation (and reusable by work-item lists) so status
 //! semantics, label legibility and card geometry stay consistent across light and dark themes.
@@ -73,12 +73,9 @@ pub(crate) fn render_text_link(
         .into_any_element()
 }
 
-/// Render a bordered Markdown description card without double horizontal/vertical padding.
-///
-/// `ReaderView` in `MarkdownLayout::Flow` already applies `0.5rem` horizontal padding (`px_2`)
-/// and `0.75rem` vertical padding (`py_3`). Wrapping it in `px_2()` produces `1.0rem` (`px_4`)
-/// total horizontal inset, matching comment headers and empty-state cards exactly.
-pub(crate) fn render_markdown_card(
+/// Render the description directly in the reading flow. The Reader's own padding and
+/// the empty description's inset align their text on the same edge.
+pub(crate) fn render_description(
     selector: &'static str,
     empty_selector: &'static str,
     reader: Option<Entity<ReaderView>>,
@@ -86,7 +83,6 @@ pub(crate) fn render_markdown_card(
     cx: &App,
 ) -> AnyElement {
     let colors = &cx.theme().colors;
-    let radius = cx.theme().radius(Radius::Md);
     let text_sm = cx.theme().text_size(TextSize::Sm);
 
     if let Some(reader) = reader {
@@ -95,9 +91,6 @@ pub(crate) fn render_markdown_card(
             .w_full()
             .min_w_0()
             .px_2()
-            .rounded(radius)
-            .border_1()
-            .border_color(colors.border)
             .child(reader)
             .into_any_element()
     } else {
@@ -106,9 +99,6 @@ pub(crate) fn render_markdown_card(
             .w_full()
             .px_4()
             .py_3()
-            .rounded(radius)
-            .border_1()
-            .border_color(colors.border)
             .text_size(text_sm)
             .text_color(colors.fg_subtle)
             .italic()
@@ -121,8 +111,7 @@ pub(crate) fn render_markdown_card(
 /// reader's internal `0.5rem` = `px_4`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_comment_card(
-    id: u64,
-    selector_prefix: &'static str,
+    row_id: &str,
     author_line: AnyElement,
     author_association: Option<&str>,
     reader: Option<Entity<ReaderView>>,
@@ -133,14 +122,17 @@ pub(crate) fn render_comment_card(
     let radius = cx.theme().radius(Radius::Md);
     let text_sm = cx.theme().text_size(TextSize::Sm);
 
+    let header_selector = format!("{row_id}-header");
+    let body_selector = format!("{row_id}-body");
     let mut header = div()
-        .debug_selector(move || format!("{selector_prefix}-{id}-header"))
+        .debug_selector(move || header_selector.clone())
         .px_4()
         .py_2()
         .border_b_1()
         .border_color(colors.border)
         .flex()
         .items_center()
+        .flex_wrap()
         .justify_between()
         .gap_2()
         .child(author_line);
@@ -151,7 +143,7 @@ pub(crate) fn render_comment_card(
 
     let body: AnyElement = if let Some(reader) = reader {
         div()
-            .debug_selector(move || format!("{selector_prefix}-{id}-body"))
+            .debug_selector(move || body_selector.clone())
             .w_full()
             .min_w_0()
             .px_2()
@@ -159,7 +151,7 @@ pub(crate) fn render_comment_card(
             .into_any_element()
     } else {
         div()
-            .debug_selector(move || format!("{selector_prefix}-{id}-body"))
+            .debug_selector(move || body_selector.clone())
             .w_full()
             .px_4()
             .py_3()
@@ -170,9 +162,10 @@ pub(crate) fn render_comment_card(
             .into_any_element()
     };
 
+    let row_id = row_id.to_owned();
     div()
-        .id((selector_prefix, id))
-        .debug_selector(move || format!("{selector_prefix}-{id}"))
+        .id(SharedString::from(row_id.clone()))
+        .debug_selector(move || row_id.clone())
         .w_full()
         .min_w_0()
         .rounded(radius)

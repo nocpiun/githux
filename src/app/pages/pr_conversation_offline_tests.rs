@@ -97,7 +97,7 @@ impl Transport for ConversationTransport {
                     }
                 };
             }
-            if request.url.contains("/repos/alice/demo/issues/5/comments") {
+            if request.url.contains("/repos/alice/demo/issues/5/timeline") {
                 if mode == OFFLINE {
                     return Err(offline());
                 }
@@ -112,16 +112,23 @@ impl Transport for ConversationTransport {
                 } else {
                     501
                 };
-                let mut response = json(
-                    200,
-                    serde_json::json!([{
-                        "id": id, "user": {"login": "bob"}, "body": format!("Comment {id}"),
-                        "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
-                    }]),
-                );
+                let mut items = vec![serde_json::json!({
+                    "event": "commented",
+                    "id": id, "user": {"login": "bob"}, "body": format!("Comment {id}"),
+                    "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
+                })];
+                if mode != UPDATED {
+                    if second {
+                        items.insert(0, serde_json::json!({"event":"committed","sha":"fixture2","author":{"name":"Fixture author"},"committer":{"date":"2026-10-28T10:00:00Z"},"message":"Commit subject"}));
+                        items.push(serde_json::json!({"event":"merged","id":554,"actor":{"login":"alex"},"created_at":"2026-10-28T12:00:00Z"}));
+                    } else {
+                        items.push(serde_json::json!({"event":"reviewed","id":553,"user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
+                    }
+                }
+                let mut response = json(200, serde_json::json!(items));
                 if mode == ONLINE {
                     let next = if second { 3 } else { 2 };
-                    response.headers.push(("link".into(), format!("<https://api.github.com/repos/alice/demo/issues/5/comments?per_page=30&page={next}>; rel=\"next\"")));
+                    response.headers.push(("link".into(), format!("<https://api.github.com/repos/alice/demo/issues/5/timeline?per_page=30&page={next}>; rel=\"next\"")));
                 }
                 return Ok(response);
             }
@@ -224,6 +231,25 @@ fn body(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
     })
 }
 
+fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
+    let rows = [
+        "pr-comment-501",
+        "pr-event-reviewed-reviewed:553",
+        "pr-event-committed-committed:fixture2",
+        "pr-comment-502",
+        "pr-event-merged-merged:554",
+    ];
+    let positions = rows.map(|row| {
+        cx.debug_bounds(row)
+            .unwrap_or_else(|| panic!("missing {row}"))
+            .top()
+    });
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "unexpected PR event order: {positions:?}"
+    );
+}
+
 #[gpui::test]
 fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestAppContext) {
     setup(cx);
@@ -262,6 +288,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
             gpui::Modifiers::none(),
         );
         wait_for_bounds(cx, "pr-comment-502");
+        assert_pr_timeline_order(cx);
     }
     harness.clock.block_on(original.accounts.close()).unwrap();
     harness.transport.mode.store(OFFLINE, Ordering::Release);
@@ -275,6 +302,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         wait_for_bounds(cx, "compact-loading-Loading pull request");
         assert!(body(&shell, cx).is_none());
         assert!(cx.debug_bounds("pr-comment-502").is_none());
+        assert!(cx.debug_bounds("pr-event-merged-merged:554").is_none());
         harness.transport.release_body.add_permits(1);
         wait_for_bounds(cx, "compact-failed-Could not read this pull request");
     }
@@ -290,6 +318,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
     {
         let (shell, cx) = mount(cx, reopened.clone());
         wait_for_bounds(cx, "pr-comment-502");
+        assert_pr_timeline_order(cx);
         assert_eq!(body(&shell, cx).as_deref(), Some("Original PR body"));
         assert!(cx.debug_bounds("pr-comment-501").is_some());
         assert!(cx.debug_bounds("pr-comments-partial").is_some());
@@ -321,6 +350,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         assert_eq!(body(&shell, cx).as_deref(), Some("Fresh PR body"));
         assert!(cx.debug_bounds("pr-comment-501").is_none());
         assert!(cx.debug_bounds("pr-comment-502").is_none());
+        assert!(cx.debug_bounds("pr-event-merged-merged:554").is_none());
         assert!(cx.debug_bounds("pr-comments-partial").is_none());
 
         harness.transport.mode.store(DENIED, Ordering::Release);
@@ -383,19 +413,34 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
             )
         };
         let first = refresh_comments(None).await.result.unwrap();
-        assert_eq!(
-            cached().await.unwrap().comments.unwrap().comments[0].id,
-            501
-        );
+        assert!(matches!(&cached().await.unwrap().comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
+
+        let continuation = |mode| {
+            harness.transport.mode.store(mode, Ordering::Release);
+            conversation.refresh_comments(
+                scope.clone(), first.collection, first.page.value.next.clone(),
+                IssueDetailLimits::default(), CancellationToken::default(), true,
+            )
+        };
+        assert!(continuation(ONLINE).await.result.is_ok());
+        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 5);
+        let no_store_append = continuation(NO_STORE_FAILURE).await;
+        assert!(no_store_append.no_store && no_store_append.result.is_err());
+        let retained = cached().await.unwrap().comments.unwrap();
+        assert!(retained.partial);
+        assert_eq!(retained.entries.len(), 2);
 
         harness.transport.mode.store(UPDATED, Ordering::Release);
         let replacement = refresh_comments(first.collection).await.result.unwrap();
         let saved = cached().await.unwrap().comments.unwrap();
         assert_eq!(
             saved
-                .comments
+                .entries
                 .iter()
-                .map(|comment| comment.id)
+                .filter_map(|entry| match entry {
+                    crate::domain::issue_detail::TimelineEntry::Comment(comment) => Some(comment.id),
+                    _ => None,
+                })
                 .collect::<Vec<_>>(),
             [601]
         );
@@ -462,6 +507,6 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
         );
         let restored = conversation.cached(limits, cancel).await.unwrap();
         assert_eq!(restored.reading.body.as_deref(), Some("Original PR body"));
-        assert_eq!(restored.comments.unwrap().comments[0].id, 501);
+        assert!(matches!(&restored.comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
     });
 }

@@ -4,16 +4,14 @@
 //! failure never erases the issue body, and a background refresh keeps the currently displayed
 //! body and comments visible until the new response settles.
 
-use std::collections::HashSet;
-
 use crate::data::issue_detail::{
     CachedReading, IssueDetailSession, LiveComments, LiveIssue, ReadingScope, Refresh,
 };
 use crate::data::{RepositoryReadContext, Scoped};
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
-    IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail, IssueDetailError,
-    IssueLocator,
+    IssueCommentsCursor, IssueCommentsPage, IssueDetail, IssueDetailError, IssueLocator,
+    TimelineEntry, extend_timeline,
 };
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
@@ -125,7 +123,7 @@ pub struct Controller {
     issue_generation: u64,
     issue_cancel: Option<CancellationTokenSource>,
 
-    pub comments: Vec<IssueComment>,
+    pub activity: Vec<TimelineEntry>,
     pub comments_origin: IssueOrigin,
     pub comments_loaded: bool,
     pub comments_next: Option<IssueCommentsCursor>,
@@ -153,7 +151,7 @@ impl Controller {
             issue_error: None,
             issue_generation: 0,
             issue_cancel: None,
-            comments: Vec::new(),
+            activity: Vec::new(),
             comments_origin: IssueOrigin::Network,
             comments_loaded: false,
             comments_next: None,
@@ -212,7 +210,7 @@ impl Controller {
     }
 
     fn clear_comments(&mut self) {
-        self.comments.clear();
+        self.activity.clear();
         self.comments_loaded = false;
         self.comments_next = None;
         self.comments_error = None;
@@ -333,9 +331,9 @@ impl Controller {
         self.issue = Some(snapshot.issue);
         self.issue_origin = origin.clone();
         if let Some(comments) = snapshot.comments {
-            self.comments = comments.comments;
+            self.cached_comments_partial = Some(comments.partial || comments.timeline.is_legacy());
+            self.activity = comments.timeline.into_entries();
             self.comments_loaded = true;
-            self.cached_comments_partial = Some(comments.partial);
             self.comments_origin = origin;
         }
         true
@@ -422,14 +420,7 @@ impl Controller {
                 }
                 self.finish_comments(request, Err(error));
             }
-            Ok(mut live) => {
-                if request.mode == CommentsRequestMode::Replace {
-                    let mut seen = HashSet::new();
-                    live.page
-                        .value
-                        .comments
-                        .retain(|comment| seen.insert(comment.id));
-                }
+            Ok(live) => {
                 self.collection = live.collection;
                 self.cached_comments_partial = None;
                 self.finish_comments(request, Ok(live.page));
@@ -449,7 +440,7 @@ impl Controller {
         }
     }
 
-    fn matches_comments(&self, request: &CommentsRequest) -> bool {
+    pub(crate) fn matches_comments(&self, request: &CommentsRequest) -> bool {
         request.generation == self.comments_generation
             && self.current()
             && request.locator.same_resource(&self.locator)
@@ -472,17 +463,9 @@ impl Controller {
                 }
                 let page = scoped.value;
                 match request.mode {
-                    CommentsRequestMode::Replace => {
-                        self.comments = page.comments;
-                    }
+                    CommentsRequestMode::Replace => self.activity = page.entries,
                     CommentsRequestMode::Append => {
-                        let mut seen: HashSet<u64> =
-                            self.comments.iter().map(|comment| comment.id).collect();
-                        for comment in page.comments {
-                            if seen.insert(comment.id) {
-                                self.comments.push(comment);
-                            }
-                        }
+                        extend_timeline(&mut self.activity, page.entries)
                     }
                 }
                 self.comments_next = page.next;
@@ -497,7 +480,7 @@ impl Controller {
                 }
                 let cleared = error.is_missing() || error.is_auth_or_permission();
                 if cleared {
-                    self.comments.clear();
+                    self.activity.clear();
                     self.comments_next = None;
                     self.comments_loaded = false;
                     self.comments_origin = IssueOrigin::Network;
@@ -513,10 +496,12 @@ impl Controller {
         true
     }
 
-    /// True only when comments have genuinely loaded with zero items and no error.
-    pub fn comments_confirmed_empty(&self) -> bool {
+    /// True only after the activity endpoint confirms an empty timeline.
+    pub fn activity_confirmed_empty(&self) -> bool {
         self.comments_loaded
-            && self.comments.is_empty()
+            && self.activity.is_empty()
+            && self.cached_comments_partial != Some(true)
+            && self.comments_next.is_none()
             && self.comments_error.is_none()
             && self.comments_busy.is_none()
     }
