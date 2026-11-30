@@ -33,4 +33,19 @@
 - `src/app/pages/reading_detail_tests.rs`（Windows 原生文本系统，`mod shaped_subject_fonts`）：把真实 `PlatformTextSystem` 包一层记录器，读回被渲染提交主题的 `LineLayout.runs`，逐 glyph 断言汉字/假名/Hangul/全角标点所在的 run 为 `Githux UI` 的 `FontId`、拉丁/ASCII 标点为 `Google Sans Code` 的 `FontId`，并断言两个 `FontId` 不同且两种脚本都出现。这是实际绘制的 shaping 结果（DirectWrite 真实选面），不是复制我方判定函数。
 - `src/bin_support/timeline_commit_fixture.rs`：被截断的 fixture 提交主题改为 `docs: 描述 timeline 的中英文混排提交标题 …`，让长主题截断、tooltip 与本次混排共用同一真实 fixture。
 
-未覆盖：本机 Windows 原生窗口截图与本轮 CI/审查绑定最新 head 的证据在 PR 记录中补充；macOS/Linux 未验证。
+已执行（本机 Windows，Rust 1.98.1，`node scripts/verify.mjs`）：
+
+```sh
+cargo fmt --all
+cargo check --locked --all-targets        # ede28640 通过（合并 main 前）
+cargo clippy --locked --all-targets -- -D warnings   # d0f29f6b、261c3064 通过
+cargo test --locked --bin githux -- script_runs:: detail_label_chip selected_home_row_has_no_edge   # b96e82f5：8/9，胶囊高度断言按半像素对齐修正后通过
+cargo test --locked --bin githux -- detail_label_chip            # c0bddd0b 通过
+cargo test --locked --bin githux -- shaped_subject_fonts         # b0c060d9 通过（Windows 原生 DirectWrite）
+cargo test --locked --bins --tests                               # 70914c2b / 7fa40739：1786 通过、1 失败
+```
+
+- 全量 Windows 测试的一处失败是既有、与本任务无关的负载敏感用例 `app::pages::home::tests::offline_miss_partial_and_refresh_replacement_are_distinct`（Home 页面缓存刷新，未触及本任务文件）：模块级 `cargo test --bin githux -- app::pages::home::tests` 31/31 通过（`cbf2d01c`），单用例 `--exact` 也通过（`c29297f8`）。按 L002 记录为并发/负载偶发，不修改无关页面代码，也不把模块通过当作全量已通过；最终以最新 head 的 CI 为准。
+- 合并 `origin/main`（`52ed464` 时间线引用跳转、`timeline-node-avatars` 等）时的真实冲突只在 `docs/issue-detail.md`、`src/ui/detail_timeline/commit.rs` 与 `src/app/pages/reading_detail_tests.rs`：保留 main 的引用段、bot 头像形状与新增回归，同时接入本次的按脚本 run 与本任务测试模块；合并后 fmt/clippy 重新通过。
+
+未覆盖：本机 Windows 原生窗口截图未在本次窗口内取得（改动均为可用 `painted_quads`、真实 bounds 与真实 shaping `FontId` 断言的实际绘制结果）；macOS/Linux 未验证。
