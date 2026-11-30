@@ -788,13 +788,19 @@ impl MarkdownView {
         }
     }
 
+    /// Whether `position` moved past the click jitter tolerance from the last
+    /// left mouse-down.
+    fn moved_past_click_threshold(&self, position: Point<Pixels>) -> bool {
+        let moved = (f32::from(position.x - self.pressed_point.x).powi(2)
+            + f32::from(position.y - self.pressed_point.y).powi(2))
+        .sqrt();
+        moved > 4.0
+    }
+
     /// Opens the link or toggles the disclosure recorded by the press, if the
     /// gesture stayed a click.
     fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let moved = (f32::from(self.pointer.x - self.pressed_point.x).powi(2)
-            + f32::from(self.pointer.y - self.pressed_point.y).powi(2))
-        .sqrt();
-        if self.anchor != self.head || moved > 4.0 {
+        if self.anchor != self.head || self.moved_past_click_threshold(self.pointer) {
             self.pressed_link = None;
             self.pressed_disclosure = None;
             return;
@@ -1414,12 +1420,79 @@ impl MarkdownView {
             .as_ref()
             .is_some_and(|handle| handle.is_focused(window));
         let marker = if is_open { "\u{25be}" } else { "\u{25b8}" };
-        let summary_unit = self.next_unit(ix, units);
-        let summary_view = self.paragraph_unit(
-            gpui::ElementId::Name(format!("reader-disclosure-summary-text-{id}").into()),
-            summary,
-            summary_unit,
-        );
+        let summary_content = if summary.cell_images.is_empty() {
+            let summary_unit = self.next_unit(ix, units);
+            self.paragraph_unit(
+                gpui::ElementId::Name(format!("reader-disclosure-summary-text-{id}").into()),
+                summary,
+                summary_unit,
+            )
+            .into_any_element()
+        } else {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0();
+            let mut pending = Vec::new();
+            let mut visible_children = 0usize;
+            for (at, part) in ast::cell_parts(summary).iter().enumerate() {
+                let unit = self.next_unit(ix, units);
+                match part.image {
+                    Some(image) => {
+                        let Some(picture) = self.cell_picture(
+                            ix,
+                            image,
+                            format!("disclosure-summary-{id}-picture-{at}"),
+                        ) else {
+                            if let Some(demand) =
+                                self.pending_picture(&image.url, image.hints, visible_children)
+                            {
+                                pending.push(demand);
+                            }
+                            continue;
+                        };
+                        let drawable = self
+                            .picture_visibility(&image.url)
+                            .is_some_and(|(board, key)| board.borrow().is_ready(&key));
+                        let mut frame = div().flex_none().child(picture);
+                        if drawable {
+                            let hits = self.picture_hits.clone();
+                            let range = unit.1.clone();
+                            let link = image.link.clone();
+                            frame = frame.on_children_prepainted(move |bounds, _, _| {
+                                if let Some(bounds) = bounds.first().copied() {
+                                    hits.borrow_mut().insert(
+                                        unit.0,
+                                        PictureHit {
+                                            bounds,
+                                            range: range.clone(),
+                                            link: link.clone(),
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                        row = row.child(frame);
+                        visible_children += 1;
+                    }
+                    None => {
+                        let piece = summary.slice(part.range.clone());
+                        row = row.child(self.paragraph_unit(
+                            gpui::ElementId::Name(
+                                format!("reader-disclosure-summary-text-{id}-{at}").into(),
+                            ),
+                            &piece,
+                            unit,
+                        ));
+                        visible_children += 1;
+                    }
+                }
+            }
+            images::pending_container(row, self.image_board.clone(), pending)
+        };
         let mut summary_row = div()
             .id(gpui::ElementId::Name(
                 format!("reader-disclosure-summary-{id}").into(),
@@ -1478,7 +1551,7 @@ impl MarkdownView {
                     .text_size(px(body_size))
                     .line_height(rhythm.line())
                     .text_color(colors.fg)
-                    .child(summary_view),
+                    .child(summary_content),
             );
         if let Some(handle) = focus {
             summary_row = summary_row.track_focus(&handle);
@@ -2573,10 +2646,12 @@ impl MarkdownView {
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
                 view.pointer = event.position;
                 if view.dragging && event.pressed_button == Some(MouseButton::Left) {
-                    if let Some(hit) = view.hit_at_live(event.position) {
-                        view.extend(hit.at, cx);
-                    } else {
-                        view.extend(view.edge_offset(event.position), cx);
+                    if view.moved_past_click_threshold(event.position) {
+                        if let Some(hit) = view.hit_at_live(event.position) {
+                            view.extend(hit.at, cx);
+                        } else {
+                            view.extend(view.edge_offset(event.position), cx);
+                        }
                     }
                 } else {
                     view.hover(event.position, cx);
@@ -2718,10 +2793,12 @@ impl Render for MarkdownView {
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
                 view.pointer = event.position;
                 if view.dragging && event.pressed_button == Some(MouseButton::Left) {
-                    if let Some(hit) = view.hit_at_live(event.position) {
-                        view.extend(hit.at, cx);
-                    } else {
-                        view.extend(view.edge_offset(event.position), cx);
+                    if view.moved_past_click_threshold(event.position) {
+                        if let Some(hit) = view.hit_at_live(event.position) {
+                            view.extend(hit.at, cx);
+                        } else {
+                            view.extend(view.edge_offset(event.position), cx);
+                        }
                     }
                 } else {
                     view.hover(event.position, cx);

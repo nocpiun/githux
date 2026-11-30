@@ -303,7 +303,7 @@ fn close_one_details(stack: &mut [Container], open_details: &mut Vec<OpenDetails
     let body = out.drain(start..).collect();
     let summary = frame
         .summary
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() || !s.cell_images.is_empty())
         .unwrap_or_else(default_details_summary);
     out.push(Block::Details {
         id: 0,
@@ -1571,16 +1571,15 @@ fn process_html_nodes(
             }
             Node::Element(element) if element.name == "summary" => {
                 flush(&mut run, &mut notes, &mut opens, stack);
-                let (inline, img_notes) = inline_of_nodes(&element.children, false);
                 if let Some(frame) = open_details
                     .last_mut()
                     .filter(|frame| frame.container_depth == stack.len() && frame.summary.is_none())
                 {
+                    let (mut inline, _) = inline_of_nodes(&element.children, true);
+                    normalize_cell_images(&mut inline);
                     frame.summary = Some(inline);
-                    for note in img_notes {
-                        push_block(stack, note);
-                    }
                 } else {
+                    let (inline, img_notes) = inline_of_nodes(&element.children, false);
                     if !inline.is_empty() {
                         push_block(stack, Block::Paragraph(inline));
                     }
@@ -1643,9 +1642,9 @@ fn details_from_element(element: &Element, depth: usize, out: &mut Vec<Block>) {
             Node::End(_) | Node::Suppressed(_) => {}
             Node::Element(el) if el.name == "summary" && summary.is_none() => {
                 flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
-                let (inline, img_notes) = inline_of_nodes(&el.children, false);
+                let (mut inline, _) = inline_of_nodes(&el.children, true);
+                normalize_cell_images(&mut inline);
                 summary = Some(inline);
-                body.extend(img_notes);
             }
             Node::Element(el) if el.name == "details" => {
                 flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
@@ -1662,7 +1661,7 @@ fn details_from_element(element: &Element, depth: usize, out: &mut Vec<Block>) {
     }
     flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
     let summary = summary
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() || !s.cell_images.is_empty())
         .unwrap_or_else(default_details_summary);
     out.push(Block::Details {
         id: 0,

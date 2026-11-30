@@ -424,6 +424,95 @@ fn link_inside_summary_navigates_without_toggling_disclosure(cx: &mut TestAppCon
     );
 }
 
+#[test]
+fn summary_images_stay_in_summary_in_single_block_and_cross_fragment_forms() {
+    for (label, source, expected_text) in [
+        (
+            "single-block image-only",
+            "<details><summary><img src=\"badge.png\" alt=\"Status\"></summary><p>Body</p></details>",
+            "Status",
+        ),
+        (
+            "single-block empty-alt image-only",
+            "<details><summary><img src=\"badge.png\" alt=\"\"></summary><p>Body</p></details>",
+            "",
+        ),
+        (
+            "cross-fragment image + text",
+            "<details>\n<summary><img src=\"badge.png\" alt=\"Status\"> Build</summary>\n\nBody\n\n</details>",
+            "Status Build",
+        ),
+    ] {
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 1, "{label}: {:#?}", doc.blocks);
+        let Block::Details {
+            summary,
+            default_open,
+            body,
+            ..
+        } = &doc.blocks[0]
+        else {
+            panic!("{label}: expected Block::Details");
+        };
+        assert!(!default_open, "{label}");
+        assert_eq!(summary.text, expected_text, "{label}");
+        assert_eq!(summary.cell_images.len(), 1, "{label}: {summary:?}");
+        assert_eq!(summary.cell_images[0].url, "badge.png", "{label}");
+        assert!(
+            !body.iter().any(|b| matches!(b, Block::Image { .. })),
+            "{label}: summary image must not be moved into collapsible body: {body:#?}"
+        );
+        // Collapsed DocText still registers the summary pieces and excludes body.
+        let model = DocText::build(&doc.blocks);
+        assert!(
+            !model.text().contains("Body"),
+            "{label}: {:?}",
+            model.text()
+        );
+        assert_eq!(
+            model.units_of(0).count(),
+            super::ast::cell_parts(summary).len(),
+            "{label}: DocText units must match cell_parts"
+        );
+    }
+}
+
+#[gpui::test]
+fn small_pointer_jitter_within_threshold_still_toggles_disclosure(cx: &mut TestAppContext) {
+    for layout in [MarkdownLayout::Default, MarkdownLayout::FlushFlow] {
+        let (reader, cx) = open(
+            cx,
+            PreparedBody::Utf8 {
+                text:
+                    "<details>\n<summary>Jitter Target</summary>\n\nRevealed body.\n\n</details>\n"
+                        .to_string(),
+                has_bom: false,
+            },
+            DocumentKind::Markdown,
+        );
+        reader.update(cx, |r, cx| r.set_markdown_layout(layout, cx));
+        cx.simulate_resize(gpui::size(px(800.), px(400.)));
+        frames(cx);
+
+        let document = reader.read_with(cx, |r, _| r.markdown().unwrap().clone());
+        let summary = cx
+            .debug_bounds("markdown-disclosure-summary-0")
+            .expect("summary painted");
+        let down = summary.center();
+        let jitter = gpui::point(down.x + px(2.0), down.y + px(1.0));
+        cx.simulate_mouse_down(down, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(jitter, Some(gpui::MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(jitter, gpui::MouseButton::Left, Modifiers::none());
+        frames(cx);
+
+        assert_eq!(
+            document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+            vec![true],
+            "minor pointer jitter under 4px must still toggle disclosure ({layout:?})"
+        );
+    }
+}
+
 #[gpui::test]
 fn keyboard_toggle_default_open_selection_rerender_and_document_isolation(cx: &mut TestAppContext) {
     let source = r#"<details open>

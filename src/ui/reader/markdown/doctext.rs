@@ -194,7 +194,7 @@ impl DocText {
                 default_open,
                 body,
             } => {
-                self.inline(summary);
+                self.cell(summary, "\n\n");
                 let is_open = open_disclosures
                     .and_then(|states| states.get(*id).copied())
                     .unwrap_or(*default_open);

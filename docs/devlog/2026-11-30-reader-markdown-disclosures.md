@@ -35,3 +35,8 @@ GitHub Issue/PR 评论与 README 中广泛使用 `<details>` / `<summary>` 折�
   - 验证 `open` 属性、缺省 `"Details"`、兄弟独立 ID、未闭合自动闭合（EOF 与 blockquote 边界）、孤立标签、超深展平与 `<script>` / 事件属性拦截；
   - GPUI 测试平台同时验证 `MarkdownLayout::Default`（虚拟列表）与 `MarkdownLayout::FlushFlow`（PR/Issue 评论 Flow 路径）下的真实点击切换、嵌套与兄弟独立状态、展开/收起实测高度变化、Flow `on_layout_changed` 通知、键盘 `Enter`/`Space` 切换、summary 拖选不切换、summary 内链接导航不切换、普通重绘状态稳定与 `reset`/`ReaderView::show` 无串态。
 - **验证边界**：GPUI 测试平台不经过 Windows 原生输入分发，真实窗口视觉与手感仍由负责人在最终集成 main 上验收。
+
+## PR #149 审查修复
+
+- **点击抖动阈值（`document.rs`）**：在 `on_mouse_move`（虚拟列表与 Flow 两条路径）中先检查指针位移是否超过 4px 阈值，再进入选区扩展并取消 `pressed_link`/`pressed_disclosure`，避免轻微手抖取消正常点击。新增回归 `small_pointer_jitter_within_threshold_still_toggles_disclosure`。
+- **`<summary>` 内嵌图片保留（`ast.rs`、`doctext.rs`、`document.rs`）**：单块与跨片段 `<summary>` 均按 `inline_of_nodes(..., true)` 保留 `cell_images`（不再移入折叠正文，也不把纯图 `<summary>` 误回退为 `"Details"`）；`DocText` 与 `details_block` 共用 `ast::cell_parts(summary)` 逐段登记与渲染，折叠态下图片仍保持可见并正常请求。新增回归 `summary_images_stay_in_summary_in_single_block_and_cross_fragment_forms`。
