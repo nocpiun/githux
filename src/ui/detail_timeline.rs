@@ -1,6 +1,7 @@
 //! The shared activity reading surface for Issue and PR detail.
 
 mod commit;
+mod reference;
 
 use std::time::SystemTime;
 
@@ -15,7 +16,8 @@ use gpui::{
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
 use crate::domain::issue_detail::{
-    IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity, TimelineKey,
+    IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity,
+    TimelineKey, TimelineReferenceTarget,
 };
 
 use super::{
@@ -26,6 +28,11 @@ use super::{
     work_item_chips::{LinkCallback, render_comment_card, render_text_link},
     work_item_visuals::{StateVisual, state_ink},
 };
+
+pub(super) enum TimelineNavigation {
+    Author(String),
+    Reference(TimelineReferenceTarget),
+}
 
 const NODE_LANE_WIDTH: f32 = 32.;
 const EVENT_NODE_SIZE: f32 = 24.;
@@ -79,7 +86,6 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
         },
         "review_dismissed" => (IconName::MessageSquare, "dismissed a review"),
         "committed" => return (IconName::GitCommitHorizontal, String::new()),
-        "cross-referenced" => (IconName::Link, "referenced this from"),
         "referenced" => (IconName::Link, "referenced this"),
         "milestoned" => (IconName::Tag, "added this to milestone"),
         "demilestoned" => (IconName::Tag, "removed this from milestone"),
@@ -125,7 +131,7 @@ fn author_link(
     author: Option<&IssueAuthor>,
     fallback: &str,
     emphasized: bool,
-    profile: &impl Fn(String) -> LinkCallback,
+    navigate: &impl Fn(TimelineNavigation) -> LinkCallback,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -159,7 +165,7 @@ fn author_link(
             colors.fg,
             colors.fg,
             weight,
-            profile(author.login.clone()),
+            navigate(TimelineNavigation::Author(author.login.clone())),
             cx,
         ))
         .into_any_element()
@@ -171,7 +177,7 @@ pub(super) fn render_timeline(
     now: SystemTime,
     avatars: &PageAvatars,
     reader: impl Fn(TimelineKey) -> Option<Entity<ReaderView>>,
-    profile: impl Fn(String) -> LinkCallback,
+    navigate: impl Fn(TimelineNavigation) -> LinkCallback,
     cx: &mut App,
 ) -> gpui::Div {
     let colors = cx.theme().colors.clone();
@@ -183,6 +189,10 @@ pub(super) fn render_timeline(
         .map(|(index, entry)| {
             let is_comment_card =
                 matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some();
+            let cross_reference = match entry {
+                TimelineEntry::Event(event) if event.kind == "cross-referenced" => Some(event),
+                _ => None,
+            };
             let (id, author, fallback, action, timestamp, association, node) = match entry {
                 TimelineEntry::Comment(comment) => {
                     let id = format!("{prefix}-comment-{}", comment.id);
@@ -225,7 +235,16 @@ pub(super) fn render_timeline(
                         event.kind,
                         identity_suffix(&event.identity)
                     );
-                    let (icon, action) = event_presentation(event);
+                    let (icon, action) = if cross_reference.is_some() {
+                        let action = if prefix == "pr" {
+                            "mentioned this pull request"
+                        } else {
+                            "mentioned this issue"
+                        };
+                        (IconName::ExternalLink, action.to_owned())
+                    } else {
+                        event_presentation(event)
+                    };
                     let node = icon_node(icon, state_ink(event_state(event), &colors), cx);
                     (
                         id,
@@ -248,6 +267,21 @@ pub(super) fn render_timeline(
                         .child(relative_time::relative(Some(time), now))
                         .into_any_element()
                 });
+            let reference_avatar = cross_reference.and(author).map(|author| {
+                let avatar_id = format!("{id}-reference-avatar");
+                let key = author
+                    .id
+                    .zip(author.avatar_url.as_ref())
+                    .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
+                avatars.element(
+                    &avatar_id,
+                    &avatar_id,
+                    &author.login,
+                    key,
+                    AvatarSlot::Size(AvatarSize::Xs),
+                    cx,
+                )
+            });
             let metadata = if let TimelineEntry::Event(event) = entry
                 && event.kind == "committed"
             {
@@ -261,12 +295,13 @@ pub(super) fn render_timeline(
                     .gap_2()
                     .text_size(text_size)
                     .text_color(colors.fg_muted)
+                    .children(reference_avatar)
                     .child(author_link(
                         &id,
                         author,
                         fallback,
                         is_comment_card,
-                        &profile,
+                        &navigate,
                         cx,
                     ))
                     .child(div().max_w_full().min_w_0().child(action))
@@ -283,7 +318,9 @@ pub(super) fn render_timeline(
             };
             let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. };
             let node_center_y = top_lead + node_height / 2.;
-            let content = if is_comment_card {
+            let content = if let Some(event) = cross_reference {
+                reference::render(&id, event, metadata, &navigate, cx)
+            } else if is_comment_card {
                 render_comment_card(
                     &id,
                     metadata.into_any_element(),

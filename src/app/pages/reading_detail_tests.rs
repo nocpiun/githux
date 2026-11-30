@@ -117,7 +117,24 @@ impl Transport for ReadingDetailTransport {
                         }
                     })));
                 }
-                let (title, state, draft, body, comments_total) = if number == 22 {
+                if number == 3226 {
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "nameWithOwner": "fork/widgets", "databaseId": 11,
+                            "pullRequest": {"number": 3226, "title": "Preserve explicit resolver overrides", "state": "OPEN",
+                                "isDraft": false, "body": "The cross-repository PR destination.", "baseRefName": "main", "headRefName": "resolve"}
+                        }
+                    })));
+                }
+                let (title, state, draft, body, comments_total) = if number == 26 {
+                    (
+                        "Reference timeline",
+                        "OPEN",
+                        false,
+                        "Discussion about route changes.".to_owned(),
+                        0,
+                    )
+                } else if number == 22 {
                     ("Empty body draft PR", "OPEN", true, "   ".to_string(), 0)
                 } else if number == 24 {
                     (
@@ -221,6 +238,44 @@ impl Transport for ReadingDetailTransport {
                         {"event":"merged","id":713,"actor":{"login":"alice"},"created_at":"2026-11-22T12:00:00Z"}
                     ]),
                 ));
+            }
+            if request.url.contains("/repos/alice/demo/issues/26/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"cross-referenced","actor":{"id":42,"login":"bob"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3956,"title":"App Router: preserve smooth scrolling across route changes","state":"closed","state_reason":"completed","html_url":"https://github.com/alice/demo/issues/3956"}}},
+                        {"event":"cross-referenced","actor":{"id":22,"login":"carol"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3226,"title":"Preserve explicit resolver overrides","state":"open","pull_request":{"merged_at":null},"repository_url":"https://api.github.com/repos/fork/widgets"}}},
+                        {"event":"referenced","id":852,"actor":{"login":"bob"},"commit_id":"abc123","created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"cross-referenced","source":{"type":"issue","issue":null}}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/26")
+                || request.url.ends_with("/repos/alice/demo/issues/3956")
+            {
+                let source = request.url.ends_with("/3956");
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": if source {3957} else {27},
+                        "number": if source {3956} else {26},
+                        "title": if source {"The referenced issue"} else {"Reference timeline"},
+                        "state": if source {"closed"} else {"open"},
+                        "body":"Discussion about route changes.", "comments":0, "labels":[],
+                        "created_at":"2026-11-21T10:00:00Z", "updated_at":"2026-11-21T10:00:00Z"
+                    }),
+                ));
+            }
+            if request
+                .url
+                .contains("/repos/alice/demo/issues/3956/timeline")
+                || request
+                    .url
+                    .contains("/repos/fork/widgets/issues/3226/timeline")
+            {
+                return Ok(json(200, serde_json::json!([])));
             }
             if request.url.contains("/repos/alice/demo/issues/22/timeline") {
                 return Ok(json(200, serde_json::json!([])));
@@ -346,7 +401,7 @@ fn hex_of(color: gpui::Hsla) -> u32 {
 /// The actual state chip paints one solid quad whose border color equals its background fill.
 fn assert_state_chip_paints_one_solid_fill(
     cx: &mut VisualTestContext,
-    selector: &'static str,
+    selector: &str,
     visual: crate::ui::work_item_visuals::StateVisual,
 ) {
     let bounds = cx
@@ -489,6 +544,112 @@ fn assert_timeline_geometry(
             );
         }
         previous_bottom = rail.bottom();
+    }
+}
+
+#[gpui::test]
+fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestAppContext) {
+    let (shell, accounts, cx) = open_reading_shell(cx, Arc::new(ReadingDetailTransport::new()));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    login(&accounts, cx);
+    let issue = Route::Issue {
+        namespace: "alice".into(),
+        name: "demo".into(),
+        number: 3956,
+    };
+    let pr = Route::PullRequest {
+        namespace: "fork".into(),
+        name: "widgets".into(),
+        number: 3226,
+    };
+    let mut tabs = None;
+    for (prefix, origin) in [
+        (
+            "issue",
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+        (
+            "pr",
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+    ] {
+        let navigate = |route, cx: &mut VisualTestContext| {
+            cx.update_window_entity(&shell, |shell, window, cx| {
+                shell.navigate(route, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        navigate(origin.clone(), cx);
+        let first = format!("{prefix}-event-cross-referenced-page-1-0");
+        let second = format!("{prefix}-event-cross-referenced-page-1-1");
+        let bounds = |cx: &mut VisualTestContext, selector: &str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"))
+        };
+        wait_for_bounds(
+            cx,
+            if prefix == "issue" {
+                "issue-event-cross-referenced-page-1-0-title"
+            } else {
+                "pr-event-cross-referenced-page-1-0-title"
+            },
+        );
+        let title = bounds(cx, &format!("{first}-title"));
+        let metadata = bounds(cx, &format!("{first}-metadata"));
+        let number = bounds(cx, &format!("{first}-number"));
+        let avatar = bounds(cx, &format!("{first}-reference-avatar"));
+        let badge = bounds(cx, &format!("{first}-state"));
+        assert!(metadata.bottom() < title.top() && number.top() >= title.bottom());
+        assert!(avatar.left() >= metadata.left() && avatar.bottom() <= metadata.bottom());
+        assert!(title.right() < badge.left());
+        assert!(number.bottom() < bounds(cx, &format!("{second}-metadata")).top());
+        let commit = format!("{prefix}-event-referenced-referenced:852");
+        assert!(bounds(cx, &format!("{second}-number")).bottom() < bounds(cx, &commit).top());
+        assert!(cx.debug_bounds(&format!("{commit}-login")).is_some());
+        assert!(cx.debug_bounds(&format!("{commit}-title")).is_none());
+        let absent = format!("{prefix}-event-cross-referenced-page-1-3");
+        assert!(bounds(cx, &format!("{absent}-unavailable")).top() > bounds(cx, &commit).bottom());
+        assert!(cx.debug_bounds(&format!("{absent}-title")).is_none());
+        assert!(cx.debug_bounds(&format!("{absent}-state")).is_none());
+        for (row, visual) in [
+            (&first, crate::ui::work_item_visuals::StateVisual::Completed),
+            (&second, crate::ui::work_item_visuals::StateVisual::Open),
+        ] {
+            assert_state_chip_paints_one_solid_fill(cx, &format!("{row}-state"), visual);
+        }
+        let mut opened = Vec::new();
+        for (selector, target) in [
+            (format!("{first}-title"), &issue),
+            (format!("{second}-title"), &pr),
+        ] {
+            let target_bounds = bounds(cx, &selector);
+            cx.simulate_click(target_bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(&shell.read_with(cx, |shell, _| shell.route()), target);
+            wait_for_bounds(
+                cx,
+                if target == &issue {
+                    "issue-detail-body"
+                } else {
+                    "pr-conversation-body"
+                },
+            );
+            opened.push(shell.read_with(cx, |shell, _| shell.active_tab_id()));
+            navigate(origin.clone(), cx);
+        }
+        if let Some(tabs) = &tabs {
+            assert_eq!(tabs, &opened);
+        } else {
+            tabs = Some(opened);
+        }
     }
 }
 

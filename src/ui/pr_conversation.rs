@@ -65,6 +65,10 @@ pub(crate) enum ConversationAction {
         context: RepositoryReadContext,
         login: String,
     },
+    Reference {
+        context: RepositoryReadContext,
+        target: crate::domain::issue_detail::TimelineReferenceTarget,
+    },
     External(String),
 }
 
