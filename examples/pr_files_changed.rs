@@ -34,7 +34,7 @@ use ely_core::{
     primitives::FocusScope,
     theme::{ActiveTheme, ControlSize, Mode, Theme},
 };
-use fixture::{EMPTY, FIRST, Fixture};
+use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE};
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Render, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, size,
@@ -72,8 +72,9 @@ impl Render for Preview {
                     )
                     .children(
                         [
-                            (FIRST, "Files changed · PR #1"),
-                            (EMPTY, "Files changed · PR #2"),
+                            (FIRST, "Files changed · PR #1 (30+ files)"),
+                            (ONE_PAGE, "Files changed · PR #5 (9 files)"),
+                            (EMPTY, "Files changed · PR #2 (empty)"),
                         ]
                         .map(|(number, title)| {
                             Button::new(("preview-pr", number as usize), title)
@@ -134,10 +135,27 @@ fn main() {
                 theme.font_family = fonts::UI_FAMILY.into();
                 theme.mono_family = fonts::CODE_FAMILY.into();
             });
+            if matches!(
+                std::env::var("GITHUX_PR_FILES_MODE").as_deref(),
+                Ok("light")
+            ) {
+                Theme::set_mode_now(Mode::Light, cx);
+            }
+            let width: f32 = std::env::var("GITHUX_PR_FILES_WIDTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000.0);
+            let height: f32 = std::env::var("GITHUX_PR_FILES_HEIGHT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(720.0);
+            let initial_pr: Option<u64> = std::env::var("GITHUX_PR_FILES_PR")
+                .ok()
+                .and_then(|v| v.parse().ok());
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1000.), px(720.)),
+                    size(px(width), px(height)),
                     cx,
                 ))),
                 titlebar: Some(gpui::TitlebarOptions {
@@ -147,8 +165,14 @@ fn main() {
                 ..Default::default()
             };
             cx.open_window(options, move |_, cx| {
-                let files =
-                    cx.new(|_| FilesView::new(fixture.session(FIRST), fixture.executor.clone()));
+                let pr = initial_pr.unwrap_or(FIRST);
+                let files = cx.new(|cx| {
+                    let mut view = FilesView::new(fixture.session(pr), fixture.executor.clone());
+                    if initial_pr.is_some() {
+                        view.set_active(true, cx);
+                    }
+                    view
+                });
                 cx.new(|cx| Preview {
                     fixture,
                     files,

@@ -1,5 +1,5 @@
 use super::{
-    File, FilesView, Patch, RowKind,
+    File, FilesView, Patch, RowKind, Status,
     navigator::copy_path,
     scroll_region,
     selection::{Selection, TextId},
@@ -10,14 +10,14 @@ use crate::ui::scroll::{Motion, ScrollTarget, WheelAxes};
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::{code_highlights_with, syntax_of},
-    primitives::Tooltip,
-    theme::{ActiveTheme, ControlSize},
+    primitives::{Icon, IconName, Tooltip},
+    theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, FontStyle, HighlightStyle, IntoElement,
-    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, Pixels,
-    ScrollStrategy, UniformListScrollHandle, Window, combine_highlights, div, list, prelude::*, px,
-    uniform_list,
+    AnyElement, ClipboardItem, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle,
+    IntoElement, ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton,
+    Pixels, ScrollStrategy, UniformListScrollHandle, Window, combine_highlights, div, list,
+    prelude::*, px, uniform_list,
 };
 use std::{cell::OnceCell, ops::Range};
 
@@ -62,6 +62,10 @@ impl Diff {
         self.dragging = false;
         self.wrapped_motion.cancel();
     }
+
+    pub(super) fn is_wrapped(&self) -> bool {
+        self.wrap
+    }
 }
 
 pub(super) fn is_code(kind: RowKind) -> bool {
@@ -73,6 +77,7 @@ pub(super) fn is_code(kind: RowKind) -> bool {
 
 impl FilesView {
     pub(super) fn reset_diff(&mut self) {
+        crate::ui::scroll::cancel_region(&mut self.diff_bars, &self.diff_motion);
         self.diff_scroll = UniformListScrollHandle::new();
         self.diff_motion = Motion::new(self.diff_scroll.0.borrow().base_handle.clone());
         self.widest_row = None;
@@ -112,14 +117,20 @@ impl FilesView {
     }
 
     pub(super) fn render_diff(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let opacity = self.diff_bars.opacity(self.now_ms());
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let mono = theme.mono_family.clone();
-        let line_height = (window.rem_size() * 1.4).ceil().max(px(18.));
+        let text_sm = theme.text_size(TextSize::Sm);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let radius_sm = theme.radius(Radius::Sm);
+        // Match production SourceView code size (12px) and line height (19px at 100% DPI).
+        let code_size = text_sm.to_pixels(window.rem_size());
+        let line_height = (code_size * 1.6).round().max(px(18.));
         let focus = self
             .diff
             .focus
@@ -163,71 +174,125 @@ impl FilesView {
         let Some(file) = self.file() else {
             return pane;
         };
-        let mut paths = div().flex().flex_col().flex_shrink_0().px_2().pt_1();
-        if let Some(previous) = &file.previous_filename {
-            paths = paths.child(self.path_row("Old", TextId::PreviousPath, previous, cx));
-        }
-        paths = paths.child(self.path_row(
-            if file.previous_filename.is_some() {
-                "New"
-            } else {
-                ""
-            },
-            TextId::CurrentPath,
-            &file.filename,
-            cx,
-        ));
-        pane = pane.child(paths).child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .px_2()
-                .pb_1()
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(colors.fg_muted)
-                .child(status(&file.status))
-                .child(
+
+        let (status_bg, status_fg) = status_pill_colors(&file.status, &colors);
+        let file_meta = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .child(div().w(px(1.0)).h(px(14.0)).bg(colors.border))
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(radius_sm)
+                    .bg(status_bg)
+                    .text_size(text_xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(status_fg)
+                    .child(status(&file.status)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .font_family(mono.clone())
+                    .text_size(text_xs)
+                    .child(
+                        div()
+                            .text_color(colors.success)
+                            .child(format!("+{}", file.additions)),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors.danger)
+                            .child(format!("−{}", file.deletions)),
+                    ),
+            )
+            .when(!self.rows().is_empty(), |el| {
+                let wrapped = self.diff.wrap;
+                el.child(
                     div()
-                        .text_color(colors.success)
-                        .child(format!("+{}", file.additions)),
-                )
-                .child(
-                    div()
-                        .text_color(colors.danger)
-                        .child(format!("−{}", file.deletions)),
-                )
-                .when(!self.rows().is_empty(), |el| {
-                    el.child(
-                        div().debug_selector(|| "pr-diff-wrap".into()).child(
-                            Button::new(
-                                "pr-diff-wrap",
-                                if self.diff.wrap {
-                                    "Wrap: on"
+                        .id("pr-diff-wrap-slot")
+                        .debug_selector(|| "pr-diff-wrap".into())
+                        .tooltip(Tooltip::text(if wrapped {
+                            "Disable line wrap"
+                        } else {
+                            "Wrap long lines"
+                        }))
+                        .child(
+                            Button::new("pr-diff-wrap", "Wrap")
+                                .size(ControlSize::Sm)
+                                .variant(if wrapped {
+                                    ButtonVariant::Secondary
                                 } else {
-                                    "Wrap: off"
-                                },
-                            )
-                            .size(ControlSize::Sm)
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
+                                    ButtonVariant::Ghost
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
                                     view.toggle_wrap(line_height);
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         ),
+                )
+            });
+
+        let current_path_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::FileText)
+                            .size(IconSize::Xs)
+                            .color(colors.fg_subtle),
                     )
-                }),
-        );
+                    .child(self.path_row("", TextId::CurrentPath, &file.filename, cx)),
+            )
+            .child(file_meta);
+
+        let mut header = div()
+            .debug_selector(|| "pr-diff-file-header".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_0()
+            .px_3()
+            .py_1p5()
+            .bg(colors.bg)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(current_path_bar);
+
+        if let Some(previous) = &file.previous_filename {
+            header =
+                header.child(self.path_row("Renamed from", TextId::PreviousPath, previous, cx));
+        }
+
+        pane = pane.child(header);
+
         let (rows, partial) = match &file.patch {
             Patch::Unavailable => {
                 return pane.child(
                     div()
                         .debug_selector(|| "pr-text-diff-unavailable".into())
-                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .p_4()
+                        .text_size(text_sm)
+                        .text_color(colors.fg_muted)
                         .child("GitHub did not include a text patch for this file.")
                         .child(self.github_button()),
                 );
@@ -239,16 +304,33 @@ impl FilesView {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .flex_wrap()
-                    .gap_1()
-                    .px_2()
-                    .text_sm()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .bg(colors.warning_subtle)
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .text_size(text_xs)
+                    .text_color(colors.fg)
                     .flex_shrink_0()
-                    .child(if rows.is_empty() {
-                        "This text patch could not be displayed."
-                    } else {
-                        "Showing the available portion of this text patch."
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(IconSize::Xs)
+                                    .color(colors.warning),
+                            )
+                            .child(if rows.is_empty() {
+                                "This text patch could not be displayed."
+                            } else {
+                                "Showing the available portion of this text patch."
+                            }),
+                    )
                     .child(self.github_button()),
             );
         }
@@ -256,9 +338,11 @@ impl FilesView {
             return pane;
         }
 
+        let gutter = px(8.0) + code_size * (0.62 * self.diff.digits as f32).max(1.5);
         let metrics = RowMetrics {
+            code_size,
             line_height,
-            gutter: window.rem_size() * (0.56 * self.diff.digits as f32 + 0.35).max(2.15),
+            gutter,
             wrap: self.diff.wrap,
             viewport_width: self.diff_motion.viewport_bounds().size.width,
         };
@@ -294,6 +378,8 @@ impl FilesView {
                 &self.diff.wrapped_motion,
                 "pr-diff",
                 WheelAxes::Vertical,
+                opacity,
+                false,
                 cx,
             )
         } else {
@@ -310,7 +396,15 @@ impl FilesView {
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .with_width_from_item(self.widest_row)
             .size_full();
-            scroll_region(lines, &self.diff_motion, "pr-diff", WheelAxes::Both, cx)
+            scroll_region(
+                lines,
+                &self.diff_motion,
+                "pr-diff",
+                WheelAxes::Both,
+                opacity,
+                false,
+                cx,
+            )
         };
         pane.child(
             div()
@@ -332,9 +426,10 @@ impl FilesView {
             &target.number.to_string(),
             "files",
         ]);
-        Button::new("pr-diff-open-github", "View PR files on GitHub")
+        Button::new("pr-diff-open-github", "View on GitHub")
+            .trailing_icon(IconName::ExternalLink)
             .size(ControlSize::Sm)
-            .variant(ButtonVariant::Ghost)
+            .variant(ButtonVariant::Outline)
             .on_click(move |_, _, cx| cx.open_url(url.as_str()))
     }
 
@@ -345,6 +440,9 @@ impl FilesView {
         path: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let theme = cx.theme();
+        let colors = &theme.colors;
+        let text_xs = theme.text_size(TextSize::Xs);
         let (viewport_id, copy_id) = if id == TextId::PreviousPath {
             ("pr-diff-old-path", "pr-copy-old-path")
         } else {
@@ -352,26 +450,20 @@ impl FilesView {
         };
         div()
             .flex()
+            .flex_1()
             .min_w_0()
             .items_center()
-            .gap_1()
-            .text_sm()
+            .gap_1p5()
+            .text_size(text_xs)
             .when(!label.is_empty(), |el| {
                 el.child(
                     div()
-                        .w(gpui::rems(2.5))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_color(cx.theme().colors.fg_muted)
+                        .text_color(colors.fg_subtle)
                         .child(label),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .debug_selector(move || copy_id.into())
-                    .child(copy_path(copy_id, path.into())),
-            )
             .child(
                 div()
                     .id(viewport_id)
@@ -379,9 +471,20 @@ impl FilesView {
                     .min_w_0()
                     .overflow_x_scroll()
                     .whitespace_nowrap()
-                    .font_family(cx.theme().mono_family.clone())
+                    .font_family(theme.mono_family.clone())
+                    .text_color(if id == TextId::PreviousPath {
+                        colors.fg_muted
+                    } else {
+                        colors.fg
+                    })
                     .tooltip(Tooltip::text(super::visible_text(path)))
                     .child(self.selectable_text(id, path, Vec::new(), cx)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(move || copy_id.into())
+                    .child(copy_path(copy_id, path.into())),
             )
     }
 
@@ -400,16 +503,19 @@ impl FilesView {
         let (accent, background) = match row.kind {
             RowKind::Addition => (colors.success, colors.success.opacity(0.13)),
             RowKind::Deletion => (colors.danger, colors.danger.opacity(0.13)),
-            RowKind::Header => (colors.fg_muted, colors.fg.opacity(0.07)),
-            RowKind::Note | RowKind::Context => (colors.fg_muted, gpui::transparent_black()),
+            RowKind::Header => (colors.fg_muted, colors.info_subtle.opacity(0.65)),
+            RowKind::Note | RowKind::Context => (colors.fg_subtle, gpui::transparent_black()),
         };
-        let number = |line: Option<u64>| {
+        let number = |line: Option<u64>, divider: bool| {
             div()
                 .w(metrics.gutter)
                 .flex_shrink_0()
                 .text_right()
-                .pr_1()
-                .text_color(colors.fg_muted)
+                .pr_1p5()
+                .text_color(colors.fg_subtle)
+                .when(divider, |el| {
+                    el.border_r_1().border_color(colors.border.opacity(0.6))
+                })
                 .child(line.map_or_else(String::new, |line| line.to_string()))
         };
         let code = is_code(row.kind);
@@ -418,10 +524,13 @@ impl FilesView {
             .flex()
             .items_start()
             .when(metrics.wrap, |el| el.w_full())
-            .text_sm()
+            .text_size(metrics.code_size)
             .line_height(metrics.line_height)
             .min_h(metrics.line_height)
             .bg(background)
+            .when(row.kind == RowKind::Header, |el| {
+                el.border_y_1().border_color(colors.border.opacity(0.5))
+            })
             .when(!metrics.wrap, |el| {
                 el.h(metrics.line_height)
                     .min_w(metrics.viewport_width)
@@ -429,12 +538,12 @@ impl FilesView {
             });
         if !code {
             let body = div()
-                .px_2()
+                .px_3()
                 .min_w_0()
                 .text_color(accent)
                 .child(super::visible_text(&row.text));
             return base
-                .child(self.observe_width(index, metrics, Pixels::ZERO, body, cx))
+                .child(self.observe_width(index, metrics, px(24.), body, cx))
                 .into_any_element();
         }
         let filename = if row.kind == RowKind::Deletion {
@@ -478,13 +587,14 @@ impl FilesView {
                 cx,
             )
             .pl_1()
+            .pr_3()
             .min_h(metrics.line_height);
-        let body = self.observe_width(index, metrics, metrics.gutter * 2. + px(19.), body, cx);
-        base.child(number(row.old))
-            .child(number(row.new))
+        let body = self.observe_width(index, metrics, metrics.gutter * 2. + px(34.), body, cx);
+        base.child(number(row.old, false))
+            .child(number(row.new, true))
             .child(
                 div()
-                    .w(px(15.))
+                    .w(px(18.))
                     .flex_shrink_0()
                     .text_center()
                     .text_color(accent)
@@ -529,8 +639,22 @@ impl FilesView {
     }
 }
 
+fn status_pill_colors(
+    status: &Status,
+    colors: &ely_core::theme::Palette,
+) -> (gpui::Hsla, gpui::Hsla) {
+    match status {
+        Status::Added => (colors.success_subtle, colors.success),
+        Status::Removed => (colors.danger_subtle, colors.danger),
+        Status::Renamed | Status::Copied => (colors.info_subtle, colors.info),
+        Status::Modified => (colors.warning_subtle, colors.warning),
+        Status::Unchanged | Status::Changed | Status::Other => (colors.hover, colors.fg_muted),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RowMetrics {
+    code_size: Pixels,
     line_height: Pixels,
     gutter: Pixels,
     wrap: bool,
