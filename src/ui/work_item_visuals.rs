@@ -224,14 +224,15 @@ fn is_dark_palette(colors: &ely_core::theme::Palette) -> bool {
 /// Render an accessible state pill with a solid GitHub-like semantic fill.
 pub(crate) fn render_state_chip(
     spec: &StateChipSpec,
-    selector: &'static str,
+    selector: impl Into<SharedString>,
     cx: &App,
 ) -> AnyElement {
+    let selector = selector.into();
     let theme = cx.theme();
     let palette = state_chip_palette(spec.visual, &theme.colors);
     let height = theme.control_height(ControlSize::Sm) * 0.85;
     div()
-        .id(selector)
+        .id(selector.clone())
         .debug_selector(move || selector.to_string())
         .aria_label(spec.aria_label.clone())
         .flex()

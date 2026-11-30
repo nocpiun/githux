@@ -116,6 +116,11 @@ impl IssueDetailPage {
                             cx,
                         );
                     }
+                    IssueDetailAction::Reference { context, target } => {
+                        if repos.is_current(&context) {
+                            navigation(PageNavigation::timeline_reference(target), window, cx);
+                        }
+                    }
                     IssueDetailAction::External(url) => {
                         navigation(PageNavigation::External(url), window, cx);
                     }

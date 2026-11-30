@@ -115,6 +115,30 @@ pub enum PageNavigation {
     CanonicalProfile { tab: TabId, login: String },
 }
 
+impl PageNavigation {
+    fn timeline_reference(target: crate::domain::issue_detail::TimelineReferenceTarget) -> Self {
+        let crate::domain::issue_detail::TimelineReferenceTarget {
+            owner: namespace,
+            repository: name,
+            number,
+            pull_request,
+        } = target;
+        Self::Open(if pull_request {
+            Route::PullRequest {
+                namespace,
+                name,
+                number,
+            }
+        } else {
+            Route::Issue {
+                namespace,
+                name,
+                number,
+            }
+        })
+    }
+}
+
 pub type NavigationSink = Rc<dyn Fn(PageNavigation, &mut Window, &mut App)>;
 
 /// Shared avatar access. The account controller remains the only loader/cache owner; pages only

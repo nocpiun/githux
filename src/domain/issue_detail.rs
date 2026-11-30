@@ -226,6 +226,31 @@ pub struct TimelineEvent {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<TimelineCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cross_reference: Option<Box<TimelineCrossReference>>,
+}
+
+/// A visible source work item from GitHub's cross-reference payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimelineCrossReference {
+    pub target: TimelineReferenceTarget,
+    pub title: String,
+    pub state: TimelineReferenceState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineReferenceTarget {
+    pub owner: String,
+    pub repository: String,
+    pub number: u64,
+    pub pull_request: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TimelineReferenceState {
+    Issue(IssueState, Option<IssueStateReason>),
+    PullRequest(super::pr_conversation::State, bool),
+    Unknown,
 }
 
 /// Verification reported by the REST timeline for this exact Git commit.
