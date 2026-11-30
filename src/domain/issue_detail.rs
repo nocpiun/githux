@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{error::GitHubError, repository::RepositoryLocator};
+use super::{error::GitHubError, reactions::Reactions, repository::RepositoryLocator};
 
 /// Validated identity of a single Issue inside a repository.
 ///
@@ -153,6 +153,20 @@ pub struct IssueAuthor {
     pub id: Option<u64>,
     pub login: String,
     pub avatar_url: Option<String>,
+    /// Upstream GitHub account classification (`REST user.type == "Bot"` or GraphQL
+    /// `Actor.__typename == "Bot"`). `None` for older snapshots or payloads without a type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_bot: Option<bool>,
+}
+
+impl IssueAuthor {
+    /// Whether this author is a GitHub Bot account.
+    ///
+    /// Prefers the recorded upstream REST/GraphQL classification and falls back to GitHub's
+    /// `[bot]` login suffix only when the payload or legacy cache omitted it.
+    pub fn is_bot(&self) -> bool {
+        self.is_bot.unwrap_or_else(|| self.login.ends_with("[bot]"))
+    }
 }
 
 /// Label attached to an issue.
@@ -175,6 +189,7 @@ pub struct IssueDetail {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    pub reactions: Reactions,
     pub comments_count: u64,
     pub labels: Vec<IssueLabel>,
     pub created_at: String,
@@ -198,6 +213,8 @@ pub struct IssueComment {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     pub created_at: String,
     pub updated_at: String,
     pub author_association: Option<String>,
@@ -224,8 +241,35 @@ pub struct TimelineEvent {
     pub review_state: Option<String>,
     pub state_reason: Option<IssueStateReason>,
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<TimelineCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cross_reference: Option<Box<TimelineCrossReference>>,
+}
+
+/// A visible source work item from GitHub's cross-reference payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimelineCrossReference {
+    pub target: TimelineReferenceTarget,
+    pub title: String,
+    pub state: TimelineReferenceState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineReferenceTarget {
+    pub owner: String,
+    pub repository: String,
+    pub number: u64,
+    pub pull_request: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TimelineReferenceState {
+    Issue(IssueState, Option<IssueStateReason>),
+    PullRequest(super::pr_conversation::State, bool),
+    Unknown,
 }
 
 /// Verification reported by the REST timeline for this exact Git commit.
@@ -400,5 +444,42 @@ mod tests {
         );
         assert_eq!(IssueStateReason::NotPlanned.label(), Some("Not planned"));
         assert_eq!(IssueStateReason::Other("custom".into()).label(), None);
+    }
+
+    #[test]
+    fn issue_author_bot_classification_prefers_upstream_type_and_keeps_legacy_fallback() {
+        let graphql_bot = IssueAuthor {
+            id: Some(199175422),
+            login: "chatgpt-codex-connector".into(),
+            avatar_url: None,
+            is_bot: Some(true),
+        };
+        assert!(graphql_bot.is_bot());
+
+        let human = IssueAuthor {
+            id: Some(7),
+            login: "octocat".into(),
+            avatar_url: None,
+            is_bot: Some(false),
+        };
+        assert!(!human.is_bot());
+
+        let legacy_bot: IssueAuthor = serde_json::from_value(serde_json::json!({
+            "id": 167837488,
+            "login": "pkg-pr-new[bot]",
+            "avatar_url": null
+        }))
+        .unwrap();
+        assert_eq!(legacy_bot.is_bot, None);
+        assert!(legacy_bot.is_bot());
+
+        let legacy_human: IssueAuthor = serde_json::from_value(serde_json::json!({
+            "id": 8,
+            "login": "alice",
+            "avatar_url": null
+        }))
+        .unwrap();
+        assert_eq!(legacy_human.is_bot, None);
+        assert!(!legacy_human.is_bot());
     }
 }

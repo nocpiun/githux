@@ -516,6 +516,7 @@ impl Render for FilesView {
             .min_h_0()
             .min_w_0()
             .flex()
+            .relative()
             .overflow_hidden()
             .when(stacked, |el| el.flex_col());
         if self.navigator.shown {
@@ -529,13 +530,15 @@ impl Render for FilesView {
                         .border_color(colors.border),
                 );
             } else {
-                body = body
-                    .child(navigator.h_full())
-                    .child(self.sash(navigator_width, cx));
+                body = body.child(navigator.h_full());
             }
         }
+        body = body.child(self.render_diff(window, cx));
+        if self.navigator.shown && !stacked {
+            body = body.child(self.sash(navigator_width, cx));
+        }
         let entity = cx.entity().downgrade();
-        root.child(body.child(self.render_diff(window, cx)))
+        root.child(body)
             .on_children_prepainted(move |bounds, window, cx| {
                 if let Some(body) = bounds.last() {
                     let changed = entity

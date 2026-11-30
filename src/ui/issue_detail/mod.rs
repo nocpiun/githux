@@ -27,7 +27,7 @@ use crate::data::RepoService;
 use crate::data::RepositoryReadContext;
 use crate::data::issue_detail::{CachedReading, LiveComments, LiveIssue, Refresh};
 use crate::domain::error::GitHubError;
-use crate::domain::issue_detail::{IssueDetailError, IssueLocator};
+use crate::domain::issue_detail::{IssueDetailError, IssueLocator, TimelineReferenceTarget};
 use crate::domain::repository::RepositoryLocator;
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::network::executor::BackgroundExecutor;
@@ -49,6 +49,10 @@ pub enum IssueDetailAction {
     Author {
         context: RepositoryReadContext,
         login: String,
+    },
+    Reference {
+        context: RepositoryReadContext,
+        target: TimelineReferenceTarget,
     },
     External(String),
 }
@@ -460,7 +464,8 @@ impl IssueDetailView {
         }
         let context_ok = match &action {
             IssueDetailAction::Repository { context, .. }
-            | IssueDetailAction::Author { context, .. } => self.repos.is_current(context),
+            | IssueDetailAction::Author { context, .. }
+            | IssueDetailAction::Reference { context, .. } => self.repos.is_current(context),
             IssueDetailAction::External(_) => true,
         };
         if context_ok && let Some(callback) = &self.on_action {
@@ -529,6 +534,23 @@ impl IssueDetailView {
     pub(crate) fn body_first_block_bounds(&self, cx: &App) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.body_reader
             .as_ref()?
+            .view
+            .read(cx)
+            .markdown()?
+            .read(cx)
+            .painted_content_bounds(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comment_first_block_bounds(
+        &self,
+        comment_id: u64,
+        cx: &App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.comment_readers
+            .get(&crate::domain::issue_detail::TimelineKey::Comment(
+                comment_id,
+            ))?
             .view
             .read(cx)
             .markdown()?

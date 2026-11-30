@@ -64,6 +64,8 @@ pub(crate) struct ConversationReading {
     pub author_id: Option<u64>,
     #[serde(default)]
     pub author_avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_is_bot: Option<bool>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -77,6 +79,11 @@ pub(crate) struct ConversationReading {
     #[serde(default)]
     pub deletions: Option<u64>,
     pub body: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::domain::reactions::Reactions::is_empty"
+    )]
+    pub reactions: crate::domain::reactions::Reactions,
     pub base_branch: String,
     pub head_branch: String,
     pub source_branch: SourceBranch,
@@ -92,6 +99,7 @@ impl ConversationReading {
             id: self.author_id,
             login: login.to_string(),
             avatar_url: self.author_avatar_url.clone(),
+            is_bot: self.author_is_bot,
         })
     }
 }
@@ -124,10 +132,12 @@ mod tests {
             "source_branch": { "Present": { "repository": "alice/demo" } }
         });
         let reading: ConversationReading = serde_json::from_value(legacy).unwrap();
+        assert!(reading.reactions.is_empty());
         assert_eq!(reading.title, "Old cached PR");
         assert_eq!(reading.state, State::Merged);
         assert_eq!(reading.author_id, None);
         assert_eq!(reading.author_avatar_url, None);
+        assert_eq!(reading.author_is_bot, None);
         assert_eq!(reading.created_at, None);
         assert!(reading.labels.is_empty());
         assert_eq!(reading.comments_count, None);

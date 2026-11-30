@@ -1,6 +1,7 @@
 //! The shared activity reading surface for Issue and PR detail.
 
 mod commit;
+mod reference;
 
 use std::time::SystemTime;
 
@@ -15,11 +16,12 @@ use gpui::{
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
 use crate::domain::issue_detail::{
-    IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity, TimelineKey,
+    IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity,
+    TimelineKey, TimelineReferenceTarget,
 };
 
 use super::{
-    avatar::AvatarSlot,
+    avatar::{AvatarShape, AvatarSlot, rounded_square_radius},
     reader::ReaderView,
     relative_time,
     tooltip::ui_tooltip,
@@ -27,11 +29,17 @@ use super::{
     work_item_visuals::{StateVisual, state_ink},
 };
 
+pub(super) enum TimelineNavigation {
+    Author(String),
+    Reference(TimelineReferenceTarget),
+}
+
 const NODE_LANE_WIDTH: f32 = 32.;
 const EVENT_NODE_SIZE: f32 = 24.;
 const COMMENT_NODE_SIZE: f32 = 32.;
 const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
+pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
     div()
@@ -79,7 +87,6 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
         },
         "review_dismissed" => (IconName::MessageSquare, "dismissed a review"),
         "committed" => return (IconName::GitCommitHorizontal, String::new()),
-        "cross-referenced" => (IconName::Link, "referenced this from"),
         "referenced" => (IconName::Link, "referenced this"),
         "milestoned" => (IconName::Tag, "added this to milestone"),
         "demilestoned" => (IconName::Tag, "removed this from milestone"),
@@ -105,14 +112,13 @@ fn event_state(event: &TimelineEvent) -> StateVisual {
     }
 }
 
-fn icon_node(icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
+fn icon_node(selector: String, icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
     let colors = &cx.theme().colors;
     div()
-        .size(px(24.))
+        .debug_selector(move || selector.clone())
+        .size(px(EVENT_NODE_SIZE))
         .rounded_full()
-        .bg(colors.surface)
-        .border_1()
-        .border_color(colors.border)
+        .bg(colors.hover)
         .flex()
         .justify_center()
         .items_center()
@@ -120,12 +126,20 @@ fn icon_node(icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+fn entry_is_icon_circle(entry: &TimelineEntry) -> bool {
+    !matches!(entry, TimelineEntry::Comment(comment) if comment.author.is_some())
+}
+
+fn entry_is_comment_card(entry: &TimelineEntry) -> bool {
+    matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some()
+}
+
 fn author_link(
     id: &str,
     author: Option<&IssueAuthor>,
     fallback: &str,
     emphasized: bool,
-    profile: &impl Fn(String) -> LinkCallback,
+    navigate: &impl Fn(TimelineNavigation) -> LinkCallback,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -159,7 +173,7 @@ fn author_link(
             colors.fg,
             colors.fg,
             weight,
-            profile(author.login.clone()),
+            navigate(TimelineNavigation::Author(author.login.clone())),
             cx,
         ))
         .into_any_element()
@@ -171,7 +185,7 @@ pub(super) fn render_timeline(
     now: SystemTime,
     avatars: &PageAvatars,
     reader: impl Fn(TimelineKey) -> Option<Entity<ReaderView>>,
-    profile: impl Fn(String) -> LinkCallback,
+    navigate: impl Fn(TimelineNavigation) -> LinkCallback,
     cx: &mut App,
 ) -> gpui::Div {
     let colors = cx.theme().colors.clone();
@@ -181,8 +195,12 @@ pub(super) fn render_timeline(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let is_comment_card =
-                matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some();
+            let is_comment_card = entry_is_comment_card(entry);
+            let is_icon_circle = entry_is_icon_circle(entry);
+            let cross_reference = match entry {
+                TimelineEntry::Event(event) if event.kind == "cross-referenced" => Some(event),
+                _ => None,
+            };
             let (id, author, fallback, action, timestamp, association, node) = match entry {
                 TimelineEntry::Comment(comment) => {
                     let id = format!("{prefix}-comment-{}", comment.id);
@@ -192,22 +210,40 @@ pub(super) fn render_timeline(
                             .zip(author.avatar_url.as_ref())
                             .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
                         let avatar_id = format!("{id}-avatar");
-                        let face = avatars.element(
+                        let shape = if author.is_bot() {
+                            AvatarShape::RoundedSquare
+                        } else {
+                            AvatarShape::Circle
+                        };
+                        let face = avatars.element_with_shape(
                             &avatar_id,
                             &avatar_id,
                             &author.login,
                             key,
                             AvatarSlot::Size(AvatarSize::Md),
+                            shape,
                             cx,
                         );
-                        div()
+                        let wrap = div()
                             .size(cx.theme().avatar_size(AvatarSize::Md))
-                            .rounded_full()
                             .bg(colors.surface)
-                            .child(face)
-                            .into_any_element()
+                            .child(face);
+                        match shape {
+                            AvatarShape::Circle => wrap.rounded_full().into_any_element(),
+                            AvatarShape::RoundedSquare => wrap
+                                .rounded(rounded_square_radius(
+                                    AvatarSlot::Size(AvatarSize::Md),
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        }
                     } else {
-                        icon_node(IconName::MessageSquare, colors.fg_muted, cx)
+                        icon_node(
+                            format!("{id}-circle"),
+                            IconName::MessageSquare,
+                            colors.fg_muted,
+                            cx,
+                        )
                     };
                     (
                         id,
@@ -225,8 +261,22 @@ pub(super) fn render_timeline(
                         event.kind,
                         identity_suffix(&event.identity)
                     );
-                    let (icon, action) = event_presentation(event);
-                    let node = icon_node(icon, state_ink(event_state(event), &colors), cx);
+                    let (icon, action) = if cross_reference.is_some() {
+                        let action = if prefix == "pr" {
+                            "mentioned this pull request"
+                        } else {
+                            "mentioned this issue"
+                        };
+                        (IconName::ExternalLink, action.to_owned())
+                    } else {
+                        event_presentation(event)
+                    };
+                    let node = icon_node(
+                        format!("{id}-circle"),
+                        icon,
+                        state_ink(event_state(event), &colors),
+                        cx,
+                    );
                     (
                         id,
                         event.actor.as_ref(),
@@ -248,6 +298,21 @@ pub(super) fn render_timeline(
                         .child(relative_time::relative(Some(time), now))
                         .into_any_element()
                 });
+            let reference_avatar = cross_reference.and(author).map(|author| {
+                let avatar_id = format!("{id}-reference-avatar");
+                let key = author
+                    .id
+                    .zip(author.avatar_url.as_ref())
+                    .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
+                avatars.element(
+                    &avatar_id,
+                    &avatar_id,
+                    &author.login,
+                    key,
+                    AvatarSlot::Size(AvatarSize::Xs),
+                    cx,
+                )
+            });
             let metadata = if let TimelineEntry::Event(event) = entry
                 && event.kind == "committed"
             {
@@ -261,12 +326,13 @@ pub(super) fn render_timeline(
                     .gap_2()
                     .text_size(text_size)
                     .text_color(colors.fg_muted)
+                    .children(reference_avatar)
                     .child(author_link(
                         &id,
                         author,
                         fallback,
                         is_comment_card,
-                        &profile,
+                        &navigate,
                         cx,
                     ))
                     .child(div().max_w_full().min_w_0().child(action))
@@ -274,6 +340,8 @@ pub(super) fn render_timeline(
             };
             let slot_id = format!("{id}-node");
             let line_id = format!("{id}-rail");
+            let line_top_id = format!("{id}-rail-top");
+            let line_bottom_id = format!("{id}-rail-bottom");
             let is_first = index == 0;
             let is_last = index + 1 == entries.len();
             let node_height = if is_comment_card {
@@ -283,13 +351,72 @@ pub(super) fn render_timeline(
             };
             let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. };
             let node_center_y = top_lead + node_height / 2.;
-            let content = if is_comment_card {
+            let next_needs_bottom_gap = entries
+                .get(index + 1)
+                .is_some_and(|next| entry_is_icon_circle(next) && !entry_is_comment_card(next));
+            let next_gap = if next_needs_bottom_gap {
+                EVENT_RAIL_GAP
+            } else {
+                0.
+            };
+            let rail_left = px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.);
+            let mut rails = Vec::new();
+            if is_icon_circle {
+                let circle_top = top_lead + (node_height - EVENT_NODE_SIZE) / 2.;
+                let circle_bottom = circle_top + EVENT_NODE_SIZE;
+                if circle_top > EVENT_RAIL_GAP {
+                    rails.push(
+                        div()
+                            .debug_selector(move || line_top_id.clone())
+                            .absolute()
+                            .left(rail_left)
+                            .w(px(RAIL_WIDTH))
+                            .bg(border)
+                            .top_0()
+                            .h(px(circle_top - EVENT_RAIL_GAP))
+                            .into_any_element(),
+                    );
+                }
+                if !is_last {
+                    rails.push(
+                        div()
+                            .debug_selector(move || line_bottom_id.clone())
+                            .absolute()
+                            .left(rail_left)
+                            .w(px(RAIL_WIDTH))
+                            .bg(border)
+                            .top(px(circle_bottom + EVENT_RAIL_GAP))
+                            .bottom(px(next_gap))
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                rails.push(
+                    div()
+                        .debug_selector(move || line_id.clone())
+                        .absolute()
+                        .left(rail_left)
+                        .w(px(RAIL_WIDTH))
+                        .bg(border)
+                        .top_0()
+                        .when(is_last, |rail| rail.h(px(node_center_y)))
+                        .when(!is_last, |rail| rail.bottom(px(next_gap)))
+                        .into_any_element(),
+                );
+            }
+            let content = if let Some(event) = cross_reference {
+                reference::render(&id, event, metadata, &navigate, cx)
+            } else if is_comment_card {
                 render_comment_card(
                     &id,
                     metadata.into_any_element(),
                     association,
                     reader(entry.key()),
                     "Empty comment.",
+                    match entry {
+                        TimelineEntry::Comment(comment) => &comment.reactions,
+                        TimelineEntry::Event(event) => &event.reactions,
+                    },
                     cx,
                 )
             } else {
@@ -311,17 +438,7 @@ pub(super) fn render_timeline(
                 .when(is_first, |row| row.pt(px(TIMELINE_TOP_LEAD)))
                 .when(!is_last && !is_comment_card, |row| row.pb_2())
                 .when(!is_last && is_comment_card, |row| row.pb_3())
-                .child(
-                    div()
-                        .debug_selector(move || line_id.clone())
-                        .absolute()
-                        .left(px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.))
-                        .w(px(RAIL_WIDTH))
-                        .bg(border)
-                        .top_0()
-                        .when(is_last, |rail| rail.h(px(node_center_y)))
-                        .when(!is_last, |rail| rail.bottom_0()),
-                )
+                .children(rails)
                 .child(
                     div()
                         .debug_selector(move || slot_id.clone())

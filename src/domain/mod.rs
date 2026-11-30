@@ -23,6 +23,7 @@ pub mod issue_detail;
 pub mod notification;
 pub(crate) mod pr_conversation;
 pub mod profile;
+pub mod reactions;
 pub mod repo;
 pub mod repository;
 pub mod repository_actions;

@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use crate::app::accounts::AccountServices;
 use crate::app::avatar::{AvatarKey, AvatarState};
-use crate::ui::avatar::{AvatarSlot, AvatarView, avatar};
+use crate::ui::avatar::{AvatarShape, AvatarSlot, AvatarView, avatar};
 use crate::ui::repository::{PageAction, RepositoryPage, RepositoryPageServices};
 use crate::workspace::{Route, TabId};
 
@@ -115,6 +115,30 @@ pub enum PageNavigation {
     CanonicalProfile { tab: TabId, login: String },
 }
 
+impl PageNavigation {
+    fn timeline_reference(target: crate::domain::issue_detail::TimelineReferenceTarget) -> Self {
+        let crate::domain::issue_detail::TimelineReferenceTarget {
+            owner: namespace,
+            repository: name,
+            number,
+            pull_request,
+        } = target;
+        Self::Open(if pull_request {
+            Route::PullRequest {
+                namespace,
+                name,
+                number,
+            }
+        } else {
+            Route::Issue {
+                namespace,
+                name,
+                number,
+            }
+        })
+    }
+}
+
 pub type NavigationSink = Rc<dyn Fn(PageNavigation, &mut Window, &mut App)>;
 
 /// Shared avatar access. The account controller remains the only loader/cache owner; pages only
@@ -150,6 +174,20 @@ impl PageAvatars {
         slot: AvatarSlot,
         cx: &mut App,
     ) -> gpui::AnyElement {
+        self.element_with_shape(id, selector, name, key, slot, AvatarShape::Circle, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn element_with_shape(
+        &self,
+        id: &str,
+        selector: &str,
+        name: &str,
+        key: Option<AvatarKey>,
+        slot: AvatarSlot,
+        shape: AvatarShape,
+        cx: &mut App,
+    ) -> gpui::AnyElement {
         let image = key.and_then(|key| self.image(key, cx));
         avatar(
             AvatarView {
@@ -158,6 +196,7 @@ impl PageAvatars {
                 image,
                 name,
                 slot,
+                shape,
             },
             cx,
         )

@@ -7,8 +7,12 @@ use ely_core::{
 use gpui::{AnyElement, App, Div, ParentElement, SharedString, Styled, div, prelude::*};
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
-use crate::domain::issue_detail::TimelineEvent;
-use crate::ui::{avatar::AvatarSlot, badge::Badge, script_runs, tooltip::ui_tooltip};
+use crate::domain::issue_detail::{IssueAuthor, TimelineEvent};
+use crate::ui::{
+    avatar::{AvatarShape, AvatarSlot},
+    badge::Badge, script_runs,
+    tooltip::ui_tooltip,
+};
 
 pub(super) fn render(
     id: &str,
@@ -35,12 +39,18 @@ pub(super) fn render(
         .and_then(|author| author.id.zip(author.avatar_url.as_ref()))
         .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
     let avatar_id = format!("{id}-avatar");
-    let avatar = avatars.element(
+    let shape = if author.is_some_and(IssueAuthor::is_bot) {
+        AvatarShape::RoundedSquare
+    } else {
+        AvatarShape::Circle
+    };
+    let avatar = avatars.element_with_shape(
         &avatar_id,
         &avatar_id,
         name,
         key,
         AvatarSlot::Size(AvatarSize::Xs),
+        shape,
         cx,
     );
     let subject = event.detail.as_deref().unwrap_or("Commit");

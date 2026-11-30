@@ -9,6 +9,7 @@ use crate::domain::{
 };
 use crate::github::{
     GitHubClient,
+    issue_detail::reactions,
     profile::graphql::{ProfileLimits, run_query},
 };
 use crate::network::cancel::CancellationToken;
@@ -20,6 +21,7 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
     pullRequest(number: $number) {
       number title state isDraft createdAt
       author {
+        __typename
         login
         avatarUrl
         ... on User { databaseId }
@@ -27,6 +29,7 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
         ... on Organization { databaseId }
       }
       body
+      reactionGroups { content reactors { totalCount } }
       baseRefName headRefName headRef { name } headRepository { nameWithOwner }
       labels(first: 20) { nodes { name color description } }
       comments { totalCount }
@@ -59,6 +62,8 @@ struct PullRequest {
     created_at: Option<String>,
     author: Option<Author>,
     body: String,
+    #[serde(default)]
+    reaction_groups: serde_json::Value,
     base_ref_name: String,
     head_ref_name: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -80,6 +85,8 @@ struct PullRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Author {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
     login: String,
     #[serde(default)]
     avatar_url: Option<String>,
@@ -137,11 +144,24 @@ pub(crate) async fn fetch(
     let outcome = run_query(client, pat, QUERY, &variables, &limits, cancel)
         .await
         .map_err(query_error)?;
-    // Reject partial data and give permission failures precedence over other field errors.
-    let mut errors = outcome
-        .errors
-        .into_iter()
-        .map(|error| graphql_error(error.kind));
+    // Reaction counts are optional. Preserve the rest of the reading on a field-local
+    // error, and discard any partial counts from the failed projection.
+    let mut data = outcome.data;
+    let mut errors = outcome.errors.into_iter().filter_map(|error| {
+        if matches!(error.path.as_slice(), [repository, pr, reactions, ..]
+            if repository == "repository" && pr == "pullRequest" && reactions == "reactionGroups")
+        {
+            if let Some(pr) = data
+                .as_mut()
+                .and_then(|data| data.pointer_mut("/repository/pullRequest")?.as_object_mut())
+            {
+                pr.remove("reactionGroups");
+            }
+            None
+        } else {
+            Some(graphql_error(error.kind))
+        }
+    });
     if let Some(first) = errors.next() {
         return Err(if access_denied(&first) {
             first
@@ -149,7 +169,7 @@ pub(crate) async fn fetch(
             errors.find(access_denied).unwrap_or(first)
         });
     }
-    decode(target, outcome.data.ok_or_else(invalid_response)?)
+    decode(target, data.ok_or_else(invalid_response)?)
 }
 
 fn decode(
@@ -180,13 +200,27 @@ fn decode(
         (None, _) => SourceBranch::Unavailable,
         _ => return Err(invalid_response()),
     };
-    let (author, author_id, author_avatar_url) = match pr.author {
-        Some(author) if !author.login.trim().is_empty() => (
-            Some(author.login),
-            author.database_id.filter(|id| *id > 0),
-            author.avatar_url.filter(|url| !url.trim().is_empty()),
-        ),
-        _ => (None, None, None),
+    let (author, author_id, author_avatar_url, author_is_bot) = match pr.author {
+        Some(author) if !author.login.trim().is_empty() => {
+            let is_bot = match author
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+            {
+                Some(kind) if kind.eq_ignore_ascii_case("Bot") => Some(true),
+                Some(_) if author.login.ends_with("[bot]") => Some(true),
+                Some(_) => Some(false),
+                None => None,
+            };
+            (
+                Some(author.login),
+                author.database_id.filter(|id| *id > 0),
+                author.avatar_url.filter(|url| !url.trim().is_empty()),
+                is_bot,
+            )
+        }
+        _ => (None, None, None, None),
     };
     let labels = pr
         .labels
@@ -210,6 +244,7 @@ fn decode(
             author,
             author_id,
             author_avatar_url,
+            author_is_bot,
             created_at: pr.created_at.filter(|ts| !ts.trim().is_empty()),
             labels,
             comments_count: pr.comments.map(|c| c.total_count),
@@ -217,6 +252,7 @@ fn decode(
             additions: pr.additions,
             deletions: pr.deletions,
             body: (!pr.body.trim().is_empty()).then_some(pr.body),
+            reactions: reactions::graphql(&pr.reaction_groups),
             base_branch: pr.base_ref_name,
             head_branch: pr.head_ref_name,
             source_branch,
@@ -270,6 +306,8 @@ mod tests {
 
     #[test]
     fn decode_populates_metadata_labels_and_diff_totals() {
+        use crate::domain::reactions::Reaction;
+
         let data = serde_json::json!({
             "repository": {
                 "nameWithOwner": "alice/demo",
@@ -281,11 +319,19 @@ mod tests {
                     "isDraft": false,
                     "createdAt": "2026-11-20T09:30:00Z",
                     "author": {
+                        "__typename": "User",
                         "login": "bob",
                         "avatarUrl": "https://avatars.githubusercontent.com/u/42",
                         "databaseId": 42
                     },
                     "body": "## Overview\n\nBody text.",
+                    "reactionGroups": [
+                        {"content":"HEART", "reactors":{"totalCount": 1}, "users":{"totalCount": 0}},
+                        {"content":"THUMBS_UP", "reactors":{"totalCount": u64::MAX}},
+                        {"content":"EYES", "reactors":null},
+                        {"content":"CONFUSED", "reactors":{"totalCount":0}},
+                        {"content":"FUTURE_TYPE", "reactors":{"totalCount":9}}
+                    ],
                     "baseRefName": "main",
                     "headRefName": "feature/stream",
                     "headRef": null,
@@ -308,6 +354,8 @@ mod tests {
         assert_eq!(reading.state, State::Merged);
         assert_eq!(reading.author.as_deref(), Some("bob"));
         assert_eq!(reading.author_id, Some(42));
+        assert_eq!(reading.author_is_bot, Some(false));
+        assert!(!reading.issue_author().unwrap().is_bot());
         assert_eq!(
             reading.author_avatar_url.as_deref(),
             Some("https://avatars.githubusercontent.com/u/42")
@@ -320,6 +368,19 @@ mod tests {
         assert_eq!(reading.changed_files, Some(12));
         assert_eq!(reading.additions, Some(340));
         assert_eq!(reading.deletions, Some(85));
+        let expected = [
+            (Reaction::ThumbsUp, u64::MAX),
+            (Reaction::Confused, 0),
+            (Reaction::Heart, 1),
+        ];
+        assert_eq!(
+            reading
+                .reactions
+                .iter()
+                .map(|(kind, count)| (*kind, *count))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
@@ -351,5 +412,37 @@ mod tests {
         assert_eq!(reading.changed_files, None);
         assert_eq!(reading.additions, None);
         assert_eq!(reading.deletions, None);
+    }
+
+    #[test]
+    fn decode_identifies_graphql_bot_author_even_without_bot_suffix() {
+        let data = serde_json::json!({
+            "repository": {
+                "nameWithOwner": "alice/demo",
+                "databaseId": 10,
+                "pullRequest": {
+                    "number": 5,
+                    "title": "Automated release PR",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "author": {
+                        "__typename": "Bot",
+                        "login": "chatgpt-codex-connector",
+                        "avatarUrl": "https://avatars.githubusercontent.com/in/1144995?v=4",
+                        "databaseId": 199175422
+                    },
+                    "body": "Automated update.",
+                    "baseRefName": "main",
+                    "headRefName": "bot/update",
+                    "headRef": null,
+                    "headRepository": null
+                }
+            }
+        });
+        let (_, reading) = decode(target(), data).unwrap();
+        assert_eq!(reading.author_is_bot, Some(true));
+        let author = reading.issue_author().unwrap();
+        assert_eq!(author.login, "chatgpt-codex-connector");
+        assert!(author.is_bot());
     }
 }

@@ -117,8 +117,42 @@ impl Transport for ReadingDetailTransport {
                         }
                     })));
                 }
-                let (title, state, draft, body, comments_total) = if number == 22 {
-                    ("Empty body draft PR", "OPEN", true, "   ".to_string(), 0)
+                if number == 3226 {
+                    return Ok(graphql_ok(serde_json::json!({
+                        "repository": {
+                            "nameWithOwner": "fork/widgets", "databaseId": 11,
+                            "pullRequest": {"number": 3226, "title": "Preserve explicit resolver overrides", "state": "OPEN",
+                                "isDraft": false, "body": "The cross-repository PR destination.", "baseRefName": "main", "headRefName": "resolve",
+                                "headRef": null, "headRepository": null}
+                        }
+                    })));
+                }
+                let default_pr_author = || {
+                    serde_json::json!({
+                        "__typename": "User",
+                        "login": "bob",
+                        "avatarUrl": "https://avatars.githubusercontent.com/u/42",
+                        "databaseId": 42
+                    })
+                };
+                let (title, state, draft, body, comments_total, pr_author) = if number == 26 {
+                    (
+                        "Reference timeline",
+                        "OPEN",
+                        false,
+                        "Discussion about route changes.".to_owned(),
+                        0,
+                        default_pr_author(),
+                    )
+                } else if number == 22 {
+                    (
+                        "Empty body draft PR",
+                        "OPEN",
+                        true,
+                        "   ".to_string(),
+                        0,
+                        default_pr_author(),
+                    )
                 } else if number == 24 {
                     (
                         "Single-event PR timeline",
@@ -126,6 +160,21 @@ impl Transport for ReadingDetailTransport {
                         false,
                         "Single event description.".to_string(),
                         0,
+                        default_pr_author(),
+                    )
+                } else if number == 27 {
+                    (
+                        "Bot and human timeline polish",
+                        "OPEN",
+                        false,
+                        "PR description for timeline polish.".to_string(),
+                        3,
+                        serde_json::json!({
+                            "__typename": "Bot",
+                            "login": "chatgpt-codex-connector",
+                            "avatarUrl": BOT_TRANSPARENT_AVATAR_URL,
+                            "databaseId": 199175422
+                        }),
                     )
                 } else {
                     (
@@ -134,6 +183,7 @@ impl Transport for ReadingDetailTransport {
                         false,
                         long_pr_markdown(),
                         2,
+                        default_pr_author(),
                     )
                 };
                 return Ok(graphql_ok(serde_json::json!({
@@ -146,11 +196,7 @@ impl Transport for ReadingDetailTransport {
                             "state": state,
                             "isDraft": draft,
                             "createdAt": "2026-11-20T09:30:00Z",
-                            "author": {
-                                "login": "bob",
-                                "avatarUrl": "https://avatars.githubusercontent.com/u/42",
-                                "databaseId": 42
-                            },
+                            "author": pr_author,
                             "body": body,
                             "baseRefName": "main",
                             "headRefName": "feat/ux-reading-detail",
@@ -222,6 +268,44 @@ impl Transport for ReadingDetailTransport {
                     ]),
                 ));
             }
+            if request.url.contains("/repos/alice/demo/issues/26/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"cross-referenced","actor":{"id":42,"login":"bob"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3956,"title":"App Router: preserve smooth scrolling across route changes","state":"closed","state_reason":"completed","html_url":"https://github.com/alice/demo/issues/3956"}}},
+                        {"event":"cross-referenced","actor":{"id":22,"login":"carol"},"created_at":"2026-11-21T10:00:00Z",
+                            "source":{"type":"issue","issue":{"number":3226,"title":"Preserve explicit resolver overrides","state":"open","pull_request":{"merged_at":null},"repository_url":"https://api.github.com/repos/fork/widgets"}}},
+                        {"event":"referenced","id":852,"actor":{"login":"bob"},"commit_id":"abc123","created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"cross-referenced","source":{"type":"issue","issue":null}}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/26")
+                || request.url.ends_with("/repos/alice/demo/issues/3956")
+            {
+                let source = request.url.ends_with("/3956");
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": if source {3957} else {27},
+                        "number": if source {3956} else {26},
+                        "title": if source {"The referenced issue"} else {"Reference timeline"},
+                        "state": if source {"closed"} else {"open"},
+                        "body":"Discussion about route changes.", "comments":0, "labels":[],
+                        "created_at":"2026-11-21T10:00:00Z", "updated_at":"2026-11-21T10:00:00Z"
+                    }),
+                ));
+            }
+            if request
+                .url
+                .contains("/repos/alice/demo/issues/3956/timeline")
+                || request
+                    .url
+                    .contains("/repos/fork/widgets/issues/3226/timeline")
+            {
+                return Ok(json(200, serde_json::json!([])));
+            }
             if request.url.contains("/repos/alice/demo/issues/22/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
@@ -276,6 +360,78 @@ impl Transport for ReadingDetailTransport {
                     }),
                 ));
             }
+            if request.url.contains("/repos/alice/demo/issues/27/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"labeled","id":860,"actor":{"login":"alice","type":"User"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"},
+                        {
+                            "event": "commented",
+                            "id": 861,
+                            "user": {
+                                "id": 199175422,
+                                "login": "chatgpt-codex-connector[bot]",
+                                "type": "Bot",
+                                "avatar_url": BOT_TRANSPARENT_AVATAR_URL
+                            },
+                            "body": "Codex Review Summary: Completed",
+                            "created_at": "2026-11-21T10:05:00Z",
+                            "updated_at": "2026-11-21T10:05:00Z",
+                            "author_association": "CONTRIBUTOR"
+                        },
+                        {
+                            "event": "commented",
+                            "id": 862,
+                            "user": {
+                                "id": 167837488,
+                                "login": "pkg-pr-new[bot]",
+                                "type": "Bot",
+                                "avatar_url": "https://avatars.githubusercontent.com/in/883463-missing?v=4"
+                            },
+                            "body": "Preview build ready.",
+                            "created_at": "2026-11-21T10:06:00Z",
+                            "updated_at": "2026-11-21T10:06:00Z"
+                        },
+                        {
+                            "event": "commented",
+                            "id": 863,
+                            "user": {
+                                "id": 1,
+                                "login": "alice",
+                                "type": "User",
+                                "avatar_url": HUMAN_AVATAR_URL
+                            },
+                            "body": "Looks good to me!",
+                            "created_at": "2026-11-21T10:07:00Z",
+                            "updated_at": "2026-11-21T10:07:00Z",
+                            "author_association": "OWNER"
+                        },
+                        {"event":"closed","id":864,"actor":{"login":"alice","type":"User"},"state_reason":"completed","created_at":"2026-11-21T10:10:00Z"}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/27") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": 9027,
+                        "number": 27,
+                        "title": "Bot and human timeline polish",
+                        "state": "open",
+                        "user": {
+                            "id": 167837488,
+                            "login": "pkg-pr-new[bot]",
+                            "type": "Bot",
+                            "avatar_url": BOT_TRANSPARENT_AVATAR_URL
+                        },
+                        "body": "Issue description for timeline polish.",
+                        "comments": 3,
+                        "created_at": "2026-11-20T09:00:00Z",
+                        "updated_at": "2026-11-21T10:10:00Z",
+                        "labels": []
+                    }),
+                ));
+            }
             if request.url.contains("/repos/alice/demo/issues/23/timeline") {
                 let mut response = json(
                     200,
@@ -302,6 +458,25 @@ impl Transport for ReadingDetailTransport {
     }
 }
 
+const BOT_TRANSPARENT_AVATAR_URL: &str =
+    "https://avatars.githubusercontent.com/in/1144995-transparent?v=4";
+const HUMAN_AVATAR_URL: &str = "https://avatars.githubusercontent.com/u/1-human?v=4";
+
+fn transparent_black_mark_png() -> Vec<u8> {
+    let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+    // Opaque black mark in the center with transparent surroundings (like the ChatGPT connector logo).
+    for y in 4..12 {
+        for x in 4..12 {
+            img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
 impl crate::app::avatar::AvatarBytes for ReadingDetailTransport {
     fn load<'a>(
         &'a self,
@@ -310,19 +485,32 @@ impl crate::app::avatar::AvatarBytes for ReadingDetailTransport {
         _cancel: CancellationToken,
     ) -> crate::app::avatar::AvatarBytesFuture<'a> {
         Box::pin(async move {
-            if url != commit_fixture::AVATAR_URL {
+            let bytes = if url == commit_fixture::AVATAR_URL {
+                self.commit_avatar_requests.fetch_add(1, Ordering::AcqRel);
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                    16,
+                    16,
+                    image::Rgba([35, 150, 95, 255]),
+                ))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+                png.into_inner()
+            } else if url == BOT_TRANSPARENT_AVATAR_URL {
+                transparent_black_mark_png()
+            } else if url == HUMAN_AVATAR_URL {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                    16,
+                    16,
+                    image::Rgba([60, 120, 210, 255]),
+                ))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+                png.into_inner()
+            } else {
                 return Ok((404, Vec::new()));
-            }
-            self.commit_avatar_requests.fetch_add(1, Ordering::AcqRel);
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-                16,
-                16,
-                image::Rgba([35, 150, 95, 255]),
-            ))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-            let bytes = png.into_inner();
+            };
             assert!(bytes.len() <= max_bytes);
             Ok((200, bytes))
         })
@@ -447,14 +635,28 @@ fn conv_comment_total(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Opti
 
 macro_rules! timeline_row {
     ($id:literal) => {
-        ($id, concat!($id, "-node"), concat!($id, "-rail"))
+        (
+            $id,
+            concat!($id, "-node"),
+            concat!($id, "-rail"),
+            concat!($id, "-circle"),
+            concat!($id, "-rail-top"),
+            concat!($id, "-rail-bottom"),
+        )
     };
 }
 
 fn assert_timeline_geometry(
     cx: &mut VisualTestContext,
     body: &'static str,
-    rows: &[(&'static str, &'static str, &'static str)],
+    rows: &[(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    )],
 ) {
     let body_bounds = cx.debug_bounds(body).unwrap();
     let separator = cx.debug_bounds("detail-timeline-separator").unwrap();
@@ -464,31 +666,231 @@ fn assert_timeline_geometry(
         separator.left() < body_bounds.left() && separator.right() > body_bounds.right(),
         "separator ({separator:?}) must extend beyond the reading column ({body_bounds:?})"
     );
+    let gap = gpui::px(crate::ui::detail_timeline::EVENT_RAIL_GAP);
     let mut previous_bottom = separator.bottom();
-    for (index, &(row, node, rail)) in rows.iter().enumerate() {
+    for (index, &(row, node, rail, circle_sel, rail_top_sel, rail_bottom_sel)) in
+        rows.iter().enumerate()
+    {
         let bounds = cx
             .debug_bounds(row)
             .unwrap_or_else(|| panic!("missing {row}"));
         let node = cx.debug_bounds(node).unwrap();
-        let rail = cx.debug_bounds(rail).unwrap();
         assert!(bounds.top() >= separator.bottom());
-        assert!((rail.center().x - node.center().x).abs() <= gpui::px(1.));
-        let expected_top = if index == 0 {
-            separator.bottom()
+        if let Some(circle) = cx.debug_bounds(circle_sel) {
+            let rail_top = cx.debug_bounds(rail_top_sel);
+            let rail_bottom = cx.debug_bounds(rail_bottom_sel);
+            if index == 0 {
+                let top = rail_top.unwrap_or_else(|| panic!("missing {row}-rail-top"));
+                assert!((top.center().x - node.center().x).abs() <= gpui::px(1.));
+                assert!(
+                    (top.top() - separator.bottom()).abs() <= gpui::px(1.),
+                    "first rail must attach flush to separator at {row}: top={top:?}, sep={separator:?}"
+                );
+                assert!(
+                    ((circle.top() - top.bottom()) - gap).abs() <= gpui::px(0.5),
+                    "expected {gap:?} interruption above first circle at {row}: top={top:?}, circle={circle:?}"
+                );
+            } else if let Some(top) = rail_top {
+                assert!((top.center().x - node.center().x).abs() <= gpui::px(1.));
+                assert!(
+                    (top.top() - previous_bottom).abs() <= gpui::px(1.),
+                    "rail-top must continue from previous rail at {row}: top={top:?}, prev={previous_bottom:?}"
+                );
+                assert!(
+                    ((circle.top() - top.bottom()) - gap).abs() <= gpui::px(0.5),
+                    "expected {gap:?} interruption above circle at {row}: top={top:?}, circle={circle:?}"
+                );
+            } else {
+                assert!(
+                    ((circle.top() - previous_bottom) - gap).abs() <= gpui::px(0.5),
+                    "expected {gap:?} interruption between previous rail and circle at {row}: prev={previous_bottom:?}, circle={circle:?}"
+                );
+            }
+            if index + 1 == rows.len() {
+                assert!(
+                    rail_bottom.is_none(),
+                    "last event circle must not draw a trailing rail at {row}: {rail_bottom:?}"
+                );
+            } else {
+                let bottom = rail_bottom.unwrap_or_else(|| panic!("missing {row}-rail-bottom"));
+                assert!((bottom.center().x - node.center().x).abs() <= gpui::px(1.));
+                assert!(
+                    ((bottom.top() - circle.bottom()) - gap).abs() <= gpui::px(0.5),
+                    "expected {gap:?} interruption below circle at {row}: circle={circle:?}, bottom={bottom:?}"
+                );
+                previous_bottom = bottom.bottom();
+            }
         } else {
-            previous_bottom
-        };
-        assert!(
-            (rail.top() - expected_top).abs() <= gpui::px(1.),
-            "rail gap at {row}: rail={rail:?}, expected_top={expected_top:?}"
-        );
-        if index + 1 == rows.len() {
+            let rail = cx
+                .debug_bounds(rail)
+                .unwrap_or_else(|| panic!("missing {rail}"));
+            assert!((rail.center().x - node.center().x).abs() <= gpui::px(1.));
+            let expected_top = if index == 0 {
+                separator.bottom()
+            } else {
+                previous_bottom
+            };
             assert!(
-                (rail.bottom() - node.center().y).abs() <= gpui::px(1.),
-                "rail must end on {row}: rail={rail:?}, node={node:?}"
+                (rail.top() - expected_top).abs() <= gpui::px(1.),
+                "rail gap at {row}: rail={rail:?}, expected_top={expected_top:?}"
             );
+            if index + 1 == rows.len() {
+                assert!(
+                    (rail.bottom() - node.center().y).abs() <= gpui::px(1.),
+                    "rail must end on {row}: rail={rail:?}, node={node:?}"
+                );
+            }
+            previous_bottom = rail.bottom();
         }
-        previous_bottom = rail.bottom();
+    }
+}
+
+#[gpui::test]
+fn timeline_references_paint_in_order_and_open_typed_shell_tabs(cx: &mut TestAppContext) {
+    let (shell, accounts, cx) = open_reading_shell(cx, Arc::new(ReadingDetailTransport::new()));
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    login(&accounts, cx);
+    let issue = Route::Issue {
+        namespace: "alice".into(),
+        name: "demo".into(),
+        number: 3956,
+    };
+    let pr = Route::PullRequest {
+        namespace: "fork".into(),
+        name: "widgets".into(),
+        number: 3226,
+    };
+    macro_rules! selectors {
+        ($prefix:literal) => {
+            (
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-0-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-reference-avatar"),
+                    concat!($prefix, "-event-cross-referenced-page-1-0-state"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-1-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-metadata"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-number"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-login"),
+                    concat!($prefix, "-event-cross-referenced-page-1-1-state"),
+                ],
+                [
+                    concat!($prefix, "-event-referenced-referenced:852"),
+                    concat!($prefix, "-event-referenced-referenced:852-login"),
+                    concat!($prefix, "-event-referenced-referenced:852-title"),
+                ],
+                [
+                    concat!($prefix, "-event-cross-referenced-page-1-3-unavailable"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-title"),
+                    concat!($prefix, "-event-cross-referenced-page-1-3-state"),
+                ],
+            )
+        };
+    }
+    let mut tabs = None;
+    for (selectors, origin) in [
+        (
+            selectors!("issue"),
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+        (
+            selectors!("pr"),
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 26,
+            },
+        ),
+    ] {
+        let navigate = |route, cx: &mut VisualTestContext| {
+            cx.update_window_entity(&shell, |shell, window, cx| {
+                shell.navigate(route, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        navigate(origin.clone(), cx);
+        let (
+            [
+                issue_title,
+                issue_metadata,
+                issue_number,
+                issue_avatar,
+                issue_badge,
+            ],
+            [pr_title, pr_metadata, pr_number, pr_actor, pr_badge],
+            [commit, commit_login, commit_title],
+            [unavailable, unavailable_title, unavailable_state],
+        ) = selectors;
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"))
+        };
+        wait_for_bounds(cx, issue_title);
+        let title = bounds(cx, issue_title);
+        let metadata = bounds(cx, issue_metadata);
+        let number = bounds(cx, issue_number);
+        let avatar = bounds(cx, issue_avatar);
+        let badge = bounds(cx, issue_badge);
+        assert!(metadata.bottom() < title.top() && number.top() >= title.bottom());
+        assert!(avatar.left() >= metadata.left() && avatar.bottom() <= metadata.bottom());
+        assert!(title.right() < badge.left());
+        assert!(number.bottom() < bounds(cx, pr_metadata).top());
+        assert!(bounds(cx, pr_number).bottom() < bounds(cx, commit).top());
+        assert!(cx.debug_bounds(commit_title).is_none());
+        assert!(bounds(cx, unavailable).top() > bounds(cx, commit).bottom());
+        assert!(cx.debug_bounds(unavailable_title).is_none());
+        assert!(cx.debug_bounds(unavailable_state).is_none());
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            issue_badge,
+            crate::ui::work_item_visuals::StateVisual::Completed,
+        );
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            pr_badge,
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+
+        click_selector(cx, commit_login);
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::profile("bob", None)
+        );
+        navigate(origin.clone(), cx);
+        click_selector(cx, issue_title);
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), issue);
+        wait_for_bounds(cx, "issue-detail-body");
+        let issue_tab = shell.read_with(cx, |shell, _| shell.active_tab_id());
+        navigate(origin.clone(), cx);
+
+        // Focus the adjacent actor without clicking through, then use the next Tab stop.
+        let actor = bounds(cx, pr_actor).center();
+        let number = bounds(cx, pr_number).center();
+        cx.simulate_mouse_down(actor, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(number, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), origin);
+        assert!(bounds(cx, pr_title).bottom() <= number.y);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr);
+        wait_for_bounds(cx, "pr-conversation-body");
+        let opened = (
+            issue_tab,
+            shell.read_with(cx, |shell, _| shell.active_tab_id()),
+        );
+        if let Some(tabs) = &tabs {
+            assert_eq!(tabs, &opened);
+        } else {
+            tabs = Some(opened);
+        }
     }
 }
 
@@ -874,7 +1276,9 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContext) {
+fn pr_cached_refresh_failure_surfaces_above_body_and_replays_timeline_references(
+    cx: &mut TestAppContext,
+) {
     setup(cx);
     let temp = tempfile::tempdir().unwrap();
     let clock = tokio::runtime::Builder::new_current_thread()
@@ -922,13 +1326,13 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
             );
         });
-        wait_for_bounds(cx, "pr-comment-701");
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
     }
     clock.block_on(first.accounts.close()).unwrap();
 
@@ -947,7 +1351,7 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
                 Route::PullRequest {
                     namespace: "alice".into(),
                     name: "demo".into(),
-                    number: 5,
+                    number: 26,
                 },
                 window,
                 cx,
@@ -962,6 +1366,21 @@ fn pr_cached_refresh_failure_surfaces_near_top_above_body(cx: &mut TestAppContex
         assert!(
             failure.bottom() <= body.top(),
             "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
+        );
+        wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            "pr-event-cross-referenced-page-1-1-state",
+            crate::ui::work_item_visuals::StateVisual::Open,
+        );
+        click_selector(cx, "pr-event-cross-referenced-page-1-1-title");
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.route()),
+            Route::PullRequest {
+                namespace: "fork".into(),
+                name: "widgets".into(),
+                number: 3226
+            }
         );
     }
     clock.block_on(second.accounts.close()).unwrap();
@@ -1344,6 +1763,346 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
         cx.debug_bounds("pr-event-labeled-labeled:840-rail")
             .is_none()
     );
+}
+
+fn find_painted_quad_for(
+    window: &gpui::Window,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    predicate: impl Fn(&gpui::Quad) -> bool,
+) -> Option<gpui::Quad> {
+    let scale = window.scale_factor();
+    let expected = bounds.scale(scale);
+    let close = |a: f32, b: f32, tol: f32| (a - b).abs() <= tol * scale;
+    window
+        .painted_quads()
+        .iter()
+        .rfind(|quad| {
+            let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+            visible.size.width > gpui::ScaledPixels(0.0)
+                && visible.size.height > gpui::ScaledPixels(0.0)
+                && close(quad.bounds.left().0, expected.left().0, 1.5)
+                && close(quad.bounds.top().0, expected.top().0, 1.5)
+                && close(quad.bounds.size.width.0, expected.size.width.0, 2.0)
+                && close(quad.bounds.size.height.0, expected.size.height.0, 2.0)
+                && predicate(quad)
+        })
+        .cloned()
+}
+
+fn assert_event_circle_paints_solid_borderless_surface(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.update(|window, cx| {
+        let colors = &cx.theme().colors;
+        let expected_fill = hex_of(colors.hover);
+        let surface_hex = hex_of(colors.surface);
+        assert_ne!(
+            expected_fill, surface_hex,
+            "event circle fill must be distinct from page surface"
+        );
+        let quad = find_painted_quad_for(window, bounds, |quad| {
+            quad.background.as_solid().is_some_and(|bg| bg.a > 0.0)
+        })
+        .unwrap_or_else(|| panic!("{selector} did not paint a solid background quad"));
+        let bg = quad.background.as_solid().unwrap();
+        assert_eq!(bg.a, 1.0, "{selector} fill must be opaque");
+        assert_eq!(
+            hex_of(bg),
+            expected_fill,
+            "{selector} must use theme hover surface fill"
+        );
+        let half = quad.bounds.size.width.0 / 2.0;
+        assert!(
+            quad.corner_radii.top_left.0 >= half - 1.0,
+            "{selector} must be circular: radii={:?}, width={:?}",
+            quad.corner_radii,
+            quad.bounds.size.width
+        );
+        let border_quad = find_painted_quad_for(window, bounds, |quad| {
+            quad.border_color.a > 0.0
+                && (quad.border_widths.top.0 > 0.0
+                    || quad.border_widths.right.0 > 0.0
+                    || quad.border_widths.bottom.0 > 0.0
+                    || quad.border_widths.left.0 > 0.0)
+        });
+        assert!(
+            border_quad.is_none(),
+            "{selector} must be borderless, found border quad: {border_quad:?}"
+        );
+    });
+}
+
+fn assert_avatar_quad_shape_and_backing(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    expect_bot_rounded_square: bool,
+    slot: crate::ui::avatar::AvatarSlot,
+) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.update(|window, cx| {
+        let scale = window.scale_factor();
+        let colors = &cx.theme().colors;
+        let expected_backing = crate::ui::avatar::image_backing(colors);
+        let expected_radius = crate::ui::avatar::rounded_square_radius(slot, cx)
+            .to_pixels(window.rem_size())
+            .scale(scale)
+            .0;
+        let quad = find_painted_quad_for(window, bounds, |quad| {
+            quad.background.as_solid().is_some_and(|bg| bg.a > 0.0)
+        })
+        .unwrap_or_else(|| panic!("{selector} did not paint an avatar frame quad"));
+        let bg = quad.background.as_solid().unwrap();
+        let half = quad.bounds.size.width.0 / 2.0;
+        if expect_bot_rounded_square {
+            assert!(
+                (quad.corner_radii.top_left.0 - expected_radius).abs() <= 1.0 * scale
+                    && quad.corner_radii.top_left.0 < half - 1.0,
+                "{selector} bot avatar must paint rounded square (expected ~{expected_radius}, got {:?}, half={half})",
+                quad.corner_radii.top_left
+            );
+            assert_eq!(bg.a, 1.0, "{selector} bot backing must be opaque");
+            assert_eq!(
+                hex_of(bg),
+                hex_of(expected_backing),
+                "{selector} bot backing must use neutral image_backing instead of chart tint"
+            );
+            assert!(
+                bg.s <= 0.20,
+                "{selector} bot backing must stay neutral, not chart-tinted: s={}",
+                bg.s
+            );
+            // Black transparent logo pixels (#000000) remain distinct from the backing in both themes.
+            assert_ne!(hex_of(bg), 0x000000);
+        } else {
+            assert!(
+                quad.corner_radii.top_left.0 >= half - 1.0,
+                "{selector} human avatar must stay circular (got {:?}, half={half})",
+                quad.corner_radii.top_left
+            );
+        }
+    });
+}
+
+#[gpui::test]
+fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestAppContext) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
+    accounts.update(cx, |accounts, _| {
+        accounts.install_avatar_source(transport.clone())
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+
+    for mode in [ely_core::theme::Mode::Dark, ely_core::theme::Mode::Light] {
+        cx.update(|window, cx| {
+            ely_core::theme::Theme::set_mode_now(mode, cx);
+            window.refresh();
+        });
+        cx.run_until_parked();
+
+        // 1. Issue #27 with bot header author, event circles, transparent bot PNG, fallback bot, and human.
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::Issue {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 27,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "issue-comment-861-avatar");
+        wait_for_bounds(cx, "issue-comment-862-avatar");
+        wait_for_bounds(cx, "issue-comment-863-avatar");
+        let bot_avatar_key =
+            crate::app::avatar::AvatarKey::new("github.com", 199175422, BOT_TRANSPARENT_AVATAR_URL);
+        let human_avatar_key =
+            crate::app::avatar::AvatarKey::new("github.com", 1, HUMAN_AVATAR_URL);
+        for _ in 0..200 {
+            pump(&accounts, cx);
+            let ready = accounts.update(cx, |accounts, _| {
+                matches!(
+                    accounts.avatar(bot_avatar_key.clone()),
+                    crate::app::avatar::AvatarState::Ready(_)
+                ) && matches!(
+                    accounts.avatar(human_avatar_key.clone()),
+                    crate::app::avatar::AvatarState::Ready(_)
+                )
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(accounts.update(cx, |accounts, _| {
+            matches!(
+                accounts.avatar(bot_avatar_key.clone()),
+                crate::app::avatar::AvatarState::Ready(_)
+            ) && matches!(
+                accounts.avatar(human_avatar_key.clone()),
+                crate::app::avatar::AvatarState::Ready(_)
+            )
+        }));
+        pump(&accounts, cx);
+        cx.run_until_parked();
+
+        assert_timeline_geometry(
+            cx,
+            "issue-detail-body",
+            &[
+                timeline_row!("issue-event-labeled-labeled:860"),
+                timeline_row!("issue-comment-861"),
+                timeline_row!("issue-comment-862"),
+                timeline_row!("issue-comment-863"),
+                timeline_row!("issue-event-closed-closed:864"),
+            ],
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "issue-event-labeled-labeled:860-circle",
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "issue-event-closed-closed:864-circle",
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "issue-detail-author-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "issue-comment-861-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "issue-comment-862-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "issue-comment-863-avatar",
+            false,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+
+        let issue_comment_body = cx.debug_bounds("issue-comment-861-body").unwrap();
+        let issue_comment_block = shell
+            .read_with(cx, |shell, cx| {
+                shell
+                    .issue_detail_for_test(cx)
+                    .and_then(|view| view.read(cx).comment_first_block_bounds(861, cx))
+            })
+            .expect("painted one-line Issue comment block");
+        let top_pad = issue_comment_block.top() - issue_comment_body.top();
+        let bottom_pad = issue_comment_body.bottom() - issue_comment_block.bottom();
+        assert!(
+            top_pad >= gpui::px(crate::ui::work_item_chips::COMMENT_BODY_VERTICAL_PADDING),
+            "Issue one-line comment top padding ({top_pad:?}) must reflect the vertical padding increment in {mode:?}"
+        );
+        assert!(
+            bottom_pad >= gpui::px(crate::ui::work_item_chips::COMMENT_BODY_VERTICAL_PADDING),
+            "Issue one-line comment bottom padding ({bottom_pad:?}) must reflect the vertical padding increment in {mode:?}"
+        );
+
+        // 2. PR #27 with GraphQL Bot header author (no `[bot]` suffix), shared timeline nodes, bots & human.
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 27,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-conversation-author-avatar");
+        wait_for_bounds(cx, "pr-comment-861-avatar");
+        wait_for_bounds(cx, "pr-comment-862-avatar");
+        wait_for_bounds(cx, "pr-comment-863-avatar");
+        cx.run_until_parked();
+
+        assert_timeline_geometry(
+            cx,
+            "pr-conversation-body",
+            &[
+                timeline_row!("pr-event-labeled-labeled:860"),
+                timeline_row!("pr-comment-861"),
+                timeline_row!("pr-comment-862"),
+                timeline_row!("pr-comment-863"),
+                timeline_row!("pr-event-closed-closed:864"),
+            ],
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "pr-event-labeled-labeled:860-circle",
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "pr-event-closed-closed:864-circle",
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "pr-conversation-author-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "pr-comment-861-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "pr-comment-862-avatar",
+            true,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+        assert_avatar_quad_shape_and_backing(
+            cx,
+            "pr-comment-863-avatar",
+            false,
+            crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Md),
+        );
+
+        let pr_comment_body = cx.debug_bounds("pr-comment-861-body").unwrap();
+        let pr_comment_block = shell
+            .read_with(cx, |shell, cx| {
+                shell
+                    .pull_request_conversation_for_test(cx)
+                    .and_then(|view| view.read(cx).comment_first_block_bounds(861, cx))
+            })
+            .expect("painted one-line PR comment block");
+        let pr_top_pad = pr_comment_block.top() - pr_comment_body.top();
+        let pr_bottom_pad = pr_comment_body.bottom() - pr_comment_block.bottom();
+        assert!(
+            pr_top_pad >= gpui::px(crate::ui::work_item_chips::COMMENT_BODY_VERTICAL_PADDING),
+            "PR one-line comment top padding ({pr_top_pad:?}) must reflect the vertical padding increment in {mode:?}"
+        );
+        assert!(
+            pr_bottom_pad >= gpui::px(crate::ui::work_item_chips::COMMENT_BODY_VERTICAL_PADDING),
+            "PR one-line comment bottom padding ({pr_bottom_pad:?}) must reflect the vertical padding increment in {mode:?}"
+        );
+    }
 }
 
 /// Native DirectWrite shaping for the mixed Chinese/Latin commit subject.

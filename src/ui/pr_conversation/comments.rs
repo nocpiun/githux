@@ -11,7 +11,9 @@ use crate::data::pr_conversation::{LiveComments, Refresh};
 use crate::domain::{error::GitHubError, issue_detail::IssueDetailError};
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::ui::{
-    compact_status, detail_timeline::render_timeline, issue_detail::controller::CommentsRequest,
+    compact_status,
+    detail_timeline::{TimelineNavigation, render_timeline},
+    issue_detail::controller::CommentsRequest,
 };
 
 use super::{CommentRead, CommentsRequestMode, ConversationAction, ConversationView};
@@ -212,19 +214,26 @@ impl ConversationView {
                             .get(&key)
                             .map(|(_, reader)| reader.clone())
                     },
-                    move |login| {
+                    move |destination| {
                         let weak = weak.clone();
                         let context = context.clone();
                         Rc::new(move |window, cx| {
                             let _ = weak.update(cx, |view, cx| {
-                                view.emit_action(
-                                    ConversationAction::Author {
-                                        context: context.clone(),
-                                        login: login.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                )
+                                let action = match &destination {
+                                    TimelineNavigation::Author(login) => {
+                                        ConversationAction::Author {
+                                            context: context.clone(),
+                                            login: login.clone(),
+                                        }
+                                    }
+                                    TimelineNavigation::Reference(target) => {
+                                        ConversationAction::Reference {
+                                            context: context.clone(),
+                                            target: target.clone(),
+                                        }
+                                    }
+                                };
+                                view.emit_action(action, window, cx);
                             });
                         })
                     },

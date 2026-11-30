@@ -177,13 +177,21 @@ fn containers_emphasis_links_and_pictures_keep_their_semantics() {
     assert_eq!(picture.0, "项目徽标");
     assert_eq!(picture.1, "https://example.com/logo.png");
 
-    let summary = find_paragraph(&doc.blocks, "展开说明");
+    let (summary, default_open, details_body) = semantic_blocks(&doc.blocks)
+        .into_iter()
+        .find_map(|block| match block {
+            Block::Details {
+                summary,
+                default_open,
+                body,
+                ..
+            } => Some((summary, *default_open, body)),
+            _ => None,
+        })
+        .expect("the HTML details element is a disclosure block");
+    assert!(!default_open);
     assert_eq!(summary.text, "展开说明");
-    assert!(
-        summary.styles.contains(&(0..12, Style::Strong)),
-        "{summary:?}"
-    );
-    let body = find_paragraph(&doc.blocks, "内部段落");
+    let body = find_paragraph(details_body, "内部段落");
     assert!(body.styles.contains(&(16..20, Style::Code)), "{body:?}");
 }
 

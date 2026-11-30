@@ -19,6 +19,7 @@ use crate::domain::issue_detail::{
     IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineEntry,
     extend_timeline,
 };
+use crate::domain::reactions::Reactions;
 use crate::domain::repository::{RepositoryError, RepositoryLocator};
 use crate::github::{
     GitHubClient,
@@ -46,6 +47,8 @@ struct IssueSnapshotDto {
     state_reason: Option<IssueStateReason>,
     author: Option<IssueAuthor>,
     body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    reactions: Reactions,
     comments_count: u64,
     labels: Vec<IssueLabel>,
     created_at: String,
@@ -66,6 +69,7 @@ impl IssueSnapshotDto {
             state_reason: detail.state_reason.clone(),
             author: detail.author.clone(),
             body: detail.body.clone(),
+            reactions: detail.reactions.clone(),
             comments_count: detail.comments_count,
             labels: detail.labels.clone(),
             created_at: detail.created_at.clone(),
@@ -87,6 +91,7 @@ impl IssueSnapshotDto {
             state_reason: self.state_reason,
             author: self.author,
             body: self.body,
+            reactions: self.reactions,
             comments_count: self.comments_count,
             labels: self.labels,
             created_at: self.created_at,

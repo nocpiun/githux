@@ -130,6 +130,7 @@ impl ProfileView {
                     image: self.avatar.clone(),
                     name: &display,
                     slot: crate::ui::avatar::AvatarSlot::Rems(gpui::rems(84.0 / 16.0)),
+                    shape: crate::ui::avatar::AvatarShape::Circle,
                 },
                 cx,
             ))
