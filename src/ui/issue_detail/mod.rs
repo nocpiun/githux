@@ -219,6 +219,9 @@ impl IssueDetailView {
         if !active {
             self.shutdown_activity(cx);
         } else {
+            if self.controller.has_commit_author_reads() {
+                self.ensure_drain_task(cx);
+            }
             if !self.controller.issue_loaded && !self.controller.issue_busy {
                 self.request_issue(self.controller.issue.is_none(), cx);
             } else if self.controller.comments_busy.is_none()
@@ -330,6 +333,7 @@ impl IssueDetailView {
                     .update(cx, |view, cx| {
                         view.drain_inbox(cx);
                         let has_pending = view.controller.is_busy()
+                            || view.controller.has_commit_author_reads()
                             || !view.inbox.lock().expect("issue detail inbox").is_empty();
                         if !has_pending {
                             view.drain_task = None;
@@ -376,11 +380,19 @@ impl IssueDetailView {
                     changed
                 }
                 Reply::Comments { request, refresh } => {
+                    if self.controller.reading_is_authorized()
+                        && let Ok(live) = &refresh.result
+                    {
+                        self.controller
+                            .load_commit_authors(&request, &live.page, &self.executor);
+                    }
                     self.controller.finish_issue_comments(&request, refresh)
                 }
             };
         }
-        changed | self.controller.enforce_cache_authorization()
+        changed
+            | self.controller.enforce_cache_authorization()
+            | self.controller.drain_commit_authors()
     }
 
     fn dispatch_issue(&mut self, request: IssueRequest, read_cache: bool, cx: &mut Context<Self>) {

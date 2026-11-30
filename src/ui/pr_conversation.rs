@@ -306,7 +306,8 @@ impl ConversationView {
                     .update(|window, cx| {
                         view.update(cx, |view, cx| {
                             view.drain_reads(window, cx);
-                            let pending = view.is_refreshing();
+                            let pending =
+                                view.is_refreshing() || view.comments.has_commit_author_reads();
                             if !pending {
                                 view.drain_task = None;
                             }
@@ -344,6 +345,13 @@ impl ConversationView {
                 window,
                 cx,
             );
+        }
+        if self.is_current() && self.cache_is_authorized() {
+            if self.comments.drain_commit_authors() {
+                cx.notify();
+            }
+        } else {
+            self.comments.cancel_commit_authors();
         }
     }
 
@@ -449,6 +457,7 @@ impl ConversationView {
         self.cached_comments_partial = None;
         self.comment_collection = None;
         self.comments.cancel_all();
+        self.comments.cancel_commit_authors();
         self.comment_task = None;
         self.comments.activity.clear();
         self.comments.comments_loaded = false;

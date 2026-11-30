@@ -4,6 +4,8 @@
 //! failure never erases the issue body, and a background refresh keeps the currently displayed
 //! body and comments visible until the new response settles.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use crate::data::issue_detail::{
     CachedReading, IssueDetailSession, LiveComments, LiveIssue, ReadingScope, Refresh,
 };
@@ -13,8 +15,12 @@ use crate::domain::issue_detail::{
     IssueCommentsCursor, IssueCommentsPage, IssueDetail, IssueDetailError, IssueLocator,
     TimelineEntry, extend_timeline,
 };
-use crate::github::issue_detail::IssueDetailLimits;
+use crate::github::issue_detail::{
+    IssueDetailLimits,
+    commit_authors::{CommitAuthors, CommitIdentity},
+};
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
+use crate::network::executor::BackgroundExecutor;
 use crate::storage::cache::CacheAuthorization;
 
 /// Provenance of the currently displayed issue snapshot.
@@ -111,6 +117,17 @@ impl CommentsRequest {
     }
 }
 
+struct CommitAuthorRead {
+    cancel: CancellationTokenSource,
+    reply: Receiver<Option<Scoped<CommitAuthors>>>,
+}
+
+impl Drop for CommitAuthorRead {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub struct Controller {
     session: IssueDetailSession,
     pub locator: IssueLocator,
@@ -124,6 +141,7 @@ pub struct Controller {
     issue_cancel: Option<CancellationTokenSource>,
 
     pub activity: Vec<TimelineEntry>,
+    commit_author_reads: Vec<CommitAuthorRead>,
     pub comments_origin: IssueOrigin,
     pub comments_loaded: bool,
     pub comments_next: Option<IssueCommentsCursor>,
@@ -152,6 +170,7 @@ impl Controller {
             issue_generation: 0,
             issue_cancel: None,
             activity: Vec::new(),
+            commit_author_reads: Vec::new(),
             comments_origin: IssueOrigin::Network,
             comments_loaded: false,
             comments_next: None,
@@ -210,6 +229,7 @@ impl Controller {
     }
 
     fn clear_comments(&mut self) {
+        self.cancel_commit_authors();
         self.activity.clear();
         self.comments_loaded = false;
         self.comments_next = None;
@@ -494,6 +514,85 @@ impl Controller {
             }
         }
         true
+    }
+
+    pub(crate) fn load_commit_authors(
+        &mut self,
+        request: &CommentsRequest,
+        page: &Scoped<IssueCommentsPage>,
+        executor: &BackgroundExecutor,
+    ) {
+        if !self.matches_comments(request) || &page.context != self.context() {
+            return;
+        }
+        if request.mode == CommentsRequestMode::Replace {
+            self.cancel_commit_authors();
+        }
+        let commits: Vec<_> = page
+            .value
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TimelineEntry::Event(event) => CommitIdentity::from_event(event),
+                TimelineEntry::Comment(_) => None,
+            })
+            .collect();
+        if commits.is_empty() {
+            return;
+        }
+        let (token, cancel) = CancellationToken::new();
+        let (send, reply) = mpsc::channel();
+        let session = self.session.clone();
+        if executor
+            .spawn(async move {
+                let _ = send.send(session.read_commit_authors(commits, token).await);
+            })
+            .is_ok()
+        {
+            self.commit_author_reads
+                .push(CommitAuthorRead { cancel, reply });
+        }
+    }
+
+    pub(crate) fn has_commit_author_reads(&self) -> bool {
+        !self.commit_author_reads.is_empty()
+    }
+
+    pub(crate) fn cancel_commit_authors(&mut self) {
+        self.commit_author_reads.clear();
+    }
+
+    pub(crate) fn drain_commit_authors(&mut self) -> bool {
+        if !self.current() || !self.reading_is_authorized() {
+            self.cancel_commit_authors();
+            return false;
+        }
+        let mut authors = CommitAuthors::new();
+        let context = self.context().clone();
+        self.commit_author_reads
+            .retain(|read| match read.reply.try_recv() {
+                Err(TryRecvError::Empty) => true,
+                Ok(Some(reply)) if reply.context == context => {
+                    authors.extend(reply.value);
+                    false
+                }
+                _ => false,
+            });
+        if authors.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for entry in &mut self.activity {
+            if let TimelineEntry::Event(event) = entry
+                && let Some(identity) = CommitIdentity::from_event(event)
+                && let Some(author) = authors.get(&identity)
+                && event.actor.as_ref() != Some(author)
+            {
+                event.actor = Some(author.clone());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// True only after the activity endpoint confirms an empty timeline.

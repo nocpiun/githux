@@ -731,6 +731,31 @@ impl IssueDetailSession {
         }
     }
 
+    pub(crate) async fn read_commit_authors(
+        &self,
+        commits: Vec<issue_detail::commit_authors::CommitIdentity>,
+        cancel: CancellationToken,
+    ) -> Option<Scoped<issue_detail::commit_authors::CommitAuthors>> {
+        use crate::domain::profile::ProfileError;
+
+        let client = self.repository.client();
+        let reply = self
+            .repository
+            .read(cancel.clone(), |pat, cancel| async move {
+                issue_detail::commit_authors::fetch(&client, &pat, commits, cancel).await
+            })
+            .await;
+        if let Err(ProfileError::GitHub(GitHubError::Unauthorized)) = &reply {
+            let _ = self
+                .repository
+                .service()
+                .credential_rejected(self.context())
+                .await;
+        }
+        self.check(&cancel).ok()?;
+        reply.ok()
+    }
+
     async fn reject_credential<T>(&self, response: &Result<T, IssueDetailError>) {
         if matches!(
             response,

@@ -8,6 +8,8 @@
 //! Pull-request payloads returned by GitHub's issues endpoint (`pull_request: Some(_)`) are
 //! rejected as [`IssueDetailError::NotAnIssue`].
 
+pub(crate) mod commit_authors;
+
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -15,8 +17,8 @@ use crate::auth::token::Pat;
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
     IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail,
-    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineEntry,
-    TimelineEvent, TimelineEventIdentity, extend_timeline,
+    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineCommit,
+    TimelineEntry, TimelineEvent, TimelineEventIdentity, extend_timeline,
 };
 use crate::github::{
     client::GitHubClient,
@@ -313,9 +315,13 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
     };
-    let actor = serde_json::from_value(raw[if review { "user" } else { "actor" }].clone())
-        .ok()
-        .and_then(map_author);
+    let actor = if commit {
+        None
+    } else {
+        serde_json::from_value(raw[if review { "user" } else { "actor" }].clone())
+            .ok()
+            .and_then(map_author)
+    };
     let occurred_at = if review {
         text(&raw["submitted_at"])
     } else if commit {
@@ -331,9 +337,9 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
             .or_else(|| text(&raw["requested_team"]["slug"])),
         "cross-referenced" => text(&raw["source"]["issue"]["title"]),
         "renamed" => text(&raw["rename"]["to"]),
-        "committed" => {
-            text(&raw["message"]).and_then(|message| message.lines().next().map(str::to_owned))
-        }
+        "committed" => text(&raw["message"])
+            .and_then(|message| message.lines().next().map(str::trim).map(str::to_owned))
+            .filter(|subject| !subject.is_empty()),
         _ => None,
     };
     let upstream_id = text(&raw["node_id"])
@@ -361,6 +367,10 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
         },
         state_reason: raw["state_reason"].as_str().map(IssueStateReason::parse),
         body: if review { text(&raw["body"]) } else { None },
+        commit: commit.then(|| TimelineCommit {
+            oid: text(&raw["sha"]),
+            verified: raw["verification"]["verified"].as_bool(),
+        }),
     }
 }
 
@@ -825,6 +835,13 @@ mod tests {
         assert_eq!(commit.occurred_at.as_deref(), Some("2026-10-31T12:00:00Z"));
         assert_eq!(commit.actor_name.as_deref(), Some("Git author"));
         assert_eq!(commit.detail.as_deref(), Some("Commit subject"));
+        assert_eq!(commit.commit.as_ref().unwrap().verified, None);
+        let mut legacy = serde_json::to_value(commit).unwrap();
+        legacy.as_object_mut().unwrap().remove("commit");
+        let legacy: TimelineEvent = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.commit.is_none());
+        assert_eq!(legacy.actor_name, commit.actor_name);
+        assert_eq!(legacy.detail, commit.detail);
         assert!(unknown.occurred_at.is_none());
         assert_eq!(review.actor.as_ref().unwrap().login, "reviewer");
         assert_eq!(review.review_state.as_deref(), Some("approved"));
@@ -832,6 +849,49 @@ mod tests {
         assert_eq!(merge.actor.as_ref().unwrap().login, "merger");
         assert!(ghost.author.is_none() && ghost.created_at.is_empty());
         assert!(second.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn attaches_linked_authors_only_to_matching_commits_in_the_batch() {
+        const SHA: &str = "71184f0db25036a80ad080bf4564b3e728486fe2";
+        let requests: Vec<_> = ["exact", "wrong-oid", "denied", "unlinked"]
+            .into_iter()
+            .map(|id| {
+                let raw =
+                    serde_json::json!({"node_id": id, "sha": SHA, "author": {"name": "Git name"}});
+                commit_authors::CommitIdentity::from_event(&timeline_event(&raw, "committed", 1, 0))
+                    .unwrap()
+            })
+            .collect();
+        let author = serde_json::json!({"user": {
+            "login": "github-actions[bot]", "databaseId": 41898282,
+            "avatarUrl": "https://avatars.githubusercontent.com/in/15368?v=4"
+        }});
+        let reply = serde_json::json!({
+            "data": {"nodes": [
+                {"id": "exact", "oid": SHA, "author": author},
+                {"id": "wrong-oid", "oid": "1111111111111111111111111111111111111111", "author": author},
+                {"id": "denied", "oid": SHA, "author": author},
+                {"id": "unlinked", "oid": SHA, "author": {"user": null}}
+            ]},
+            "errors": [{"type": "FORBIDDEN", "path": ["nodes", 2, "author"]}]
+        });
+        let gh = client(MockTransport::new(vec![Ok(json_response(
+            200,
+            &reply.to_string(),
+            &[],
+        ))]));
+        let authors = commit_authors::fetch(&gh, &pat(), requests, CancellationToken::default())
+            .await
+            .unwrap();
+        assert_eq!(authors.len(), 1);
+        let author = authors.values().next().unwrap();
+        assert_eq!(author.id, Some(41898282));
+        assert_eq!(author.login, "github-actions[bot]");
+        assert_eq!(
+            author.avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/in/15368?v=4")
+        );
     }
 
     #[tokio::test]
