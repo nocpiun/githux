@@ -259,6 +259,13 @@ impl TabUnderline {
     pub(crate) fn painted(&self) -> Option<Bounds<Pixels>> {
         self.shared.borrow().painted
     }
+
+    /// The bounds one tab's probe last reported, so a test can tell the tab's own box apart from
+    /// the band derived from it.
+    #[cfg(test)]
+    pub(crate) fn measured(&self, index: usize) -> Option<Bounds<Pixels>> {
+        self.shared.borrow().measured.get(index).copied().flatten()
+    }
 }
 
 /// The one label layout: a real-weight line over a hidden active-weight sizer.

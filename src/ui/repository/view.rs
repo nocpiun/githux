@@ -53,53 +53,35 @@ pub(super) fn render(
         window.request_animation_frame();
     }
     let header = header(page, window, cx);
-    let tabs = tab_strip(page, cx);
+    let tabs = tab_strip(page, window, cx);
     let browsing = page.selected_branch().is_some();
     let body: AnyElement = match page.tab() {
         RepositoryTab::Issues => page.render_issues(window, cx),
         RepositoryTab::PullRequests => page.render_pulls(window, cx),
-        RepositoryTab::Code => {
-            let content = match page.error().cloned() {
-                // A page-level failure replaces the browsing area: an empty tree
-                // would read as "no files", which a failed read never proves.
-                Some(error) if !browsing => {
-                    failure_panel("repository-error", &error, page.is_active(), false, cx)
-                }
-                _ => {
-                    let tree = tree_column(page, rows, window, cx);
-                    let reader = reader_column(page, cx);
-                    div()
-                        .debug_selector(|| "repository-body".to_string())
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .w_full()
-                        .overflow_hidden()
-                        .child(tree)
-                        .child(reader)
-                        .into_any_element()
-                }
-            };
-            if browsing {
-                // The branch selector scopes exactly this content, so it lives in a Code toolbar
-                // instead of the tab strip: it is absent on every other tab and cannot wrap under
-                // the tabs and cut through their underline at narrow widths.
+        // Code is the only branch-scoped tab, and its selector is trailing in the tab strip, so the
+        // browsing area itself starts at the Files/Reader headers: no row exists only for it.
+        RepositoryTab::Code => match page.error().cloned() {
+            // A page-level failure replaces the browsing area: an empty tree
+            // would read as "no files", which a failed read never proves.
+            Some(error) if !browsing => {
+                failure_panel("repository-error", &error, page.is_active(), false, cx)
+            }
+            _ => {
+                let tree = tree_column(page, rows, window, cx);
+                let reader = reader_column(page, cx);
                 div()
-                    .debug_selector(|| "repository-code".to_string())
+                    .debug_selector(|| "repository-body".to_string())
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .w_full()
-                    .child(code_toolbar(page, cx))
-                    .child(content)
+                    .overflow_hidden()
+                    .child(tree)
+                    .child(reader)
                     .into_any_element()
-            } else {
-                content
             }
-        }
+        },
         _ => div()
             .debug_selector(|| "repository-tab-empty".to_string())
             .flex_1()
@@ -107,9 +89,31 @@ pub(super) fn render(
             .w_full()
             .into_any_element(),
     };
+    // The page measures itself rather than trusting the window: the shell's sidebar and island
+    // insets mean the page is narrower than the viewport. The width only selects the compact
+    // branch control, so a one-frame-old value never changes what is drawn in the strip.
+    let weak = cx.weak_entity();
+    let measure = gpui::canvas(
+        move |bounds, window, cx| {
+            let width = f32::from(bounds.size.width);
+            let weak = weak.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = weak.update(cx, |page, cx| {
+                    if (page.width - width).abs() > 0.5 {
+                        page.width = width;
+                        cx.notify();
+                    }
+                });
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
     div()
         .id("repository-page-root")
         .debug_selector(|| "repository-page-root".to_string())
+        .relative()
         .flex()
         .flex_col()
         .size_full()
@@ -117,6 +121,7 @@ pub(super) fn render(
         .bg(background)
         .text_color(foreground)
         .text_size(text_size)
+        .child(measure)
         .child(header)
         .children(
             page.overview()
@@ -517,250 +522,292 @@ fn repository_actions(
         .into_any_element()
 }
 
-/// Branch selection belongs to the Code content it scopes, not to every tab's
-/// header. Keeping it out of the tab strip also keeps that strip single-line at
-/// narrow widths, so the active tab's underline never wraps through the header.
-fn code_toolbar(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
+/// The width of the branch selector as the section tabs' trailing accessory.
+const BRANCH_ACCESSORY_WIDTH: f32 = 220.0;
+/// Its compact width once the page is too narrow for a full-width selector beside five tab labels.
+const BRANCH_ACCESSORY_COMPACT_WIDTH: f32 = 132.0;
+/// Below this page width the branch selector is drawn compact.
+pub(super) const NARROW_SECTION_TABS: f32 = 760.0;
+
+/// The branch selector, drawn as the section tabs' trailing accessory.
+///
+/// Only Code is branch-scoped, so this is built only while Code is selected and is absent on every
+/// branch-independent tab. It shares the tabs' single row and baseline: an incomplete branch list
+/// and a retained cached listing are compact marks whose full sentence lives in the tooltip and
+/// accessible name, not extra text rows that would push the tabs' underline off the strip border.
+/// Loading, the enumerating failure and its one scoped retry keep their place in the same slot.
+fn branch_accessory(
+    page: &RepositoryPage,
+    compact: bool,
+    cx: &mut Context<RepositoryPage>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = theme.colors.clone();
+    let small = theme.text_size(TextSize::Xs);
+    let width = if compact {
+        BRANCH_ACCESSORY_COMPACT_WIDTH
+    } else {
+        BRANCH_ACCESSORY_WIDTH
+    };
+    let slot: AnyElement = match page.branches() {
+        None => {
+            let retry = cx.weak_entity();
+            let error = page.branches_error().cloned();
+            let loading = page.branches_loading;
+            let retry = (!loading).then_some(move |_: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = retry.update(cx, |page, cx| page.retry_branches(cx));
+            });
+            div()
+                .debug_selector(|| "repository-branch-unavailable".to_string())
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_none()
+                .w(px(width))
+                .min_w_0()
+                .text_size(small)
+                .text_color(colors.fg_subtle)
+                .children(page.selected_branch().map(|branch| {
+                    div()
+                        .debug_selector(|| "repository-branch-fallback".to_string())
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(Ellipsis::new(format!("branch {branch}")))
+                }))
+                .children(error.map(|error| {
+                    crate::ui::compact_status::failed(
+                        "repository-retry-branches",
+                        "Branch list unavailable",
+                        error.title.clone(),
+                        retry,
+                        Some("repository-retry-branches"),
+                        cx,
+                    )
+                }))
+                .when(
+                    page.selected_branch().is_none() && page.branches_error().is_none(),
+                    |row| {
+                        row.child(crate::ui::compact_status::loading(
+                            "repository-branches-loading",
+                            "Loading branches…",
+                            cx,
+                        ))
+                    },
+                )
+                .into_any_element()
+        }
+        Some(branches) => {
+            let choices: Vec<Choice> = branches
+                .branches
+                .iter()
+                .map(|branch| {
+                    Choice::new(
+                        branch.name.as_str().to_string(),
+                        branch.name.as_str().to_string(),
+                    )
+                })
+                .collect();
+            let control: AnyElement = if choices.is_empty() {
+                div()
+                    .debug_selector(|| "repository-branch-empty".to_string())
+                    .text_size(small)
+                    .text_color(colors.fg_subtle)
+                    .child(if branches.completeness == Completeness::Complete {
+                        "No branches"
+                    } else {
+                        "No branches in the partial result"
+                    })
+                    .into_any_element()
+            } else {
+                let entity = cx.entity().downgrade();
+                let mut select = Select::new("repository-branch", choices)
+                    .label("Branch")
+                    .size(ControlSize::Sm);
+                if let Some(current) = page.selected_branch() {
+                    select = select.selected(current.to_string());
+                }
+                select
+                    .on_change(move |value: &SharedString, _, cx| {
+                        let value = value.to_string();
+                        let _ = entity.update(cx, |page, cx| page.select_branch(&value, cx));
+                    })
+                    .into_any_element()
+            };
+            div()
+                .id("repository-branch-container")
+                .tooltip(ui_tooltip(
+                    page.selected_branch().unwrap_or("Branch").to_string(),
+                ))
+                .debug_selector(|| "repository-branch".to_string())
+                .flex()
+                .flex_col()
+                .items_start()
+                .flex_none()
+                .w(px(width))
+                .min_w_0()
+                .child(control)
+                .into_any_element()
+        }
+    };
+    let incomplete = page.branches().and_then(|branches| {
+        incompleteness_note(&branches.completeness).map(|reason| {
+            let label = format!(
+                "Incomplete branch list ({} shown): {reason}. This is not the full set.",
+                branches.branches.len()
+            );
+            div()
+                .id("repository-branches-incomplete")
+                .debug_selector(|| "repository-branches-incomplete".to_string())
+                .role(gpui::Role::Image)
+                .aria_label(label.clone())
+                .tooltip(ui_tooltip(label))
+                .flex_none()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(IconSize::Xs)
+                        .color(colors.warning),
+                )
+                .into_any_element()
+        })
+    });
+    // A retained snapshot is a mark, not a second control row. `cached_region` (used by the Code
+    // columns) carries the age plus a full "Retry branches" button and wraps; beside the tabs that
+    // would widen the accessory at narrow widths and could wrap it, lifting the tabs' underline off
+    // the baseline. The strip therefore keeps the same information as one bounded, non-wrapping
+    // line: the cached age (clipped, with the exact sentence in its aria label and tooltip) and the
+    // shared compact retry mark, whose mouse/Enter/Space retries the branch list once.
+    let cached = page.cache_failures[1].then(|| {
+        let age = page
+            .branches_provenance()
+            .filter(|provenance| provenance.origin == RepositoryCacheOrigin::Snapshot)
+            .map(|provenance| super::format_sync_age(provenance.verified_at_ms));
+        let retry = cx.weak_entity();
+        let reason = page
+            .branches_error()
+            .map_or("Refresh failed", |error| error.title.as_str())
+            .to_string();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink(1.0)
+            .min_w_0()
+            .child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .max_w(px(104.0))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(crate::ui::compact_status::cached(
+                        "repository-branches-cached",
+                        age,
+                        cx,
+                    )),
+            )
+            .child(crate::ui::compact_status::failed(
+                "repository-refresh-branches",
+                "Branches refresh failed",
+                reason,
+                Some(move |_: &mut gpui::Window, cx: &mut gpui::App| {
+                    let _ = retry.update(cx, |page, cx| page.retry_branches(cx));
+                }),
+                Some("repository-refresh-branches"),
+                cx,
+            ))
+            .into_any_element()
+    });
     div()
-        .debug_selector(|| "repository-code-toolbar".to_string())
+        .debug_selector(|| "repository-branch-accessory".to_string())
         .flex()
         .items_center()
         .gap_2()
         .flex_none()
-        .w_full()
         .min_w_0()
-        .px_5()
-        .pb_2()
-        .child(branch_picker(page, cx))
+        // The accessory never wraps and never draws outside the strip: its own marks shrink and
+        // clip first, so the five tab labels keep the remaining width.
+        .overflow_hidden()
+        .child(slot)
+        .children(incomplete)
+        .children(cached)
         .into_any_element()
 }
 
-/// The branch picker, plus an honest line about incomplete branch listings.
-fn branch_picker(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
-    let theme = cx.theme();
-    let colors = theme.colors.clone();
-    let small = theme.text_size(TextSize::Xs);
-    let Some(branches) = page.branches() else {
-        let retry = cx.weak_entity();
-        let error = page.branches_error().cloned();
-        let loading = page.branches_loading;
-        let retry = (!loading).then_some(move |_: &mut gpui::Window, cx: &mut gpui::App| {
-            let _ = retry.update(cx, |page, cx| page.retry_branches(cx));
-        });
-        return div()
-            .debug_selector(|| "repository-branch-unavailable".to_string())
-            .flex()
-            .items_center()
-            .gap_1()
-            .flex_none()
-            .w(px(220.0))
-            .text_size(small)
-            .text_color(colors.fg_subtle)
-            .children(page.selected_branch().map(|branch| {
-                div()
-                    .debug_selector(|| "repository-branch-fallback".to_string())
-                    .child(format!("branch {branch}"))
-            }))
-            .children(error.map(|error| {
-                crate::ui::compact_status::failed(
-                    "repository-retry-branches",
-                    "Branch list unavailable",
-                    error.title.clone(),
-                    retry,
-                    Some("repository-retry-branches"),
-                    cx,
-                )
-            }))
-            .when(
-                page.selected_branch().is_none() && page.branches_error().is_none(),
-                |row| {
-                    row.child(crate::ui::compact_status::loading(
-                        "repository-branches-loading",
-                        "Loading branches…",
-                        cx,
-                    ))
-                },
-            )
-            .into_any_element();
-    };
-    let choices: Vec<Choice> = branches
-        .branches
-        .iter()
-        .map(|branch| {
-            Choice::new(
-                branch.name.as_str().to_string(),
-                branch.name.as_str().to_string(),
-            )
-        })
-        .collect();
-    let note = incompleteness_note(&branches.completeness).map(|reason| {
-        div()
-            .debug_selector(|| "repository-branches-incomplete".to_string())
-            .text_size(small)
-            .text_color(colors.warning)
-            .child(format!(
-                "Incomplete branch list ({} shown): {reason}. This is not the full set.",
-                branches.branches.len()
-            ))
-    });
-    let select: AnyElement = if choices.is_empty() {
-        div()
-            .debug_selector(|| "repository-branch-empty".to_string())
-            .text_size(small)
-            .text_color(colors.fg_subtle)
-            .child(if branches.completeness == Completeness::Complete {
-                "No branches"
-            } else {
-                "No branches in the partial result"
-            })
-            .into_any_element()
-    } else {
-        let entity = cx.entity().downgrade();
-        let mut select = Select::new("repository-branch", choices)
-            .label("Branch")
-            .size(ControlSize::Sm);
-        if let Some(current) = page.selected_branch() {
-            select = select.selected(current.to_string());
-        }
-        select
-            .on_change(move |value: &SharedString, _, cx| {
-                let value = value.to_string();
-                let _ = entity.update(cx, |page, cx| page.select_branch(&value, cx));
-            })
-            .into_any_element()
-    };
-    div()
-        .id("repository-branch-container")
-        .tooltip(ui_tooltip(
-            page.selected_branch().unwrap_or("Branch").to_string(),
-        ))
-        .debug_selector(|| "repository-branch".to_string())
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap_1()
-        .flex_none()
-        .w(px(220.0))
-        .child(select)
-        .children(note)
-        .when(page.cache_failures[1], |row| {
-            row.child(cached_region(page, 1, "repository-branches-cached", cx))
-        })
-        .into_any_element()
-}
-
-/// The in-page content tabs. Only Code has content this round; the rest keep
-/// the confirmed names and draw nothing inside.
-fn tab_strip(page: &RepositoryPage, cx: &mut Context<RepositoryPage>) -> AnyElement {
-    let theme = cx.theme();
-    let colors = theme.colors.clone();
-    let border = colors.border;
-    let small = theme.text_size(TextSize::Sm);
+/// The page's own content tabs, drawn by the shared in-page strip: one row, one animated underline
+/// on the selected tab, and the Code branch selector as the pinned trailing accessory.
+fn tab_strip(
+    page: &RepositoryPage,
+    window: &Window,
+    cx: &mut Context<RepositoryPage>,
+) -> AnyElement {
     let active = page.tab();
-    // The branch selector is not part of the tab strip: only Code is branch-scoped and it draws
-    // its own toolbar inside the Code content. The strip therefore no longer needs a picker slot.
-    // The band is the shared strip presentation: the selected tab only supplies its measured
-    // bounds, so a change moves and resizes one object instead of swapping two.
     let active_index = RepositoryTab::ALL
         .iter()
         .position(|tab| *tab == active)
         .unwrap_or(0);
-    let band = page.tab_underline.layer(
-        active_index,
-        colors.accent,
-        cx.theme().reduced_motion || cx.reduce_motion(),
-        page.now_ms(),
-    );
-    let tabs: Vec<AnyElement> = RepositoryTab::ALL
+    let items: Vec<crate::ui::content_tabs::Item> = RepositoryTab::ALL
         .iter()
         .enumerate()
         .map(|(index, &tab)| {
-            let entity = cx.entity().downgrade();
-            let is_active = tab == active;
-            let fg = if is_active {
-                colors.fg
-            } else {
-                colors.fg_muted
+            let count = match tab {
+                RepositoryTab::Issues => page
+                    .extras
+                    .counts
+                    .as_ref()
+                    .and_then(|counts| counts.issues.as_ref().ok()),
+                RepositoryTab::PullRequests => page
+                    .extras
+                    .counts
+                    .as_ref()
+                    .and_then(|counts| counts.pull_requests.as_ref().ok()),
+                _ => None,
             };
-            div()
-                .id(SharedString::from(format!("repository-tab-{}", tab.id())))
-                .debug_selector(move || format!("repository-tab-{}", tab.id()))
-                .relative()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink(1.0)
-                .min_w_0()
-                .px_2()
-                .py_2()
-                .cursor_pointer()
-                .text_size(small)
-                .text_color(fg)
-                .hover(|style| style.text_color(colors.fg))
-                .child(Icon::new(tab.icon()).size(IconSize::Xs).color(fg))
-                // Width is the active-weight width in both states, so selecting a tab moves no
-                // neighbour and the shared band measures one stable box. The label truncates
-                // instead of wrapping the strip when the window is too narrow for every tab.
-                .child(crate::ui::tab_underline::TabUnderline::fitted_label(
-                    tab.label(),
-                    is_active,
-                ))
-                .children(
-                    match tab {
-                        RepositoryTab::Issues => page
-                            .extras
-                            .counts
-                            .as_ref()
-                            .and_then(|c| c.issues.as_ref().ok()),
-                        RepositoryTab::PullRequests => page
-                            .extras
-                            .counts
-                            .as_ref()
-                            .and_then(|c| c.pull_requests.as_ref().ok()),
-                        _ => None,
-                    }
-                    .map(|count| {
-                        div()
-                            .debug_selector(move || format!("repository-badge-{}", tab.id()))
-                            .child(Badge::new(count.to_string()))
-                    }),
-                )
-                // Invisible measurement only: it registers no hitbox, so the tab's cursor,
-                // hover, focus ring and click target are unchanged.
-                .child(page.tab_underline.probe(index))
-                .on_click(move |_, _, cx| {
-                    // A weak entity may already be released; nothing is left to notify.
-                    let _ = entity.update(cx, |page, cx| page.select_tab(tab, cx));
-                })
-                .into_any_element()
+            crate::ui::content_tabs::Item {
+                selector: format!("repository-tab-{}", tab.id()),
+                label: tab.label().into(),
+                icon: Some(tab.icon()),
+                trailing: count.map(|count| {
+                    let debug = format!("repository-badge-{}", tab.id());
+                    div()
+                        .debug_selector(move || debug.clone())
+                        .child(Badge::new(count.to_string()))
+                        .into_any_element()
+                }),
+                active: tab == active,
+                aria: format!("{} tab", tab.label()),
+                focus: page.tab_focus[index].clone(),
+            }
         })
         .collect();
-    div()
-        .debug_selector(|| "repository-tabs".to_string())
-        .flex()
-        .items_center()
-        .gap_2()
-        .flex_none()
-        .w_full()
-        .min_w_0()
-        .px_5()
-        .border_b_1()
-        .border_color(border)
-        .child(
-            // One line, no wrapping: the shared band sits on the selected tab's
-            // own bottom edge, which is also this strip's border. A wrapped strip
-            // would draw that underline between two tab rows instead.
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .children(tabs)
-                .child(band),
-        )
-        .into_any_element()
+    let on_select: crate::ui::content_tabs::OnSelect = {
+        let entity = cx.entity().downgrade();
+        Rc::new(move |index, _, cx| {
+            let Some(tab) = RepositoryTab::ALL.get(index).copied() else {
+                return;
+            };
+            let _ = entity.update(cx, |page, cx| page.select_tab(tab, cx));
+        })
+    };
+    let accessory = (active == RepositoryTab::Code && page.selected_branch().is_some())
+        .then(|| branch_accessory(page, page.tabs_are_narrow(window), cx));
+    crate::ui::content_tabs::render(
+        crate::ui::content_tabs::Tabs {
+            items,
+            active: active_index,
+            underline: page.tab_underline.clone(),
+            strip: crate::ui::content_tabs::Strip {
+                selector: "repository-tabs",
+                inset: 20.0,
+                divider: true,
+                accessory,
+            },
+            now_ms: page.now_ms(),
+            reduced: cx.theme().reduced_motion || cx.reduce_motion(),
+        },
+        on_select,
+        cx,
+    )
 }
 
 /// Both Code columns use the same border-box height, including room for the

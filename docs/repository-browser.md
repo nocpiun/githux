@@ -1,6 +1,6 @@
 # 仓库浏览页面（repository-browser）
 
-更新：2026-11-29（浏览器页结构：分支选择器移入 Code 工具栏、Tabs 单行；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
+更新：2026-11-30（分支选择器成为页内 Tabs 的尾部配件、移除独立选择器行；Tabs 改由共享 `ui::content_tabs` 绘制；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
 
 ## 统一页面与 overview 服务组合
 
@@ -119,6 +119,15 @@ let page = cx.new(|cx| {
 
 `cargo run --example repository` 在页面**之外**提供紧凑的场景下拉框、Reset 与 action 输出；这些脚手架不属于产品页面、不出现在 release binary。临时账户目录与合成凭据同样只存在于预览/测试。
 
+## 页内 Tabs 与分支选择器（2026-11-30）
+
+页内 Tabs 不再由仓库页自行拼装，也与 PR 详情页共用同一个控件 [`ui::content_tabs`](../src/ui/content_tabs.rs)：一行 tab（icon + label + 可选计数 pill）、一个共享动效下划线（[`ui::tab_underline`](../src/ui/tab_underline.rs)）落在选中 tab 自己的底边，以及一条 1px 基线。仓库页与 PR Conversation / Files changed 因此不再是两个形似的实现。调用方仍各自持有数据、选中状态与点击语义；共享模块只管呈现与键盘行为。
+
+- **分支选择器是 Tabs 的尾部配件，不是独立一行。** 之前 Code 内容上方有一整行只放选择器（标签条与 Files 表头之间），现已删除：`Code` 被选中且已解析出分支时，选择器作为 `Strip.accessory` 固定在 tab 行右端，浏览区（文件树/阅读器表头）直接从标签条基线开始。`Issues`/`Pull requests`/`Releases`/`Settings` 不含选择器，只返回目录意图的分支已消失时也不画。
+- **窄窗退化是收缩，不是换行。** 页面用自身实测宽度（`canvas` 报告 `RepositoryPage.width`，此前一帧用窗口宽度）判断：低于 `NARROW_SECTION_TABS = 760` 时选择器改为紧凑宽度 132（否则 220），tab 视口始终可收缩（标签以省略号结束），因此 tab 行永远单行，下划线不会落到两行之间。选择器仍完整可点、可键盘展开，tooltip 给出完整分支名。
+- **分支列表不完整与缓存回退改为紧凑标记。** 原先它们会在选择器下方各占一行文字，把选择器撑高、把下划线推离标签条边框。现在两者都收进配件行：不完整用 warning 图标 + `aria_label`/tooltip 的完整句子（`repository-branches-incomplete`），保留的缓存分支列表用 `compact_status::cached`（`repository-branches-cached`）。加载中与枚举失败仍使用同一槽位（`repository-branches-loading`、`repository-branch-fallback` + 单次 `repository-retry-branches`），因此一次失败不会凭空增加一行。
+- **交互契约不变**：选择分支仍经 `select_branch`（丢弃旧树/正文并重新解析固定快照），重试仍只重试分支枚举，切走再切回 Code 仍复核授权；渲染期不发请求。
+
 ## 验证
 
 页面测试（`tests/repository.rs` → `src/ui/repository/tests.rs`）与预览使用同一 fixture，覆盖：正常首屏（摘要、Code Tab、真实 README、真实路径单一选中、无伪文件行）、两层嵌套目录展开/收起/再展开与只请求一次、同文件重复打开 3 次、README→源码→README、分支真实差异与切回、目录行与 chevron 单次切换且不清空正文、键盘导航不吞修改键、README 相对链接跟随与外部链接只报告、页内 Tab 切换清空/恢复 Code、目录失败/文件失败的作用域与单次重试、无 README / 不确定 / 409 / 空分支列表 / 截断树 / 长树、场景重置后恢复正常浏览、Back to README 的显示条件、慢旧请求不覆盖新选择、授权变化与 A→B→A、失活、rebind、两页独立。
@@ -126,7 +135,9 @@ let page = cx.new(|cx| {
 
 ## 2026-10-28 四项布局修订与只读计数
 
-branch_picker 唯一实例位于 **Code 内容自己的工具栏**（页内 Tabs 下方、文件树/阅读器上方），只有 Code 是分支作用域内容，Issues/Pull requests/Releases/Settings 不画选择器；长值截断并可悬停查看完整分支。页内 Tabs 不再承载选择器，保持单行：窄窗时标签以省略号收缩而不是换行，共享动效下划线始终落在选中标签自己的底边（即 Tabs 条的下边框），不会出现在两行标签之间。顶部原位置为 Star/Fork 两个无数字按钮，使用 Ely icon/按钮 token；不增加 Watch 或写接口。`PageAction::StarRequested/ForkRequested { binding }` 仅是宿主动作请求，发布前核对当前完整授权/仓库 binding；无宿主回调时禁用，有回调时每次鼠标/Enter/Space 一次事件。example 输出明确标明 host entry only/no mutation；不改 Starred 状态。
+> 本节描述当轮的 Code 工具栏布局，其中“选择器独占 Code 内容工具栏一行”已被上文[页内 Tabs 与分支选择器（2026-11-30）](#页内-tabs-与分支选择器2026-11-30)取代；其余结论（单行 Tabs、下划线落点、计数来源）仍有效。
+
+branch_picker 唯一实例当时位于 **Code 内容自己的工具栏**（页内 Tabs 下方、文件树/阅读器上方），只有 Code 是分支作用域内容，Issues/Pull requests/Releases/Settings 不画选择器；长值截断并可悬停查看完整分支。页内 Tabs 不再承载选择器，保持单行：窄窗时标签以省略号收缩而不是换行，共享动效下划线始终落在选中标签自己的底边（即 Tabs 条的下边框），不会出现在两行标签之间。顶部原位置为 Star/Fork 两个无数字按钮，使用 Ely icon/按钮 token；不增加 Watch 或写接口。`PageAction::StarRequested/ForkRequested { binding }` 仅是宿主动作请求，发布前核对当前完整授权/仓库 binding；无宿主回调时禁用，有回调时每次鼠标/Enter/Space 一次事件。example 输出明确标明 host entry only/no mutation；不改 Starred 状态。
 
 Issues/Pull requests 的数字来自新增 `PageReadSession::repository_counts`，复用既有 bounded GraphQL query POST / captured RepositorySession.read 授权管线，单次64KiB上限。固定 query 读取 `repository(owner,name){databaseId issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount}}`，不枚举列表、不用 Search，也不使用 REST `open_issues_count` 合计推算。databaseId 必须与 canonical RepositoryIdentity.id 相同；GraphQL errors 按 path 失效受影响字段，身份错误/未知 error path 不发布任一数值。typed CountsError 保留 GraphQL/transport 分类；成功0画0，loading/unknown/error 隐藏对应badge，无常驻错误文字。计数使用仓库级取消/请求代次，不受分支切换影响，切账户/授权失效/释放后清空，render不请求。
 

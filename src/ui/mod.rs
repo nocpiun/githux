@@ -37,6 +37,10 @@ pub mod avatar;
 pub(crate) mod badge;
 mod chrome;
 pub(crate) mod compact_status;
+// One horizontal in-page content tab strip shared by the repository section tabs and the
+// pull-request detail tabs. Pages keep their own data and selection state; this owns the
+// presentation.
+pub(crate) mod content_tabs;
 pub(crate) mod elevation;
 pub(crate) mod geometry;
 pub mod global_work_items;
@@ -986,6 +990,17 @@ impl Shell {
     ) -> Option<&'a crate::domain::pr_conversation::Conversation> {
         match self.pages.get(&self.workspace.active_id())? {
             crate::app::pages::MountedPage::PullRequest(page) => page.read(cx).summary(cx),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pull_request_tab_band_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        match self.pages.get(&self.workspace.active_id())? {
+            crate::app::pages::MountedPage::PullRequest(page) => page.read(cx).tab_band_for_test(),
             _ => None,
         }
     }

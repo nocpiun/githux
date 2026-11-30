@@ -768,3 +768,154 @@ fn legacy_partial_cached_pr_omits_unqualified_count_badge_while_known_zero_shows
     }
     clock.block_on(second.accounts.close()).unwrap();
 }
+
+/// The band covers the selected tab's own box, allowing the sub-pixel difference between a layout
+/// box and the device-pixel-rounded band painted from it.
+fn assert_band_covers(
+    band: gpui::Bounds<gpui::Pixels>,
+    tab: gpui::Bounds<gpui::Pixels>,
+    label: &str,
+) {
+    let tolerance = gpui::px(0.5);
+    assert!(
+        (band.left() - tab.left()).abs() <= tolerance
+            && (band.size.width - tab.size.width).abs() <= tolerance,
+        "{label}: the band must cover the tab ({band:?} vs {tab:?})"
+    );
+}
+
+/// The band the shared strip last painted, once it has settled under `tab`.
+fn settled_band(
+    shell: &Entity<Shell>,
+    tab: &'static str,
+    cx: &mut VisualTestContext,
+) -> gpui::Bounds<gpui::Pixels> {
+    for _ in 0..400 {
+        if let (Some(band), Some(bounds)) = (
+            shell.read_with(cx, |shell, cx| shell.pull_request_tab_band_for_test(cx)),
+            cx.debug_bounds(tab),
+        ) && (band.left() - bounds.left()).abs() <= gpui::px(0.5)
+            && (band.size.width - bounds.size.width).abs() <= gpui::px(0.5)
+            && (band.bottom() - bounds.bottom()).abs() <= gpui::px(0.5)
+        {
+            return band;
+        }
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the tab band did not settle under {tab}");
+}
+
+/// Conversation / Files changed are the repository page's own content strip: one row, one baseline,
+/// the shared animated band under the selected tab, count and diff stats inside their tab. Switching
+/// by pointer or keyboard keeps the read state and never refetches the changed files.
+#[gpui::test]
+fn pr_subview_tabs_use_the_shared_strip_and_keep_their_state(cx: &mut TestAppContext) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
+    cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(900.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-body");
+    wait_for_bounds(cx, "pr-tabs");
+
+    let header = cx.debug_bounds("pr-pinned-header").unwrap();
+    let strip = cx.debug_bounds("pr-tabs").unwrap();
+    let conversation = cx.debug_bounds("pr-tab-conversation").unwrap();
+    let files = cx.debug_bounds("pr-tab-files-changed").unwrap();
+    // One row: both tabs share a top and a bottom, and stay inside the strip.
+    assert_eq!(conversation.top(), files.top(), "one tab row");
+    assert_eq!(conversation.bottom(), files.bottom(), "one tab row");
+    assert!(conversation.left() < files.left(), "tabs keep their order");
+    for tab in [conversation, files] {
+        assert!(
+            tab.top() >= strip.top() && tab.bottom() <= strip.bottom(),
+            "tab {tab:?} stays inside the strip {strip:?}"
+        );
+    }
+    // The one baseline is the pinned header's own bottom border; the band rests on it.
+    let band = settled_band(&shell, "pr-tab-conversation", cx);
+    assert_band_covers(band, conversation, "selected Conversation tab");
+    let gap = header.bottom() - band.bottom();
+    assert!(
+        gap >= gpui::px(0.0) && gap <= gpui::px(1.01),
+        "the band rests on the header's single baseline (gap {gap:?})"
+    );
+    // The title stays above the strip and the strip above the scrolling subview.
+    let title = cx.debug_bounds("pr-conversation-title").unwrap();
+    let body = cx.debug_bounds("pr-conversation-body").unwrap();
+    assert!(title.bottom() <= strip.top(), "title stays above the tabs");
+    assert!(strip.bottom() <= body.top(), "tabs stay above the body");
+    // Counts and diff stats belong inside their tab on wide and narrow windows.
+    for selector in [
+        "pr-tab-conversation-count",
+        "pr-tab-files-count",
+        "pr-tab-files-diffstat",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        let owner = cx.debug_bounds("pr-tab-files-changed").unwrap();
+        assert!(
+            bounds.top() >= owner.top()
+                && bounds.bottom() <= owner.bottom()
+                && bounds.right() <= owner.right(),
+            "{selector} stays inside its tab: {bounds:?} vs {owner:?}"
+        );
+    }
+
+    // Files changed loads once on first selection and the band moves to it.
+    click_selector(cx, "pr-tab-files-changed");
+    wait_for_bounds(cx, "pr-file-0");
+    assert_eq!(transport.files_requests(), 1);
+    let files_selected = cx.debug_bounds("pr-tab-files-changed").unwrap();
+    let band = settled_band(&shell, "pr-tab-files-changed", cx);
+    assert_band_covers(band, files_selected, "selected Files changed tab");
+
+    // Keyboard: the focused tab's neighbours select without a second files fetch.
+    cx.simulate_keystrokes("left");
+    wait_for_bounds(cx, "pr-conversation-body");
+    assert_eq!(
+        transport.files_requests(),
+        1,
+        "returning to Conversation must not refetch changed files"
+    );
+    let band = settled_band(&shell, "pr-tab-conversation", cx);
+    let conversation_now = cx.debug_bounds("pr-tab-conversation").unwrap();
+    assert_band_covers(band, conversation_now, "keyboard-selected Conversation tab");
+    cx.simulate_keystrokes("right");
+    wait_for_bounds(cx, "pr-file-0");
+    assert_eq!(
+        transport.files_requests(),
+        1,
+        "keyboard selection reuses the already read file page"
+    );
+
+    // Narrow window: the stats still live inside the tab and inside the window.
+    cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(700.0)));
+    cx.run_until_parked();
+    let tab = cx.debug_bounds("pr-tab-files-changed").unwrap();
+    for selector in ["pr-tab-files-count", "pr-tab-files-diffstat"] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(
+            bounds.left() >= tab.left() && bounds.right() <= tab.right().min(gpui::px(760.0)),
+            "{selector} stays legible inside its tab at 760px: {bounds:?}"
+        );
+    }
+    assert_eq!(transport.files_requests(), 1);
+}
