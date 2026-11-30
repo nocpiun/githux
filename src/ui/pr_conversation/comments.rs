@@ -78,6 +78,8 @@ impl ConversationView {
             });
         } else {
             let result = refresh.result.map(|live| {
+                self.comments
+                    .load_commit_authors(request, &live.page, &self.executor);
                 self.comment_collection = live.collection;
                 self.clear_comment_history();
                 if let Some(authorization) = live.authorization {

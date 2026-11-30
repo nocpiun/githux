@@ -6,10 +6,17 @@ use crate::storage::cache::{CacheConfig, CacheStore};
 use ely_core::theme::{Mode, Theme};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[path = "../../bin_support/timeline_commit_fixture.rs"]
+mod commit_fixture;
+
 struct ReadingDetailTransport {
     base: PageTransport,
     offline: AtomicBool,
     files_requests: AtomicUsize,
+    commit_requests: AtomicUsize,
+    commit_avatar_requests: AtomicUsize,
+    hold_commit_authors: AtomicBool,
+    release_commit_authors: tokio::sync::Notify,
 }
 
 impl ReadingDetailTransport {
@@ -18,6 +25,10 @@ impl ReadingDetailTransport {
             base: PageTransport::default(),
             offline: AtomicBool::new(false),
             files_requests: AtomicUsize::new(0),
+            commit_requests: AtomicUsize::new(0),
+            commit_avatar_requests: AtomicUsize::new(0),
+            hold_commit_authors: AtomicBool::new(false),
+            release_commit_authors: tokio::sync::Notify::new(),
         }
     }
 
@@ -152,6 +163,26 @@ impl Transport for ReadingDetailTransport {
                     }
                 })));
             }
+            if let Ok(payload) =
+                serde_json::from_str::<serde_json::Value>(request.body.as_deref().unwrap_or(""))
+                && payload["query"]
+                    .as_str()
+                    .is_some_and(|query| query.starts_with("query TimelineCommitAuthors"))
+            {
+                let ids = &payload["variables"]["ids"];
+                assert_eq!(
+                    *ids,
+                    serde_json::json!([commit_fixture::NODE, commit_fixture::UNSIGNED_NODE])
+                );
+                self.commit_requests.fetch_add(1, Ordering::AcqRel);
+                if self.hold_commit_authors.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = self.release_commit_authors.notified() => {}
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    }
+                }
+                return Ok(graphql_ok(commit_fixture::authors(ids)));
+            }
             if request.url.contains("/repos/alice/demo/issues/5/timeline") {
                 return Ok(json(
                     200,
@@ -167,7 +198,9 @@ impl Transport for ReadingDetailTransport {
                             "author_association": "MEMBER"
                         },
                         {"event":"reviewed","id":712,"user":{"login":"carol"},"body":"**Approved** after reading the tests.","state":"approved","submitted_at":"2026-11-21T10:00:00Z"},
-                        {"event":"committed","sha":"fixture","author":{"name":"Fixture contributor"},"committer":{},"message":"Cover conversation layout"},
+                        commit_fixture::signed(),
+                        commit_fixture::unsigned(),
+                        commit_fixture::unknown(),
                         {
                             "event": "commented",
                             "id": 702,
@@ -206,6 +239,33 @@ impl Transport for ReadingDetailTransport {
                 return Ok(response);
             }
             self.base.execute(request, cancel).await
+        })
+    }
+}
+
+impl crate::app::avatar::AvatarBytes for ReadingDetailTransport {
+    fn load<'a>(
+        &'a self,
+        url: &'a str,
+        max_bytes: usize,
+        _cancel: CancellationToken,
+    ) -> crate::app::avatar::AvatarBytesFuture<'a> {
+        Box::pin(async move {
+            if url != commit_fixture::AVATAR_URL {
+                return Ok((404, Vec::new()));
+            }
+            self.commit_avatar_requests.fetch_add(1, Ordering::AcqRel);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                16,
+                16,
+                image::Rgba([35, 150, 95, 255]),
+            ))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+            let bytes = png.into_inner();
+            assert!(bytes.len() <= max_bytes);
+            Ok((200, bytes))
         })
     }
 }
@@ -305,6 +365,10 @@ fn assert_timeline_geometry(
 fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppContext) {
     let transport = Arc::new(ReadingDetailTransport::new());
     let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
+    transport.hold_commit_authors.store(true, Ordering::Release);
+    accounts.update(cx, |accounts, _| {
+        accounts.install_avatar_source(transport.clone())
+    });
     cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
     login(&accounts, cx);
     wait_until(&accounts, cx, |accounts| {
@@ -378,7 +442,11 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         timeline_row!("pr-event-review_requested-review_requested:711"),
         timeline_row!("pr-comment-701"),
         timeline_row!("pr-event-reviewed-reviewed:712"),
-        timeline_row!("pr-event-committed-committed:fixture"),
+        timeline_row!(
+            "pr-event-committed-node:C_kwDOUGJX_toAKDcxMTg0ZjBkYjI1MDM2YTgwYWQwODBiZjQ1NjRiM2U3Mjg0ODZmZTI"
+        ),
+        timeline_row!("pr-event-committed-node:fixture-unsigned-commit"),
+        timeline_row!("pr-event-committed-committed:fixture-unknown"),
         timeline_row!("pr-comment-702"),
         timeline_row!("pr-event-merged-merged:713"),
     ];
@@ -389,6 +457,28 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
             .is_some()
     );
     assert_eq!(conv_comment_total(&shell, cx), Some(2));
+    for subject in [
+        "pr-event-committed-node:C_kwDOUGJX_toAKDcxMTg0ZjBkYjI1MDM2YTgwYWQwODBiZjQ1NjRiM2U3Mjg0ODZmZTI-subject",
+        "pr-event-committed-node:fixture-unsigned-commit-subject",
+        "pr-event-committed-committed:fixture-unknown-subject",
+    ] {
+        assert!(cx.debug_bounds(subject).is_some());
+    }
+    assert!(cx.debug_bounds("pr-event-committed-node:C_kwDOUGJX_toAKDcxMTg0ZjBkYjI1MDM2YTgwYWQwODBiZjQ1NjRiM2U3Mjg0ODZmZTI-verified").is_some());
+    assert!(
+        cx.debug_bounds("pr-event-committed-node:fixture-unsigned-commit-verified")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("pr-event-committed-committed:fixture-unknown-verified")
+            .is_none()
+    );
+    assert_eq!(transport.commit_avatar_requests.load(Ordering::Acquire), 0);
+    transport.release_commit_authors.notify_one();
+    wait_until(&accounts, cx, |_| {
+        transport.commit_avatar_requests.load(Ordering::Acquire) == 1
+    });
+    assert_eq!(transport.commit_requests.load(Ordering::Acquire), 1);
 
     // Genuine changed-file totals/+/- appear on the Files changed tab WITHOUT fetching file pages.
     assert_eq!(transport.files_requests(), 0);
@@ -496,6 +586,11 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         cx.run_until_parked();
         let narrow_body = cx.debug_bounds("pr-conversation-body").unwrap();
         assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
+        let subject = cx
+            .debug_bounds("pr-event-committed-node:fixture-unsigned-commit-subject")
+            .unwrap();
+        assert!(subject.right() <= narrow_body.right());
+        assert!(subject.size.width > gpui::px(0.));
         assert!(cx.debug_bounds("pr-comment-701").unwrap().right() <= gpui::px(760.0));
         assert!(
             narrow_body.right() <= gpui::px(760.0),

@@ -1,5 +1,7 @@
 //! The shared activity reading surface for Issue and PR detail.
 
+mod commit;
+
 use std::time::SystemTime;
 
 use ely_core::{
@@ -73,7 +75,7 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
             _ => (IconName::MessageSquare, "reviewed these changes"),
         },
         "review_dismissed" => (IconName::MessageSquare, "dismissed a review"),
-        "committed" => (IconName::GitCommitHorizontal, "committed"),
+        "committed" => return (IconName::GitCommitHorizontal, String::new()),
         "cross-referenced" => (IconName::Link, "referenced this from"),
         "referenced" => (IconName::Link, "referenced this"),
         "milestoned" => (IconName::Tag, "added this to milestone"),
@@ -214,27 +216,33 @@ pub(super) fn render_timeline(
                     )
                 }
             };
-            let metadata = div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .text_size(text_size)
-                .text_color(colors.fg_muted)
-                .child(author_link(&id, author, fallback, &profile, cx))
-                .child(div().max_w_full().min_w_0().child(action))
-                .children(
-                    timestamp
-                        .filter(|time| !time.trim().is_empty())
-                        .map(|time| {
-                            div()
-                                .id(SharedString::from(format!("{id}-time")))
-                                .text_color(colors.fg_subtle)
-                                .tooltip(ui_tooltip(time.to_owned()))
-                                .child(relative_time::relative(Some(time), now))
-                        }),
-                );
+            let timestamp = timestamp
+                .filter(|time| !time.trim().is_empty())
+                .map(|time| {
+                    div()
+                        .id(SharedString::from(format!("{id}-time")))
+                        .text_color(colors.fg_subtle)
+                        .tooltip(ui_tooltip(time.to_owned()))
+                        .child(relative_time::relative(Some(time), now))
+                        .into_any_element()
+                });
+            let metadata = if let TimelineEntry::Event(event) = entry
+                && event.kind == "committed"
+            {
+                commit::render(&id, event, timestamp, avatars, cx)
+            } else {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_size(text_size)
+                    .text_color(colors.fg_muted)
+                    .child(author_link(&id, author, fallback, &profile, cx))
+                    .child(div().max_w_full().min_w_0().child(action))
+                    .children(timestamp)
+            };
             let slot_id = format!("{id}-node");
             let line_id = format!("{id}-rail");
             let is_first = index == 0;
