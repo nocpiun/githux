@@ -1,7 +1,7 @@
 # Markdown 用户提及打开 Githux Profile
 
 - 日期：2026-11-30，任务 `reader-profile-mentions`，执行者基层 Agent；PR #152（milestone First Release #1）。
-- 目标与状态：实现中。已提交 inline 识别、解析目标、Issue/PR 正文与评论的真实导航和回归矩阵；本地全量检查、CI 与审查并行核验中。
+- 目标与状态：实现中（已 rebase 到 `6c9ce98`，含 Markdown 折叠）。已提交 inline 识别、解析目标、Issue/PR 正文与评论的真实导航和回归矩阵；本地全量检查通过，等 CI 与审查。
 
 ## 改动与决定
 
@@ -10,6 +10,7 @@
 - 宿主映射沿用既有 typed 导航：Issue 详情与 PR Conversation 的正文和评论发 `Author { context, login }`（与作者链同一路径，仍受 `repos.is_current`/`summary` 门禁），仓库 README 的提及发已校验的 `PageAction::OpenWorkItemAuthor`。目标统一经 `Route::profile(login, active_account)` 落在当前活动账户的真实 Profile。
 - 反例边界：邮箱、行内代码、围栏代码、数学、图片替代文本、URL 与 Markdown 链接目标、已位于链接内的文字、`\@login`（backslash escape 被 pulldown-cmark 消费，靠 range 起点前的反斜杠奇偶判定）、`&#64;`/`&commat;` 实体、`@user.com`、非 ASCII 用户名字符与超过 39 字符的串。`mention:` 作为图片地址同样按不支持 scheme 拒绝。
 - 测试可观测性：`MarkdownView::link_boxes`（test-only）暴露本帧真实绘制的链接矩形，经 `ReaderView::link_boxes` 与 Issue/PR 页的 `body_link_boxes`/`comment_link_boxes` 提供给正式 Shell 测试，避免用猜的坐标点击。
+- 与折叠（main `6c9ce98`，PR #149）的集成：折叠正文仍是普通 `Block` 列表，折叠渲染器也用同一 `paragraph_unit`/`DocText`，因此提及无需另写路径；`<details>` 的 HTML 文本本身不扫描（与既有 HTML 纯文本边界一致）。rebase 冲突只在测试辅助方法（`comment_first_block_bounds` 与新增 `link_boxes` 并存）、`document.rs` 的 disclosure 方法与 `link_boxes` 并存、以及 `reading_detail_tests` 的尾部测试，双方行为均保留，摘要图片与数学单元回归由 main 的 disclosure 用例继续覆盖并通过。
 
 ## 验证
 
@@ -17,7 +18,9 @@
 - `ui::reader::tests::a_mention_opens_the_real_user_target_and_keeps_its_text`：点击截图语句 `@james-elicx` 的真实绘制矩形，得到 `LinkTarget::User { login: "james-elicx" }`，`Ctrl+A` 复制仍是作者原文。
 - `src/app/pages/reading_detail_tests.rs::mentions_in_real_issue_and_pr_pages_open_the_profile`：正式 Shell 中分别点击 Issue 正文、Issue 评论、PR 正文、PR 评论的绘制矩形，均落到 `Route::UserProfile { login: "james-elicx" }`。
 - `examples/issue_detail.rs` 的 #42 fixture 增加同句提及与三个反例，供原生窗口验收。
-- 未完成：本地 `clippy --all-targets` 与整包 `--bins --tests` 在最终 head 上的结果、Windows 原生窗口的视觉/光标/命中截图。CI 与 Codex 审查按 PR 最新提交核验。
+- rebase 到 `6c9ce98` 后在 head 上重跑：`cargo test --locked --bins --tests` 1785 项通过（runner `7185895e`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（runner `39bb0eb4`）；`ui::reader::markdown::` 111 项通过，包含 `a_mention_inside_a_disclosure_opens_after_expanding` 与全部 disclosure 用例（runner `97b8e15b`）。
+- 折叠正文验收：`disclosure_tests::a_mention_inside_a_disclosure_opens_after_expanding` 断言折叠时该提及没有 hitbox，点击 summary 展开后出现 1 个绘制矩形并解析为 `LinkTarget::User`；正式 Shell 的 `mentions_in_real_issue_and_pr_pages_open_the_profile` 在 Issue #42 的 `<details>` 上做同样的收起/展开/点击，并落到 `Route::UserProfile`。
+- 未完成：Windows 原生窗口的视觉/光标/命中截图。CI 与 Codex 审查按 PR 最新提交核验。
 
 ## 后续
 

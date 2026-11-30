@@ -700,12 +700,9 @@ fn a_mention_inside_a_disclosure_opens_after_expanding(cx: &mut TestAppContext) 
     cx.simulate_click(summary.center(), Modifiers::none());
     frames(cx);
     assert_eq!(
-        reader.read_with(cx, |r, _| r
-            .markdown()
-            .unwrap()
-            .read(cx)
-            .disclosure_states()
-            .to_vec()),
+        reader.read_with(cx, |r, cx| {
+            r.markdown().unwrap().read(cx).disclosure_states().to_vec()
+        }),
         vec![true]
     );
 
