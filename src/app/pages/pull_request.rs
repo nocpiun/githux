@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ely_core::{
     data_display::Tone,
-    primitives::{Icon, IconName},
-    theme::{ActiveTheme, AvatarSize, IconSize, Radius, TextSize},
+    primitives::IconName,
+    theme::{ActiveTheme, AvatarSize, Radius, TextSize},
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -482,73 +482,59 @@ impl PullRequestPage {
                 summary_row = summary_row.child("opened");
             }
 
-            // Base ← Head branch pill
+            // Base ← Head branch locator. The real refs stay visible when the source branch was
+            // deleted; only a source that cannot be resolved keeps a notice. The comment total
+            // belongs to the Conversation tab and is not repeated as a second summary-row fact.
             let base = &summary.target.repository;
             let base_label = format!("{}/{}:{}", base.owner(), base.name(), summary.base_branch);
-            let (head_repo, branch_status) = match &summary.source_branch {
-                SourceBranch::Present { repository } => (Some(repository.as_str()), None),
-                SourceBranch::Deleted { repository } => {
-                    (Some(repository.as_str()), Some("Branch deleted"))
+            let head_repo = match &summary.source_branch {
+                SourceBranch::Present { repository } | SourceBranch::Deleted { repository } => {
+                    Some(repository.as_str())
                 }
-                SourceBranch::Unavailable => (None, Some("Source branch unavailable")),
+                SourceBranch::Unavailable => None,
             };
+            let source_notice = source_branch_notice(&summary.source_branch);
             let head_label = head_repo.map_or_else(
                 || summary.head_branch.clone(),
                 |repo| format!("{repo}:{}", summary.head_branch),
             );
-            summary_row = summary_row
-                .child(
-                    div()
-                        .debug_selector(|| "pr-conversation-branches".into())
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1()
-                        .text_color(colors.fg_subtle)
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(radius_sm)
-                                .bg(colors.hover)
-                                .text_color(colors.fg_muted)
-                                .child(base_label),
-                        )
-                        .child("←")
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(radius_sm)
-                                .bg(colors.hover)
-                                .text_color(colors.fg_muted)
-                                .child(head_label),
-                        ),
-                )
-                .children(branch_status.map(|status| Badge::new(status).tone(Tone::Neutral)));
-
-            if let Some(count) = summary.comments_count {
-                summary_row = summary_row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pl_1()
-                        .text_color(colors.fg_subtle)
-                        .child(
-                            Icon::new(IconName::MessageSquare)
-                                .size(IconSize::Xs)
-                                .color(colors.fg_subtle),
-                        )
-                        .child(if count == 1 {
-                            "1 comment".to_string()
-                        } else {
-                            format!("{count} comments")
-                        }),
-                );
-            }
+            summary_row = summary_row.child(
+                div()
+                    .debug_selector(|| "pr-conversation-branches".into())
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .text_color(colors.fg_subtle)
+                    .child(
+                        div()
+                            .debug_selector(|| "pr-conversation-base-branch".into())
+                            .font_family(mono.clone())
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(radius_sm)
+                            .bg(colors.hover)
+                            .text_color(colors.fg_muted)
+                            .child(base_label),
+                    )
+                    .child("←")
+                    .child(
+                        div()
+                            .debug_selector(|| "pr-conversation-head-branch".into())
+                            .font_family(mono.clone())
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(radius_sm)
+                            .bg(colors.hover)
+                            .text_color(colors.fg_muted)
+                            .child(head_label),
+                    )
+                    .children(source_notice.map(|status| {
+                        div()
+                            .debug_selector(|| "pr-conversation-source-unavailable".into())
+                            .child(Badge::new(status).tone(Tone::Neutral))
+                    })),
+            );
 
             header_col = header_col.child(summary_row);
 
@@ -737,5 +723,43 @@ impl Render for PullRequestPage {
             .text_color(colors.fg_subtle)
             .child("This pull request needs an active account with access.")
             .into_any_element()
+    }
+}
+
+/// The only source-branch notice the pinned metadata still shows.
+///
+/// A deleted source branch keeps its real head ref in the locator, so repeating a
+/// "Branch deleted" pill duplicates that fact. An unavailable source has no ref to show,
+/// so it keeps a distinct notice instead of silently looking like a local branch.
+fn source_branch_notice(source: &SourceBranch) -> Option<&'static str> {
+    match source {
+        SourceBranch::Present { .. } | SourceBranch::Deleted { .. } => None,
+        SourceBranch::Unavailable => Some("Source branch unavailable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_branch_notice;
+    use crate::domain::pr_conversation::SourceBranch;
+
+    #[test]
+    fn deleted_source_keeps_the_branch_locator_without_a_duplicate_notice() {
+        assert_eq!(
+            source_branch_notice(&SourceBranch::Deleted {
+                repository: "bob/demo".into()
+            }),
+            None
+        );
+        assert_eq!(
+            source_branch_notice(&SourceBranch::Present {
+                repository: "alice/demo".into()
+            }),
+            None
+        );
+        assert_eq!(
+            source_branch_notice(&SourceBranch::Unavailable),
+            Some("Source branch unavailable")
+        );
     }
 }

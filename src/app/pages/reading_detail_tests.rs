@@ -3,7 +3,7 @@ use crate::app::accounts::runtime::open_accounts_with_cache;
 use crate::auth::token::Pat;
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{CacheConfig, CacheStore};
-use ely_core::theme::{Mode, Theme};
+use ely_core::theme::{ActiveTheme, Mode, Theme};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "../../bin_support/timeline_commit_fixture.rs"]
@@ -336,6 +336,73 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// The hex a painted color holds, for exact assertions on the rendered frame.
+fn hex_of(color: gpui::Hsla) -> u32 {
+    let rgba = gpui::Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+}
+
+/// The actual state chip paints one solid quad whose border color equals its background fill.
+fn assert_state_chip_paints_one_solid_fill(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    visual: crate::ui::work_item_visuals::StateVisual,
+) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.update(|window, cx| {
+        // Read the expected fill from the same palette the chip rendered with, so this asserts
+        // the painted outcome rather than a duplicated color table.
+        let expected_fill = hex_of(
+            crate::ui::work_item_visuals::state_chip_palette(visual, &cx.theme().colors).fill,
+        );
+        let scale = window.scale_factor();
+        let expected = bounds.scale(scale);
+        let mut painted = false;
+        for quad in window.painted_quads() {
+            let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+            if visible.size.width <= gpui::ScaledPixels(0.0)
+                || visible.size.height <= gpui::ScaledPixels(0.0)
+            {
+                continue;
+            }
+            let close = |a: f32, b: f32, tolerance: f32| (a - b).abs() <= tolerance * scale;
+            if !close(quad.bounds.left().0, expected.left().0, 1.5)
+                || !close(quad.bounds.top().0, expected.top().0, 1.5)
+                || !close(quad.bounds.size.width.0, expected.size.width.0, 2.0)
+                || !close(quad.bounds.size.height.0, expected.size.height.0, 2.0)
+            {
+                continue;
+            }
+            // GPUI paints the pill's background and its 1px border as two quads over the same
+            // bounds. Both must carry the same semantic color; an old translucent tint would show
+            // up here as a different color (or partial alpha).
+            if let Some(background) = quad.background.as_solid()
+                && background.a > 0.0
+            {
+                assert_eq!(
+                    hex_of(background),
+                    expected_fill,
+                    "{selector} must paint its solid semantic fill"
+                );
+                assert_eq!(background.a, 1.0, "{selector} fill must be opaque");
+                painted = true;
+            }
+            if quad.border_color.a > 0.0 {
+                assert_eq!(
+                    hex_of(quad.border_color),
+                    expected_fill,
+                    "{selector} border must equal its background"
+                );
+                painted = true;
+            }
+        }
+        assert!(painted, "{selector} did not paint its own quad");
+    });
+}
+
 fn open_reading_shell(
     cx: &mut TestAppContext,
     transport: Arc<ReadingDetailTransport>,
@@ -471,6 +538,12 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         cx.debug_bounds("issue-event-closed-closed:411-login")
             .is_none()
     );
+    // The rendered Open chip uses the same solid fill for border and background.
+    assert_state_chip_paints_one_solid_fill(
+        cx,
+        "issue-detail-state",
+        crate::ui::work_item_visuals::StateVisual::Open,
+    );
     let issue_body_wide = cx.debug_bounds("issue-detail-body").unwrap();
     let issue_title_wide = cx.debug_bounds("issue-detail-title").unwrap();
     let issue_first_block = shell
@@ -583,6 +656,37 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     assert!(cx.debug_bounds("pr-tab-files-diffstat").is_some());
     assert!(cx.debug_bounds("pr-conversation-labels").is_some());
     assert!(cx.debug_bounds("pr-conversation-created-at").is_some());
+
+    // The deleted source branch (#5 fixture) keeps its real base/head locator. It must not add
+    // the duplicate "Branch deleted" pill, and the comment total belongs to the Conversation tab
+    // rather than a second speech-bubble fact in the summary row.
+    let base_branch = cx.debug_bounds("pr-conversation-base-branch").unwrap();
+    let head_branch = cx.debug_bounds("pr-conversation-head-branch").unwrap();
+    let branches = cx.debug_bounds("pr-conversation-branches").unwrap();
+    assert!(
+        base_branch.right() < head_branch.left(),
+        "base ← head keeps its order: {base_branch:?} / {head_branch:?}"
+    );
+    assert!(
+        (branches.right() - head_branch.right()).abs() <= gpui::px(0.5),
+        "deleted source branch leaves no second pill or trailing gap: {branches:?} vs {head_branch:?}"
+    );
+    assert!(
+        cx.debug_bounds("pr-conversation-source-unavailable")
+            .is_none()
+    );
+    assert_eq!(conv_comment_total(&shell, cx), Some(2));
+    assert!(
+        cx.debug_bounds("pr-tab-conversation-count").is_some(),
+        "the authoritative comment total stays in the Conversation tab"
+    );
+    // The Merged chip is one solid GitHub emphasis pill in dark Geek Neutral: its border and
+    // background are the same purple, not a pale tint with a separate outline.
+    assert_state_chip_paints_one_solid_fill(
+        cx,
+        "pr-conversation-state",
+        crate::ui::work_item_visuals::StateVisual::Merged,
+    );
 
     // Wide column parity with Issue detail (~920px centered column).
     let pr_body_wide = cx.debug_bounds("pr-conversation-body").unwrap();
@@ -697,6 +801,11 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
             Theme::set_mode(mode, cx);
         });
         cx.run_until_parked();
+        assert_state_chip_paints_one_solid_fill(
+            cx,
+            "pr-conversation-state",
+            crate::ui::work_item_visuals::StateVisual::Merged,
+        );
         let narrow_body = cx.debug_bounds("pr-conversation-body").unwrap();
         assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
         let subject = cx

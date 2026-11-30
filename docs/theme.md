@@ -52,7 +52,7 @@ Windows 原生标题栏在每次切换时立即从 `Theme::palette()` 读取目�
 | `danger` / `danger_subtle` | `#ff6b6b` / `#3a2321` |
 | `info` / `info_subtle` | `#58a6ff` / `#1a2b3d` |
 
-工作条目的状态 glyph 通过 [`work_item_visuals`](../src/ui/work_item_visuals.rs) 统一取色。Open 用 `success`，Closed（未合并 PR）用 `danger`，Draft、Not planned、Duplicate 和未知状态用 `fg_muted`。Completed 和 Merged 使用 `chart[4]` 的紫色与 25% `fg` 混合，以兼顾浅色选中行及详情徽章的对比度。详情徽章的有色底使用同一色相的 10% 不透明度。Saved accounts 的整个 `✓ Current` 标记用 `success`。各状态的数据来源见[全局 Issues/PR](global-work-items.md#状态来源与中性回退)。
+工作条目的状态 glyph 通过 [`work_item_visuals`](../src/ui/work_item_visuals.rs) 统一取色。Open 用 `success`，Closed（未合并 PR）用 `danger`，Draft、Not planned、Duplicate 和未知状态用 `fg_muted`。Completed 和 Merged 使用独立于装饰性 `chart` 紫色与单色 `accent` 的语义紫色：深色 `#ab7df8`、浅色 `#8250df`，不再把 `chart[4]` 与 25% `fg` 混合（该组合在深色下约为 `#c9a5fb`，显得发白）。详情状态徽章改为 GitHub 式实心语义底：深色 Open `#238636`、Completed/Merged `#8957e5`、Closed `#da3633`、Draft/Not planned `#6e7781`，浅色分别为 `#1a7f37`、`#8250df`、`#cf222e`、`#6e7781`；背景与 1px 边框使用同一颜色，图标和文字为白色，填充为不透明。无法确认的状态使用主题中性 hover 面作为背景和边框，文字仍用 `fg_muted`，与已知的 Draft/Not planned 中性底区分。按 shipped palette 计算，白色内容在这些实心底上的对比度不低于 4.5:1，紫色 glyph 在 `surface`/`hover`/`active` 上不低于 4.2:1。Saved accounts 的整个 `✓ Current` 标记用 `success`。各状态的数据来源见[全局 Issues/PR](global-work-items.md#状态来源与中性回退)。
 
 `chart` 8 色依次为 `#6cb6ff`、`#56d4dd`、`#e3b341`、`#f2788f`、`#bc8cff`、`#3fb950`、`#ff9e64`、`#7ee0ff`。`ansi` 16 色为 `#333333`、`#ff7b72`、`#3fb950`、`#e3b341`、`#58a6ff`、`#bc8cff`、`#39c5cf`、`#b8b8b8`、`#525252`、`#ff8b85`、`#56d364`、`#f0cc6a`、`#79c0ff`、`#d2a8ff`、`#56d4dd`、`#ededed`。
 
