@@ -477,6 +477,23 @@ impl ConversationView {
             .painted_content_bounds(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn comment_first_block_bounds(
+        &self,
+        comment_id: u64,
+        cx: &App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.comment_readers
+            .get(&crate::domain::issue_detail::TimelineKey::Comment(
+                comment_id,
+            ))?
+            .1
+            .read(cx)
+            .markdown()?
+            .read(cx)
+            .painted_content_bounds(0)
+    }
+
     fn create_reader(
         &self,
         text: String,

@@ -75,7 +75,7 @@ pub(crate) mod tooltip;
 // One work-item row presentation shared by Home's Involved column and the global Issues/PR
 // lists. It is a UI module (no service, controller or account state) so every caller keeps its
 // own data model and typed navigation.
-mod detail_timeline;
+pub(crate) mod detail_timeline;
 pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
 pub(crate) mod work_item_visuals;
@@ -1979,6 +1979,7 @@ impl Shell {
                 image,
                 name,
                 slot,
+                shape: avatar::AvatarShape::Circle,
             },
             cx,
         )

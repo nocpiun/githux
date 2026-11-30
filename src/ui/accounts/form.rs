@@ -211,6 +211,7 @@ fn account_row(
                         image: avatar,
                         name: &name,
                         slot: crate::ui::avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Sm),
+                        shape: crate::ui::avatar::AvatarShape::Circle,
                     },
                     cx,
                 ))

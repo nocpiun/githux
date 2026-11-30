@@ -16,7 +16,7 @@ use super::{RawUser, map_author};
 
 const QUERY: &str = "query TimelineCommitAuthors($ids: [ID!]!) {
     nodes(ids: $ids) {
-        ... on Commit { id oid author { user { databaseId login avatarUrl } } }
+        ... on Commit { id oid author { user { __typename databaseId login avatarUrl } } }
     }
 }";
 
@@ -51,6 +51,8 @@ pub(crate) type CommitAuthors = HashMap<CommitIdentity, IssueAuthor>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LinkedAuthor {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
     database_id: Option<u64>,
     login: String,
     avatar_url: Option<String>,
@@ -102,6 +104,7 @@ pub(crate) async fn fetch(
                 id: user.database_id.filter(|id| *id != 0),
                 login: user.login,
                 avatar_url: user.avatar_url,
+                user_type: user.kind,
             }))
         {
             authors.insert(commit, author);

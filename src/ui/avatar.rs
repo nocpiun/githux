@@ -9,7 +9,7 @@
 //! account list all use it, so there is one avatar renderer for the whole account surface instead
 //! of a second loader per component.
 
-use ely_core::theme::{ActiveTheme, AvatarSize, TextSize};
+use ely_core::theme::{ActiveTheme, AvatarSize, Radius, TextSize};
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, ParentElement, Pixels, Styled, Window, div, prelude::*,
@@ -76,6 +76,40 @@ impl AvatarSlot {
     }
 }
 
+/// Silhouette of an avatar frame and its inner image.
+///
+/// Humans and accounts stay circular; GitHub Bot accounts render as rounded squares so automated
+/// actors read distinctly in Issue/PR timelines and headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvatarShape {
+    #[default]
+    Circle,
+    RoundedSquare,
+}
+
+/// Corner radius for a rounded-square (bot) avatar at the given slot size.
+pub(crate) fn rounded_square_radius(slot: AvatarSlot, cx: &App) -> gpui::Rems {
+    match slot {
+        AvatarSlot::Size(AvatarSize::Xs | AvatarSize::Sm) | AvatarSlot::Rems(_) => {
+            cx.theme().radius(Radius::Sm)
+        }
+        AvatarSlot::Size(AvatarSize::Md | AvatarSize::Lg | AvatarSize::Xl) => {
+            cx.theme().radius(Radius::Md)
+        }
+    }
+}
+
+/// Neutral backing surface under loaded images (and bot fallbacks), replacing the hashed chart
+/// tint so transparent bot marks such as `chatgpt-codex-connector[bot]` remain harmonious and
+/// legible in both dark and light themes.
+pub(crate) fn image_backing(colors: &ely_core::theme::Palette) -> gpui::Hsla {
+    if colors.bg.l < 0.5 {
+        colors.active
+    } else {
+        colors.hover
+    }
+}
+
 /// One avatar frame for the account surface.
 pub struct AvatarView<'a> {
     /// A stable id, so GPUI keeps per-image state between frames without crossing identities.
@@ -87,11 +121,12 @@ pub struct AvatarView<'a> {
     /// The identity the initials and tint come from (display name, login or owner login).
     pub name: &'a str,
     pub slot: AvatarSlot,
+    pub shape: AvatarShape,
 }
 
-/// Renders the avatar: the decoded picture when present, otherwise initials on the name's tint at
-/// the same size. The element chain never changes size between those two states, so a late image
-/// does not push the row or the user button around.
+/// Renders the avatar: the decoded picture when present, otherwise initials at the same size.
+/// The element chain never changes size between those two states, so a late image does not push
+/// the row or the user button around.
 pub fn avatar(view: AvatarView<'_>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let side = view.slot.rems(cx);
@@ -100,6 +135,8 @@ pub fn avatar(view: AvatarView<'_>, cx: &App) -> AnyElement {
     let selector = view.selector.to_string();
     let name_owned = view.name.to_string();
     let color = tint(&name_owned, cx);
+    let square_radius = rounded_square_radius(view.slot, cx);
+    let neutral_backing = image_backing(&theme.colors);
     let text = match view.slot {
         AvatarSlot::Size(AvatarSize::Xs | AvatarSize::Sm) => TextSize::Xs,
         AvatarSlot::Size(AvatarSize::Md) => TextSize::Sm,
@@ -107,16 +144,19 @@ pub fn avatar(view: AvatarView<'_>, cx: &App) -> AnyElement {
         AvatarSlot::Size(AvatarSize::Xl) => TextSize::Lg,
         AvatarSlot::Rems(_) => TextSize::Xs,
     };
+    let has_image = view.image.is_some();
     let face: AnyElement = match view.image {
         Some(source) => {
             // Ely forwards the base style's corner radii to the inner `gpui::img`, so the rounding
             // belongs on the image node itself: outer clipping alone can still leave opaque square
             // corners painted. The cover fit keeps the crop centred and undistorted.
-            ely_core::primitives::Image::new(element_id, source)
+            let image = ely_core::primitives::Image::new(element_id, source)
                 .fit(gpui::ObjectFit::Cover)
-                .size_full()
-                .rounded_full()
-                .into_any_element()
+                .size_full();
+            match view.shape {
+                AvatarShape::Circle => image.rounded_full().into_any_element(),
+                AvatarShape::RoundedSquare => image.rounded(square_radius).into_any_element(),
+            }
         }
         None => div()
             .text_size(theme.text_size(text))
@@ -124,22 +164,30 @@ pub fn avatar(view: AvatarView<'_>, cx: &App) -> AnyElement {
             .child(initials(&name_owned))
             .into_any_element(),
     };
-    VisibleAvatar(
-        div()
-            .debug_selector(move || selector.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(side)
-            .rounded_full()
-            .overflow_hidden()
-            .bg(color.opacity(0.16))
-            .text_color(color)
-            .child(face)
-            .into_any_element(),
-    )
-    .into_any_element()
+    let (bg, fg) = if has_image {
+        (neutral_backing, theme.colors.fg_muted)
+    } else {
+        match view.shape {
+            AvatarShape::Circle => (color.opacity(0.16), color),
+            AvatarShape::RoundedSquare => (neutral_backing, theme.colors.fg_muted),
+        }
+    };
+    let frame = div()
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(side)
+        .overflow_hidden()
+        .bg(bg)
+        .text_color(fg)
+        .child(face);
+    let frame = match view.shape {
+        AvatarShape::Circle => frame.rounded_full(),
+        AvatarShape::RoundedSquare => frame.rounded(square_radius),
+    };
+    VisibleAvatar(frame.into_any_element()).into_any_element()
 }
 
 /// Keeps GPUI 0.3.10 from reviving an empty ancestor mask during device-pixel snapping.
@@ -244,6 +292,7 @@ mod tests {
                     image: self.ready.then(|| self.image.clone()),
                     name: "Opaque Square",
                     slot: AvatarSlot::Rems(gpui::rems(2.0)),
+                    shape: AvatarShape::Circle,
                 },
                 cx,
             );
@@ -305,6 +354,7 @@ mod tests {
                                     image: self.ready.then(|| self.image.clone()),
                                     name: "Opaque Square",
                                     slot: AvatarSlot::Rems(gpui::rems(2.0)),
+                                    shape: AvatarShape::Circle,
                                 },
                                 cx,
                             ))
@@ -386,6 +436,33 @@ mod tests {
                 );
                 assert!(cx.debug_bounds("fixed-footer").is_some());
             }
+        }
+    }
+
+    #[test]
+    fn neutral_image_backing_is_achromatic_and_contrasts_with_black_and_white_in_both_themes() {
+        let dark = crate::app::theme::geek_neutral();
+        let light = ely_core::theme::Palette::light(false);
+        for (label, colors) in [("dark", dark), ("light", light)] {
+            let backing = image_backing(&colors);
+            assert_eq!(backing.a, 1.0, "{label} backing must be opaque");
+            assert!(
+                backing.s <= 0.05,
+                "{label} backing must stay neutral (not chart-tinted): s={}",
+                backing.s
+            );
+            assert_ne!(
+                backing, colors.surface,
+                "{label} backing must remain distinct from page surface"
+            );
+            let rgb = backing.to_rgb();
+            // Must stay distinct from pure black (#000000) transparent marks like the OpenAI logo
+            // and from pure white (#ffffff) marks.
+            let luma = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+            assert!(
+                luma > 0.15 && luma < 0.96,
+                "{label} backing luma {luma:.3} must separate both black and white transparent marks"
+            );
         }
     }
 }

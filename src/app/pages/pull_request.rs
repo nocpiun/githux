@@ -423,12 +423,18 @@ impl PullRequestPage {
                 .text_color(colors.fg_muted);
 
             if let Some(author) = summary.issue_author() {
-                let avatar_el = avatars.element(
+                let shape = if author.is_bot() {
+                    crate::ui::avatar::AvatarShape::RoundedSquare
+                } else {
+                    crate::ui::avatar::AvatarShape::Circle
+                };
+                let avatar_el = avatars.element_with_shape(
                     "pr-conversation-author-avatar",
                     "pr-conversation-author-avatar",
                     &author.login,
                     ConversationView::avatar_key(&author),
                     AvatarSlot::Size(AvatarSize::Xs),
+                    shape,
                     cx,
                 );
                 let login = author.login.clone();

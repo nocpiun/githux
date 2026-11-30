@@ -18,7 +18,7 @@ use crate::{
     domain::account::AuthorizationState,
     ui::{
         accounts::StatusTone,
-        avatar::{AvatarSlot, AvatarView, avatar},
+        avatar::{AvatarShape, AvatarSlot, AvatarView, avatar},
     },
 };
 
@@ -117,6 +117,7 @@ fn identity(
                 image,
                 name: &display,
                 slot: AvatarSlot::Size(AvatarSize::Sm),
+                shape: AvatarShape::Circle,
             },
             cx,
         ))

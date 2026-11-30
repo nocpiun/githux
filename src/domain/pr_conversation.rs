@@ -64,6 +64,8 @@ pub(crate) struct ConversationReading {
     pub author_id: Option<u64>,
     #[serde(default)]
     pub author_avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_is_bot: Option<bool>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -92,6 +94,7 @@ impl ConversationReading {
             id: self.author_id,
             login: login.to_string(),
             avatar_url: self.author_avatar_url.clone(),
+            is_bot: self.author_is_bot,
         })
     }
 }
@@ -128,6 +131,7 @@ mod tests {
         assert_eq!(reading.state, State::Merged);
         assert_eq!(reading.author_id, None);
         assert_eq!(reading.author_avatar_url, None);
+        assert_eq!(reading.author_is_bot, None);
         assert_eq!(reading.created_at, None);
         assert!(reading.labels.is_empty());
         assert_eq!(reading.comments_count, None);

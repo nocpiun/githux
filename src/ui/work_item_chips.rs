@@ -26,6 +26,9 @@ pub(crate) use super::work_item_visuals::{
 /// Shared reading column width used by Issue detail and PR Conversation.
 pub(crate) const DETAIL_COLUMN_MAX_WIDTH: f32 = 920.0;
 
+/// Vertical padding inside bordered comment bodies for Issue and PR timelines.
+pub(crate) const COMMENT_BODY_VERTICAL_PADDING: f32 = 16.0;
+
 /// Callback invoked when a metadata link is activated by click or keyboard.
 pub(crate) type LinkCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -148,7 +151,7 @@ pub(crate) fn render_comment_card(
             .border_1()
             .border_color(colors.border)
             .px_4()
-            .py_3()
+            .py(px(COMMENT_BODY_VERTICAL_PADDING))
             .child(reader)
             .into_any_element()
     } else {
@@ -160,7 +163,7 @@ pub(crate) fn render_comment_card(
             .border_1()
             .border_color(colors.border)
             .px_4()
-            .py_3()
+            .py(px(COMMENT_BODY_VERTICAL_PADDING))
             .text_size(text_sm)
             .text_color(colors.fg_subtle)
             .italic()
