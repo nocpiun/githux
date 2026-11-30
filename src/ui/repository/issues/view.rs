@@ -51,8 +51,8 @@ impl RepositoryPage {
             .gap_2()
             .pb_2()
             .child(div().w(px(140.0)).child(controls));
-        if !busy && let Some((first, error)) = &self.issues.failure {
-            let first = *first;
+        if !busy && let Some((target, error)) = &self.issues.failure {
+            let target = *target;
             if self.issues.historical {
                 header = header.child(compact_status::cached("repository-issues-cached", None, cx));
             } else {
@@ -67,7 +67,7 @@ impl RepositoryPage {
             let page = cx.weak_entity();
             header = header.child(compact_status::retry(
                 "repository-issues-retry",
-                if first {
+                if target == 1 {
                     "repository issues"
                 } else {
                     "loading more issues"
@@ -75,7 +75,7 @@ impl RepositoryPage {
                 error.clone(),
                 false,
                 move |_, cx| {
-                    let _ = page.update(cx, |page, cx| page.request_issues(first, cx));
+                    let _ = page.update(cx, |page, cx| page.request_issue_page(target, cx));
                 },
             ));
         }
@@ -85,9 +85,22 @@ impl RepositoryPage {
                 && self.details().is_none()
                 && self.error().is_none())
         {
+            let label = self
+                .issues
+                .request
+                .as_ref()
+                .filter(|request| request.target > 1)
+                .map(|request| {
+                    if request.page == request.target {
+                        format!("Loading issue page {}…", request.target)
+                    } else {
+                        format!("Looking up issue page {}…", request.target)
+                    }
+                })
+                .unwrap_or_else(|| "Loading issues…".into());
             header = header.child(compact_status::loading(
                 "repository-issues-loading",
-                "Loading issues…",
+                label,
                 cx,
             ));
         }
@@ -124,11 +137,12 @@ impl RepositoryPage {
                 )));
         }
         let visible = self.issues.history.range();
-        let partial = self.issues.partial || (self.issues.historical && self.issues.next.is_some());
+        let cached_prefix = self.issues.historical && self.issues.history.len() > 0;
+        let partial = self.issues.partial || (cached_prefix && !self.issues.positions.is_empty());
         if visible.is_empty() {
             let message = if !self.issues.loaded {
                 None
-            } else if self.issues.history.len() > 1 || partial || self.issues.next.is_some() {
+            } else if self.issues.history.len() > 1 || partial || self.issues.next_page() {
                 Some("No issues on this page")
             } else if self.issues.historical {
                 Some(match filter {
@@ -164,13 +178,12 @@ impl RepositoryPage {
             .total_count
             .filter(|count| *count > 0 && !self.issues.historical)
             .map(|count| format!("{count} matches"));
+        let can_seek = !busy || !self.issues.historical;
         body.children(work_list_pager::pager(
             &self.issues.history,
             PagerOptions {
-                next: self.issues.next.is_some()
-                    && !self.issues.historical
-                    && self.issues.failure.is_none(),
-                last: None,
+                next: can_seek && self.issues.next_page(),
+                last: self.issues.last_page().filter(|_| can_seek),
                 partial,
                 busy: busy && !self.issues.historical,
                 summary,

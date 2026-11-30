@@ -67,7 +67,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
     ))
     .unwrap();
     let cached = fixture.cached(&store);
-    let offline = cached
+    let (offline, _) = cached
         .repository_issues_restore(&first, filter, cancel.clone())
         .await
         .unwrap();
@@ -99,7 +99,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
         )
         .await
         .unwrap();
-    let offline = cached
+    let (offline, _) = cached
         .repository_issues_restore(&first, filter, cancel.clone())
         .await
         .unwrap();
@@ -124,6 +124,82 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
             .is_none()
     );
     assert!(!cached.verify());
+}
+
+#[tokio::test]
+async fn sparse_issue_tail_replays_from_disk_without_fetching_the_skipped_pages() {
+    let fixture = Fixture::new().await;
+    let (directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = repository(12, "first");
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    let generation = new_collection_generation();
+    let response = |numbers: std::ops::RangeInclusive<u64>, page_info| {
+        let nodes: Vec<_> = numbers
+            .rev()
+            .map(|number| {
+                json!({
+                    "number": number, "title": format!("Issue {number}"), "state": "OPEN"
+                })
+            })
+            .collect();
+        json!({"data":{"repository":{"fullDatabaseId":"12","issues":{
+            "nodes": nodes, "pageInfo": page_info, "totalCount": 142
+        }}}})
+        .to_string()
+    };
+    fixture
+        .enqueue(&response(
+            113..=142,
+            json!({"hasNextPage":true,"endCursor":"alpha"}),
+        ))
+        .await;
+    let first = cached
+        .repository_issues_online(&repository, filter, None, generation, cancel.clone())
+        .await
+        .unwrap();
+    let tail = first.tail.as_ref().unwrap();
+    assert_eq!(tail.page(), 5);
+    fixture
+        .enqueue(&response(
+            1..=22,
+            json!({"hasPreviousPage":true,"startCursor":"omega"}),
+        ))
+        .await;
+    cached
+        .repository_issues_online(&repository, filter, Some(tail), generation, cancel.clone())
+        .await
+        .unwrap();
+    drop(cached);
+    drop(store);
+
+    let requests = fixture.mock.recorded_requests().await.len();
+    let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(
+        directory.path().to_path_buf(),
+    ))
+    .unwrap();
+    let cached = fixture.cached(&store);
+    let (prefix, restored) = cached
+        .repository_issues_restore(&repository, filter, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(prefix.len(), 1);
+    let tail = cached
+        .repository_issues_cached_page(
+            &repository,
+            filter,
+            prefix[0].tail.as_ref().unwrap(),
+            restored.unwrap(),
+            cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.rows.len(), 22);
+    assert_eq!(tail.rows[0].number, 22);
+    assert_eq!(tail.previous.unwrap().page(), 4);
+    assert_eq!(fixture.mock.recorded_requests().await.len(), requests);
 }
 
 #[tokio::test]
@@ -161,7 +237,7 @@ async fn repository_issue_cache_replays_the_previous_graphql_projection() {
         )
         .await
         .unwrap();
-    let pages = cached
+    let (pages, _) = cached
         .repository_issues_restore(&repository, IssueFilter::Open, cancel)
         .await
         .unwrap();
@@ -208,7 +284,7 @@ async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
             .unwrap(),
     );
     assert_eq!(origin, PageOrigin::Network);
-    let pages = cached
+    let (pages, _) = cached
         .repository_issues_restore(&first, IssueFilter::Open, cancel)
         .await
         .unwrap();

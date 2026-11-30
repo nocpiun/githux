@@ -579,7 +579,8 @@ fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut Tes
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
         let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
         window.run_until_parked();
-        assert!(window.debug_bounds("pager-gap").is_some());
+        assert!(window.debug_bounds("pager-page-4").is_some());
+        assert!(window.debug_bounds("pager-gap").is_none());
         for (selector, page) in [
             ("pager-page-3", 3),
             ("pager-page-1", 1),

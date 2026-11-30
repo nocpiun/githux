@@ -823,6 +823,7 @@ impl RepositoryPage {
     /// invalidation and does not force a network re-read on reactivation.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         self.suspend_pulls();
+        self.issues.cancel_seek();
         self.cancel_scroll(cx);
         self.cancel_reader_interactions(cx);
     }
@@ -947,7 +948,7 @@ impl RepositoryPage {
             self.activate(cx);
             return;
         }
-        self.request_issues(true, cx);
+        self.request_issues(cx);
         self.request_pulls(true, cx);
         self.stop_star();
         self.extras.cancel_reads();
@@ -1043,6 +1044,7 @@ impl RepositoryPage {
         }
         self.tree_bars.cancel(&self.tree_motion);
         self.issues.cancel_scroll();
+        self.issues.cancel_seek();
         self.pulls.cancel_scroll();
         self.tab = tab;
         self.sync_issues(cx);

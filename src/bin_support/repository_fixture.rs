@@ -89,11 +89,14 @@ pub enum Scene {
     PullPageFailure,
     /// The third issue page temporarily fails after two pages have loaded.
     IssuePageFailure,
+    NumberedIssues,
+    NumberedIssueJumpFailure,
+    LargeIssueList,
 }
 
 impl Scene {
     /// Every scene the preview toolbar offers, in display order.
-    pub const ALL: [Scene; 34] = [
+    pub const ALL: [Scene; 37] = [
         Scene::Normal,
         Scene::EmptyRepository,
         Scene::ReadmeUncertain,
@@ -128,6 +131,9 @@ impl Scene {
         Scene::NoPulls,
         Scene::PullPageFailure,
         Scene::IssuePageFailure,
+        Scene::NumberedIssues,
+        Scene::NumberedIssueJumpFailure,
+        Scene::LargeIssueList,
     ];
 
     pub fn label(self) -> &'static str {
@@ -153,6 +159,9 @@ impl Scene {
             Scene::NoPulls => "Pull requests · none",
             Scene::PullPageFailure => "Pull requests · page retry",
             Scene::IssuePageFailure => "Issues · page retry",
+            Scene::NumberedIssues => "Issues · five pages",
+            Scene::NumberedIssueJumpFailure => "Issues · jump retry",
+            Scene::LargeIssueList => "Issues · large list",
             Scene::Normal => "Normal",
             Scene::EmptyRepository => "Empty repository",
             Scene::ReadmeUncertain => "README uncertain",
@@ -221,6 +230,11 @@ impl Scene {
             Scene::PullPageFailure => {
                 "The second pull request page fails once; Retry continues without losing page one."
             }
+            Scene::NumberedIssues => "142 issues across five pages. The last contains 22 issues.",
+            Scene::NumberedIssueJumpFailure => {
+                "The first read of page three fails, then Retry recovers it."
+            }
+            Scene::LargeIssueList => "20,000 issues. The last page contains 20 issues.",
             Scene::IssuePageFailure => {
                 "The third issue page fails once. Retry can be used from any visited page."
             }
@@ -661,7 +675,7 @@ impl FixtureTransport {
     }
 
     fn issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
-        if variables["owner"] != OWNER || variables["name"] != NAME || variables["first"] != 30 {
+        if variables["owner"] != OWNER || variables["name"] != NAME {
             return self.mismatch(url);
         }
         let state = variables["states"][0].as_str();
@@ -676,6 +690,63 @@ impl FixtureTransport {
             })
         };
         let needs_retry = self.scene() == Scene::IssuePageFailure;
+        let numbered_total = match self.scene() {
+            Scene::NumberedIssues | Scene::NumberedIssueJumpFailure => Some(142_usize),
+            Scene::LargeIssueList => Some(20_000),
+            _ => None,
+        };
+        if let (Some(total), Some("OPEN")) = (numbered_total, state) {
+            let cursor = |position| format!("fixture:opaque:{}", position * 7 + 13);
+            let position = |value: &serde_json::Value| {
+                let value = value.as_str()?;
+                (0..total).find(|&index| value == cursor(index))
+            };
+            let (start, end) = if let Some(last) = variables["last"].as_u64() {
+                let end = if variables["before"].is_null() {
+                    total
+                } else if let Some(end) = position(&variables["before"]) {
+                    end
+                } else {
+                    return self.mismatch(url);
+                };
+                if !(1..=30).contains(&last) || end < last as usize {
+                    return self.mismatch(url);
+                }
+                (end - last as usize, end)
+            } else if variables["first"] == 30 {
+                let start = if variables["after"].is_null() {
+                    0
+                } else if let Some(end) = position(&variables["after"]) {
+                    end + 1
+                } else {
+                    return self.mismatch(url);
+                };
+                (start, (start + 30).min(total))
+            } else {
+                return self.mismatch(url);
+            };
+            if start == 60 && self.take_armed(ArmedFailure::IssuePage) {
+                return json_response(503, "{}");
+            }
+            let nodes = (start..end)
+                .map(|index| row(2 * (total - index), "OPEN"))
+                .collect::<Vec<_>>();
+            return json_response(
+                200,
+                &serde_json::json!({"data":{"repository":{
+                    "fullDatabaseId":"42", "issues": {
+                        "nodes": nodes,
+                        "pageInfo": {"hasPreviousPage": start > 0, "startCursor": cursor(start),
+                            "hasNextPage": end < total, "endCursor": cursor(end - 1)},
+                        "totalCount": total
+                    }
+                }}})
+                .to_string(),
+            );
+        }
+        if variables["first"] != 30 {
+            return self.mismatch(url);
+        }
         let (nodes, end, total) = match (state, &variables["after"]) {
             (Some("OPEN"), after) if after.is_null() => (
                 (71..=100).rev().map(|n| row(n, "OPEN")).collect::<Vec<_>>(),
@@ -1195,7 +1266,7 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
         Scene::FileFailure => Some(ArmedFailure::File),
         Scene::StarSummaryFailure => Some(ArmedFailure::StarSummary),
         Scene::PullPageFailure => Some(ArmedFailure::PullPage),
-        Scene::IssuePageFailure => Some(ArmedFailure::IssuePage),
+        Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure => Some(ArmedFailure::IssuePage),
         _ => None,
     }
 }

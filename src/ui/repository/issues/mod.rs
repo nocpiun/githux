@@ -3,7 +3,10 @@
 mod tests;
 mod view;
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 use gpui::{Context, FocusHandle, UniformListScrollHandle, Window};
 
@@ -15,20 +18,25 @@ use crate::domain::{
     error::GitHubError,
     repository::{RepositoryError, RepositoryIdentity},
 };
-use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage, IssueRow};
+use crate::github::repository_issues::{
+    IssueCursor, IssueFilter, IssuePage, IssuePosition, IssueRow,
+};
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::storage::cache::{CacheAuthorization, CacheError};
 use crate::ui::scroll;
 use crate::ui::work_list_pager::PageHistory;
 
-type ReadResult = Result<IssuePage, PageCacheError<RepositoryError>>;
+type ReadResult = Result<Option<IssuePage>, PageCacheError<RepositoryError>>;
+type RestoredPages = (Vec<IssuePage>, Option<CollectionGeneration>);
 
 struct IssueRequest {
     authorization: Option<CacheAuthorization>,
     cancel: CancellationTokenSource,
     page: usize,
+    backward: bool,
+    target: usize,
     collection: CollectionGeneration,
-    cache: Option<Receiver<Option<Vec<IssuePage>>>>,
+    cache: Option<Receiver<Option<RestoredPages>>>,
     network: Receiver<ReadResult>,
 }
 
@@ -42,17 +50,20 @@ pub(super) struct Issues {
     repository: Option<RepositoryIdentity>,
     filter: IssueFilter,
     rows: Vec<IssueRow>,
+    seen: HashSet<u64>,
     history: PageHistory,
-    offsets: Vec<gpui::Pixels>,
+    offsets: BTreeMap<usize, gpui::Pixels>,
     pending_offset: Option<gpui::Pixels>,
     collection: Option<CollectionGeneration>,
     partial: bool,
     total_count: Option<u64>,
     selected: Option<usize>,
-    next: Option<IssueCursor>,
+    positions: BTreeMap<usize, IssueCursor>,
+    tail: Option<IssueCursor>,
+    cursors: HashSet<IssuePosition>,
     loaded: bool,
     historical: bool,
-    failure: Option<(bool, String)>,
+    failure: Option<(usize, String)>,
     request: Option<IssueRequest>,
     authorization: Option<CacheAuthorization>,
     focus: FocusHandle,
@@ -69,14 +80,17 @@ impl Issues {
             repository: None,
             filter: IssueFilter::Open,
             rows: Vec::new(),
+            seen: HashSet::new(),
             history: PageHistory::default(),
-            offsets: Vec::new(),
+            offsets: BTreeMap::new(),
             pending_offset: None,
             collection: None,
             partial: false,
             total_count: None,
             selected: None,
-            next: None,
+            positions: BTreeMap::new(),
+            tail: None,
+            cursors: HashSet::new(),
             loaded: false,
             historical: false,
             failure: None,
@@ -97,6 +111,16 @@ impl Issues {
         self.bars.cancel(&self.motion);
     }
 
+    pub(super) fn cancel_seek(&mut self) {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| request.target > 1)
+        {
+            self.request = None;
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.cancel_scroll();
         *self = Self::new(self.focus.clone());
@@ -104,6 +128,47 @@ impl Issues {
 
     pub(super) fn current(&self) -> bool {
         RepositoryPage::authorization_current(&self.authorization)
+    }
+
+    fn can_seek(&self) -> bool {
+        !self.historical || self.collection.is_some()
+    }
+
+    fn next_page(&self) -> bool {
+        self.can_seek() && self.positions.contains_key(&(self.history.current() + 1))
+    }
+
+    fn last_page(&self) -> Option<usize> {
+        self.tail
+            .as_ref()
+            .filter(|_| self.can_seek() && !self.partial)
+            .map(IssueCursor::page)
+    }
+
+    fn position_for(&self, target: usize) -> Option<IssueCursor> {
+        if !self.can_seek() || self.history.contains(target) {
+            return None;
+        }
+        // Every advertised unvisited page is adjacent to a real cursor, or to the
+        // tail. The compact window never needs more than two connection reads.
+        self.positions
+            .get(&target)
+            .or_else(|| {
+                let tail = self.tail.as_ref().filter(|_| !self.partial);
+                tail.filter(|tail| tail.page() == target)
+                    .or_else(|| {
+                        self.positions
+                            .get(&target.saturating_sub(1))
+                            .filter(|cursor| !cursor.is_backward())
+                    })
+                    .or_else(|| {
+                        self.positions
+                            .get(&target.checked_add(1)?)
+                            .filter(|cursor| cursor.is_backward())
+                    })
+                    .or_else(|| tail.filter(|tail| tail.page().checked_sub(1) == Some(target)))
+            })
+            .cloned()
     }
 
     fn apply(
@@ -115,29 +180,46 @@ impl Issues {
     ) {
         if number == 1 {
             self.rows.clear();
+            self.seen.clear();
             self.history = PageHistory::default();
             self.offsets.clear();
-        } else {
-            self.remember_offset();
+            self.positions.clear();
+            self.tail = page.tail;
+            self.cursors.clear();
+            self.partial = false;
+            self.total_count = None;
         }
-        self.reset_position(gpui::px(0.0));
-        let mut seen: std::collections::HashSet<_> =
-            self.rows.iter().map(|row| row.number).collect();
-        self.rows
-            .extend(page.rows.into_iter().filter(|row| seen.insert(row.number)));
+        let previous = self.history.current();
+        self.rows.extend(
+            page.rows
+                .into_iter()
+                .filter(|row| self.seen.insert(row.number)),
+        );
         self.history.insert(number, self.rows.len());
-        self.offsets.push(gpui::px(0.0));
-        self.partial = page.partial;
-        self.total_count = page.total_count;
-        self.next = page.next;
+        self.offsets.insert(number, gpui::px(0.0));
+        self.history.select(previous);
+        self.partial |= page.partial;
+        self.total_count = page.total_count.or(self.total_count);
+        for cursor in page.next.into_iter().chain(page.previous) {
+            if self.history.contains(cursor.page()) || self.positions.contains_key(&cursor.page()) {
+                continue;
+            }
+            if self.cursors.insert(cursor.position().clone()) {
+                self.positions.insert(cursor.page(), cursor);
+            } else {
+                self.partial = true;
+            }
+        }
+        self.positions.remove(&number);
         self.loaded = true;
         self.historical = historical;
         self.authorization = authorization;
     }
 
     fn remember_offset(&mut self) {
-        if let Some(index) = self.history.current().checked_sub(1) {
-            self.offsets[index] = self.list_scroll.0.borrow().base_handle.offset().y;
+        let current = self.history.current();
+        if let Some(offset) = self.offsets.get_mut(&current) {
+            *offset = self.list_scroll.0.borrow().base_handle.offset().y;
         }
     }
 
@@ -158,12 +240,15 @@ impl RepositoryPage {
         {
             return;
         }
-        self.issues.remember_offset();
-        if self.issues.history.select(target) {
-            self.issues.reset_position(self.issues.offsets[target - 1]);
-            cx.notify();
-        } else if target == self.issues.history.len() + 1 {
-            self.request_issues(false, cx);
+        if self.issues.history.contains(target) {
+            if target != self.issues.history.current() {
+                self.issues.remember_offset();
+                self.issues.history.select(target);
+                self.issues.reset_position(self.issues.offsets[&target]);
+                cx.notify();
+            }
+        } else {
+            self.request_issue_page(target, cx);
         }
     }
     pub(super) fn sync_issues(&mut self, cx: &mut Context<Self>) {
@@ -183,11 +268,16 @@ impl RepositoryPage {
             && self.issues.failure.is_none()
             && !self.issues.loaded
         {
-            self.request_issues(true, cx);
+            self.request_issues(cx);
         }
     }
 
-    pub(super) fn request_issues(&mut self, first: bool, cx: &mut Context<Self>) {
+    pub(super) fn request_issues(&mut self, cx: &mut Context<Self>) {
+        self.request_issue_page(1, cx);
+    }
+
+    fn request_issue_page(&mut self, target: usize, cx: &mut Context<Self>) {
+        let first = target == 1;
         if self.tab != RepositoryTab::Issues || self.issues.busy() || !self.cache_allowed() {
             return;
         }
@@ -202,12 +292,13 @@ impl RepositoryPage {
         }
         let cursor = if first {
             None
-        } else if let Some(next) = self.issues.next.clone().filter(|_| !self.issues.historical) {
-            Some(next)
+        } else if let Some(position) = self.issues.position_for(target) {
+            Some(position)
         } else {
             return;
         };
         let page = cursor.as_ref().map_or(1, IssueCursor::page);
+        let backward = cursor.as_ref().is_some_and(IssueCursor::is_backward);
         let filter = self.issues.filter;
         let authorization = self.current_authorization(repository.id());
         if self.cache_binding.is_some() && authorization.is_none() {
@@ -242,27 +333,70 @@ impl RepositoryPage {
                 });
                 receive
             });
+        let historical = !first && self.issues.historical;
+        let cached_tail = self
+            .issues
+            .tail
+            .as_ref()
+            .filter(|tail| historical && !backward && tail.page() == page)
+            .cloned();
         let (send, network) = mpsc::channel();
         let worker_repository = repository.clone();
         let _ = self.services.executor.handle().spawn(async move {
-            let result = read_online(
-                &session,
-                cached.as_ref(),
-                &worker_repository,
-                filter,
-                cursor.as_ref(),
-                collection,
-                token,
-            )
-            .await;
+            let result = if historical {
+                match (cached.as_ref(), cursor.as_ref()) {
+                    (Some(cached), Some(cursor)) => {
+                        let result = cached
+                            .repository_issues_cached_page(
+                                &worker_repository,
+                                filter,
+                                cursor,
+                                collection,
+                                token.clone(),
+                            )
+                            .await;
+                        match (result, cached_tail.as_ref()) {
+                            (Ok(None), Some(tail)) => {
+                                cached
+                                    .repository_issues_cached_page(
+                                        &worker_repository,
+                                        filter,
+                                        tail,
+                                        collection,
+                                        token,
+                                    )
+                                    .await
+                            }
+                            (result, _) => result,
+                        }
+                    }
+                    _ => Ok(None),
+                }
+            } else {
+                read_online(
+                    &session,
+                    cached.as_ref(),
+                    &worker_repository,
+                    filter,
+                    cursor.as_ref(),
+                    collection,
+                    token,
+                )
+                .await
+                .map(Some)
+            };
             let _ = send.send(result);
         });
         self.issues.repository = Some(repository);
-        self.issues.failure = None;
+        if !historical {
+            self.issues.failure = None;
+        }
         self.issues.request = Some(IssueRequest {
             authorization,
             cancel,
             page,
+            backward,
+            target,
             collection,
             cache,
             network,
@@ -280,7 +414,7 @@ impl RepositoryPage {
             cx.notify();
             return;
         }
-        let waiting_for_cache = self.issues.failure.is_some();
+        let waiting_for_cache = request.page == 1 && self.issues.failure.is_some();
         let result = match request.network.try_recv() {
             _ if waiting_for_cache => None,
             Ok(result) => Some(result),
@@ -299,7 +433,8 @@ impl RepositoryPage {
             match cache.try_recv() {
                 Ok(page) => {
                     request.cache = None;
-                    if let Some(pages) = page {
+                    if let Some((pages, collection)) = page {
+                        self.issues.collection = collection;
                         for (index, page) in pages.into_iter().enumerate() {
                             self.issues
                                 .apply(page, index + 1, true, request.authorization.clone());
@@ -317,16 +452,57 @@ impl RepositoryPage {
                 self.issues.request = Some(request)
             }
             None => cx.notify(),
-            Some(Ok(page)) => {
+            Some(Ok(Some(page))) => {
+                let historical = request.page != 1 && self.issues.historical;
+                if request.page != 1 {
+                    self.issues.remember_offset();
+                }
                 self.issues.collection = Some(request.collection);
-                self.issues
-                    .apply(page, request.page, false, request.authorization.clone());
+                if !request.backward && page.next.is_none() && page.previous.is_none() {
+                    self.issues.tail = None;
+                }
+                self.issues.apply(
+                    page,
+                    request.page,
+                    historical,
+                    request.authorization.clone(),
+                );
+                if request.page == request.target {
+                    self.issues.history.select(request.page);
+                    self.issues.reset_position(gpui::px(0.0));
+                } else if self.issues.positions.contains_key(&request.target) {
+                    self.request_issue_page(request.target, cx);
+                } else {
+                    self.issues.failure = Some((
+                        1,
+                        "The issue list changed. Refresh to see the available pages.".into(),
+                    ));
+                }
+                cx.notify();
+            }
+            Some(Ok(None)) => {
+                self.issues.failure = Some((1, "Some issue pages are not cached.".into()));
                 cx.notify();
             }
             Some(Err(error)) => {
-                let message = issue_error(&error);
+                let changed_count = matches!(
+                    &error,
+                    PageCacheError::Read(RepositoryError::InvalidInput {
+                        field: "changed issue count"
+                    })
+                );
+                let message = if changed_count {
+                    self.issues.tail = None;
+                    "The issue list changed. Refresh to see the available pages.".into()
+                } else {
+                    issue_error(&error)
+                };
                 let denied = access_failure(&error);
-                let retry_first = request.page == 1 || denied;
+                let retry_target = if denied || changed_count || self.issues.historical {
+                    1
+                } else {
+                    request.target
+                };
                 if denied {
                     let filter = self.issues.filter;
                     self.issues.clear();
@@ -336,7 +512,7 @@ impl RepositoryPage {
                     // Let a slower eligible disk read settle after the online failure.
                     self.issues.request = Some(request);
                 }
-                self.issues.failure = Some((retry_first, message));
+                self.issues.failure = Some((retry_target, message));
                 cx.notify();
             }
         }
@@ -406,7 +582,7 @@ async fn read_online(
     cursor: Option<&IssueCursor>,
     collection: CollectionGeneration,
     token: CancellationToken,
-) -> ReadResult {
+) -> Result<IssuePage, PageCacheError<RepositoryError>> {
     if let Some(cached) = cached {
         return cached
             .repository_issues_online(repository, filter, cursor, collection, token)

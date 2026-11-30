@@ -202,6 +202,8 @@ pub(crate) async fn replay(
         rows: page.rows,
         partial: page.next.is_some(),
         next: None,
+        previous: None,
+        tail: None,
         total_count: None,
     })
 }
