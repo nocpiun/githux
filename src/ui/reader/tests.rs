@@ -116,6 +116,35 @@ fn external_links_are_only_http_and_https() {
 }
 
 #[test]
+fn a_mention_address_resolves_to_the_user_not_an_external_url() {
+    assert_eq!(
+        resolve(&links::mention_address("james-elicx")),
+        LinkTarget::User {
+            login: "james-elicx".into()
+        }
+    );
+    // A malformed or spoofed mention address is refused like any other unsafe
+    // scheme instead of becoming a profile target.
+    for raw in [
+        "mention:",
+        "mention:scope/pkg",
+        "mention:-user",
+        "mention:a--b",
+    ] {
+        assert!(
+            matches!(
+                resolve(raw),
+                LinkTarget::Refused {
+                    reason: RefusalReason::Scheme,
+                    ..
+                }
+            ),
+            "{raw} must be refused"
+        );
+    }
+}
+
+#[test]
 fn dangerous_schemes_are_refused() {
     for url in [
         "javascript:alert(1)",
@@ -346,6 +375,42 @@ fn pressed_links_are_resolved_not_opened(cx: &mut TestAppContext) {
         }
         other => panic!("expected a repository link, got {other:?}"),
     }
+}
+
+#[gpui::test]
+fn a_mention_opens_the_real_user_target_and_keeps_its_text(cx: &mut TestAppContext) {
+    // The owner's screenshot line: the mention is the only link, so a click on
+    // its painted rectangle proves the shared link path, not a synthetic URL.
+    let body = "@james-elicx when you have a moment, would you take a look?";
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: body.into(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    frames(cx);
+    let layout = inline_snapshot(cx, body);
+    assert_eq!(layout.link_boxes.len(), 1, "one painted mention rectangle");
+    cx.simulate_click(layout.link_boxes[0].center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        reader.read_with(cx, |reader, _| reader.last_action().cloned()),
+        Some(ReaderAction::Link(LinkTarget::User {
+            login: "james-elicx".into()
+        })),
+        "the mention resolves to the in-app user target"
+    );
+    // Selecting and copying keeps the authored bytes: a mention is a link
+    // range, never inserted placeholder text.
+    reader.update_in(cx, |reader, _window, cx| {
+        reader
+            .markdown()
+            .unwrap()
+            .update(cx, |view, cx| view.select_all(cx));
+    });
+    assert_eq!(selected(&reader, cx), body);
 }
 
 #[gpui::test]

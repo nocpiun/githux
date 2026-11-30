@@ -673,3 +673,50 @@ Hidden until keyboard toggle.
         "ReaderView::show must start fresh with no disclosure state bleed"
     );
 }
+
+#[gpui::test]
+fn a_mention_inside_a_disclosure_opens_after_expanding(cx: &mut TestAppContext) {
+    let source = "<details><summary>Reviewers</summary>\n\nRequested from @james-elicx on review.\n\n</details>";
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: source.to_string(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(860.), px(640.)));
+    frames(cx);
+
+    // A collapsed body is not laid out, so its mention has no hitbox at all.
+    assert!(
+        reader.read_with(cx, |r, cx| r.link_boxes(cx)).is_empty(),
+        "the hidden mention must not be clickable while collapsed"
+    );
+
+    let summary = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("the summary is painted");
+    cx.simulate_click(summary.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        reader.read_with(cx, |r, _| r
+            .markdown()
+            .unwrap()
+            .read(cx)
+            .disclosure_states()
+            .to_vec()),
+        vec![true]
+    );
+
+    let boxes = reader.read_with(cx, |r, cx| r.link_boxes(cx));
+    assert_eq!(boxes.len(), 1, "the revealed mention paints one rectangle");
+    cx.simulate_click(boxes[0].center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        reader.read_with(cx, |r, _| r.last_action().cloned()),
+        Some(ReaderAction::Link(LinkTarget::User {
+            login: "james-elicx".into()
+        }))
+    );
+}

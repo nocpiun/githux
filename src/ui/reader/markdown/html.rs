@@ -442,7 +442,7 @@ pub fn decode_entities(text: &str) -> String {
     out
 }
 
-fn decode_at(text: &str, i: usize) -> Option<(char, usize)> {
+pub(super) fn decode_at(text: &str, i: usize) -> Option<(char, usize)> {
     let rest = &text[i + 1..];
     // Only a short window can form a character reference; scanning the whole
     // remaining string for `;` would make a README full of bare `&` quadratic.

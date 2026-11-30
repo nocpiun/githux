@@ -38,11 +38,56 @@ pub struct RepositoryLink {
     pub anchor: Option<String>,
 }
 
+/// The internal address prefix a Markdown `@login` mention carries.
+///
+/// The reader synthesises these addresses while parsing (in the local
+/// Markdown component), and [`resolve`] turns them back into a
+/// [`LinkTarget::User`]. They are not real URLs, so they never reach a system
+/// browser, and the host opens the in-app profile instead.
+pub const MENTION_SCHEME: &str = "mention:";
+
+/// The login of a syntactically valid GitHub user mention.
+///
+/// GitHub usernames are 1–39 ASCII alphanumerics or single hyphens and never
+/// begin or end with a hyphen. Returning `None` keeps scoped packages and team
+/// mentions (`@scope/pkg`, `@org/team`) and malformed fragments from becoming
+/// invented profiles.
+pub fn mention_login(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 39 {
+        return None;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut after_hyphen = false;
+    for &byte in bytes {
+        if byte == b'-' {
+            if after_hyphen {
+                return None;
+            }
+            after_hyphen = true;
+        } else if byte.is_ascii_alphanumeric() {
+            after_hyphen = false;
+        } else {
+            return None;
+        }
+    }
+    Some(raw)
+}
+
+/// The address the reader stores for a mention of `login`.
+pub fn mention_address(login: &str) -> String {
+    format!("{MENTION_SCHEME}{login}")
+}
+
 /// The structured target of a pressed link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
     /// Another file in the same repository at the same commit.
     Repository(RepositoryLink),
+    /// A GitHub user mention: open the in-app profile for this login.
+    User { login: String },
     /// An absolute `http`/`https` address for the integration layer to open.
     External { url: String },
     /// A fragment on the current document. Anchor scrolling is not implemented
@@ -143,6 +188,17 @@ pub fn resolve(raw: &str, context: &ResourceContext) -> LinkTarget {
     }
     if let Some(id) = url.strip_prefix('#') {
         return LinkTarget::Anchor { id: id.to_string() };
+    }
+    if let Some(login) = url.strip_prefix(MENTION_SCHEME) {
+        return match mention_login(login) {
+            Some(login) => LinkTarget::User {
+                login: login.to_string(),
+            },
+            None => LinkTarget::Refused {
+                url: url.to_string(),
+                reason: RefusalReason::Scheme,
+            },
+        };
     }
     if url.starts_with("//") {
         return LinkTarget::Refused {

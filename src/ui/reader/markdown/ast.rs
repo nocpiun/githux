@@ -16,6 +16,7 @@ use std::ops::Range;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use super::super::images;
+use super::super::links;
 use super::html::{self, Element, Node};
 
 /// How a stretch of inline text prints.
@@ -436,6 +437,21 @@ enum HtmlKind {
 
 impl Building {
     fn push_text(&mut self, text: &str) {
+        self.push_run(text, Some(&[]));
+    }
+
+    /// Appends text that can never hold a mention: a code span or maths.
+    fn push_literal(&mut self, text: &str) {
+        self.push_run(text, None);
+    }
+
+    /// Appends one text run and, unless it is literal, records the `@login`
+    /// mentions inside it.
+    ///
+    /// `escaped` holds the run-local byte offsets whose character came from a
+    /// backslash escape or an entity, so `\@login` and `&commat;login` stay
+    /// plain text. `None` means the run cannot contain mentions at all.
+    fn push_run(&mut self, text: &str, escaped: Option<&[usize]>) {
         if self.suppressed.is_some() {
             return;
         }
@@ -445,11 +461,63 @@ impl Building {
             if trimmed.len() != text.len()
                 && (self.inline.text.is_empty() || self.inline.text.ends_with(' '))
             {
+                // Trimmed bytes shift the run's offsets, so a run glued to
+                // preceding inline HTML is not scanned for mentions.
                 self.inline.text.push_str(trimmed);
                 return;
             }
         }
+        let start = self.inline.text.len();
         self.inline.text.push_str(text);
+        if let Some(escaped) = escaped {
+            self.note_mentions(start, text, escaped);
+        }
+    }
+
+    /// Records a link for every GitHub user mention in the run just appended.
+    ///
+    /// The mention uses the same inline link ranges as an authored link, so
+    /// styling, hit testing, selection mapping and copy all keep working. A
+    /// mention inside an existing link or an image description is skipped: the
+    /// enclosing target wins, exactly as it does on GitHub.
+    fn note_mentions(&mut self, start: usize, text: &str, escaped: &[usize]) {
+        if self
+            .open
+            .iter()
+            .any(|(_, open)| matches!(open, Open::Link(_) | Open::Image { .. }))
+        {
+            return;
+        }
+        if self
+            .html
+            .iter()
+            .any(|open| matches!(open.kind, HtmlKind::Link(_)))
+        {
+            return;
+        }
+        let mut from = 0;
+        while let Some(offset) = text[from..].find('@') {
+            let at = from + offset;
+            from = at + 1;
+            if escaped.binary_search(&at).is_ok()
+                || !mention_starts_here(&self.inline.text, start + at)
+            {
+                continue;
+            }
+            let rest = &text[from..];
+            let len = login_run_len(rest);
+            let Some(login) = links::mention_login(&rest[..len]) else {
+                continue;
+            };
+            let after = rest[len..].chars().next();
+            if !mention_ends_after(after) || looks_like_domain(&rest[len..]) {
+                continue;
+            }
+            let begin = start + at;
+            self.inline
+                .links
+                .push((begin..begin + 1 + len, links::mention_address(login)));
+        }
     }
 
     /// Convert an inline HTML fragment into text, styles, links and pictures.
@@ -615,6 +683,91 @@ impl Building {
     }
 }
 
+/// Whether the `@` at byte `at` may begin a mention: not inside a word, an
+/// email (`user@example.com`) or the tail of another address.
+fn mention_starts_here(text: &str, at: usize) -> bool {
+    match text[..at].chars().next_back() {
+        None => true,
+        Some(prev) => {
+            !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-' | '@' | '/' | '.' | '\\'))
+        }
+    }
+}
+
+/// Bytes of the username run right after `@`.
+fn login_run_len(rest: &str) -> usize {
+    rest.bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count()
+}
+
+/// A mention must end at a boundary. `@user_x`, `@user-x` and `@user/x` are
+/// identifiers, scoped packages or team mentions, not user profiles.
+fn mention_ends_after(next: Option<char>) -> bool {
+    match next {
+        None => true,
+        Some(next) => {
+            !(next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '@' | '/' | '\\'))
+        }
+    }
+}
+
+/// `@user.com` is a domain fragment, not a mention followed by a sentence
+/// period, so it stays plain text.
+fn looks_like_domain(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    chars.next() == Some('.')
+        && chars
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric())
+}
+
+/// How many `\` bytes end `text`.
+fn trailing_backslashes(text: &str) -> usize {
+    text.bytes().rev().take_while(|byte| *byte == b'\\').count()
+}
+
+/// Byte offsets in `text` that came from a backslash escape or a character
+/// reference rather than a literal source character.
+///
+/// `None` when the event text cannot be aligned with its source slice; that
+/// run is then left out of mention recognition, which keeps an escaped `@`
+/// literal instead of guessing.
+fn escaped_offsets(source: &str, text: &str) -> Option<Vec<usize>> {
+    let mut escaped = Vec::new();
+    let mut at = 0;
+    let mut out = 0;
+    while out < text.len() {
+        let out_char = text[out..].chars().next()?;
+        let src = source.get(at..)?.chars().next()?;
+        if src == '\\' {
+            let mut chars = source[at..].chars();
+            chars.next();
+            let escaped_char = chars.next()?;
+            if escaped_char != out_char || !escaped_char.is_ascii_punctuation() {
+                return None;
+            }
+            escaped.push(out);
+            at += 1 + escaped_char.len_utf8();
+        } else if src == '&' {
+            match html::decode_at(source, at) {
+                Some((decoded, next)) if decoded == out_char => {
+                    escaped.push(out);
+                    at = next;
+                }
+                _ if src == out_char => at += 1,
+                _ => return None,
+            }
+        } else if src == out_char {
+            at += src.len_utf8();
+        } else {
+            return None;
+        }
+        out += out_char.len_utf8();
+    }
+    (at == source.len()).then_some(escaped)
+}
+
 /// An open container collecting blocks.
 enum Container {
     Blocks {
@@ -741,7 +894,7 @@ pub fn parse(markdown: &str) -> Document {
         append_picture_notes(notes, images_only, out);
     }
 
-    for event in Parser::new_ext(markdown, options) {
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
         let hiding =
             dropped.is_some() || inline.as_ref().is_some_and(|(_, b)| b.suppressed.is_some());
         match &event {
@@ -944,22 +1097,34 @@ pub fn parse(markdown: &str) -> Document {
             | Event::End(TagEnd::Strikethrough)
             | Event::End(TagEnd::Link)
             | Event::End(TagEnd::Image) => close(&mut inline),
-            Event::Text(text) => match (&mut code, &mut inline) {
-                (Some((_, raw)), _) => raw.push_str(&text),
-                (None, Some((_, building))) => building.push_text(&text),
-                (None, None) => {
-                    // Tight list items and table cells hold text with no
-                    // paragraph of their own.
-                    if let Some(Container::Cell(cell)) = stack.last_mut() {
-                        cell.push_text(&text);
-                    } else {
-                        inline = Some((None, Building::default()));
-                        if let Some((_, building)) = inline.as_mut() {
-                            building.push_text(&text);
+            Event::Text(text) => {
+                // A backslash escape is consumed by the parser, so the run
+                // starts right after it; the text itself still begins with the
+                // escaped character.
+                let escaped =
+                    escaped_offsets(&markdown[range.clone()], &text).map(|mut offsets| {
+                        if trailing_backslashes(&markdown[..range.start]) % 2 == 1 {
+                            offsets.insert(0, 0);
+                        }
+                        offsets
+                    });
+                match (&mut code, &mut inline) {
+                    (Some((_, raw)), _) => raw.push_str(&text),
+                    (None, Some((_, building))) => building.push_run(&text, escaped.as_deref()),
+                    (None, None) => {
+                        // Tight list items and table cells hold text with no
+                        // paragraph of their own.
+                        if let Some(Container::Cell(cell)) = stack.last_mut() {
+                            cell.push_run(&text, escaped.as_deref());
+                        } else {
+                            inline = Some((None, Building::default()));
+                            if let Some((_, building)) = inline.as_mut() {
+                                building.push_run(&text, escaped.as_deref());
+                            }
                         }
                     }
                 }
-            },
+            }
             Event::Code(text) if inline.is_none() => {
                 if let Some(Container::Cell(cell)) = stack.last_mut() {
                     let start = cell.inline.text.len();
@@ -969,7 +1134,7 @@ pub fn parse(markdown: &str) -> Document {
                 } else {
                     with_inline(&mut inline, |building| {
                         let start = building.inline.text.len();
-                        building.push_text(&text);
+                        building.push_literal(&text);
                         let end = building.inline.text.len();
                         building.inline.styles.push((start..end, Style::Code));
                     });
@@ -977,14 +1142,14 @@ pub fn parse(markdown: &str) -> Document {
             }
             Event::Code(text) => with_inline(&mut inline, |building| {
                 let start = building.inline.text.len();
-                building.push_text(&text);
+                building.push_literal(&text);
                 let end = building.inline.text.len();
                 building.inline.styles.push((start..end, Style::Code));
             }),
             Event::InlineMath(tex) => {
                 with_inline(&mut inline, |building| {
                     let start = building.inline.text.len();
-                    building.push_text(&tex);
+                    building.push_literal(&tex);
                     let end = building.inline.text.len();
                     building.inline.styles.push((start..end, Style::Math));
                 });
@@ -2243,6 +2408,124 @@ fn normalize_cell_images(inline: &mut Inline) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every link in the document, with its text and address, in reading order.
+    fn links(markdown: &str) -> Vec<(String, String)> {
+        fn walk(blocks: &[Block], out: &mut Vec<(String, String)>) {
+            for block in blocks {
+                match block {
+                    Block::Paragraph(inline) | Block::Heading(_, inline) => {
+                        collect(inline, out);
+                    }
+                    Block::Quote { body, .. } | Block::Footnote { body, .. } => walk(body, out),
+                    Block::List { items, .. } => {
+                        for (_, item) in items {
+                            walk(item, out);
+                        }
+                    }
+                    Block::Table { head, rows, .. } => {
+                        for cell in head.iter().chain(rows.iter().flatten()) {
+                            collect(cell, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn collect(inline: &Inline, out: &mut Vec<(String, String)>) {
+            for (range, url) in &inline.links {
+                out.push((inline.text[range.clone()].to_string(), url.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        walk(&parse(markdown).blocks, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_mention_becomes_a_user_link_without_rewriting_the_text() {
+        // The exact sentence from the owner's screenshot.
+        let markdown = "@james-elicx when you have a moment, would you take a look?";
+        assert_eq!(
+            links(markdown),
+            vec![(
+                "@james-elicx".to_string(),
+                links::mention_address("james-elicx")
+            )]
+        );
+        let document = parse(markdown);
+        let Block::Paragraph(inline) = &document.blocks[0] else {
+            panic!("a paragraph")
+        };
+        assert_eq!(inline.text, markdown);
+        assert_eq!(inline.links[0].0, 0..12);
+    }
+
+    #[test]
+    fn mention_punctuation_and_boundaries_follow_github() {
+        let found = |markdown: &str| {
+            links(markdown)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("(@james-elicx)"), vec!["@james-elicx"]);
+        assert_eq!(found("Thanks @james-elicx."), vec!["@james-elicx"]);
+        assert_eq!(found("@james-elicx's review"), vec!["@james-elicx"]);
+        assert_eq!(found("ping @a and @B"), vec!["@a", "@B"]);
+        assert_eq!(found("请 @james-elicx 看一下"), vec!["@james-elicx"]);
+    }
+
+    #[test]
+    fn mention_look_alikes_stay_plain_text() {
+        for markdown in [
+            "mail user@example.com",
+            "`@james-elicx`",
+            "```\n@james-elicx\n```",
+            "[see @james-elicx](https://example.com)",
+            "[x](https://example.com/@james-elicx)",
+            "\\@james-elicx",
+            "&#64;james-elicx",
+            "@scope/pkg",
+            "@org/team",
+            "@user.com",
+            "@@james-elicx",
+            "@-user",
+            "@user-",
+            "@a--b",
+            "@\u{4f60}\u{597d}",
+        ] {
+            let mentions: Vec<_> = links(markdown)
+                .into_iter()
+                .filter(|(_, url)| url.starts_with(links::MENTION_SCHEME))
+                .collect();
+            assert!(
+                mentions.is_empty(),
+                "{markdown:?} must not become a mention: {mentions:?}"
+            );
+        }
+        // More than 39 characters cannot be a GitHub username.
+        let long = format!("@{} x", "a".repeat(40));
+        assert!(
+            links(&long)
+                .iter()
+                .all(|(_, url)| !url.starts_with(links::MENTION_SCHEME)),
+            "{long:?}"
+        );
+    }
+
+    #[test]
+    fn mentions_work_in_headings_lists_and_table_cells() {
+        let document =
+            parse("## Thanks @james-elicx\n\n- ping @reviewer\n\n| a |\n|---|\n| @cell-user |");
+        let found: Vec<String> =
+            links("## Thanks @james-elicx\n\n- ping @reviewer\n\n| a |\n|---|\n| @cell-user |")
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+        assert_eq!(found, vec!["@james-elicx", "@reviewer", "@cell-user"]);
+        assert!(matches!(document.blocks[0], Block::Heading(..)));
+    }
 
     /// A `Tag::Paragraph` inside an item is what makes a list loose; tight
     /// items deliver their text without one, and HTML `<li>` lists have none.

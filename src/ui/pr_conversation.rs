@@ -498,6 +498,24 @@ impl ConversationView {
             .painted_content_bounds(0)
     }
 
+    /// Painted link rectangles of the PR body, for a test click on a mention.
+    #[cfg(test)]
+    pub(crate) fn body_link_boxes(&self, cx: &App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.reader
+            .as_ref()
+            .map(|reader| reader.read(cx).link_boxes(cx))
+            .unwrap_or_default()
+    }
+
+    /// Painted link rectangles of every rendered comment reader.
+    #[cfg(test)]
+    pub(crate) fn comment_link_boxes(&self, cx: &App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.comment_readers
+            .values()
+            .flat_map(|(_, reader)| reader.read(cx).link_boxes(cx))
+            .collect()
+    }
+
     fn create_reader(
         &self,
         text: String,
@@ -510,6 +528,7 @@ impl ConversationView {
         let context =
             ResourceContext::new(repository.owner(), repository.name(), "", "conversation.md");
         let images = self.images.clone();
+        let mention_context = self.context().clone();
         cx.new(|cx| {
             let mut reader = ReaderView::new(
                 PreparedBody::Utf8 {
@@ -527,6 +546,25 @@ impl ConversationView {
                 let _ = view.update(cx, |_, cx| cx.notify());
             }));
             reader.on_action(Rc::new(move |ReaderAction::Link(target), window, cx| {
+                if let LinkTarget::User { login } = target {
+                    if let Some(view) = link_view.upgrade() {
+                        let (valid, callback) = {
+                            let v = view.read(cx);
+                            (v.summary().is_some(), v.on_action.clone())
+                        };
+                        if valid && let Some(callback) = callback {
+                            callback(
+                                ConversationAction::Author {
+                                    context: mention_context.clone(),
+                                    login,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
                 let url = match target {
                     LinkTarget::External { url } => Some(url),
                     LinkTarget::Repository(link) => resolve_relative_issue_link(

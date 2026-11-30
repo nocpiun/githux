@@ -558,6 +558,25 @@ impl IssueDetailView {
             .painted_content_bounds(0)
     }
 
+    /// Painted link rectangles of the Issue body, for a test click on a
+    /// mention.
+    #[cfg(test)]
+    pub(crate) fn body_link_boxes(&self, cx: &App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.body_reader
+            .as_ref()
+            .map(|reader| reader.view.read(cx).link_boxes(cx))
+            .unwrap_or_default()
+    }
+
+    /// Painted link rectangles of every rendered comment reader.
+    #[cfg(test)]
+    pub(crate) fn comment_link_boxes(&self, cx: &App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.comment_readers
+            .values()
+            .flat_map(|reader| reader.view.read(cx).link_boxes(cx))
+            .collect()
+    }
+
     fn build_markdown_reader(
         &self,
         owner: &str,
@@ -576,6 +595,7 @@ impl IssueDetailView {
         let owner_entity = cx.entity().downgrade();
         let link_owner = cx.entity().downgrade();
         let image_provider = self.image_provider.clone();
+        let author_context = self.controller.context().clone();
         cx.new(|cx| {
             let mut reader = ReaderView::new(body, DocumentKind::Markdown, context, window, cx);
             reader.set_markdown_layout(MarkdownLayout::FlushFlow, cx);
@@ -589,7 +609,23 @@ impl IssueDetailView {
                     owner.update(cx, |_, cx| cx.notify());
                 }
             }));
+            let mention_context = author_context.clone();
             reader.on_action(Rc::new(move |action, window, cx| {
+                if let ReaderAction::Link(LinkTarget::User { login }) = action {
+                    if let Some(owner) = link_owner.upgrade() {
+                        owner.update(cx, |view, cx| {
+                            view.emit(
+                                IssueDetailAction::Author {
+                                    context: mention_context.clone(),
+                                    login,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    return;
+                }
                 let target_url = match action {
                     ReaderAction::Link(LinkTarget::External { url }) => Some(url),
                     ReaderAction::Link(LinkTarget::Repository(link)) => {

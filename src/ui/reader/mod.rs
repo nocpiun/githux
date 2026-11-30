@@ -631,6 +631,16 @@ impl ReaderView {
         }
     }
 
+    /// Painted link rectangles of the laid-out Markdown paragraphs, in window
+    /// coordinates. Tests aim a real click through these instead of guessing
+    /// where a link's glyphs ended up.
+    #[cfg(test)]
+    pub(crate) fn link_boxes(&self, cx: &gpui::App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.markdown()
+            .map(|document| document.read(cx).link_boxes())
+            .unwrap_or_default()
+    }
+
     /// Whether a non-text status panel is shown.
     pub fn is_status(&self) -> bool {
         matches!(

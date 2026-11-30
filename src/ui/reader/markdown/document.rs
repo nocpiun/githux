@@ -429,6 +429,18 @@ impl MarkdownView {
         self.remeasure_block(ix, cx);
     }
 
+    /// Painted link rectangles of the paragraphs laid out this frame.
+    #[cfg(test)]
+    pub(crate) fn link_boxes(&self) -> Vec<Bounds<Pixels>> {
+        let visible = self.visible_units.borrow();
+        self.paragraphs
+            .borrow()
+            .iter()
+            .filter(|(index, _)| visible.contains(index))
+            .flat_map(|(_, layout)| layout.borrow().link_boxes())
+            .collect()
+    }
+
     /// Takes a completed read, unless a newer document replaced it. The
     /// selection is cleared because old offsets belong to the old text.
     fn adopt(&mut self, mut read: Parsed, generation: u64, cx: &mut Context<Self>) {
