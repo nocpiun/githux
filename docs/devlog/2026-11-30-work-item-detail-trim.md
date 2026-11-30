@@ -45,7 +45,7 @@ cargo test --locked --bin githux -- shaped_subject_fonts         # b0c060d9 通�
 cargo test --locked --bins --tests                               # 70914c2b / 7fa40739：1786 通过、1 失败
 ```
 
-- 全量 Windows 测试的一处失败是既有、与本任务无关的负载敏感用例 `app::pages::home::tests::offline_miss_partial_and_refresh_replacement_are_distinct`（Home 页面缓存刷新，未触及本任务文件）：模块级 `cargo test --bin githux -- app::pages::home::tests` 31/31 通过（`cbf2d01c`），单用例 `--exact` 也通过（`c29297f8`）。按 L002 记录为并发/负载偶发，不修改无关页面代码，也不把模块通过当作全量已通过；最终以最新 head 的 CI 为准。
+- 全量 Windows 测试与 PR CI（Linux）都在 `app::pages::home::tests::offline_miss_partial_and_refresh_replacement_are_distinct` 失败（Home 页面缓存刷新，未触及本任务文件）。该用例由独立的 `home-retry-verification` 会话负责根因与测试文件，本任务保持单一写入者、不修改它。上游 PR #153（`276531f`「Route Home and Feed retry fixture responses by endpoint」）修复后已合入 main，本分支随后合并该基线；合并后全量测试与 CI 以最新 head 为准。
 - 合并 `origin/main`（`52ed464` 时间线引用跳转、`timeline-node-avatars` 等）时的真实冲突只在 `docs/issue-detail.md`、`src/ui/detail_timeline/commit.rs` 与 `src/app/pages/reading_detail_tests.rs`：保留 main 的引用段、bot 头像形状与新增回归，同时接入本次的按脚本 run 与本任务测试模块；合并后 fmt/clippy 重新通过。
 
 未覆盖：本机 Windows 原生窗口截图未在本次窗口内取得（改动均为可用 `painted_quads`、真实 bounds 与真实 shaping `FontId` 断言的实际绘制结果）；macOS/Linux 未验证。
