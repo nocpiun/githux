@@ -55,43 +55,50 @@ impl IssueDetailView {
                 .into_any_element();
         }
 
-        let content: AnyElement = if let Some(issue) = &self.controller.issue {
-            self.render_loaded_issue(issue, cx)
-        } else if self.controller.issue_busy {
-            div()
-                .debug_selector(|| "issue-detail-loading".into())
-                .w_full()
-                .py_12()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(Spinner::new("issue-detail-spinner").size(IconSize::Md))
-                .child(
-                    div()
-                        .text_size(text_sm)
-                        .text_color(colors.fg_muted)
-                        .child(format!(
-                            "Loading {}…",
-                            self.controller.locator.display_slug()
-                        )),
-                )
-                .into_any_element()
-        } else if let Some(error) = &self.controller.issue_error {
-            self.render_issue_error(error, cx)
-        } else {
-            div()
-                .debug_selector(|| "issue-detail-unavailable".into())
-                .w_full()
-                .py_12()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(colors.fg_subtle)
-                .child("Issue could not be loaded.")
-                .into_any_element()
-        };
+        let content: AnyElement =
+            if let Some(issue) = &self.controller.issue {
+                self.render_loaded_issue(issue, cx)
+            } else {
+                let inner: AnyElement =
+                    if self.controller.issue_busy {
+                        div()
+                            .debug_selector(|| "issue-detail-loading".into())
+                            .w_full()
+                            .py_12()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .child(Spinner::new("issue-detail-spinner").size(IconSize::Md))
+                            .child(div().text_size(text_sm).text_color(colors.fg_muted).child(
+                                format!("Loading {}…", self.controller.locator.display_slug()),
+                            ))
+                            .into_any_element()
+                    } else if let Some(error) = &self.controller.issue_error {
+                        self.render_issue_error(error, cx)
+                    } else {
+                        div()
+                            .debug_selector(|| "issue-detail-unavailable".into())
+                            .w_full()
+                            .py_12()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(colors.fg_subtle)
+                            .child("Issue could not be loaded.")
+                            .into_any_element()
+                    };
+                div()
+                    .w_full()
+                    .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                    .mx_auto()
+                    .px(px(PAGE_GUTTER + 8.0))
+                    .pt(px(PAGE_TOP))
+                    .pb(px(PAGE_BOTTOM + 24.0))
+                    .child(inner)
+                    .into_any_element()
+            };
 
         let weak = cx.entity().downgrade();
         let on_drag: scroll::OnDragging = Rc::new(move |axis, active, _, cx| {
@@ -157,16 +164,7 @@ impl IssueDetailView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
-                            .mx_auto()
-                            .px(px(PAGE_GUTTER + 8.0))
-                            .pt(px(PAGE_TOP))
-                            .pb(px(PAGE_BOTTOM + 24.0))
-                            .child(content),
-                    ),
+                    .child(div().w_full().min_w_0().child(content)),
             )
             .child(scroll::wheel_overlay_with(
                 "issue-detail-wheel",
@@ -337,27 +335,49 @@ impl IssueDetailView {
         let comments_section = self.render_comments_section(cx);
 
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_4()
             .min_w_0()
             .child(
                 div()
-                    .debug_selector(|| "issue-detail-header".into())
+                    .w_full()
+                    .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                    .mx_auto()
+                    .px(px(PAGE_GUTTER + 8.0))
+                    .pt(px(PAGE_TOP))
+                    .pb_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(meta_row)
-                    .child(title)
-                    .child(author_line)
-                    .children(labels_row),
+                    .gap_4()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .debug_selector(|| "issue-detail-header".into())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .child(meta_row)
+                            .child(title)
+                            .child(author_line)
+                            .children(labels_row),
+                    )
+                    .child(body_section),
             )
-            .child(body_section)
             .child(separator(cx))
-            .child(comments_section)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                    .mx_auto()
+                    .px(px(PAGE_GUTTER + 8.0))
+                    .pb(px(PAGE_BOTTOM + 24.0))
+                    .min_w_0()
+                    .child(comments_section),
+            )
             .into_any_element()
     }
 
@@ -534,6 +554,7 @@ impl IssueDetailView {
             .when(!status.is_empty(), |section| {
                 section.child(
                     div()
+                        .pt_3()
                         .flex()
                         .items_center()
                         .flex_wrap()
@@ -549,6 +570,7 @@ impl IssueDetailView {
             section = section.child(
                 div()
                     .debug_selector(|| "issue-detail-comments-loading".into())
+                    .pt_4()
                     .child(compact_status::loading(
                         "issue-comments-loading",
                         "Loading activity",
@@ -563,6 +585,7 @@ impl IssueDetailView {
                 div()
                     .debug_selector(|| "issue-detail-empty-comments".into())
                     .w_full()
+                    .pt_4()
                     .text_size(text_sm)
                     .text_color(colors.fg_subtle)
                     .child("No activity yet."),
@@ -570,36 +593,38 @@ impl IssueDetailView {
             return section.into_any_element();
         }
 
-        let context = self.controller.context().clone();
-        let weak = cx.weak_entity();
-        section = section.child(render_timeline(
-            "issue",
-            &self.controller.activity,
-            self.now,
-            &self.avatars,
-            |key| {
-                self.comment_readers
-                    .get(&key)
-                    .map(|reader| reader.view.clone())
-            },
-            move |login| {
-                let weak = weak.clone();
-                let context = context.clone();
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.emit(
-                            IssueDetailAction::Author {
-                                context: context.clone(),
-                                login: login.clone(),
-                            },
-                            window,
-                            cx,
-                        )
-                    });
-                })
-            },
-            cx,
-        ));
+        if !self.controller.activity.is_empty() {
+            let context = self.controller.context().clone();
+            let weak = cx.weak_entity();
+            section = section.child(render_timeline(
+                "issue",
+                &self.controller.activity,
+                self.now,
+                &self.avatars,
+                |key| {
+                    self.comment_readers
+                        .get(&key)
+                        .map(|reader| reader.view.clone())
+                },
+                move |login| {
+                    let weak = weak.clone();
+                    let context = context.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.emit(
+                                IssueDetailAction::Author {
+                                    context: context.clone(),
+                                    login: login.clone(),
+                                },
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                },
+                cx,
+            ));
+        }
 
         // A failed append is retried at the same cursor, beside the loaded comments.
         if comments_mode == Some(CommentsRequestMode::Append)

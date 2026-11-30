@@ -119,6 +119,14 @@ impl Transport for ReadingDetailTransport {
                 }
                 let (title, state, draft, body, comments_total) = if number == 22 {
                     ("Empty body draft PR", "OPEN", true, "   ".to_string(), 0)
+                } else if number == 24 {
+                    (
+                        "Single-event PR timeline",
+                        "OPEN",
+                        false,
+                        "Single event description.".to_string(),
+                        0,
+                    )
                 } else {
                     (
                         "Unify Issue and PR reading layout",
@@ -216,6 +224,57 @@ impl Transport for ReadingDetailTransport {
             }
             if request.url.contains("/repos/alice/demo/issues/22/timeline") {
                 return Ok(json(200, serde_json::json!([])));
+            }
+            if request.url.contains("/repos/alice/demo/issues/24/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"labeled","id":840,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/24") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": 9024,
+                        "number": 24,
+                        "title": "Single-event issue timeline",
+                        "state": "open",
+                        "user": { "id": 1, "login": "alice" },
+                        "body": "Single event issue body.",
+                        "comments": 0,
+                        "created_at": "2026-11-20T09:00:00Z",
+                        "updated_at": "2026-11-21T10:00:00Z",
+                        "labels": []
+                    }),
+                ));
+            }
+            if request.url.contains("/repos/alice/demo/issues/25/timeline") {
+                return Ok(json(
+                    200,
+                    serde_json::json!([
+                        {"event":"labeled","id":850,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"subscribed","id":851,"actor":{"login":"bob"},"created_at":"2026-11-21T10:05:00Z"}
+                    ]),
+                ));
+            }
+            if request.url.ends_with("/repos/alice/demo/issues/25") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": 9025,
+                        "number": 25,
+                        "title": "Compact consecutive events issue",
+                        "state": "open",
+                        "user": { "id": 1, "login": "alice" },
+                        "body": "Two ordinary events.",
+                        "comments": 0,
+                        "created_at": "2026-11-20T09:00:00Z",
+                        "updated_at": "2026-11-21T10:05:00Z",
+                        "labels": []
+                    }),
+                ));
             }
             if request.url.contains("/repos/alice/demo/issues/23/timeline") {
                 let mut response = json(
@@ -330,9 +389,14 @@ fn assert_timeline_geometry(
     body: &'static str,
     rows: &[(&'static str, &'static str, &'static str)],
 ) {
+    let body_bounds = cx.debug_bounds(body).unwrap();
     let separator = cx.debug_bounds("detail-timeline-separator").unwrap();
     assert_eq!(separator.size.height, gpui::px(1.));
-    assert!(separator.top() >= cx.debug_bounds(body).unwrap().bottom());
+    assert!(separator.top() >= body_bounds.bottom());
+    assert!(
+        separator.left() < body_bounds.left() && separator.right() > body_bounds.right(),
+        "separator ({separator:?}) must extend beyond the reading column ({body_bounds:?})"
+    );
     let mut previous_bottom = separator.bottom();
     for (index, &(row, node, rail)) in rows.iter().enumerate() {
         let bounds = cx
@@ -343,18 +407,18 @@ fn assert_timeline_geometry(
         assert!(bounds.top() >= separator.bottom());
         assert!((rail.center().x - node.center().x).abs() <= gpui::px(1.));
         let expected_top = if index == 0 {
-            node.center().y
+            separator.bottom()
         } else {
             previous_bottom
         };
         assert!(
             (rail.top() - expected_top).abs() <= gpui::px(1.),
-            "rail gap at {row}"
+            "rail gap at {row}: rail={rail:?}, expected_top={expected_top:?}"
         );
         if index + 1 == rows.len() {
             assert!(
                 (rail.bottom() - node.center().y).abs() <= gpui::px(1.),
-                "rail must end on {row}"
+                "rail must end on {row}: rail={rail:?}, node={node:?}"
             );
         }
         previous_bottom = rail.bottom();
@@ -408,6 +472,18 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
             .is_none()
     );
     let issue_body_wide = cx.debug_bounds("issue-detail-body").unwrap();
+    let issue_title_wide = cx.debug_bounds("issue-detail-title").unwrap();
+    let issue_first_block = shell
+        .read_with(cx, |shell, cx| {
+            shell
+                .issue_detail_for_test(cx)
+                .and_then(|view| view.read(cx).body_first_block_bounds(cx))
+        })
+        .expect("painted first Issue Markdown block");
+    assert!(
+        (issue_first_block.left() - issue_title_wide.left()).abs() <= gpui::px(1.0),
+        "Issue Markdown text ({issue_first_block:?}) must start at the same x as the header ({issue_title_wide:?})"
+    );
     assert!(
         issue_body_wide.size.width <= gpui::px(920.0),
         "Issue body must stay inside the 920px reading column: {issue_body_wide:?}"
@@ -416,12 +492,33 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         issue_body_wide.left() > gpui::px(100.0),
         "Issue body must be centered on wide viewports: {issue_body_wide:?}"
     );
+    let issue_comment_avatar = cx.debug_bounds("issue-comment-401-avatar").unwrap();
+    let issue_event_node = cx
+        .debug_bounds("issue-event-labeled-labeled:410-node")
+        .unwrap();
+    assert!(
+        issue_comment_avatar.size.width > issue_event_node.size.height
+            && issue_comment_avatar.size.height > issue_event_node.size.height,
+        "comment avatar ({issue_comment_avatar:?}) must be larger than event node ({issue_event_node:?})"
+    );
+    let issue_comment_login = cx.debug_bounds("issue-comment-401-login").unwrap();
+    let issue_event_login = cx
+        .debug_bounds("issue-event-labeled-labeled:410-login")
+        .unwrap();
+    assert!(
+        issue_comment_login.size.height > issue_event_login.size.height,
+        "comment author ({issue_comment_login:?}) must use a larger role than event actor ({issue_event_login:?})"
+    );
     let issue_comment_header = cx.debug_bounds("issue-comment-401-header").unwrap();
     let issue_comment_body = cx.debug_bounds("issue-comment-401-body").unwrap();
     assert_eq!(issue_comment_header.left(), issue_comment_body.left());
     assert_eq!(
         issue_comment_header.size.width,
         issue_comment_body.size.width
+    );
+    assert!(
+        issue_comment_body.top() > issue_comment_header.bottom(),
+        "comment metadata ({issue_comment_header:?}) must sit above the bordered body ({issue_comment_body:?})"
     );
 
     // 2. Open long PR #5 with H2 headings, labels, comments, and genuine diff totals.
@@ -489,6 +586,18 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
 
     // Wide column parity with Issue detail (~920px centered column).
     let pr_body_wide = cx.debug_bounds("pr-conversation-body").unwrap();
+    let pr_title_wide = cx.debug_bounds("pr-conversation-title").unwrap();
+    let pr_first_block = shell
+        .read_with(cx, |shell, cx| {
+            shell
+                .pull_request_conversation_for_test(cx)
+                .and_then(|view| view.read(cx).body_first_block_bounds(cx))
+        })
+        .expect("painted first PR Markdown block");
+    assert!(
+        (pr_first_block.left() - pr_title_wide.left()).abs() <= gpui::px(1.0),
+        "PR Markdown text ({pr_first_block:?}) must start at the same x as the header ({pr_title_wide:?})"
+    );
     assert!(
         pr_body_wide.size.width <= gpui::px(920.0),
         "PR body must stay inside the 920px reading column: {pr_body_wide:?}"
@@ -500,11 +609,15 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         issue_body_wide.size.width
     );
 
-    // Comment card header and body share exact horizontal card bounds (no double padding).
+    // Comment metadata sits above the bordered body and shares exact horizontal bounds.
     let comment_header = cx.debug_bounds("pr-comment-701-header").unwrap();
     let comment_body = cx.debug_bounds("pr-comment-701-body").unwrap();
     assert_eq!(comment_header.left(), comment_body.left());
     assert_eq!(comment_header.size.width, comment_body.size.width);
+    assert!(
+        comment_body.top() > comment_header.bottom(),
+        "PR comment metadata ({comment_header:?}) must sit above the bordered body ({comment_body:?})"
+    );
 
     // Shared PR tabs sit below context/header.
     let pr_title_before = cx.debug_bounds("pr-conversation-title").unwrap();
@@ -1013,4 +1126,113 @@ fn pr_subview_tabs_use_the_shared_strip_and_keep_their_state(cx: &mut TestAppCon
         );
     }
     assert_eq!(transport.files_requests(), 1);
+}
+
+#[gpui::test]
+fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
+    cx: &mut TestAppContext,
+) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport);
+    cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(800.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+
+    // 1. Single-event Issue #24: extended divider + rail from separator to single node.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 24,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-event-labeled-labeled:840");
+    assert_timeline_geometry(
+        cx,
+        "issue-detail-body",
+        &[timeline_row!("issue-event-labeled-labeled:840")],
+    );
+
+    // 2. Single-event PR #24: extended divider + rail from separator to single node.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 24,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-event-labeled-labeled:840");
+    assert_timeline_geometry(
+        cx,
+        "pr-conversation-body",
+        &[timeline_row!("pr-event-labeled-labeled:840")],
+    );
+
+    // 3. Consecutive ordinary events on Issue #25 stay compact (pitch <= 36px vs old 44px).
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 25,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-event-subscribed-subscribed:851");
+    assert_timeline_geometry(
+        cx,
+        "issue-detail-body",
+        &[
+            timeline_row!("issue-event-labeled-labeled:850"),
+            timeline_row!("issue-event-subscribed-subscribed:851"),
+        ],
+    );
+    let first_node = cx
+        .debug_bounds("issue-event-labeled-labeled:850-node")
+        .unwrap();
+    let second_node = cx
+        .debug_bounds("issue-event-subscribed-subscribed:851-node")
+        .unwrap();
+    let pitch = second_node.center().y - first_node.center().y;
+    assert!(
+        pitch <= gpui::px(36.0),
+        "ordinary event rows must stay moderately dense (pitch={pitch:?})"
+    );
+
+    // 4. Empty PR #22: extended divider remains, no orphan rail rendered.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 22,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-empty-body");
+    wait_for_bounds(cx, "pr-comments-empty");
+    let empty_body = cx.debug_bounds("pr-conversation-empty-body").unwrap();
+    let separator = cx.debug_bounds("detail-timeline-separator").unwrap();
+    assert!(separator.left() < empty_body.left() && separator.right() > empty_body.right());
+    assert!(
+        cx.debug_bounds("pr-event-labeled-labeled:840-rail")
+            .is_none()
+    );
 }

@@ -525,6 +525,17 @@ impl IssueDetailView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn body_first_block_bounds(&self, cx: &App) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.body_reader
+            .as_ref()?
+            .view
+            .read(cx)
+            .markdown()?
+            .read(cx)
+            .painted_content_bounds(0)
+    }
+
     fn build_markdown_reader(
         &self,
         owner: &str,
@@ -545,7 +556,7 @@ impl IssueDetailView {
         let image_provider = self.image_provider.clone();
         cx.new(|cx| {
             let mut reader = ReaderView::new(body, DocumentKind::Markdown, context, window, cx);
-            reader.set_markdown_layout(MarkdownLayout::Flow, cx);
+            reader.set_markdown_layout(MarkdownLayout::FlushFlow, cx);
             reader.set_image_provider(image_provider, cx);
             let reader_weak = cx.entity().downgrade();
             reader.on_layout_changed(Rc::new(move |_, cx| {
