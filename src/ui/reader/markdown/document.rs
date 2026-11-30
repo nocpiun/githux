@@ -48,8 +48,6 @@ struct Parsed {
     text: String,
     blocks: Vec<Block>,
     headings: Vec<ast::Heading>,
-    /// Read-order text and the unit table for document-wide selection.
-    doctext: DocText,
 }
 
 /// Marker type for a text-selection drag in the reading area.
@@ -110,6 +108,22 @@ fn item_marker(start: Option<u64>, task: Option<bool>, at: usize) -> String {
 /// A read-only Markdown reading surface.
 pub struct MarkdownView {
     parsed: Arc<Parsed>,
+    /// Read-order text and the unit table for document-wide selection.
+    /// Rebuilt when a disclosure toggles so hidden bodies stay out of
+    /// selection and copy.
+    doctext: DocText,
+    /// Open/closed state of each `<details>` block in `parsed.blocks`, indexed
+    /// by `Block::Details::id`.
+    disclosure_open: Vec<bool>,
+    /// Stable tab-stop focus handle for each `<details>` summary in the current
+    /// document, indexed by `Block::Details::id`.
+    disclosure_focuses: Vec<FocusHandle>,
+    /// A disclosure summary pressed on the last left mouse-down:
+    /// `(disclosure_id, top_level_block_ix)`. Toggled on click without drag.
+    pressed_disclosure: Option<(usize, usize)>,
+    /// Window position of the last left mouse-down, so a fast drag that
+    /// releases before a second drag-move event never activates a click.
+    pressed_point: Point<Pixels>,
     text: String,
     list: ListState,
     motion: crate::ui::scroll::Motion<ListState>,
@@ -190,6 +204,11 @@ impl MarkdownView {
         let focus = cx.focus_handle();
         let mut view = Self {
             parsed: Arc::new(Parsed::default()),
+            doctext: DocText::default(),
+            disclosure_open: Vec::new(),
+            disclosure_focuses: Vec::new(),
+            pressed_disclosure: None,
+            pressed_point: Point::default(),
             text: String::new(),
             motion: crate::ui::scroll::Motion::new(list.clone()),
             layout: crate::ui::reader::MarkdownLayout::Default,
@@ -311,7 +330,6 @@ impl MarkdownView {
                     text,
                     blocks: read.blocks,
                     headings: read.headings,
-                    doctext: DocText::default(),
                 },
                 generation,
                 cx,
@@ -327,7 +345,6 @@ impl MarkdownView {
                         text,
                         blocks: read.blocks,
                         headings: read.headings,
-                        doctext: DocText::default(),
                     },
                     generation,
                     cx,
@@ -385,6 +402,33 @@ impl MarkdownView {
         self.block_bounds.borrow().get(&index).copied()
     }
 
+    #[cfg(test)]
+    pub(crate) fn disclosure_states(&self) -> &[bool] {
+        &self.disclosure_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disclosure_focus(&self, id: usize) -> Option<FocusHandle> {
+        self.disclosure_focuses.get(id).cloned()
+    }
+
+    /// Toggles one `<details>` disclosure and remeasures its owning top-level block.
+    fn toggle_disclosure(&mut self, id: usize, ix: usize, cx: &mut Context<Self>) {
+        let Some(open) = self.disclosure_open.get_mut(id) else {
+            return;
+        };
+        *open = !*open;
+        self.doctext =
+            DocText::build_with_disclosures(&self.parsed.blocks, Some(&self.disclosure_open));
+        self.clear_selection(cx);
+        self.paragraphs.borrow_mut().clear();
+        self.paragraph_ranges.borrow_mut().clear();
+        self.block_bounds.borrow_mut().clear();
+        self.picture_hits.borrow_mut().clear();
+        self.clear_code_scrolls();
+        self.remeasure_block(ix, cx);
+    }
+
     /// Takes a completed read, unless a newer document replaced it. The
     /// selection is cleared because old offsets belong to the old text.
     fn adopt(&mut self, mut read: Parsed, generation: u64, cx: &mut Context<Self>) {
@@ -394,13 +438,18 @@ impl MarkdownView {
         self.motion.cancel();
         read.blocks = flatten(read.blocks);
         read.headings = ast::headings(&read.blocks);
-        read.doctext = DocText::build(&read.blocks);
+        self.disclosure_open = collect_disclosure_defaults(&read.blocks);
+        self.disclosure_focuses = (0..self.disclosure_open.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        self.pressed_disclosure = None;
+        self.doctext = DocText::build_with_disclosures(&read.blocks, Some(&self.disclosure_open));
         #[cfg(test)]
         if std::env::var_os("GITHUX_MD_DEBUG").is_some() {
             for ix in 0..read.blocks.len() {
                 eprintln!(
                     "block {ix}: units {:?}",
-                    read.doctext
+                    self.doctext
                         .units_of(ix)
                         .map(|u| u.at.clone())
                         .collect::<Vec<_>>()
@@ -598,30 +647,36 @@ impl MarkdownView {
     /// blocks only.
     pub fn selected_text(&self) -> String {
         let range = self.selection();
-        self.parsed.doctext.slice(range).to_string()
+        self.doctext.slice(range).to_string()
     }
 
     /// The whole document's selectable text, for Ctrl+A and tests.
     pub fn document_text(&self) -> &str {
-        self.parsed.doctext.text()
+        self.doctext.text()
     }
 
     /// Selects the whole document, including blocks outside the viewport.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.anchor = 0;
-        self.head = self.parsed.doctext.range().end;
+        self.head = self.doctext.range().end;
         self.dragging = false;
         self.pressed_link = None;
+        self.pressed_disclosure = None;
         cx.notify();
     }
 
     /// Drops the selection and any drag, without touching scroll position.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        if self.anchor != self.head || self.dragging || self.pressed_link.is_some() {
+        if self.anchor != self.head
+            || self.dragging
+            || self.pressed_link.is_some()
+            || self.pressed_disclosure.is_some()
+        {
             self.anchor = 0;
             self.head = 0;
             self.dragging = false;
             self.pressed_link = None;
+            self.pressed_disclosure = None;
             cx.notify();
         }
     }
@@ -629,6 +684,7 @@ impl MarkdownView {
     /// Ends transient gestures while preserving the completed selection for later copy.
     pub(crate) fn cancel_gesture(&mut self, cx: &mut Context<Self>) {
         self.pressed_link = None;
+        self.pressed_disclosure = None;
         self.cancel_code_bar();
         self.end_drag(cx);
     }
@@ -712,9 +768,11 @@ impl MarkdownView {
     /// A drag moved to document offset `at`.
     fn extend(&mut self, at: usize, cx: &mut Context<Self>) {
         // Moving the pointer at all makes this a selection gesture, even when
-        // it later returns to the press position: a link must not open.
+        // it later returns to the press position: a link or disclosure must
+        // not activate.
         if self.dragging {
             self.pressed_link = None;
+            self.pressed_disclosure = None;
         }
         if self.dragging && self.head != at {
             self.head = at;
@@ -730,15 +788,35 @@ impl MarkdownView {
         }
     }
 
-    /// Opens the link recorded by the press, if the gesture stayed a click.
+    /// Whether `position` moved past the click jitter tolerance from the last
+    /// left mouse-down.
+    fn moved_past_click_threshold(&self, position: Point<Pixels>) -> bool {
+        let moved = (f32::from(position.x - self.pressed_point.x).powi(2)
+            + f32::from(position.y - self.pressed_point.y).powi(2))
+        .sqrt();
+        moved > 4.0
+    }
+
+    /// Opens the link or toggles the disclosure recorded by the press, if the
+    /// gesture stayed a click.
     fn click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.anchor != self.head {
+        if self.anchor != self.head || self.moved_past_click_threshold(self.pointer) {
+            self.pressed_link = None;
+            self.pressed_disclosure = None;
             return;
         }
-        if let Some(url) = self.pressed_link.take()
-            && let Some(on_link) = &self.on_link
-        {
-            on_link(&url, window, cx);
+        if let Some(url) = self.pressed_link.take() {
+            self.pressed_disclosure = None;
+            if let Some(on_link) = &self.on_link {
+                on_link(&url, window, cx);
+            }
+            return;
+        }
+        if let Some((id, ix)) = self.pressed_disclosure.take() {
+            self.toggle_disclosure(id, ix, cx);
+            if let Some(handle) = self.disclosure_focuses.get(id) {
+                window.focus(handle, cx);
+            }
         }
     }
 
@@ -811,7 +889,7 @@ impl MarkdownView {
             if replace {
                 let link = layout
                     .glyph_at(position)
-                    .and_then(|glyph| self.parsed.doctext.link_at(doc.start + glyph));
+                    .and_then(|glyph| self.doctext.link_at(doc.start + glyph));
                 best = Some((at, at, link));
             }
         }
@@ -856,8 +934,7 @@ impl MarkdownView {
     /// The top-level block whose document units contain `start`.
     fn block_of(&self, start: usize) -> Option<usize> {
         (0..self.parsed.blocks.len()).find(|ix| {
-            self.parsed
-                .doctext
+            self.doctext
                 .units_of(*ix)
                 .any(|unit| unit.at.start <= start && start <= unit.at.end)
         })
@@ -942,8 +1019,7 @@ impl MarkdownView {
 
     /// The document offset of the first selectable unit of block `ix`.
     fn block_start(&self, ix: usize) -> usize {
-        self.parsed
-            .doctext
+        self.doctext
             .units_of(ix)
             .next()
             .map_or(self.head, |unit| unit.at.start)
@@ -951,8 +1027,7 @@ impl MarkdownView {
 
     /// The document offset of the last selectable unit end of block `ix`.
     fn block_end(&self, ix: usize) -> usize {
-        self.parsed
-            .doctext
+        self.doctext
             .units_of(ix)
             .last()
             .map_or(self.head, |unit| unit.at.end)
@@ -1033,6 +1108,7 @@ impl MarkdownView {
                                         ("quote", format!("{ix}-{at}")),
                                         block,
                                         nested_style,
+                                        window,
                                         cx,
                                     )
                                 })
@@ -1093,6 +1169,7 @@ impl MarkdownView {
                                                     ("list", format!("{ix}-{at}-{sub}")),
                                                     block,
                                                     nested_style,
+                                                    window,
                                                     cx,
                                                 )
                                             })
@@ -1194,6 +1271,7 @@ impl MarkdownView {
                         ("center", format!("{ix}-{at}")),
                         block,
                         nested_style,
+                        window,
                         cx,
                     )
                 }))
@@ -1226,6 +1304,7 @@ impl MarkdownView {
                                     ("footnote", format!("{ix}-{at}")),
                                     block,
                                     nested_style,
+                                    window,
                                     cx,
                                 )
                             })
@@ -1233,6 +1312,22 @@ impl MarkdownView {
                     ),
                 )
                 .into_any_element(),
+            Block::Details {
+                id,
+                summary,
+                default_open,
+                body,
+            } => self.details_block(
+                ix,
+                &unit_cursor,
+                *id,
+                summary,
+                *default_open,
+                body,
+                nested_style,
+                window,
+                cx,
+            ),
         };
         // Record the painted block bounds so a drag can locate blocks even
         // over blank space or outside the viewport.
@@ -1277,10 +1372,11 @@ impl MarkdownView {
             .into_any_element()
     }
 
-    /// A block nested inside a quote, list item or footnote.
+    /// A block nested inside a quote, list item, disclosure or footnote.
     ///
     /// `ix` and `units` are the owning top-level block and its render-order
     /// unit cursor, so this paragraph maps to the matching document range.
+    #[allow(clippy::too_many_arguments)]
     fn nested(
         &self,
         ix: usize,
@@ -1288,11 +1384,217 @@ impl MarkdownView {
         id: (&'static str, String),
         block: &Block,
         style: NestedStyle<'_>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.nested_keyed(ix, units, id, block, style, cx)
+        self.nested_keyed(ix, units, id, block, style, window, cx)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn details_block(
+        &self,
+        ix: usize,
+        units: &std::cell::Cell<usize>,
+        id: usize,
+        summary: &Inline,
+        default_open: bool,
+        body: &[Block],
+        style: NestedStyle<'_>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let NestedStyle {
+            colors,
+            rhythm,
+            radius,
+            ..
+        } = style;
+        let body_size = rhythm.body();
+        let is_open = self
+            .disclosure_open
+            .get(id)
+            .copied()
+            .unwrap_or(default_open);
+        let focus = self.disclosure_focuses.get(id).cloned();
+        let focused = focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        let marker = if is_open { "\u{25be}" } else { "\u{25b8}" };
+        let summary_content = if summary.cell_images.is_empty() {
+            let summary_unit = self.next_unit(ix, units);
+            self.paragraph_unit(
+                gpui::ElementId::Name(format!("reader-disclosure-summary-text-{id}").into()),
+                summary,
+                summary_unit,
+            )
+            .into_any_element()
+        } else {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0();
+            let mut pending = Vec::new();
+            let mut visible_children = 0usize;
+            for (at, part) in ast::cell_parts(summary).iter().enumerate() {
+                let unit = self.next_unit(ix, units);
+                match part.image {
+                    Some(image) => {
+                        let Some(picture) = self.cell_picture(
+                            ix,
+                            image,
+                            format!("disclosure-summary-{id}-picture-{at}"),
+                        ) else {
+                            if let Some(demand) =
+                                self.pending_picture(&image.url, image.hints, visible_children)
+                            {
+                                pending.push(demand);
+                            }
+                            continue;
+                        };
+                        let drawable = self
+                            .picture_visibility(&image.url)
+                            .is_some_and(|(board, key)| board.borrow().is_ready(&key));
+                        let mut frame = div().flex_none().child(picture);
+                        if drawable {
+                            let hits = self.picture_hits.clone();
+                            let range = unit.1.clone();
+                            let link = image.link.clone();
+                            frame = frame.on_children_prepainted(move |bounds, _, _| {
+                                if let Some(bounds) = bounds.first().copied() {
+                                    hits.borrow_mut().insert(
+                                        unit.0,
+                                        PictureHit {
+                                            bounds,
+                                            range: range.clone(),
+                                            link: link.clone(),
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                        row = row.child(frame);
+                        visible_children += 1;
+                    }
+                    None => {
+                        let piece = summary.slice(part.range.clone());
+                        row = row.child(self.paragraph_unit(
+                            gpui::ElementId::Name(
+                                format!("reader-disclosure-summary-text-{id}-{at}").into(),
+                            ),
+                            &piece,
+                            unit,
+                        ));
+                        visible_children += 1;
+                    }
+                }
+            }
+            images::pending_container(row, self.image_board.clone(), pending)
+        };
+        let mut summary_row = div()
+            .id(gpui::ElementId::Name(
+                format!("reader-disclosure-summary-{id}").into(),
+            ))
+            .debug_selector(move || format!("markdown-disclosure-summary-{id}"))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(body_size * 0.35))
+            .rounded(radius)
+            .border_1()
+            .border_color(if focused {
+                colors.accent
+            } else {
+                gpui::transparent_black()
+            })
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, _| {
+                    view.pressed_disclosure = Some((id, ix));
+                }),
+            )
+            .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
+                let keystroke = &event.keystroke;
+                if keystroke.modifiers.control
+                    || keystroke.modifiers.alt
+                    || keystroke.modifiers.platform
+                    || keystroke.modifiers.function
+                {
+                    return;
+                }
+                if matches!(keystroke.key.as_str(), "enter" | "space") {
+                    view.toggle_disclosure(id, ix, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .debug_selector(move || format!("markdown-disclosure-marker-{id}"))
+                    .flex_none()
+                    .w(px(body_size * 1.0))
+                    .h(rhythm.line())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(body_size * 0.9))
+                    .text_color(colors.fg_muted)
+                    .child(marker),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(body_size))
+                    .line_height(rhythm.line())
+                    .text_color(colors.fg)
+                    .child(summary_content),
+            );
+        if let Some(handle) = focus {
+            summary_row = summary_row.track_focus(&handle);
+        }
+        let mut container = div()
+            .debug_selector(move || format!("markdown-disclosure-{id}"))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(summary_row);
+        if is_open && !body.is_empty() {
+            container = container.child(
+                div()
+                    .debug_selector(move || format!("markdown-disclosure-body-{id}"))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(rhythm.block())
+                    .pt(rhythm.block() * 0.75)
+                    .children(
+                        body.iter()
+                            .enumerate()
+                            .map(|(at, block)| {
+                                self.nested_keyed(
+                                    ix,
+                                    units,
+                                    ("details", format!("{id}-{at}")),
+                                    block,
+                                    style,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+            );
+        }
+        container.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn nested_keyed(
         &self,
         ix: usize,
@@ -1300,6 +1602,7 @@ impl MarkdownView {
         id: (&'static str, String),
         block: &Block,
         style: NestedStyle<'_>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let NestedStyle {
@@ -1373,6 +1676,7 @@ impl MarkdownView {
                                                             (id.0, format!("{}-{at}-{sub}", id.1)),
                                                             block,
                                                             style,
+                                                            window,
                                                             cx,
                                                         )
                                                     })
@@ -1403,6 +1707,7 @@ impl MarkdownView {
                                         (id.0, format!("{}-quote-{at}", id.1)),
                                         block,
                                         style,
+                                        window,
                                         cx,
                                     )
                                 })
@@ -1490,6 +1795,7 @@ impl MarkdownView {
                                     (id.0, format!("{}-fn-{at}", id.1)),
                                     block,
                                     style,
+                                    window,
                                     cx,
                                 )
                             })
@@ -1508,6 +1814,22 @@ impl MarkdownView {
                 heading_unit(ix, *level, view, colors, rhythm, true)
             }
             Block::ImageRow(pictures) => self.picture_row(ix, units, pictures),
+            Block::Details {
+                id: disclosure_id,
+                summary,
+                default_open,
+                body,
+            } => self.details_block(
+                ix,
+                units,
+                *disclosure_id,
+                summary,
+                *default_open,
+                body,
+                style,
+                window,
+                cx,
+            ),
             Block::Centered(blocks) => div()
                 .w_full()
                 .flex()
@@ -1521,6 +1843,7 @@ impl MarkdownView {
                         ("center", format!("{ix}-{at}")),
                         block,
                         style,
+                        window,
                         cx,
                     )
                 }))
@@ -1528,16 +1851,26 @@ impl MarkdownView {
             Block::Image { url, hints, .. } => self
                 .picture_unit(ix, url, *hints)
                 .unwrap_or_else(|| self.picture_probe(url, *hints)),
-            other => div()
-                .text_size(gpui::px(body))
-                .text_color(colors.fg_muted)
-                .child(match other {
-                    Block::Html(text) => text.clone(),
-                    Block::Math { tex, .. } => tex.clone(),
-                    Block::Paragraph(inline) => inline.text.clone(),
-                    _ => String::new(),
-                })
-                .into_any_element(),
+            Block::Math { tex, .. } => {
+                let _ = self.next_unit(ix, units);
+                div()
+                    .font_family(style.mono.clone())
+                    .text_size(style.sm)
+                    .text_color(colors.fg_muted)
+                    .child(tex.clone())
+                    .into_any_element()
+            }
+            Block::Html(text) => {
+                if !text.is_empty() {
+                    let _ = self.next_unit(ix, units);
+                }
+                div()
+                    .font_family(style.mono.clone())
+                    .text_size(style.sm)
+                    .text_color(colors.fg_subtle)
+                    .child(text.clone())
+                    .into_any_element()
+            }
         }
     }
 }
@@ -1905,7 +2238,6 @@ impl MarkdownView {
             .or_insert_with(|| Rc::new(RefCell::new(LocalLayout::default())))
             .clone();
         let centered = self
-            .parsed
             .doctext
             .unit(index)
             .and_then(|unit| self.parsed.blocks.get(unit.block))
@@ -1913,7 +2245,6 @@ impl MarkdownView {
         // Only links that actually navigate may claim the pointer; a refused
         // scheme keeps its link styling but stays inert.
         let links = self
-            .parsed
             .doctext
             .unit(index)
             .map(|unit| {
@@ -2144,13 +2475,47 @@ impl MarkdownView {
         cursor.set(at + 1);
         // The global index already addresses the unit directly, so a wide
         // table does not rescan every preceding cell.
-        let global = self.parsed.doctext.unit_index(ix, at);
+        let global = self.doctext.unit_index(ix, at);
         let range = global
-            .and_then(|index| self.parsed.doctext.unit(index))
+            .and_then(|index| self.doctext.unit(index))
             .map(|unit| unit.at.clone())
             .unwrap_or(0..0);
         (global.unwrap_or(usize::MAX), range)
     }
+}
+
+/// Collects each `Block::Details`'s `default_open` flag indexed by its `id`.
+fn collect_disclosure_defaults(blocks: &[Block]) -> Vec<bool> {
+    fn walk(blocks: &[Block], out: &mut Vec<bool>) {
+        for block in blocks {
+            match block {
+                Block::Details {
+                    id,
+                    default_open,
+                    body,
+                    ..
+                } => {
+                    if out.len() <= *id {
+                        out.resize(*id + 1, false);
+                    }
+                    out[*id] = *default_open;
+                    walk(body, out);
+                }
+                Block::Quote { body, .. }
+                | Block::Footnote { body, .. }
+                | Block::Centered(body) => walk(body, out),
+                Block::List { items, .. } => {
+                    for (_, item_blocks) in items {
+                        walk(item_blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
 }
 
 /// Split only over-large containers into several virtualized blocks. A list
@@ -2254,6 +2619,7 @@ impl MarkdownView {
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     view.pointer = event.position;
+                    view.pressed_point = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     match view.hit_at_live(event.position) {
@@ -2289,7 +2655,17 @@ impl MarkdownView {
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
                 view.pointer = event.position;
-                view.hover(event.position, cx);
+                if view.dragging && event.pressed_button == Some(MouseButton::Left) {
+                    if view.moved_past_click_threshold(event.position) {
+                        if let Some(hit) = view.hit_at_live(event.position) {
+                            view.extend(hit.at, cx);
+                        } else {
+                            view.extend(view.edge_offset(event.position), cx);
+                        }
+                    }
+                } else {
+                    view.hover(event.position, cx);
+                }
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -2309,6 +2685,8 @@ impl MarkdownView {
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
                     view.pointer = event.position;
+                    view.pressed_link = None;
+                    view.pressed_disclosure = None;
                     view.end_drag(cx);
                     if view.settle_code_bar(cx) {
                         cx.notify();
@@ -2381,6 +2759,7 @@ impl Render for MarkdownView {
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     view.pointer = event.position;
+                    view.pressed_point = event.position;
                     view.motion.cancel();
                     window.focus(&view.focus, cx);
                     let hit = view.hit_at_live(event.position);
@@ -2423,7 +2802,17 @@ impl Render for MarkdownView {
             ))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
                 view.pointer = event.position;
-                view.hover(event.position, cx);
+                if view.dragging && event.pressed_button == Some(MouseButton::Left) {
+                    if view.moved_past_click_threshold(event.position) {
+                        if let Some(hit) = view.hit_at_live(event.position) {
+                            view.extend(hit.at, cx);
+                        } else {
+                            view.extend(view.edge_offset(event.position), cx);
+                        }
+                    }
+                } else {
+                    view.hover(event.position, cx);
+                }
             }))
             .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -2443,6 +2832,8 @@ impl Render for MarkdownView {
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
                     view.pointer = event.position;
+                    view.pressed_link = None;
+                    view.pressed_disclosure = None;
                     view.end_drag(cx);
                     if view.settle_code_bar(cx) {
                         cx.notify();

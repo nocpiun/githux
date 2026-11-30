@@ -9,6 +9,8 @@
 //! `docs/content-reader-markdown-patch.md` and never copied over as a whole.
 
 mod ast;
+#[cfg(test)]
+mod disclosure_tests;
 mod doctext;
 mod document;
 mod html;

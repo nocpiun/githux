@@ -247,6 +247,108 @@ pub enum Block {
         label: String,
         body: Vec<Block>,
     },
+    /// A collapsible `<details>` disclosure block from raw HTML.
+    Details {
+        /// Deterministic per-document index assigned in preorder traversal.
+        id: usize,
+        /// Inline content of the `<summary>` element (or `"Details"` when absent).
+        summary: Inline,
+        /// Whether the HTML `open` attribute was present.
+        default_open: bool,
+        /// Nested blocks revealed when the disclosure is expanded.
+        body: Vec<Block>,
+    },
+}
+
+/// Maximum `<details>` nesting depth preserved as nested disclosures.
+/// Deeper `<details>` tags are flattened so pathological input cannot overflow
+/// recursive AST/DocText/layout passes.
+const MAX_DETAILS_DEPTH: usize = 32;
+
+/// An open `<details>` block whose matching `</details>` has not yet arrived.
+struct OpenDetails {
+    /// `stack.len()` where this `<details>` was opened, so closing an enclosing
+    /// blockquote/list item/footnote automatically closes unclosed disclosures.
+    container_depth: usize,
+    /// Output index in the owning container where this disclosure's body starts.
+    start: usize,
+    /// The first `<summary>` child seen for this disclosure, if any.
+    summary: Option<Inline>,
+    /// Whether the HTML `open` attribute was present.
+    default_open: bool,
+}
+
+fn default_details_summary() -> Inline {
+    Inline {
+        text: "Details".to_string(),
+        ..Inline::default()
+    }
+}
+
+/// An HTML `<div>` / `<details>` stack for block-level constructs spanning
+/// multiple pulldown-cmark events.
+fn close_one_details(stack: &mut [Container], open_details: &mut Vec<OpenDetails>) {
+    let Some(frame) = open_details.pop() else {
+        return;
+    };
+    let out = match stack.last_mut() {
+        Some(Container::Blocks { out, .. }) => Some(out),
+        Some(Container::List { current, .. }) => Some(current),
+        _ => None,
+    };
+    let Some(out) = out else {
+        return;
+    };
+    let start = frame.start.min(out.len());
+    let body = out.drain(start..).collect();
+    let summary = frame
+        .summary
+        .filter(|s| !s.is_empty() || !s.cell_images.is_empty())
+        .unwrap_or_else(default_details_summary);
+    out.push(Block::Details {
+        id: 0,
+        summary,
+        default_open: frame.default_open,
+        body,
+    });
+}
+
+fn close_details_at_depth(
+    stack: &mut [Container],
+    open_details: &mut Vec<OpenDetails>,
+    depth: usize,
+) {
+    while open_details
+        .last()
+        .is_some_and(|frame| frame.container_depth >= depth)
+    {
+        close_one_details(stack, open_details);
+    }
+}
+
+fn assign_disclosure_ids(blocks: &mut [Block]) {
+    fn walk(blocks: &mut [Block], next_id: &mut usize) {
+        for block in blocks {
+            match block {
+                Block::Details { id, body, .. } => {
+                    *id = *next_id;
+                    *next_id += 1;
+                    walk(body, next_id);
+                }
+                Block::Quote { body, .. }
+                | Block::Footnote { body, .. }
+                | Block::Centered(body) => walk(body, next_id),
+                Block::List { items, .. } => {
+                    for (_, item_blocks) in items {
+                        walk(item_blocks, next_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut next_id = 0;
+    walk(blocks, &mut next_id);
 }
 
 /// A heading with the block it starts.
@@ -572,6 +674,7 @@ pub fn parse(markdown: &str) -> Document {
     // Every Markdown span remembers whether it started in a dropped region.
     // Its end must use that ownership even if suppression has since changed.
     let mut html_centers: Vec<Option<usize>> = Vec::new();
+    let mut open_details: Vec<OpenDetails> = Vec::new();
     let mut inline_visibility = Vec::new();
 
     fn finish_inline(
@@ -724,7 +827,13 @@ pub fn parse(markdown: &str) -> Document {
                             dropped = Some((name, span.depth));
                         }
                         let tail = &text[start..];
-                        apply_block_suffix(&mut stack, &mut dropped, &mut dropped_raw, tail);
+                        apply_block_suffix(
+                            &mut stack,
+                            &mut open_details,
+                            &mut dropped,
+                            &mut dropped_raw,
+                            tail,
+                        );
                     } else {
                         dropped = Some((name, span.depth));
                     }
@@ -913,6 +1022,8 @@ pub fn parse(markdown: &str) -> Document {
             }
             Event::End(TagEnd::BlockQuote(_)) => {
                 finish_inline(&mut inline, &mut stack, &mut dropped, &mut dropped_raw);
+                let depth = stack.len();
+                close_details_at_depth(&mut stack, &mut open_details, depth);
                 let Some(Container::Blocks { out, quote }) = stack.pop() else {
                     continue;
                 };
@@ -958,6 +1069,8 @@ pub fn parse(markdown: &str) -> Document {
             }
             Event::End(TagEnd::Item) => {
                 finish_inline(&mut inline, &mut stack, &mut dropped, &mut dropped_raw);
+                let depth = stack.len();
+                close_details_at_depth(&mut stack, &mut open_details, depth);
                 if let Some(Container::List {
                     items,
                     current,
@@ -970,6 +1083,8 @@ pub fn parse(markdown: &str) -> Document {
             }
             Event::End(TagEnd::List(_)) => {
                 finish_inline(&mut inline, &mut stack, &mut dropped, &mut dropped_raw);
+                let depth = stack.len();
+                close_details_at_depth(&mut stack, &mut open_details, depth);
                 if let Some(Container::List {
                     start,
                     items,
@@ -1086,6 +1201,8 @@ pub fn parse(markdown: &str) -> Document {
                 if let Some(Container::Cell(_)) = stack.last() {
                     stack.pop();
                 }
+                let depth = stack.len();
+                close_details_at_depth(&mut stack, &mut open_details, depth);
                 if let Some(Container::Blocks { out, .. }) = stack.pop() {
                     push_block(
                         &mut stack,
@@ -1108,16 +1225,28 @@ pub fn parse(markdown: &str) -> Document {
                 Some((_, building)) => building.push_html(&text),
                 None => html_buffer.push_str(&text),
             },
-            Event::InlineHtml(text) => match &mut inline {
-                Some((_, building)) => building.push_html(&text),
-                None => {
-                    if let Some(Container::Cell(cell)) = stack.last_mut() {
-                        cell.push_html(&text);
-                    } else {
-                        with_inline(&mut inline, |building| building.push_html(&text));
+            Event::InlineHtml(text) => {
+                if text.trim().eq_ignore_ascii_case("</details>")
+                    && !in_cell
+                    && open_details
+                        .last()
+                        .is_some_and(|frame| frame.container_depth == stack.len())
+                {
+                    finish_inline(&mut inline, &mut stack, &mut dropped, &mut dropped_raw);
+                    close_one_details(&mut stack, &mut open_details);
+                    continue;
+                }
+                match &mut inline {
+                    Some((_, building)) => building.push_html(&text),
+                    None => {
+                        if let Some(Container::Cell(cell)) = stack.last_mut() {
+                            cell.push_html(&text);
+                        } else {
+                            with_inline(&mut inline, |building| building.push_html(&text));
+                        }
                     }
                 }
-            },
+            }
             Event::End(TagEnd::HtmlBlock) => {
                 // Judge the whole block, not its individual line events: a
                 // multiline comment or attribute can contain a tag that looks
@@ -1163,7 +1292,13 @@ pub fn parse(markdown: &str) -> Document {
                             dropped = Some((name, span.depth));
                         }
                         let tail = text[start..].to_string();
-                        apply_block_suffix(&mut stack, &mut dropped, &mut dropped_raw, &tail);
+                        apply_block_suffix(
+                            &mut stack,
+                            &mut open_details,
+                            &mut dropped,
+                            &mut dropped_raw,
+                            &tail,
+                        );
                     } else {
                         // Still inside the dropped span; the block is content.
                         dropped = Some((name, span.depth));
@@ -1172,14 +1307,10 @@ pub fn parse(markdown: &str) -> Document {
                     let (span, raw) = html::outstanding_span_context(&text, &open);
                     let head_end = span.head_end;
                     dropped_raw = raw;
-                    for block in html_blocks(&text[..head_end]) {
-                        push_block(&mut stack, block);
-                    }
+                    apply_html_fragment(&text[..head_end], &mut stack, &mut open_details);
                     dropped = Some((open, depth));
                 } else if !text.trim().is_empty() {
-                    for block in html_blocks(&text) {
-                        push_block(&mut stack, block);
-                    }
+                    apply_html_fragment(&text, &mut stack, &mut open_details);
                 }
             }
             Event::End(_) => {}
@@ -1197,10 +1328,12 @@ pub fn parse(markdown: &str) -> Document {
         }
     }
     finish_inline(&mut inline, &mut stack, &mut dropped, &mut dropped_raw);
-    let blocks = match stack.pop() {
+    close_details_at_depth(&mut stack, &mut open_details, 1);
+    let mut blocks = match stack.pop() {
         Some(Container::Blocks { out, .. }) => out,
         _ => Vec::new(),
     };
+    assign_disclosure_ids(&mut blocks);
     let headings = headings(&blocks);
     Document { blocks, headings }
 }
@@ -1316,14 +1449,6 @@ fn push_block(stack: &mut [Container], block: Block) {
     }
 }
 
-/// Convert a buffered block-HTML fragment into the reader's own blocks.
-fn html_blocks(fragment: &str) -> Vec<Block> {
-    let nodes = html::parse(fragment);
-    let mut out = Vec::new();
-    blocks_from_nodes(&nodes, &mut out);
-    out
-}
-
 /// The dropped element a fragment opens without closing, if any, with the
 /// number of same-name copies it leaves open.
 ///
@@ -1366,6 +1491,7 @@ fn unclosed_node(nodes: &[Node], fragment: &str) -> Option<(String, usize)> {
 /// that suffix itself opens another dropped element.
 fn apply_block_suffix(
     stack: &mut [Container],
+    open_details: &mut Vec<OpenDetails>,
     dropped: &mut Option<(String, usize)>,
     dropped_raw: &mut Option<String>,
     tail: &str,
@@ -1374,15 +1500,175 @@ fn apply_block_suffix(
         let (span, raw) = html::outstanding_span_context(tail, &open);
         let head_end = span.head_end;
         *dropped_raw = raw;
-        for block in html_blocks(&tail[..head_end]) {
-            push_block(stack, block);
-        }
+        apply_html_fragment(&tail[..head_end], stack, open_details);
         *dropped = Some((open, depth));
     } else if !tail.trim().is_empty() {
-        for block in html_blocks(tail) {
+        apply_html_fragment(tail, stack, open_details);
+    }
+}
+
+/// Parse one visible HTML block fragment and apply it to `stack`, preserving
+/// open `<details>` disclosures across blank lines and Markdown blocks.
+fn apply_html_fragment(
+    fragment: &str,
+    stack: &mut [Container],
+    open_details: &mut Vec<OpenDetails>,
+) {
+    let nodes = html::parse(fragment);
+    process_html_nodes(&nodes, stack, open_details);
+}
+
+fn process_html_nodes(
+    nodes: &[Node],
+    stack: &mut [Container],
+    open_details: &mut Vec<OpenDetails>,
+) {
+    let mut run = Inline::default();
+    let mut notes = Vec::new();
+    let mut opens = Vec::new();
+    let flush = |run: &mut Inline,
+                 notes: &mut Vec<Block>,
+                 opens: &mut Vec<HtmlOpen>,
+                 stack: &mut [Container]| {
+        let mut flushed = Vec::new();
+        flush_html_run(run, notes, opens, &mut flushed);
+        for block in flushed {
             push_block(stack, block);
         }
+    };
+    for node in nodes {
+        match node {
+            Node::Text(text) => push_html_text(&mut run, text),
+            Node::End(name) if name == "details" => {
+                flush(&mut run, &mut notes, &mut opens, stack);
+                if open_details
+                    .last()
+                    .is_some_and(|frame| frame.container_depth == stack.len())
+                {
+                    close_one_details(stack, open_details);
+                }
+            }
+            Node::End(_) | Node::Suppressed(_) => {}
+            Node::Element(element) if element.name == "details" => {
+                flush(&mut run, &mut notes, &mut opens, stack);
+                if element.closed {
+                    let mut out = Vec::new();
+                    details_from_element(element, open_details.len(), &mut out);
+                    for block in out {
+                        push_block(stack, block);
+                    }
+                } else if open_details.len() < MAX_DETAILS_DEPTH {
+                    open_details.push(OpenDetails {
+                        container_depth: stack.len(),
+                        start: output_len(stack),
+                        summary: None,
+                        default_open: element.attr("open").is_some(),
+                    });
+                    process_html_nodes(&element.children, stack, open_details);
+                } else {
+                    process_html_nodes(&element.children, stack, open_details);
+                }
+            }
+            Node::Element(element) if element.name == "summary" => {
+                flush(&mut run, &mut notes, &mut opens, stack);
+                if let Some(frame) = open_details
+                    .last_mut()
+                    .filter(|frame| frame.container_depth == stack.len() && frame.summary.is_none())
+                {
+                    let (mut inline, _) = inline_of_nodes(&element.children, true);
+                    normalize_cell_images(&mut inline);
+                    frame.summary = Some(inline);
+                } else {
+                    let (inline, img_notes) = inline_of_nodes(&element.children, false);
+                    if !inline.is_empty() {
+                        push_block(stack, Block::Paragraph(inline));
+                    }
+                    for note in img_notes {
+                        push_block(stack, note);
+                    }
+                }
+            }
+            Node::Element(element) if html::is_block(&element.name) => {
+                flush(&mut run, &mut notes, &mut opens, stack);
+                if !element.closed
+                    && !html::is_dropped(&element.name)
+                    && matches!(
+                        element.name.as_str(),
+                        "div"
+                            | "section"
+                            | "article"
+                            | "main"
+                            | "aside"
+                            | "header"
+                            | "footer"
+                            | "center"
+                            | "figure"
+                            | "figcaption"
+                            | "body"
+                            | "html"
+                    )
+                {
+                    process_html_nodes(&element.children, stack, open_details);
+                } else {
+                    let mut out = Vec::new();
+                    block_from_element(element, &mut out);
+                    for block in out {
+                        push_block(stack, block);
+                    }
+                }
+            }
+            Node::Element(element) => {
+                append_html_element(element, &mut run, &mut notes, &mut opens, false);
+            }
+        }
     }
+    flush(&mut run, &mut notes, &mut opens, stack);
+}
+
+fn details_from_element(element: &Element, depth: usize, out: &mut Vec<Block>) {
+    if depth >= MAX_DETAILS_DEPTH {
+        blocks_from_nodes(&element.children, out);
+        return;
+    }
+    let default_open = element.attr("open").is_some();
+    let mut summary: Option<Inline> = None;
+    let mut body = Vec::new();
+    let mut run = Inline::default();
+    let mut notes = Vec::new();
+    let mut opens = Vec::new();
+    for child in &element.children {
+        match child {
+            Node::Text(text) => push_html_text(&mut run, text),
+            Node::End(_) | Node::Suppressed(_) => {}
+            Node::Element(el) if el.name == "summary" && summary.is_none() => {
+                flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
+                let (mut inline, _) = inline_of_nodes(&el.children, true);
+                normalize_cell_images(&mut inline);
+                summary = Some(inline);
+            }
+            Node::Element(el) if el.name == "details" => {
+                flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
+                details_from_element(el, depth + 1, &mut body);
+            }
+            Node::Element(el) if html::is_block(&el.name) => {
+                flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
+                block_from_element(el, &mut body);
+            }
+            Node::Element(el) => {
+                append_html_element(el, &mut run, &mut notes, &mut opens, false);
+            }
+        }
+    }
+    flush_html_run(&mut run, &mut notes, &mut opens, &mut body);
+    let summary = summary
+        .filter(|s| !s.is_empty() || !s.cell_images.is_empty())
+        .unwrap_or_else(default_details_summary);
+    out.push(Block::Details {
+        id: 0,
+        summary,
+        default_open,
+        body,
+    });
 }
 
 /// Walk `nodes` as block content, turning inline runs into paragraphs.
@@ -1487,12 +1773,10 @@ fn block_from_element(element: &Element, out: &mut Vec<Block>) {
                 blocks_from_nodes(&element.children, out);
             }
         }
+        "details" => details_from_element(element, 0, out),
         "summary" => {
-            // `<details><summary>` reads as a bold line before the body.
-            let (mut inline, notes) = inline_of_nodes(&element.children, false);
-            if !inline.text.is_empty() {
-                inline.styles.push((0..inline.text.len(), Style::Strong));
-            }
+            // A stray `<summary>` outside `<details>` keeps its inline formatting.
+            let (inline, notes) = inline_of_nodes(&element.children, false);
             if !inline.is_empty() {
                 out.push(Block::Paragraph(inline));
             }

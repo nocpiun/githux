@@ -58,8 +58,15 @@ pub struct DocText {
 }
 
 impl DocText {
-    /// Build the model from the blocks the renderer will walk.
+    /// Build the model from the blocks the renderer will walk, using each
+    /// disclosure's default open state.
     pub fn build(blocks: &[Block]) -> Self {
+        Self::build_with_disclosures(blocks, None)
+    }
+
+    /// Build the model from `blocks`, revealing disclosure bodies according to
+    /// `open_disclosures` (indexed by `Block::Details::id`).
+    pub fn build_with_disclosures(blocks: &[Block], open_disclosures: Option<&[bool]>) -> Self {
         let mut model = Self {
             by_block: vec![Vec::new(); blocks.len()],
             // `sequence` hands out one top-level index per block at this depth.
@@ -67,7 +74,7 @@ impl DocText {
             top_level: true,
             ..Self::default()
         };
-        model.sequence(blocks);
+        model.sequence(blocks, open_disclosures);
         model
     }
     /// The whole text, as Ctrl+C would copy it.
@@ -175,16 +182,32 @@ impl DocText {
         at
     }
 
-    fn block(&mut self, block: &Block) {
+    fn block(&mut self, block: &Block, open_disclosures: Option<&[bool]>) {
         match block {
             Block::Paragraph(inline) | Block::Heading(_, inline) => self.inline(inline),
-            Block::Quote { body, .. } | Block::Footnote { body, .. } => self.blocks(body),
+            Block::Quote { body, .. } | Block::Footnote { body, .. } => {
+                self.blocks(body, open_disclosures)
+            }
+            Block::Details {
+                id,
+                summary,
+                default_open,
+                body,
+            } => {
+                self.cell(summary, "\n\n");
+                let is_open = open_disclosures
+                    .and_then(|states| states.get(*id).copied())
+                    .unwrap_or(*default_open);
+                if is_open {
+                    self.blocks(body, open_disclosures);
+                }
+            }
             Block::Code { text, .. } => {
                 self.push(text, Vec::new());
             }
             Block::List { items, .. } => {
                 for (_, blocks) in items {
-                    self.blocks(blocks);
+                    self.blocks(blocks, open_disclosures);
                 }
             }
             Block::Table {
@@ -237,7 +260,7 @@ impl DocText {
             Block::Math { tex, .. } => {
                 self.push(tex, Vec::new());
             }
-            Block::Centered(body) => self.blocks(body),
+            Block::Centered(body) => self.blocks(body, open_disclosures),
             Block::ImageRow(images) => {
                 for (alt, _, _) in images {
                     if !alt.is_empty() {
@@ -259,34 +282,29 @@ impl DocText {
         }
     }
 
-    fn blocks(&mut self, blocks: &[Block]) {
+    fn blocks(&mut self, blocks: &[Block], open_disclosures: Option<&[bool]>) {
         // Nested blocks keep their owner's top-level index but still need the
         // same table endings a top-level table gets.
         let was_top = self.top_level;
         self.top_level = false;
-        self.sequence(blocks);
+        self.sequence(blocks, open_disclosures);
         self.top_level = was_top;
-    }
-    /// Register one block at the current depth, advancing the top-level index
-    /// only when `sequence` hands out a new top-level block.
-    fn walk(&mut self, block: &Block) {
-        self.walk_with(block, false);
     }
 
     /// Register `block`; when it is a top-level block it takes the next
     /// top-level index so its units land in the right `by_block` entry.
-    fn walk_with(&mut self, block: &Block, top_level: bool) {
+    fn walk_with(&mut self, block: &Block, top_level: bool, open_disclosures: Option<&[bool]>) {
         if top_level {
             self.block_ix = self.next_block;
             self.next_block += 1;
         }
-        self.block(block);
+        self.block(block, open_disclosures);
     }
 
     /// Walk blocks in render order, giving each table its ending: a chunk
     /// that continues into another chunk ends with a row break, the final
     /// chunk ends with the block gap.
-    fn sequence(&mut self, blocks: &[Block]) {
+    fn sequence(&mut self, blocks: &[Block], open_disclosures: Option<&[bool]>) {
         let mut rest = blocks.iter().peekable();
         while let Some(block) = rest.next() {
             let final_chunk = !matches!(
@@ -297,7 +315,7 @@ impl DocText {
                 })
             );
             self.table_final = final_chunk;
-            self.walk_with(block, self.top_level);
+            self.walk_with(block, self.top_level, open_disclosures);
             if matches!(block, Block::Table { .. }) && final_chunk {
                 self.text.push_str("\n\n");
             }
