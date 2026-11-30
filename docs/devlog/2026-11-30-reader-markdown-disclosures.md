@@ -40,3 +40,4 @@ GitHub Issue/PR 评论与 README 中广泛使用 `<details>` / `<summary>` 折�
 
 - **点击抖动阈值（`document.rs`）**：在 `on_mouse_move`（虚拟列表与 Flow 两条路径）中先检查指针位移是否超过 4px 阈值，再进入选区扩展并取消 `pressed_link`/`pressed_disclosure`，避免轻微手抖取消正常点击。新增回归 `small_pointer_jitter_within_threshold_still_toggles_disclosure`。
 - **`<summary>` 内嵌图片保留（`ast.rs`、`doctext.rs`、`document.rs`）**：单块与跨片段 `<summary>` 均按 `inline_of_nodes(..., true)` 保留 `cell_images`（不再移入折叠正文，也不把纯图 `<summary>` 误回退为 `"Details"`）；`DocText` 与 `details_block` 共用 `ast::cell_parts(summary)` 逐段登记与渲染，折叠态下图片仍保持可见并正常请求。新增回归 `summary_images_stay_in_summary_in_single_block_and_cross_fragment_forms`。
+- **嵌套数学/HTML 块单元游标对齐（`document.rs`）**：`nested_keyed` 为 `Block::Math` 与非空 `Block::Html` 显式消费 `next_unit`（消除通配分支），保证展开披露内数学块之后的段落选区偏移与链接点击完全对齐。新增回归 `math_inside_disclosure_keeps_following_paragraph_units_and_links_aligned`。

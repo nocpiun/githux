@@ -1851,16 +1851,26 @@ impl MarkdownView {
             Block::Image { url, hints, .. } => self
                 .picture_unit(ix, url, *hints)
                 .unwrap_or_else(|| self.picture_probe(url, *hints)),
-            other => div()
-                .text_size(gpui::px(body))
-                .text_color(colors.fg_muted)
-                .child(match other {
-                    Block::Html(text) => text.clone(),
-                    Block::Math { tex, .. } => tex.clone(),
-                    Block::Paragraph(inline) => inline.text.clone(),
-                    _ => String::new(),
-                })
-                .into_any_element(),
+            Block::Math { tex, .. } => {
+                let _ = self.next_unit(ix, units);
+                div()
+                    .font_family(style.mono.clone())
+                    .text_size(style.sm)
+                    .text_color(colors.fg_muted)
+                    .child(tex.clone())
+                    .into_any_element()
+            }
+            Block::Html(text) => {
+                if !text.is_empty() {
+                    let _ = self.next_unit(ix, units);
+                }
+                div()
+                    .font_family(style.mono.clone())
+                    .text_size(style.sm)
+                    .text_color(colors.fg_subtle)
+                    .child(text.clone())
+                    .into_any_element()
+            }
         }
     }
 }

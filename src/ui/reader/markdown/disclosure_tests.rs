@@ -514,6 +514,46 @@ fn small_pointer_jitter_within_threshold_still_toggles_disclosure(cx: &mut TestA
 }
 
 #[gpui::test]
+fn math_inside_disclosure_keeps_following_paragraph_units_and_links_aligned(
+    cx: &mut TestAppContext,
+) {
+    let source = "<details open>\n<summary>Formula</summary>\n\n$$\nx^2 + y^2 = z^2\n$$\n\n[Open Guide](https://example.com/guide)\n\n</details>\n";
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: source.to_string(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    let clicked = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let clicked_cb = clicked.clone();
+    reader.update(cx, |r, _| {
+        r.on_action(Rc::new(move |ReaderAction::Link(target), _, _| {
+            if let LinkTarget::External { url } = target {
+                clicked_cb.borrow_mut().push(url);
+            }
+        }));
+    });
+    cx.simulate_resize(gpui::size(px(800.), px(400.)));
+    frames(cx);
+
+    let body = cx
+        .debug_bounds("markdown-disclosure-body-0")
+        .expect("open disclosure body painted");
+    // The link paragraph sits at the bottom of the disclosure body (below the math block).
+    let link_point = gpui::point(body.origin.x + px(24.0), body.bottom() - px(8.0));
+    cx.simulate_click(link_point, Modifiers::none());
+    frames(cx);
+
+    assert_eq!(
+        clicked.borrow().as_slice(),
+        &["https://example.com/guide".to_string()],
+        "display math in a disclosure must not shift the following paragraph's link unit"
+    );
+}
+
+#[gpui::test]
 fn keyboard_toggle_default_open_selection_rerender_and_document_isolation(cx: &mut TestAppContext) {
     let source = r#"<details open>
 <summary>Initially Open</summary>
