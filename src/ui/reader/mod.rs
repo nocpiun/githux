@@ -46,6 +46,8 @@ pub use crate::content::images::{
     ImageRefusal, ImageRenderOptions, ImageRequest, ImageScope, ImageSink, ImageTarget,
 };
 pub use links::LinkTarget;
+#[cfg(test)]
+pub use links::RepositoryLink;
 pub use source::SourceView;
 
 use std::{cell::Cell, rc::Rc, time::Instant};
@@ -629,6 +631,16 @@ impl ReaderView {
             ReaderState::Markdown(document) => Some(document),
             _ => None,
         }
+    }
+
+    /// Painted link rectangles of the laid-out Markdown paragraphs, in window
+    /// coordinates. Tests aim a real click through these instead of guessing
+    /// where a link's glyphs ended up.
+    #[cfg(test)]
+    pub(crate) fn link_boxes(&self, cx: &gpui::App) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        self.markdown()
+            .map(|document| document.read(cx).link_boxes())
+            .unwrap_or_default()
     }
 
     /// Whether a non-text status panel is shown.

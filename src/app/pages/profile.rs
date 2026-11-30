@@ -556,22 +556,15 @@ impl ProfilePage {
             ProfileActionKind::ExternalLink { url } => {
                 (self.navigation)(PageNavigation::External(url), window, cx)
             }
-            ProfileActionKind::Readme(ReaderAction::Link(LinkTarget::External { url })) => {
-                (self.navigation)(PageNavigation::External(url), window, cx)
+            ProfileActionKind::Readme(action) => {
+                let active = self
+                    .services
+                    .as_ref()
+                    .and_then(|services| services.accounts().active_summary());
+                if let Some(navigation) = readme_link_navigation(&action, active.as_ref()) {
+                    (self.navigation)(navigation, window, cx);
+                }
             }
-            ProfileActionKind::Readme(ReaderAction::Link(LinkTarget::Repository(link))) => {
-                // Profile README repository-relative links open the real repository. The current
-                // file selection stays README; deep-linking a fixed commit is not a new route.
-                (self.navigation)(
-                    PageNavigation::Open(Route::Repository {
-                        namespace: link.owner,
-                        name: link.name,
-                    }),
-                    window,
-                    cx,
-                );
-            }
-            ProfileActionKind::Readme(_) => {}
             ProfileActionKind::RetryBasic => {
                 self.retry_basic(cx);
             }
@@ -1544,6 +1537,35 @@ fn should_fallback_profile(error: &ProfileError) -> bool {
     }
 }
 
+/// Where one README link goes. The page request is already verified before
+/// this is called; this only maps the shared reader targets, including the
+/// `@login` mentions the Markdown component produces.
+fn readme_link_navigation(
+    action: &ReaderAction,
+    active: Option<&crate::domain::account::AccountSummary>,
+) -> Option<PageNavigation> {
+    match action {
+        ReaderAction::Link(LinkTarget::External { url }) => {
+            Some(PageNavigation::External(url.clone()))
+        }
+        ReaderAction::Link(LinkTarget::Repository(link)) => {
+            // Profile README repository-relative links open the real repository. The current
+            // file selection stays README; deep-linking a fixed commit is not a new route.
+            Some(PageNavigation::Open(Route::Repository {
+                namespace: link.owner.clone(),
+                name: link.name.clone(),
+            }))
+        }
+        ReaderAction::Link(LinkTarget::User { login }) => {
+            // A mention opens that user's profile under the current account. A
+            // mention of the page owner collapses to the owner's own Profile
+            // route through the shared identity rule, not a second copy.
+            Some(PageNavigation::Open(Route::profile(login.clone(), active)))
+        }
+        ReaderAction::Link(_) => None,
+    }
+}
+
 fn should_fallback_readme(error: &RepositoryError) -> bool {
     match error {
         RepositoryError::GitHub(
@@ -2331,6 +2353,103 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[gpui::test]
+    fn readme_mention_click_navigates_under_the_active_account(cx: &mut TestAppContext) {
+        let navigations = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let recorded = navigations.clone();
+        let nav: NavigationSink = Rc::new(move |navigation, _, _| {
+            if let PageNavigation::Open(route) = navigation {
+                recorded.borrow_mut().push(format!("{route:?}"));
+            }
+        });
+        let (harness, cx) = build_harness_full(cx, false, "alice", |_| {}, Some(nav));
+        cx.simulate_resize(gpui::size(px(1200.0), px(800.0)));
+        wait_for_profile(&harness, cx, |cx| {
+            harness.page.read_with(cx, |page, cx| {
+                page.view_for_test().is_some_and(|view| {
+                    matches!(view.read(cx).readme_state(), SectionState::Ready(()))
+                        && view.read(cx).reader().is_some()
+                }) && page.work.iter().all(Option::is_none)
+            })
+        });
+
+        // The README is the last page section: scroll the real page flow so its
+        // painted mention rectangle is inside the viewport.
+        harness.page.update(cx, |page, cx| {
+            if let Some(view) = page.view_for_test() {
+                view.update(cx, |view, _| view.scroll_page_to_bottom_for_test());
+            }
+            cx.notify();
+        });
+        pump_page(&harness, cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let boxes = harness.page.read_with(cx, |page, cx| {
+            page.view_for_test()
+                .and_then(|view| view.read(cx).reader().cloned())
+                .map(|reader| reader.read(cx).link_boxes(cx))
+                .unwrap_or_default()
+        });
+        assert_eq!(boxes.len(), 1, "one README mention rectangle: {boxes:?}");
+        cx.simulate_click(boxes[0].center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            navigations
+                .borrow()
+                .iter()
+                .any(|route| route.contains("UserProfile {") && route.contains("james-elicx")),
+            "a README mention must open the user profile, got {navigations:?}"
+        );
+    }
+
+    #[test]
+    fn readme_mentions_navigate_to_the_profile_route() {
+        let mention = readme_link_navigation(
+            &ReaderAction::Link(LinkTarget::User {
+                login: "james-elicx".into(),
+            }),
+            None,
+        )
+        .expect("a mention navigates");
+        assert!(matches!(
+            mention,
+            PageNavigation::Open(Route::UserProfile { login, .. }) if login == "james-elicx"
+        ));
+
+        // The existing README targets keep their mapping.
+        assert!(matches!(
+            readme_link_navigation(
+                &ReaderAction::Link(LinkTarget::External {
+                    url: "https://example.com".into()
+                }),
+                None
+            ),
+            Some(PageNavigation::External(url)) if url == "https://example.com"
+        ));
+        assert!(matches!(
+            readme_link_navigation(
+                &ReaderAction::Link(LinkTarget::Repository(crate::ui::reader::RepositoryLink {
+                    owner: "alice".into(),
+                    name: "demo".into(),
+                    commit: "abc".into(),
+                    path: "README.md".into(),
+                    anchor: None,
+                })),
+                None
+            ),
+            Some(PageNavigation::Open(Route::Repository { namespace, name }))
+                if namespace == "alice" && name == "demo"
+        ));
+        assert!(
+            readme_link_navigation(
+                &ReaderAction::Link(LinkTarget::Anchor { id: "x".into() }),
+                None
+            )
+            .is_none()
+        );
+    }
+
     use crate::app::AccountsHandle;
     use crate::app::accounts::Accounts;
     use crate::app::accounts::runtime::AccountRuntime;
@@ -2482,7 +2601,7 @@ mod tests {
                     "# Alice Profile\n\n![slow](docs/slow.png)\n\nEnd of profile.\n".into()
                 }
                 _ => format!(
-                    "# Alice Profile\n\nWelcome to Alice's profile.\n\n![diagram](docs/diagram.png)\n\n![logo]({LOGO_URL})\n\nEnd of profile.\n"
+                    "# Alice Profile\n\nWelcome to Alice's profile.\n\n![diagram](docs/diagram.png)\n\n![logo]({LOGO_URL})\n\nEnd of profile.\n\nThanks @james-elicx for the review.\n"
                 ),
             }
         }
@@ -2913,6 +3032,16 @@ mod tests {
         login: &str,
         configure: impl FnOnce(&ProfileFixtureTransport),
     ) -> (Harness, &'a mut VisualTestContext) {
+        build_harness_full(cx, with_cache, login, configure, None)
+    }
+
+    fn build_harness_full<'a>(
+        cx: &'a mut TestAppContext,
+        with_cache: bool,
+        login: &str,
+        configure: impl FnOnce(&ProfileFixtureTransport),
+        navigation: Option<NavigationSink>,
+    ) -> (Harness, &'a mut VisualTestContext) {
         setup_test_app(cx);
         let temp = tempfile::tempdir().unwrap();
         let account_db = temp.path().join("accounts.sqlite3");
@@ -2966,7 +3095,7 @@ mod tests {
             cx.set_global(AccountsHandle(controller.clone()));
             let services = controller.read(cx).services();
             let avatars = PageAvatars::new(Some(controller.downgrade()));
-            let nav: NavigationSink = Rc::new(|_, _, _| {});
+            let nav: NavigationSink = navigation.unwrap_or_else(|| Rc::new(|_, _, _| {}));
             controller_slot = Some(controller);
             let sessions = crate::workspace::Sessions::new(cx);
             let tab_id = sessions.active_id();

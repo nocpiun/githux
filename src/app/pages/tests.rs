@@ -297,7 +297,7 @@ impl Transport for PageTransport {
                         "event": "commented",
                         "id": 401,
                         "user": { "id": 2, "login": "bob", "avatar_url": null },
-                        "body": "Notification issue comment body.",
+                        "body": "Notification issue comment body. Thanks @james-elicx.",
                         "created_at": "2026-10-28T11:00:00Z",
                         "updated_at": "2026-10-28T11:00:00Z",
                         "author_association": "CONTRIBUTOR"
@@ -315,7 +315,7 @@ impl Transport for PageTransport {
                         "title": "Notification issue forty two",
                         "state": "open",
                         "user": { "id": 1, "login": "alice", "avatar_url": null },
-                        "body": "Issue body reached from a notification click.",
+                        "body": "Issue body reached from a notification click. Thanks @james-elicx.\n\n<details><summary>Reviewers</summary>\n\nRequested from @james-elicx on the team review.\n\n</details>",
                         "comments": 1,
                         "labels": [{ "name": "bug" }],
                         "created_at": "2026-10-28T10:00:00Z",

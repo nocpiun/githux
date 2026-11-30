@@ -39,7 +39,7 @@ impl ReadingDetailTransport {
 
 fn long_pr_markdown() -> String {
     let mut text = String::from(
-        "## Overview\n\nThis pull request unifies the Issue detail and PR Conversation reading layout.\n\n",
+        "## Overview\n\nThis pull request unifies the Issue detail and PR Conversation reading layout.\nThanks @james-elicx for the review.\n\n",
     );
     for section in 1..=8 {
         text.push_str(&format!(
@@ -259,7 +259,7 @@ impl Transport for ReadingDetailTransport {
                             "event": "commented",
                             "id": 702,
                             "user": { "id": 42, "login": "bob", "avatar_url": "https://avatars.githubusercontent.com/u/42" },
-                            "body": "Second comment confirming lazy Files changed loading.",
+                            "body": "Second comment confirming lazy Files changed loading. Thanks @james-elicx.",
                             "created_at": "2026-11-22T12:00:00Z",
                             "updated_at": "2026-11-22T12:00:00Z",
                             "author_association": "CONTRIBUTOR"
@@ -440,7 +440,7 @@ impl Transport for ReadingDetailTransport {
                             "event": "commented",
                             "id": 801,
                             "user": { "id": 22, "login": "carol" },
-                            "body": "First page comment on legacy partial PR.",
+                            "body": "First page comment on legacy partial PR. Thanks @james-elicx.",
                             "created_at": "2026-11-21T10:00:00Z",
                             "updated_at": "2026-11-21T10:00:00Z"
                         }
@@ -2331,4 +2331,157 @@ mod shaped_subject_fonts {
             "native truncation must keep its ellipsis: {shaped_text:?}"
         );
     }
+}
+
+#[gpui::test]
+fn mentions_in_real_issue_and_pr_pages_open_the_profile(cx: &mut TestAppContext) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport);
+    cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+
+    let open_profile = |cx: &mut VisualTestContext, boxes: Vec<gpui::Bounds<gpui::Pixels>>| {
+        assert_eq!(boxes.len(), 1, "one painted mention rectangle: {boxes:?}");
+        cx.simulate_click(boxes[0].center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    let profile_login = |shell: &Entity<Shell>, cx: &mut VisualTestContext| match shell
+        .read_with(cx, |shell, _| shell.route())
+    {
+        Route::UserProfile { login, .. } => Some(login),
+        _ => None,
+    };
+
+    // Issue description.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 42,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-detail-body");
+    let body = shell.read_with(cx, |shell, cx| {
+        shell
+            .issue_detail_for_test(cx)
+            .map(|view| view.read(cx).body_link_boxes(cx))
+            .unwrap_or_default()
+    });
+    open_profile(cx, body);
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("james-elicx"));
+
+    // A mention inside a collapsed `<details>` body only becomes clickable
+    // after the disclosure is expanded; the collapsed body has no hitbox.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 42,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-detail-body");
+    let summary = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("the collapsed summary is painted");
+    cx.simulate_click(summary.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let revealed_top = cx
+        .debug_bounds("markdown-disclosure-body-0")
+        .expect("expanding paints the disclosure body")
+        .top();
+    let boxes = shell.read_with(cx, |shell, cx| {
+        shell
+            .issue_detail_for_test(cx)
+            .map(|view| view.read(cx).body_link_boxes(cx))
+            .unwrap_or_default()
+    });
+    assert_eq!(boxes.len(), 2, "top-level and revealed mentions: {boxes:?}");
+    let revealed: Vec<_> = boxes
+        .iter()
+        .filter(|bounds| bounds.center().y >= revealed_top)
+        .collect();
+    assert_eq!(revealed.len(), 1, "one mention inside the revealed body");
+    cx.simulate_click(revealed[0].center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("james-elicx"));
+
+    // Issue comment.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Issue {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 42,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "issue-comment-401");
+    let comments = shell.read_with(cx, |shell, cx| {
+        shell
+            .issue_detail_for_test(cx)
+            .map(|view| view.read(cx).comment_link_boxes(cx))
+            .unwrap_or_default()
+    });
+    open_profile(cx, comments);
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("james-elicx"));
+
+    // Pull request description.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-conversation-body");
+    let body = shell.read_with(cx, |shell, cx| {
+        shell
+            .pull_request_conversation_for_test(cx)
+            .map(|view| view.read(cx).body_link_boxes(cx))
+            .unwrap_or_default()
+    });
+    open_profile(cx, body);
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("james-elicx"));
+
+    // Pull request comment.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::PullRequest {
+                namespace: "alice".into(),
+                name: "demo".into(),
+                number: 23,
+            },
+            window,
+            cx,
+        );
+    });
+    wait_for_bounds(cx, "pr-comment-801");
+    let comments = shell.read_with(cx, |shell, cx| {
+        shell
+            .pull_request_conversation_for_test(cx)
+            .map(|view| view.read(cx).comment_link_boxes(cx))
+            .unwrap_or_default()
+    });
+    open_profile(cx, comments);
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("james-elicx"));
 }

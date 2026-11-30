@@ -2949,6 +2949,17 @@ impl RepositoryPage {
                 self.select_file(&link.path, cx);
             }
             LinkTarget::Anchor { .. } | LinkTarget::Refused { .. } => {}
+            LinkTarget::User { login } => {
+                // A README mention navigates through the same validated profile
+                // route as a work-item author.
+                if let Some(context) = self.context.clone() {
+                    self.emit(
+                        PageAction::OpenWorkItemAuthor { context, login },
+                        window,
+                        cx,
+                    );
+                }
+            }
         }
     }
 
