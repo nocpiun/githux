@@ -327,6 +327,10 @@ pub(super) fn render_timeline(
                     association,
                     reader(entry.key()),
                     "Empty comment.",
+                    match entry {
+                        TimelineEntry::Comment(comment) => &comment.reactions,
+                        TimelineEntry::Event(event) => &event.reactions,
+                    },
                     cx,
                 )
             } else {

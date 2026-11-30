@@ -329,6 +329,7 @@ impl IssueDetailView {
             "issue-detail-empty-body",
             self.body_reader.as_ref().map(|reader| reader.view.clone()),
             "No description provided.",
+            &issue.reactions,
             cx,
         );
 

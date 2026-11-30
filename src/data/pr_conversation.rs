@@ -493,15 +493,18 @@ impl ConversationSession {
         let result = self
             .session
             .read(cancel.clone(), |pat, cancel| async move {
-                issue_detail::fetch_timeline_page(
+                let mut reply = issue_detail::fetch_timeline_page(
                     &client,
                     &pat,
                     &self.locator,
                     cursor.as_ref(),
                     &limits,
-                    cancel,
+                    cancel.clone(),
                 )
-                .await
+                .await?;
+                issue_detail::reactions::enrich_reviews(&client, &pat, &mut reply.value, cancel)
+                    .await;
+                Ok::<_, IssueDetailError>(reply)
             })
             .await;
         let no_store = transport

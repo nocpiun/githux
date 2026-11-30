@@ -92,10 +92,41 @@ impl Transport for ConversationTransport {
                             "pullRequest": {"number": 5, "title": "Conversation fixture",
                                 "state": "OPEN", "isDraft": false, "author": null, "body": body,
                                 "baseRefName": "main", "headRefName": "change", "headRef": null,
-                                "headRepository": null}
+                                "headRepository": null,
+                                "reactionGroups": if mode == UPDATED {
+                                    serde_json::json!(null)
+                                } else {
+                                    serde_json::json!([
+                                        {"content":"HEART","reactors":{"totalCount":23}},
+                                        {"content":"THUMBS_DOWN","reactors":{"totalCount":0}},
+                                        {"content":"THUMBS_UP","reactors":{"totalCount":u64::MAX}}
+                                    ])
+                                }}
                         }})))
                     }
                 };
+            }
+            if request
+                .body
+                .as_deref()
+                .is_some_and(|body| body.contains("query TimelineReviewReactions"))
+            {
+                let query: serde_json::Value =
+                    serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    query["variables"]["ids"],
+                    serde_json::json!(["review-553", "hidden-555"])
+                );
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "data": {"nodes": [
+                            {"id":"review-553","reactionGroups":[{"content":"ROCKET","reactors":{"totalCount":17}}]},
+                            null
+                        ]},
+                        "errors": [{"type":"FORBIDDEN","path":["nodes",1,"reactionGroups"]}]
+                    }),
+                ));
             }
             if request.url.contains("/repos/alice/demo/issues/5/timeline") {
                 if mode == OFFLINE {
@@ -115,6 +146,7 @@ impl Transport for ConversationTransport {
                 let mut items = vec![serde_json::json!({
                     "event": "commented",
                     "id": id, "user": {"login": "bob"}, "body": format!("Comment {id}"),
+                    "reactions": if mode == UPDATED { serde_json::json!({}) } else { serde_json::json!({"eyes": if second { 9 } else { 6 }, "laugh": 4}) },
                     "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
                 })];
                 if mode != UPDATED {
@@ -122,7 +154,8 @@ impl Transport for ConversationTransport {
                         items.insert(0, serde_json::json!({"event":"committed","sha":"fixture2","author":{"name":"Fixture author"},"committer":{"date":"2026-10-28T10:00:00Z"},"message":"Commit subject"}));
                         items.push(serde_json::json!({"event":"merged","id":554,"actor":{"login":"alex"},"created_at":"2026-10-28T12:00:00Z"}));
                     } else {
-                        items.push(serde_json::json!({"event":"reviewed","id":553,"user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
+                        items.push(serde_json::json!({"event":"reviewed","id":553,"node_id":"review-553","user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
+                        items.push(serde_json::json!({"event":"reviewed","id":555,"node_id":"hidden-555","user":{"login":"bob"},"state":"commented","body":"Review with unavailable reaction counts."}));
                     }
                 }
                 let mut response = json(200, serde_json::json!(items));
@@ -234,7 +267,7 @@ fn body(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
 fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
     let rows = [
         "pr-comment-501",
-        "pr-event-reviewed-reviewed:553",
+        "pr-event-reviewed-node:review-553",
         "pr-event-committed-committed:fixture2",
         "pr-comment-502",
         "pr-event-merged-merged:554",
@@ -247,6 +280,36 @@ fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "unexpected PR event order: {positions:?}"
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-conversation-body-reaction-thumbs-up",
+            "pr-conversation-body-reaction-heart",
+        ],
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-comment-501-reaction-laugh",
+            "pr-comment-501-reaction-eyes",
+        ],
+    );
+    assert_reaction_order(
+        cx,
+        &[
+            "pr-comment-502-reaction-laugh",
+            "pr-comment-502-reaction-eyes",
+        ],
+    );
+    assert_reaction_order(cx, &["pr-event-reviewed-node:review-553-reaction-rocket"]);
+    assert!(
+        cx.debug_bounds("pr-conversation-body-reaction-thumbs-down")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("pr-event-reviewed-node:hidden-555-reactions")
+            .is_none()
     );
 }
 
@@ -348,6 +411,8 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         harness.transport.release_body.add_permits(1);
         wait_for_bounds(cx, "pr-comment-601");
         assert_eq!(body(&shell, cx).as_deref(), Some("Fresh PR body"));
+        assert!(cx.debug_bounds("pr-conversation-body-reactions").is_none());
+        assert!(cx.debug_bounds("pr-comment-601-reactions").is_none());
         assert!(cx.debug_bounds("pr-comment-501").is_none());
         assert!(cx.debug_bounds("pr-comment-502").is_none());
         assert!(cx.debug_bounds("pr-event-merged-merged:554").is_none());
@@ -378,7 +443,10 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
 fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
     use crate::data::pr_conversation::ConversationSession;
     use crate::domain::{
-        issue_detail::IssueLocator, pr_conversation::Target, repository::RepositoryLocator,
+        issue_detail::{IssueLocator, TimelineEntry},
+        pr_conversation::Target,
+        reactions::Reaction,
+        repository::RepositoryLocator,
     };
     use crate::github::issue_detail::IssueDetailLimits;
 
@@ -413,22 +481,40 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
             )
         };
         let first = refresh_comments(None).await.result.unwrap();
-        assert!(matches!(&cached().await.unwrap().comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
+        let assert_first_page = |entries: &[TimelineEntry]| {
+            let [
+                TimelineEntry::Comment(comment),
+                TimelineEntry::Event(review),
+                TimelineEntry::Event(unavailable),
+            ] = entries
+            else {
+                panic!("unexpected first-page activity: {entries:?}");
+            };
+            assert_eq!(comment.id, 501);
+            assert_eq!(comment.reactions[&Reaction::Eyes], 6);
+            assert_eq!(review.reactions[&Reaction::Rocket], 17);
+            assert!(unavailable.reactions.is_empty());
+        };
+        assert_first_page(&cached().await.unwrap().comments.unwrap().entries);
 
         let continuation = |mode| {
             harness.transport.mode.store(mode, Ordering::Release);
             conversation.refresh_comments(
-                scope.clone(), first.collection, first.page.value.next.clone(),
-                IssueDetailLimits::default(), CancellationToken::default(), true,
+                scope.clone(),
+                first.collection,
+                first.page.value.next.clone(),
+                IssueDetailLimits::default(),
+                CancellationToken::default(),
+                true,
             )
         };
         assert!(continuation(ONLINE).await.result.is_ok());
-        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 5);
+        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 6);
         let no_store_append = continuation(NO_STORE_FAILURE).await;
         assert!(no_store_append.no_store && no_store_append.result.is_err());
         let retained = cached().await.unwrap().comments.unwrap();
         assert!(retained.partial);
-        assert_eq!(retained.entries.len(), 2);
+        assert_first_page(&retained.entries);
 
         harness.transport.mode.store(UPDATED, Ordering::Release);
         let replacement = refresh_comments(first.collection).await.result.unwrap();
@@ -438,7 +524,7 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
                 .entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    crate::domain::issue_detail::TimelineEntry::Comment(comment) => Some(comment.id),
+                    TimelineEntry::Comment(comment) => Some(comment.id),
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
@@ -507,6 +593,6 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
         );
         let restored = conversation.cached(limits, cancel).await.unwrap();
         assert_eq!(restored.reading.body.as_deref(), Some("Original PR body"));
-        assert!(matches!(&restored.comments.unwrap().entries[..], [crate::domain::issue_detail::TimelineEntry::Comment(comment), crate::domain::issue_detail::TimelineEntry::Event(_)] if comment.id == 501));
+        assert_first_page(&restored.comments.unwrap().entries);
     });
 }

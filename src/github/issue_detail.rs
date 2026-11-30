@@ -10,6 +10,7 @@
 
 pub(crate) mod commit_authors;
 mod cross_reference;
+pub(crate) mod reactions;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -80,6 +81,8 @@ struct RawIssue {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    reactions: serde_json::Value,
+    #[serde(default)]
     comments: u64,
     #[serde(default)]
     labels: Vec<RawLabel>,
@@ -100,6 +103,8 @@ struct RawComment {
     user: Option<RawUser>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    reactions: serde_json::Value,
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
@@ -284,6 +289,7 @@ pub async fn fetch_issue(
             .map(IssueStateReason::parse),
         author: map_author(raw.user),
         body: normalize_body(raw.body),
+        reactions: reactions::rest(&raw.reactions),
         comments_count: raw.comments,
         labels: raw
             .labels
@@ -367,6 +373,11 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
         },
         state_reason: raw["state_reason"].as_str().map(IssueStateReason::parse),
         body: if review { text(&raw["body"]) } else { None },
+        reactions: if review {
+            reactions::rest(&raw["reactions"])
+        } else {
+            Default::default()
+        },
         commit: commit.then(|| TimelineCommit {
             oid: text(&raw["sha"]),
             verified: raw["verification"]["verified"].as_bool(),
@@ -472,6 +483,7 @@ pub async fn fetch_timeline_page(
             id: raw.id,
             author: map_author(raw.user),
             body: normalize_body(raw.body),
+            reactions: reactions::rest(&raw.reactions),
             created_at: raw.created_at.unwrap_or_default(),
             updated_at: raw.updated_at.unwrap_or_default(),
             author_association: raw
@@ -627,6 +639,8 @@ mod tests {
                 "state_reason": null,
                 "user": { "id": 7, "login": "octocat", "avatar_url": "https://avatars.githubusercontent.com/u/7" },
                 "body": "Hello **markdown**",
+                "reactions": {"eyes": 2, "+1": 18446744073709551615, "-1": 0,
+                              "heart": null, "rocket": -1, "future": 88, "total_count": 30},
                 "comments": 2,
                 "labels": [{ "name": "bug", "color": "d73a4a", "description": "Something is broken" }],
                 "created_at": "2026-11-01T10:00:00Z",
@@ -656,6 +670,15 @@ mod tests {
             Some("octocat")
         );
         assert_eq!(response.value.body.as_deref(), Some("Hello **markdown**"));
+        use crate::domain::reactions::Reaction;
+        assert_eq!(
+            response.value.reactions.into_iter().collect::<Vec<_>>(),
+            [
+                (Reaction::ThumbsUp, u64::MAX),
+                (Reaction::ThumbsDown, 0),
+                (Reaction::Eyes, 2)
+            ]
+        );
         assert_eq!(response.value.labels.len(), 1);
         assert_eq!(
             transport.recorded()[0].url,

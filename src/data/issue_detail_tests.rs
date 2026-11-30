@@ -46,13 +46,26 @@ fn legacy_comment_only_snapshot_stays_readable_and_partial_for_activity() {
     ));
     let entries = snapshot.timeline.into_entries();
     assert!(
-        matches!(&entries[..], [TimelineEntry::Comment(comment)] if comment.id == 71 && comment.body.as_deref() == Some("Original **Markdown**"))
+        matches!(&entries[..], [TimelineEntry::Comment(comment)] if comment.id == 71 && comment.body.as_deref() == Some("Original **Markdown**") && comment.reactions.is_empty())
     );
     let current = SavedTimeline::new(entries.clone());
     let roundtrip: SavedTimeline =
         serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
     assert!(!roundtrip.is_legacy());
     assert_eq!(roundtrip.into_entries(), entries);
+}
+
+#[test]
+fn legacy_issue_description_snapshot_defaults_to_unknown_reactions() {
+    let dto: IssueSnapshotDto = serde_json::from_value(json!({
+        "id": 10, "number": 5, "owner": "alice", "name": "demo", "title": "Cached issue",
+        "state": "Open", "body": "Original description", "comments_count": 0, "labels": [],
+        "created_at": "2026-11-01T12:00:00Z", "updated_at": "2026-11-01T12:00:00Z"
+    }))
+    .unwrap();
+    let detail = dto.into_detail().unwrap();
+    assert_eq!(detail.body.as_deref(), Some("Original description"));
+    assert!(detail.reactions.is_empty());
 }
 
 struct ScriptedTransport {

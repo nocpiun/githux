@@ -77,6 +77,11 @@ pub(crate) struct ConversationReading {
     #[serde(default)]
     pub deletions: Option<u64>,
     pub body: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::domain::reactions::Reactions::is_empty"
+    )]
+    pub reactions: crate::domain::reactions::Reactions,
     pub base_branch: String,
     pub head_branch: String,
     pub source_branch: SourceBranch,
@@ -124,6 +129,7 @@ mod tests {
             "source_branch": { "Present": { "repository": "alice/demo" } }
         });
         let reading: ConversationReading = serde_json::from_value(legacy).unwrap();
+        assert!(reading.reactions.is_empty());
         assert_eq!(reading.title, "Old cached PR");
         assert_eq!(reading.state, State::Merged);
         assert_eq!(reading.author_id, None);
