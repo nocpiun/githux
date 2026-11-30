@@ -32,10 +32,7 @@ pub(crate) fn split(text: &str) -> Vec<(Range<usize>, Script)> {
     let mut ranges: Vec<(Range<usize>, Script)> = Vec::new();
     let mut current: Option<(usize, Script)> = None;
     for (start, cluster) in text.grapheme_indices(true) {
-        let script = cluster
-            .chars()
-            .next()
-            .map_or(Script::Code, script_of);
+        let script = cluster.chars().next().map_or(Script::Code, script_of);
         match current {
             Some((_, run_script)) if run_script == script => {}
             Some((run_start, run_script)) => {

@@ -10,7 +10,8 @@ use crate::app::{avatar::AvatarKey, pages::PageAvatars};
 use crate::domain::issue_detail::{IssueAuthor, TimelineEvent};
 use crate::ui::{
     avatar::{AvatarShape, AvatarSlot},
-    badge::Badge, script_runs,
+    badge::Badge,
+    script_runs,
     tooltip::ui_tooltip,
 };
 
