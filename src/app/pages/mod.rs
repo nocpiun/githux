@@ -42,13 +42,25 @@ pub enum MountedPage {
 }
 
 impl MountedPage {
-    /// The page's own already-read title, for a tab tooltip or the command palette. It returns
-    /// `None` until the page has read it, and only while that read still belongs to this account,
-    /// so this never starts a request and never surfaces another account's content.
-    pub fn known_title(&self, cx: &App) -> Option<String> {
+    /// Already-loaded title and state for the workspace chrome. The page summary enforces
+    /// account and cache authorization and starts no request.
+    pub(crate) fn work_item<'a>(
+        &self,
+        cx: &'a App,
+    ) -> Option<(&'a str, crate::ui::work_item_visuals::StateChipSpec)> {
+        use crate::ui::work_item_visuals::{issue_state_chip, pull_request_state_chip};
         match self {
-            Self::IssueDetail(page) => page.read(cx).known_title(cx),
-            Self::PullRequest(page) => page.read(cx).known_title(cx),
+            Self::IssueDetail(page) => {
+                let issue = page.read(cx).summary(cx)?;
+                Some((
+                    &issue.title,
+                    issue_state_chip(&issue.state, issue.state_reason.as_ref()),
+                ))
+            }
+            Self::PullRequest(page) => {
+                let pr = page.read(cx).summary(cx)?;
+                Some((&pr.title, pull_request_state_chip(pr.state, pr.draft)))
+            }
             _ => None,
         }
     }

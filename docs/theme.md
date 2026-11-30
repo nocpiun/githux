@@ -17,7 +17,7 @@ Windows 原生标题栏在每次切换时立即从 `Theme::palette()` 读取目�
 
 实现以 `Palette::dark(false)` 为底，显式覆盖下面各表列出的 token；未列出的 `on_media`、`backdrop`、`media_backdrop`、`shimmer`、`shadow`、`paper`、`ink` 保持 Ely 深色值。`glass` 使用新的 `bg` 加 Ely 原有 `0xb8` alpha，因此模糊浮层跟随新地面而不是透出旧灰。
 
-**`accent` / `accent_hover` / `on_accent` 也继承 Ely 深色值**（`#f3f1f0` / `#d9d7d5` / `#252525`），不采用对照实验里的紫色强调。这三个 token 同时承担活动页内 tab 下划线、Feed 的 “Read more” 链接与 PR 标记、Accounts 的 “✓ Current”、Settings 分类下划线和 Ely 主按钮填充，负责人要求这些保持主题改动前的颜色；继承 `Palette::dark(false)` 正好复现改动前的实际取值。不要只改其中一个去向，也不要重新引入第二种 accent 色。
+**`accent` / `accent_hover` / `on_accent` 继承 Ely 深色值**（`#f3f1f0` / `#d9d7d5` / `#252525`）。活动页内 tab 下划线（仓库、Profile 和 Settings）、Feed 的 “Read more” 链接及 Ely 主按钮使用这组 token。
 
 ### 表面与文字
 
@@ -52,7 +52,7 @@ Windows 原生标题栏在每次切换时立即从 `Theme::palette()` 读取目�
 | `danger` / `danger_subtle` | `#ff6b6b` / `#3a2321` |
 | `info` / `info_subtle` | `#58a6ff` / `#1a2b3d` |
 
-`accent`、`accent_hover` 与 `on_accent` 不在上表：它们继承 `Palette::dark(false)`，为 `#f3f1f0`、`#d9d7d5`、`#252525`，与主题改动前一致（见上一节）。受影响的现有消费方包括活动页内 tab 下划线（仓库内容 Tabs、窄态 Settings 分类、Profile Overview）、Feed “Read more” 与 PR 类型图标、Accounts “✓ Current”、Settings 分类下划线和 Ely 主按钮（如 “Verify and add”）。深色下这些值与 `fg` 相同，浅色仍使用 Ely light 的 accent 三值。
+工作条目的状态 glyph 通过 [`work_item_visuals`](../src/ui/work_item_visuals.rs) 统一取色。Open 用 `success`，Closed（未合并 PR）用 `danger`，Draft、Not planned、Duplicate 和未知状态用 `fg_muted`。Completed 和 Merged 使用 `chart[4]` 的紫色与 25% `fg` 混合，以兼顾浅色选中行及详情徽章的对比度。详情徽章的有色底使用同一色相的 10% 不透明度。Saved accounts 的整个 `✓ Current` 标记用 `success`。各状态的数据来源见[全局 Issues/PR](global-work-items.md#状态来源与中性回退)。
 
 `chart` 8 色依次为 `#6cb6ff`、`#56d4dd`、`#e3b341`、`#f2788f`、`#bc8cff`、`#3fb950`、`#ff9e64`、`#7ee0ff`。`ansi` 16 色为 `#333333`、`#ff7b72`、`#3fb950`、`#e3b341`、`#58a6ff`、`#bc8cff`、`#39c5cf`、`#b8b8b8`、`#525252`、`#ff8b85`、`#56d364`、`#f0cc6a`、`#79c0ff`、`#d2a8ff`、`#56d4dd`、`#ededed`。
 

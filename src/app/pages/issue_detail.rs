@@ -128,9 +128,11 @@ impl IssueDetailPage {
         }
     }
 
-    /// The Issue title this page has already read, or `None` before that read settles.
-    pub(crate) fn known_title(&self, cx: &gpui::App) -> Option<String> {
-        self.view.as_ref()?.read(cx).known_title()
+    pub(crate) fn summary<'a>(
+        &self,
+        cx: &'a gpui::App,
+    ) -> Option<&'a crate::domain::issue_detail::IssueDetail> {
+        self.view.as_ref()?.read(cx).summary()
     }
 
     pub(crate) fn refresh_state(&self, cx: &gpui::App) -> crate::ui::shell_refresh::RefreshState {

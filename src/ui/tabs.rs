@@ -76,6 +76,7 @@ pub(super) struct Entry {
     /// page title when it is already known.
     pub description: String,
     pub icon: IconName,
+    pub status: Option<super::work_item_visuals::StateChipSpec>,
     pub active: bool,
     pub focus: FocusHandle,
     pub select: Run,
@@ -96,6 +97,7 @@ pub(super) struct TabDrag {
     pub subject: String,
     pub number: Option<u64>,
     pub icon: IconName,
+    status: Option<super::work_item_visuals::StateChipSpec>,
 }
 
 impl Drop for TabDrag {
@@ -130,6 +132,7 @@ struct TabGhost {
     subject: String,
     number: Option<u64>,
     icon: IconName,
+    status: Option<super::work_item_visuals::StateChipSpec>,
 }
 
 impl Render for TabGhost {
@@ -143,6 +146,10 @@ impl Render for TabGhost {
         let radius = theme.radius(Radius::Md);
         let text = theme.text_size(TextSize::Sm);
         let font_family = theme.font_family.clone();
+        let icon = self.status.as_ref().map_or_else(
+            || Icon::new(self.icon).size(IconSize::Xs).color(colors.fg),
+            |status| status.glyph(IconSize::Xs, colors),
+        );
         let label = label_row(
             self.subject.clone(),
             self.number,
@@ -169,7 +176,7 @@ impl Render for TabGhost {
             .text_size(text)
             .text_color(colors.fg)
             .font_weight(FontWeight::MEDIUM)
-            .child(Icon::new(self.icon).size(IconSize::Xs).color(colors.fg))
+            .child(icon)
             .child(label)
             // The close slot is reserved so the label occupies exactly the same width as the
             // still-visible source tab; the button itself is not part of the ghost.
@@ -477,7 +484,14 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
     let index = entry.index;
     let close_label = format!("Close {description}");
     let label = label_row(entry.subject.clone(), entry.number, format!("tab-{index}"));
-    let icon_color = if active { fg } else { muted };
+    let icon = entry.status.as_ref().map_or_else(
+        || {
+            Icon::new(entry.icon)
+                .size(IconSize::Xs)
+                .color(if active { fg } else { muted })
+        },
+        |status| status.glyph(IconSize::Xs, colors),
+    );
     let element_id: ElementId = ("workspace-tab", id.get()).into();
     let group: gpui::SharedString = format!("workspace-tab-{index}").into();
 
@@ -496,6 +510,7 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
         subject: drag_subject,
         number: drag_number,
         icon: drag_icon,
+        status: entry.status.clone(),
     };
 
     div()
@@ -504,6 +519,9 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
         .role(Role::Tab)
         .aria_selected(active)
         .aria_label(description.clone())
+        .when_some(entry.status.as_ref(), |tab, status| {
+            tab.aria_description(status.aria_label.clone())
+        })
         .group(group.clone())
         .flex()
         .flex_none()
@@ -557,6 +575,7 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
                 subject: drag.subject.clone(),
                 number: drag.number,
                 icon: drag.icon,
+                status: drag.status.clone(),
             })
         })
         .on_drag_move(move |event: &gpui::DragMoveEvent<TabDrag>, window, cx| {
@@ -568,7 +587,7 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
             moved(event.drag(cx).id, event.event.position, window, cx);
         })
         .tooltip(ui_tooltip(description))
-        .child(Icon::new(entry.icon).size(IconSize::Xs).color(icon_color))
+        .child(icon)
         .child(label)
         .child(
             // The slot is always present and keeps its width, so showing or hiding the button

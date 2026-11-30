@@ -46,10 +46,7 @@ mod ui;
 #[allow(dead_code)]
 mod workspace;
 
-use ely_core::{
-    Assets,
-    theme::{Mode, Theme},
-};
+use ely_core::{Assets, theme::Theme};
 use gpui::App;
 fn main() {
     gpui_platform::application()
@@ -57,7 +54,7 @@ fn main() {
         .run(|cx: &mut App| {
             ely_core::init(cx).expect("Ely initialization");
             platform::fonts::register(cx).expect("bundled fonts");
-            Theme::set_mode_now(Mode::Dark, cx);
+            app::theme::install(cx);
             Theme::update(cx, |theme| {
                 theme.font_family = platform::fonts::UI_FAMILY.into();
                 theme.mono_family = platform::fonts::CODE_FAMILY.into();

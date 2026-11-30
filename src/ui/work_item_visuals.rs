@@ -36,6 +36,14 @@ pub(crate) struct StateChipSpec {
     pub visual: StateVisual,
 }
 
+impl StateChipSpec {
+    pub(crate) fn glyph(&self, size: IconSize, colors: &ely_core::theme::Palette) -> Icon {
+        Icon::new(self.icon)
+            .size(size)
+            .color(state_ink(self.visual, colors))
+    }
+}
+
 /// Map an Issue's state and optional state reason to an accessible state chip.
 ///
 /// Unknown states remain unknown instead of collapsing into Open or Closed.
@@ -132,7 +140,11 @@ pub(crate) fn pull_request_state_chip(state: PullRequestState, draft: bool) -> S
 pub(crate) fn state_ink(visual: StateVisual, colors: &ely_core::theme::Palette) -> Hsla {
     match visual {
         StateVisual::Open => colors.success,
-        StateVisual::Completed | StateVisual::Merged => colors.accent,
+        // Keep the theme’s purple hue and bring it toward foreground contrast, especially
+        // on Ely light list selections and the tinted detail chip.
+        StateVisual::Completed | StateVisual::Merged => {
+            composite_over(colors.fg.opacity(0.25), colors.chart[4])
+        }
         StateVisual::Closed => colors.danger,
         StateVisual::Draft | StateVisual::NotPlanned | StateVisual::Unknown => colors.fg_muted,
     }
@@ -149,7 +161,7 @@ pub(crate) fn render_state_chip(
     let ink = state_ink(spec.visual, colors);
     let (fill, border) = match spec.visual {
         StateVisual::Open | StateVisual::Completed | StateVisual::Merged | StateVisual::Closed => {
-            (ink.opacity(0.14), ink.opacity(0.32))
+            (ink.opacity(0.10), ink.opacity(0.32))
         }
         StateVisual::Draft | StateVisual::NotPlanned | StateVisual::Unknown => {
             (colors.hover, colors.border)
@@ -173,7 +185,7 @@ pub(crate) fn render_state_chip(
         .text_size(theme.text_size(TextSize::Xs))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
-        .child(Icon::new(spec.icon).size(IconSize::Xs).color(ink))
+        .child(spec.glyph(IconSize::Xs, colors))
         .child(spec.label.clone())
         .into_any_element()
 }
@@ -410,6 +422,30 @@ mod tests {
         for (i, v) in visuals.iter().enumerate() {
             for other in &visuals[i + 1..] {
                 assert_ne!(v, other, "PR state visuals must be distinct");
+            }
+        }
+    }
+
+    #[test]
+    fn state_inks_keep_their_hue_and_contrast_across_themes() {
+        for colors in [Palette::dark(false), Palette::light(false)] {
+            let purple = state_ink(StateVisual::Completed, &colors);
+            let rgb = purple.to_rgb();
+            assert!(rgb.b > rgb.r && rgb.r > rgb.g);
+            assert_eq!(purple, state_ink(StateVisual::Merged, &colors));
+            assert_eq!(state_ink(StateVisual::Open, &colors), colors.success);
+            assert_eq!(state_ink(StateVisual::Closed, &colors), colors.danger);
+            for visual in [
+                StateVisual::Draft,
+                StateVisual::NotPlanned,
+                StateVisual::Unknown,
+            ] {
+                assert_eq!(state_ink(visual, &colors), colors.fg_muted);
+            }
+            for bg in [colors.surface, colors.hover, colors.active] {
+                for ink in [purple, colors.success, colors.danger, colors.fg_muted] {
+                    assert!(wcag_contrast_ratio(ink, bg) >= 3.0);
+                }
             }
         }
     }

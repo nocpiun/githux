@@ -50,6 +50,8 @@ mod network;
 #[path = "../src/storage/mod.rs"]
 mod storage;
 
+#[path = "../src/app/theme.rs"]
+mod app_theme;
 #[path = "../src/platform/fonts.rs"]
 mod fonts;
 #[path = "../src/bin_support/repository_modules.rs"]
@@ -93,7 +95,7 @@ fn main() {
         .run(move |cx: &mut App| {
             ely_core::init(cx).expect("Ely failed to start");
             fonts::register(cx).expect("the bundled fonts failed to register");
-            Theme::set_mode_now(Mode::Dark, cx);
+            app_theme::install(cx);
             Theme::update(cx, |theme| {
                 theme.font_family = fonts::UI_FAMILY.into();
                 theme.mono_family = fonts::CODE_FAMILY.into();
@@ -325,7 +327,7 @@ impl Preview {
                     } else {
                         Mode::Dark
                     };
-                    Theme::set_mode_now(mode, cx);
+                    Theme::set_mode(mode, cx);
                     let _ = owner.update(cx, |_, cx| cx.notify());
                 })
         };

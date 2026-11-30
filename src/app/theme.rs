@@ -16,11 +16,10 @@
 //!
 //! The accent family (`accent`, `accent_hover`, `on_accent`) is inherited too, deliberately: the
 //! comparison's violet accent is **not** in the product. Those three tokens carry more than one
-//! role — the active in-page tab underline, Feed's "Read more" link and PR marker, the Accounts
-//! "Current" mark, the Settings category underline and Ely's primary button — and the owner asked
-//! for their pre-theme colors back. Inheriting `Palette::dark(false)` restores exactly what these
-//! consumers painted before this theme existed: `accent #f3f1f0`, `accent_hover #d9d7d5`,
-//! `on_accent #252525`. Do not re-add a violet value here without revisiting every consumer.
+//! role — the active in-page tab underline, Feed’s “Read more” link, and Ely’s primary button.
+//! `Palette::dark(false)` supplies `accent #f3f1f0`, `accent_hover #d9d7d5`, and
+//! `on_accent #252525`. Work-item status glyphs and Settings’ Current marker have their own
+//! semantic colors.
 
 use ely_core::theme::{Mode, Palette, Syntax, Theme};
 use gpui::{App, Hsla, rgb, rgba};
@@ -57,8 +56,8 @@ pub(crate) fn geek_neutral() -> Palette {
     palette.tooltip_bg = c(0x3a3a3a);
     palette.tooltip_fg = c(0xededed);
     // Blue link/focus and terminal emerald/amber/coral/blue feedback. `accent`,
-    // `accent_hover` and `on_accent` intentionally keep Ely's dark values (see the module note):
-    // the tab underlines, Feed "Read more", Accounts "Current" and the primary button consume them.
+    // `accent_hover` and `on_accent` keep Ely’s dark values for tab underlines, Feed’s “Read more”,
+    // and primary buttons.
     palette.link = c(0x6cb6ff);
     palette.focus = c(0x4d9fff);
     palette.selection = rgba(0x4d9fff4d).into();
@@ -199,9 +198,8 @@ mod tests {
             );
         }
 
-        // Tokens the comparison deliberately left to Ely's dark palette, plus the accent family the
-        // owner asked to restore: the underline, Feed link, Accounts "Current" and primary button
-        // must keep their pre-theme colors, not the comparison's violet.
+        // Tokens inherited from Ely, including the accent family used by tab underlines, Feed links
+        // and primary buttons.
         for token in [
             "accent",
             "accent_hover",

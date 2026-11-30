@@ -4,6 +4,7 @@ use crate::domain::home::*;
 use crate::ui::relative_time::relative;
 use crate::ui::surface;
 use crate::ui::work_item_row::{text_target, text_tooltip};
+use crate::ui::work_item_visuals::pull_request_state_chip;
 use ely_core::{
     data_display::Avatar,
     primitives::{FocusRing, Icon, IconName},
@@ -201,7 +202,6 @@ fn feed_pull_request_title(
 /// a click (or keyboard activation on the title) must never produce two different results.
 fn feed_pull_request_icon(
     index: usize,
-    kind: FeedActivityKind,
     colors: &ely_core::theme::Palette,
     navigation: Option<HomeAction>,
     cx: &mut Context<HomeView>,
@@ -213,9 +213,8 @@ fn feed_pull_request_icon(
         .flex()
         .items_center()
         .child(
-            Icon::new(IconName::GitPullRequest)
-                .size(IconSize::Sm)
-                .color(feed_pr_icon_color(kind, colors)),
+            pull_request_state_chip(crate::domain::pr_conversation::State::Merged, false)
+                .glyph(IconSize::Sm, colors),
         );
     if let Some(navigation) = navigation {
         let weak = cx.entity().downgrade();
@@ -350,19 +349,6 @@ pub(super) fn home_row(
         },
         cx,
     )
-}
-
-/// Color of the PR title icon inside a Feed card: merged contributions use the
-/// theme's purple chart token, while other activity kinds keep the neutral accent.
-pub(super) fn feed_pr_icon_color(
-    kind: FeedActivityKind,
-    colors: &ely_core::theme::Palette,
-) -> gpui::Hsla {
-    if kind == FeedActivityKind::PullRequestMerged {
-        colors.chart[4]
-    } else {
-        colors.accent
-    }
 }
 
 pub(super) fn feed_repository(event: &FeedEvent) -> RepositoryIdentity {
@@ -553,7 +539,9 @@ pub(super) fn feed_row(
         );
     }
     let mut inset = inset;
-    if let Some(target) = &activity.pull_request {
+    if let Some(target) = &activity.pull_request
+        && activity.kind == FeedActivityKind::PullRequestMerged
+    {
         let mut label = target
             .title
             .clone()
@@ -573,7 +561,6 @@ pub(super) fn feed_row(
                 .text_size(body_size)
                 .child(feed_pull_request_icon(
                     index,
-                    activity.kind,
                     &colors,
                     navigation.clone(),
                     cx,

@@ -51,7 +51,7 @@ pub(super) struct OpenTab {
 /// The value that makes a palette row target an already-open session rather than open a new tab.
 /// The kind, repository and number are all encoded so the same number in another repository or as
 /// another item kind stays a distinct target.
-fn open_value(route: &Route) -> Option<String> {
+pub(super) fn open_value(route: &Route) -> Option<String> {
     match route {
         Route::Issue {
             namespace,
@@ -399,6 +399,7 @@ pub(super) struct View {
     pub smooth: super::scroll::Motion<ScrollHandle>,
     pub cursor: usize,
     pub commands: Vec<Command>,
+    pub open_states: std::collections::HashMap<String, super::work_item_visuals::StateChipSpec>,
     pub on_close: Run,
     pub on_move: Move,
     pub on_pick: Pick,
@@ -448,6 +449,11 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
             ),
             Entry::Command(index) => {
                 let command = &view.commands[*index];
+                let status = view.open_states.get(&command.value);
+                let icon = status.map_or_else(
+                    || Icon::new(command.icon).size(IconSize::Sm).color(subtle),
+                    |status| status.glyph(IconSize::Sm, colors),
+                );
                 let selected = position == cursor;
                 let on_pick = view.on_pick.clone();
                 let on_move = view.on_move.clone();
@@ -457,6 +463,9 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                         .role(Role::ListBoxOption)
                         .aria_selected(selected)
                         .aria_label(command.label.clone())
+                        .when_some(status, |row, status| {
+                            row.aria_description(status.aria_label.clone())
+                        })
                         .flex()
                         .flex_none()
                         .items_center()
@@ -478,7 +487,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                             window.prevent_default();
                         })
                         .on_click(move |_, window, cx| on_pick(position, window, cx))
-                        .child(Icon::new(command.icon).size(IconSize::Sm).color(subtle))
+                        .child(icon)
                         .child(
                             div()
                                 .min_w_0()
