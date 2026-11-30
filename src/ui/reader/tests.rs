@@ -403,14 +403,15 @@ fn a_mention_opens_the_real_user_target_and_keeps_its_text(cx: &mut TestAppConte
         "the mention resolves to the in-app user target"
     );
     // Selecting and copying keeps the authored bytes: a mention is a link
-    // range, never inserted placeholder text.
+    // range, never inserted placeholder text. The model appends the block
+    // separator after the paragraph, as it does for every document.
     reader.update_in(cx, |reader, _window, cx| {
         reader
             .markdown()
             .unwrap()
             .update(cx, |view, cx| view.select_all(cx));
     });
-    assert_eq!(selected(&reader, cx), body);
+    assert_eq!(selected(&reader, cx).trim_end(), body);
 }
 
 #[gpui::test]

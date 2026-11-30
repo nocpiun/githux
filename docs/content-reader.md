@@ -112,6 +112,19 @@ Markdown 阅读使用 `src/ui/reader/markdown/` 内由 Githux 单独维护的组
 - **链接指针光标**：只有真实可导航的链接文字才显示指针，段落其余部分、空白、非链接文字保持默认。`LocalLayout` 按「链接片段 × 行」记录真实字形矩形（`link_boxes`），换行链接每行一段；`Paragraph` 的 prepaint 为**每个矩形**各放一个 Normal hitbox，paint 时对每个 hitbox 声明 `set_cursor_style(PointingHand)`。样式由平台按「指针实际落在哪个 hitbox」选取，不依赖 paint 时刻的鼠标位置，所以从一个段落的链接直接移到另一个段落的链接（中间没有普通文字事件、也没有重绘）同样正确。选择拖动期间 `ParagraphView` 不注册这些 hitbox（`link_cursor = false`），活动拖动本身也会抑制逐元素光标，因此拖选从不显示指针。表格内文字链接、引用/列表内链接、锚点（`#fragment`）同样覆盖；`links::resolve` 判定为 `Refused` 的地址（如 `javascript:`）保留链接样式但没有指针、点击仍按既有安全策略拒绝。表格 cell 图片按既有行为作为链接目标，光标条件为「可导航且不在拖动中」。`MarkdownView` 仍按同样的字形矩形维护 `pointer_over_link` 供测试与诊断，但不据此决定光标。
 - **保持不变**：字体族与字号来源、图片管线与显示规则、表格对齐/边框、选择与复制模型、链接安全策略；普通引用仍是中性而不是 callout。
 
+## 用户提及（@login，2026-11-30）
+
+GitHub 用户提及在渲染的 Markdown 中是可导航链接。实现放在同一套 inline link 机制里，不新增块、不改变 AST 形状：
+
+- 解析文本事件时扫描 `@login`，为命中的字节范围追加一条 `links` 记录，地址为合成的 `mention:<login>`。文字本身不改写，因此排版、选区、复制、换行与既有链接完全一致（`Ctrl+A`/`Ctrl+C` 仍是作者字节）。
+- `links::resolve` 把 `mention:` 解析成新增的 `LinkTarget::User { login }`，并在此处校验 GitHub 用户名文法：1–39 个 ASCII 字母数字或单个连字符，首尾不得为连字符。不合格（含空串、`scope/pkg`、`org/team`、`a--b`）整体 `Refused(Scheme)`，不会伪造用户。
+- 宿主把 `User` 映射成已有 typed 导航：Issue 详情与 PR Conversation 的正文和评论走与作者链相同的 `IssueDetailAction::Author` / `ConversationAction::Author`；仓库 README 的提及走已校验的 `PageAction::OpenWorkItemAuthor`。因此目标始终是当前活动账户下的正式 Profile 路由（`Route::profile`）。
+- 图片地址解析遇到 `mention:` 与其他不支持 scheme 一样拒绝，不会为提及发起请求。
+
+**不识别为提及**：邮箱（`user@example.com`）、行内代码、围栏代码、数学、图片替代文字、URL 与 Markdown 链接目标、已经位于链接内的文字、反斜杠转义 `\@login` 与实体转义 `&#64;login`/`&commat;login`，以及标识符式片段 `@scope/pkg`、`@org/team`、`@user.com`、`@-user`、`@user-`、`@a--b`、非 ASCII 用户名字符与超过 39 字符的串。链接目标与既有链接内的文字按 GitHub 语义让外层目标优先。
+
+验证：`ui::reader::markdown::ast::tests` 覆盖识别、标点/换行边界、标题/列表/表格 cell 与反例矩阵；`ui::reader::tests::a_mention_opens_the_real_user_target_and_keeps_its_text` 用真实绘制矩形点击截图中的 `@james-elicx` 句子并核对 `LinkTarget::User` 与复制字节；`src/app/pages/reading_detail_tests.rs::mentions_in_real_issue_and_pr_pages_open_the_profile` 在正式 Shell 中对 Issue 正文、Issue 评论、PR 正文与 PR 评论各自点击绘制矩形并断言落到 `Route::UserProfile { login: "james-elicx" }`。原生 Windows 光标外观与真实窗口观感仍由负责人验收。
+
 验证边界：`cargo test` 的 GPUI 测试平台不暴露平台光标状态，因此自动化覆盖的是「指针落在哪个矩形」「hover 状态」「拖动时不再请求」这些决策与几何（`ui::reader::typography_tests`）；原生光标外观、真实窗口中的间距观感与 callout 颜色由负责人在 Windows 窗口验收。
 
 ## HTML 子集（2026-10-29）

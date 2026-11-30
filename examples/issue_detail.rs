@@ -317,7 +317,7 @@ impl Transport for IssueDetailPreviewTransport {
                     "state": "open",
                     "state_reason": null,
                     "user": { "id": 1, "login": "octocat", "avatar_url": null },
-                    "body": "## Overview\n\nClicking an issue title in **Global Issues** opens or reuses an independent `Route::Issue` tab.\n\n### Acceptance checks\n- Shows `#42`, state badge, title, author, Markdown body, and paginated comments\n- Clicking `acme/widgets` still opens the repository tab\n- Closing this tab returns to the Issues list with its state intact\n\n```rust\nRoute::Issue {\n    namespace: \"acme\".into(),\n    name: \"widgets\".into(),\n    number: 42,\n}\n```\n\nSee [GitHub Docs](https://docs.github.com/en/rest/issues/issues).",
+                    "body": "## Overview\n\nClicking an issue title in **Global Issues** opens or reuses an independent `Route::Issue` tab.\n\n### Acceptance checks\n- Shows `#42`, state badge, title, author, Markdown body, and paginated comments\n- Clicking `acme/widgets` still opens the repository tab\n- Closing this tab returns to the Issues list with its state intact\n\n```rust\nRoute::Issue {\n    namespace: \"acme\".into(),\n    name: \"widgets\".into(),\n    number: 42,\n}\n```\n\nSee [GitHub Docs](https://docs.github.com/en/rest/issues/issues).\n\nThanks @james-elicx for the review. Inline `@alice`, the team @acme/widgets and mail@example.com stay literal.",
                     "reactions": {"+1": 12345, "-1": 2, "laugh": 3, "hooray": 4, "confused": 5, "heart": 6, "rocket": 7, "eyes": 8},
                     "comments": 3,
                     "labels": [
