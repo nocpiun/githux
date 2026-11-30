@@ -19,7 +19,10 @@ pub async fn fetch_image_blob(
         .filter(|size| *size > limits.decoded_bytes as u64)
     {
         return Ok((
-            too_large(identity, size, limits),
+            BlobRead {
+                identity: identity.clone(),
+                body: too_large(size, limits),
+            },
             RepositoryResponseMetadata::default(),
         ));
     }

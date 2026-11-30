@@ -136,7 +136,7 @@ impl Patch {
         {
             let hunk = Hunk::parse(&row.text).expect("parsed hunk header");
             let next = hunk.old.bounds().zip(hunk.new.bounds());
-            let Some(((old_start, old_end), (new_start, new_end))) =
+            let Some(((_, old_end), (new_start, new_end))) =
                 next.filter(|((old_start, _), (new_start, _))| {
                     old_start
                         .checked_sub(old)

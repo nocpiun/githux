@@ -447,7 +447,7 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
 
 fn wait_for_context(
     cx: &mut gpui::VisualTestContext,
-    mut ready: impl FnMut(&gpui::VisualTestContext) -> bool,
+    mut ready: impl FnMut(&mut gpui::VisualTestContext) -> bool,
 ) {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while !ready(cx) {
@@ -549,15 +549,15 @@ fn files_changed_expands_real_context_with_pointer_keyboard_wrap_and_copy(cx: &m
             .position(|row| row.new == Some(51))
             .unwrap()
     });
-    let line_selector = format!("pr-diff-row-{long_row}");
-    let code_selector = format!("pr-diff-code-{long_row}");
+    let line_selector = Box::leak(format!("pr-diff-row-{long_row}").into_boxed_str());
+    let code_selector = Box::leak(format!("pr-diff-code-{long_row}").into_boxed_str());
     view.update(cx, |view, cx| {
         view.diff.wrapped_list.scroll_to_reveal_item(long_row);
         cx.notify();
     });
     paint(cx);
-    assert!(cx.debug_bounds(&line_selector).unwrap().size.height > px(20.));
-    let bounds = cx.debug_bounds(&code_selector).unwrap();
+    assert!(cx.debug_bounds(line_selector).unwrap().size.height > px(20.));
+    let bounds = cx.debug_bounds(code_selector).unwrap();
     cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     cx.simulate_keystrokes("secondary-a secondary-c");
     assert!(clipboard(cx).contains(fixture::CONTEXT_LINE));
@@ -607,7 +607,7 @@ fn files_changed_blob_denial_clears_source_only_when_files_access_is_denied(
                 .any(|row| row.text == fixture::CONTEXT_LINE)
         })
     };
-    wait_for_context(cx, has_context);
+    wait_for_context(cx, |cx| has_context(cx));
     click(cx, "pr-file-1");
     click(cx, "pr-file-0");
     assert!(has_context(cx));
