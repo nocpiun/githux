@@ -122,7 +122,8 @@ impl Transport for ReadingDetailTransport {
                         "repository": {
                             "nameWithOwner": "fork/widgets", "databaseId": 11,
                             "pullRequest": {"number": 3226, "title": "Preserve explicit resolver overrides", "state": "OPEN",
-                                "isDraft": false, "body": "The cross-repository PR destination.", "baseRefName": "main", "headRefName": "resolve"}
+                                "isDraft": false, "body": "The cross-repository PR destination.", "baseRefName": "main", "headRefName": "resolve",
+                                "headRef": null, "headRepository": null}
                         }
                     })));
                 }
