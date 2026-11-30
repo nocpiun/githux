@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use ely_core::{
     data_display::Tone,
-    primitives::{FocusRing, Icon, IconName},
-    theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, AvatarSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, Modifiers, ParentElement, Render, Role, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
 };
 
 use crate::app::accounts::AccountServices;
@@ -50,6 +50,12 @@ pub struct PullRequestPage {
     view: Option<Entity<ConversationView>>,
     files: Option<Entity<FilesView>>,
     files_selected: bool,
+    /// The shared active-tab band of the Conversation / Files changed strip.
+    tabs_underline: crate::ui::tab_underline::TabUnderline,
+    /// One tab stop per subview tab, kept here so keyboard focus survives re-renders.
+    tab_focus: [FocusHandle; 2],
+    /// The strip's animation clock.
+    clock: std::time::Instant,
     _changed: Vec<Subscription>,
 }
 
@@ -141,11 +147,18 @@ impl PullRequestPage {
             });
             Some((view, files))
         })();
+        let tab_focus = [
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+        ];
         let Some((view, files)) = mounted else {
             return Self {
                 view: None,
                 files: None,
                 files_selected: false,
+                tabs_underline: crate::ui::tab_underline::TabUnderline::new(),
+                tab_focus,
+                clock: std::time::Instant::now(),
                 _changed: Vec::new(),
             };
         };
@@ -157,8 +170,16 @@ impl PullRequestPage {
             view: Some(view),
             files: Some(files),
             files_selected: false,
+            tabs_underline: crate::ui::tab_underline::TabUnderline::new(),
+            tab_focus,
+            clock: std::time::Instant::now(),
             _changed: changed,
         }
+    }
+
+    /// The strip's monotonic clock, in milliseconds.
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
     }
 
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
@@ -183,11 +204,20 @@ impl PullRequestPage {
         self.view.clone()
     }
 
+    /// The already-read conversation, for the workspace chrome and the conversation detail view.
+    /// Reading it starts no request and enforces the account/cache authorization the conversation
+    /// already holds.
     pub(crate) fn summary<'a>(
         &self,
         cx: &'a App,
     ) -> Option<&'a crate::domain::pr_conversation::Conversation> {
         self.view.as_ref()?.read(cx).summary()
+    }
+
+    /// The band the shared strip last painted, in window coordinates, for renderer tests.
+    #[cfg(test)]
+    pub(crate) fn tab_band_for_test(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.tabs_underline.painted()
     }
 
     fn select_files(&mut self, selected: bool, cx: &mut Context<Self>) {
@@ -245,9 +275,7 @@ impl PullRequestPage {
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let text_xl = cx.theme().text_size(TextSize::Xl);
-        let radius = cx.theme().radius(Radius::Md);
         let radius_sm = cx.theme().radius(Radius::Sm);
-        let tab_height = cx.theme().control_height(ControlSize::Sm);
 
         let (
             summary,
@@ -544,7 +572,11 @@ impl PullRequestPage {
             }
         }
 
-        // Shared PR tabs below context/header, pinned while scrolling either subview.
+        // Shared PR tabs below context/header, pinned while scrolling either subview. They are the
+        // repository page's own content tab strip — the same one-row presentation, shared animated
+        // underline on the selected tab, `Role::Tab` with an accessible name and keyboard
+        // activation — not a second pill-style bar of its own. The pinned header already ends in
+        // the strip's baseline border, so the strip itself paints no second line.
         // Prefer the authoritative total from the PR read; fall back only when the comments
         // collection is proven complete so a partial or legacy replay never advertises its
         // loaded prefix as an unqualified total.
@@ -556,131 +588,88 @@ impl PullRequestPage {
         let additions = summary.as_ref().and_then(|s| s.additions);
         let deletions = summary.as_ref().and_then(|s| s.deletions);
 
-        let make_tab = |id: &'static str,
-                        selected_tab: bool,
-                        aria: String,
-                        content: AnyElement,
-                        cx: &mut Context<Self>| {
-            let active = self.files_selected == selected_tab;
+        let conversation_trailing = conversation_count.map(|count| {
             div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .role(Role::Tab)
-                .aria_label(aria)
-                .tab_index(0)
-                .cursor_pointer()
-                .h(tab_height)
-                .px_2p5()
-                .rounded(radius)
-                .border_1()
-                .border_color(if active {
-                    colors.border
-                } else {
-                    gpui::transparent_black()
-                })
-                .bg(if active {
-                    colors.active
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_size(text_sm)
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active { colors.fg } else { colors.fg_muted })
-                .focus_ring(cx)
-                .hover(|style| {
-                    if active {
-                        style
-                    } else {
-                        style.bg(colors.hover).text_color(colors.fg)
-                    }
-                })
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    page.select_files(selected_tab, cx);
-                }))
-                .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
-                    if !event.is_held
-                        && event.keystroke.modifiers == Modifiers::none()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        cx.stop_propagation();
-                        page.select_files(selected_tab, cx);
-                    }
-                }))
-                .child(content)
-        };
-
-        let conv_content = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child("Conversation")
-            .children(conversation_count.map(|n| {
+                .debug_selector(|| "pr-tab-conversation-count".into())
+                .flex_none()
+                .child(Badge::new(count.to_string()).tone(Tone::Neutral))
+                .into_any_element()
+        });
+        let mut files_trailing = div().flex().items_center().gap_1p5().flex_none();
+        files_trailing = files_trailing.children(changed_files.map(|count| {
+            div()
+                .debug_selector(|| "pr-tab-files-count".into())
+                .child(Badge::new(count.to_string()).tone(Tone::Neutral))
+        }));
+        if additions.is_some() || deletions.is_some() {
+            files_trailing = files_trailing.child(
                 div()
-                    .debug_selector(|| "pr-tab-conversation-count".into())
-                    .child(Badge::new(n.to_string()).tone(Tone::Neutral))
-            }))
-            .into_any_element();
-
-        let files_content =
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child("Files changed")
-                .children(changed_files.map(|n| {
-                    div()
-                        .debug_selector(|| "pr-tab-files-count".into())
-                        .child(Badge::new(n.to_string()).tone(Tone::Neutral))
-                }))
-                .when(additions.is_some() || deletions.is_some(), |row| {
-                    row.child(
-                        div()
-                            .debug_selector(|| "pr-tab-files-diffstat".into())
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .font_family(mono.clone())
-                            .text_size(text_xs)
-                            .children(additions.map(|add| {
-                                div().text_color(colors.success).child(format!("+{add}"))
-                            }))
-                            .children(deletions.map(|del| {
-                                div().text_color(colors.danger).child(format!("-{del}"))
-                            })),
+                    .debug_selector(|| "pr-tab-files-diffstat".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .whitespace_nowrap()
+                    .font_family(mono.clone())
+                    .text_size(text_xs)
+                    .children(
+                        additions
+                            .map(|add| div().text_color(colors.success).child(format!("+{add}"))),
                     )
-                })
-                .into_any_element();
-
-        let tabs_row = div()
-            .debug_selector(|| "pr-tabs".into())
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .pt_1()
-            .child(make_tab(
-                "pr-tab-conversation",
-                false,
-                "Conversation tab".into(),
-                conv_content,
-                cx,
-            ))
-            .child(make_tab(
-                "pr-tab-files-changed",
-                true,
-                "Files changed tab".into(),
-                files_content,
-                cx,
-            ));
-
-        header_col = header_col.child(tabs_row);
+                    .children(
+                        deletions
+                            .map(|del| div().text_color(colors.danger).child(format!("-{del}"))),
+                    ),
+            );
+        }
+        let items = vec![
+            crate::ui::content_tabs::Item {
+                selector: "pr-tab-conversation".into(),
+                label: "Conversation".into(),
+                icon: Some(IconName::MessageSquare),
+                trailing: conversation_trailing,
+                active: !self.files_selected,
+                aria: conversation_count.map_or_else(
+                    || "Conversation tab".into(),
+                    |count| format!("Conversation tab, {count} comments"),
+                ),
+                focus: self.tab_focus[0].clone(),
+            },
+            crate::ui::content_tabs::Item {
+                selector: "pr-tab-files-changed".into(),
+                label: "Files changed".into(),
+                icon: Some(IconName::FileText),
+                trailing: Some(files_trailing.into_any_element()),
+                active: self.files_selected,
+                aria: changed_files.map_or_else(
+                    || "Files changed tab".into(),
+                    |count| format!("Files changed tab, {count} files"),
+                ),
+                focus: self.tab_focus[1].clone(),
+            },
+        ];
+        let on_select: crate::ui::content_tabs::OnSelect = {
+            let weak = cx.entity().downgrade();
+            Rc::new(move |index, _, cx| {
+                let _ = weak.update(cx, |page, cx| page.select_files(index == 1, cx));
+            })
+        };
+        let tabs = crate::ui::content_tabs::render(
+            crate::ui::content_tabs::Tabs {
+                items,
+                active: usize::from(self.files_selected),
+                underline: self.tabs_underline.clone(),
+                strip: crate::ui::content_tabs::Strip {
+                    selector: "pr-tabs",
+                    inset: 0.0,
+                    divider: false,
+                    accessory: None,
+                },
+                now_ms: self.now_ms(),
+                reduced: cx.theme().reduced_motion || cx.reduce_motion(),
+            },
+            on_select,
+            cx,
+        );
 
         div()
             .debug_selector(|| "pr-pinned-header".into())
@@ -690,13 +679,29 @@ impl PullRequestPage {
             .border_b_1()
             .border_color(colors.border)
             .child(header_col)
+            // The strip's tabs align with the reading column while the one baseline border above
+            // spans the whole pinned header.
+            .child(
+                div().w_full().child(
+                    div()
+                        .w_full()
+                        .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
+                        .mx_auto()
+                        .px(px(PAGE_GUTTER + 8.0))
+                        .child(tabs),
+                ),
+            )
             .into_any_element()
     }
 }
 
 impl Render for PullRequestPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors.clone();
+        // A moving tab band asks for the next frame; a settled one asks for nothing.
+        if self.tabs_underline.is_animating(self.now_ms()) {
+            window.request_animation_frame();
+        }
         if let (Some(view), Some(files)) = (&self.view, &self.files) {
             let header = self.render_pinned_header(view, cx);
             let subview: AnyElement = if self.files_selected {

@@ -576,6 +576,11 @@ pub struct RepositoryPage {
     clock: std::time::Instant,
     /// The shared active-tab band of this page's content tabs.
     tab_underline: crate::ui::tab_underline::TabUnderline,
+    /// One tab stop per content tab, kept here so keyboard focus survives re-renders.
+    tab_focus: Vec<FocusHandle>,
+    /// The page's own measured width, used only to pick the compact branch control. Zero until the
+    /// first layout reports it, at which point the viewport width stands in.
+    width: f32,
     #[cfg(test)]
     pinned_clock: Option<u64>,
     _window_activation: Subscription,
@@ -658,6 +663,11 @@ impl RepositoryPage {
             star_inbox: Arc::new(Mutex::new(VecDeque::new())),
             clock: std::time::Instant::now(),
             tab_underline: crate::ui::tab_underline::TabUnderline::new(),
+            tab_focus: RepositoryTab::ALL
+                .iter()
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect(),
+            width: 0.0,
             #[cfg(test)]
             pinned_clock: None,
             _window_activation: cx.observe_window_activation(window, |page, window, cx| {
@@ -1806,6 +1816,29 @@ impl RepositoryPage {
     #[cfg(test)]
     pub(crate) fn tab_underline_is_animating(&self, now_ms: u64) -> bool {
         self.tab_underline.is_animating(now_ms)
+    }
+
+    /// The box one tab's underline probe last measured.
+    #[cfg(test)]
+    pub(crate) fn tab_probe_rect(&self, index: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.tab_underline.measured(index)
+    }
+
+    /// The page's measured width, or the window viewport before the first layout reports it.
+    fn page_width(&self, window: &Window) -> f32 {
+        if self.width > 0.0 {
+            self.width
+        } else {
+            f32::from(window.viewport_size().width)
+        }
+    }
+
+    /// Whether the section tabs are narrow enough that the branch selector must be compact.
+    ///
+    /// The selector scopes only Code, so it is trailing in the section tabs row; below this width
+    /// a full-width selector would squeeze the five tab labels into unreadable ellipses.
+    fn tabs_are_narrow(&self, window: &Window) -> bool {
+        self.page_width(window) < view::NARROW_SECTION_TABS
     }
 
     /// The receiver drains background results on a light GPUI-side cadence,
