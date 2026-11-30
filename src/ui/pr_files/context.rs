@@ -2,7 +2,7 @@ use super::{FilesView, GitHubError, Patch, RepositoryError, Scoped, worker_close
 use crate::data::pr_files::ContextError;
 use crate::github::pr_files::{
     context::Source,
-    patch::{Gap, RowKind},
+    patch::{Direction, Gap, RowKind},
 };
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::ui::scroll::ScrollTarget;
@@ -22,7 +22,32 @@ pub(super) struct Expansion {
     request: Option<(usize, CancellationTokenSource)>,
     receiver: Option<Task<()>>,
     pub(super) failures: HashMap<usize, RepositoryError>,
-    pub(super) focus: RefCell<HashMap<usize, FocusHandle>>,
+    line_failures: HashMap<(usize, Direction), RepositoryError>,
+    pub(super) focus: RefCell<HashMap<usize, GapFocus>>,
+}
+
+pub(super) struct GapFocus {
+    row: FocusHandle,
+    down: FocusHandle,
+    up: FocusHandle,
+}
+
+impl GapFocus {
+    pub(super) fn button(&self, direction: Direction) -> &FocusHandle {
+        match direction {
+            Direction::Down => &self.down,
+            Direction::Up => &self.up,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Reveal {
+    index: usize,
+    gap: Gap,
+    direction: Direction,
+    line_height: Pixels,
+    keyboard: bool,
 }
 
 impl Expansion {
@@ -56,104 +81,115 @@ impl FilesView {
             .is_some_and(|(id, _)| *id == gap.id);
         let error = context.failures.get(&gap.id);
         let retry = error.is_some_and(retryable);
-        let disabled =
-            self.is_loading() || context.request.is_some() || (error.is_some() && !retry);
-        let label = if loading {
+        let hidden = gap
+            .new_end
+            .or_else(|| context.source.as_ref().map(Source::end))
+            .map(|end| end - gap.new_start);
+        let status = if loading {
             "Loading unchanged context…".to_owned()
-        } else if retry {
-            "Could not load context · Retry".to_owned()
         } else if let Some(error) = error {
-            match error {
-                RepositoryError::LimitExceeded {
-                    resource: "context line bytes",
-                    ..
-                } => "Source line is too large to display",
-                RepositoryError::LimitExceeded { .. } => "Source file is too large to load",
-                RepositoryError::GitHub(
-                    GitHubError::Forbidden
-                    | GitHubError::NotFound
-                    | GitHubError::Unauthorized
-                    | GitHubError::SsoRequired { .. },
-                )
-                | RepositoryError::SsoPartial { .. } => "Source is unavailable for this account",
-                _ => "Unchanged context is unavailable",
-            }
-            .to_owned()
+            context_error(error).to_owned()
         } else {
-            match gap
-                .new_end
-                .or_else(|| context.source.as_ref().map(Source::end))
-            {
-                Some(end) if end == gap.new_start => "Check trailing context".to_owned(),
-                Some(end) => format!("Expand unchanged lines · {} hidden", end - gap.new_start),
-                None => "Show trailing context".to_owned(),
+            match hidden {
+                Some(count) => format!("{count} hidden"),
+                None => "Trailing context".to_owned(),
             }
         };
         let theme = cx.theme();
         let colors = &theme.colors;
-        let focus = context
-            .focus
-            .borrow_mut()
-            .entry(gap.id)
-            .or_insert_with(|| cx.focus_handle().tab_stop(true))
-            .clone();
-        div()
-            .id(("pr-expand-context", gap.id))
-            .debug_selector(move || format!("pr-expand-context-{}", gap.id))
-            .role(if disabled { Role::Status } else { Role::Button })
-            .aria_label(format!(
-                "{label}, old line {}, new line {}",
-                gap.old_start, gap.new_start
-            ))
-            .when(!disabled || loading, |el| {
-                el.track_focus(&focus).focus_ring(cx)
-            })
+        let mut focus = context.focus.borrow_mut();
+        let focus = focus.entry(gap.id).or_insert_with(|| GapFocus {
+            row: cx.focus_handle(),
+            down: cx.focus_handle().tab_stop(true),
+            up: cx.focus_handle().tab_stop(true),
+        });
+        let mut row = div()
+            .id(("pr-context-gap", gap.id))
+            .debug_selector(move || format!("pr-context-gap-{}", gap.id))
+            .track_focus(&focus.row)
             .min_w(viewport_width)
             .h(line_height)
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap_1p5()
-            .px_3()
             .bg(colors.info_subtle.opacity(0.65))
             .text_color(colors.fg_muted)
             .text_size(theme.text_size(TextSize::Xs))
-            .font_family(theme.font_family.clone())
-            .child(
-                Icon::new(if error.is_some() {
-                    IconName::TriangleAlert
-                } else {
-                    IconName::ChevronDown
-                })
-                .size(IconSize::Xs)
-                .color(colors.fg_muted),
-            )
-            .child(div().min_w_0().truncate().child(label))
-            .when(!disabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(colors.hover))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                        view.expand_context(
-                            index,
-                            gap,
-                            line_height,
-                            matches!(event, gpui::ClickEvent::Keyboard(_)),
-                            cx,
-                        );
-                    }))
-            })
+            .font_family(theme.font_family.clone());
+        for &direction in gap.directions() {
+            let (id, icon, label) = match direction {
+                Direction::Down => (
+                    "pr-expand-context",
+                    IconName::ArrowDown,
+                    if retry { "Retry down" } else { "Expand down" },
+                ),
+                Direction::Up => (
+                    "pr-expand-context-up",
+                    IconName::ArrowUp,
+                    if retry { "Retry up" } else { "Expand up" },
+                ),
+            };
+            let line_error = context.line_failures.get(&(gap.id, direction));
+            let disabled = self.is_loading()
+                || context.request.is_some()
+                || (error.is_some() && !retry)
+                || line_error.is_some();
+            let description = match line_error {
+                Some(error) => format!("{label}, {}", context_error(error)),
+                None => format!("{label}, {status}"),
+            };
+            row = row.child(
+                div()
+                    .id((id, gap.id))
+                    .debug_selector(move || format!("{id}-{}", gap.id))
+                    .role(if disabled { Role::Status } else { Role::Button })
+                    .aria_label(description)
+                    .when(!disabled || loading, |el| {
+                        el.track_focus(focus.button(direction)).focus_ring(cx)
+                    })
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .child(
+                        Icon::new(if line_error.is_some() {
+                            IconName::TriangleAlert
+                        } else {
+                            icon
+                        })
+                        .size(IconSize::Xs)
+                        .color(colors.fg_muted),
+                    )
+                    .child(line_error.map_or(label, context_error))
+                    .when(!disabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(colors.hover))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
+                                view.expand_context(
+                                    Reveal {
+                                        index,
+                                        gap,
+                                        direction,
+                                        line_height,
+                                        keyboard: matches!(event, gpui::ClickEvent::Keyboard(_)),
+                                    },
+                                    cx,
+                                );
+                            }))
+                    }),
+            );
+        }
+        row.child(div().min_w_0().px_2().truncate().child(status))
             .into_any_element()
     }
 
-    fn expand_context(
-        &mut self,
-        index: usize,
-        gap: Gap,
-        line_height: Pixels,
-        keyboard: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn expand_context(&mut self, reveal: Reveal, cx: &mut Context<Self>) {
+        let Reveal { index, gap, .. } = reveal;
         if !self.active
             || !self.is_current()
             || self.is_loading()
@@ -164,7 +200,7 @@ impl FilesView {
         }
         self.diff.context.failures.remove(&gap.id);
         if self.diff.context.source.is_some() {
-            self.reveal_context(index, gap, line_height, keyboard);
+            self.reveal_context(reveal);
             cx.notify();
             return;
         }
@@ -198,7 +234,7 @@ impl FilesView {
                         .await
                         .unwrap_or_else(|_| Err(ContextError::Unavailable(worker_closed())));
                     let _ = view.update(cx, |view, cx| {
-                        view.finish_context(index, gap, line_height, keyboard, &token, result, cx);
+                        view.finish_context(reveal, &token, result, cx);
                     });
                 }));
             }
@@ -209,13 +245,9 @@ impl FilesView {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_context(
         &mut self,
-        index: usize,
-        gap: Gap,
-        line_height: Pixels,
-        keyboard: bool,
+        reveal: Reveal,
         token: &CancellationToken,
         result: Result<Scoped<Source>, ContextError>,
         cx: &mut Context<Self>,
@@ -224,11 +256,12 @@ impl FilesView {
         if token.is_cancelled() || !self.active || !self.is_current() {
             return;
         }
+        let gap = reveal.gap;
         self.diff.context.request = None;
         match result {
             Ok(source) if &source.context == self.session.context() => {
                 self.diff.context.source = Some(source.value);
-                self.reveal_context(index, gap, line_height, keyboard);
+                self.reveal_context(reveal);
             }
             Ok(_) => {
                 self.diff.context.failures.insert(
@@ -250,24 +283,34 @@ impl FilesView {
         cx.notify();
     }
 
-    fn reveal_context(&mut self, index: usize, gap: Gap, line_height: Pixels, keyboard: bool) {
+    fn reveal_context(&mut self, reveal: Reveal) {
+        let Reveal {
+            index,
+            gap,
+            direction,
+            line_height,
+            keyboard,
+        } = reveal;
         let source = self
             .diff
             .context
             .source
             .as_ref()
             .expect("context source loaded");
-        let replacement = match source.reveal(gap) {
+        let replacement = match source.reveal(gap, direction) {
             Ok(rows) => rows,
             Err(error) => {
-                self.diff.context.failures.insert(gap.id, error);
+                self.diff
+                    .context
+                    .line_failures
+                    .insert((gap.id, direction), error);
                 return;
             }
         };
         let count = replacement.len();
-        let continued = replacement
-            .last()
-            .is_some_and(|row| matches!(row.kind, RowKind::Gap(_)));
+        let remaining = replacement
+            .iter()
+            .position(|row| matches!(row.kind, RowKind::Gap(_)));
         let new_digits = replacement
             .iter()
             .flat_map(|row| [row.old, row.new])
@@ -284,16 +327,16 @@ impl FilesView {
         };
         let rows = Arc::make_mut(rows);
         rows.splice(index..index + 1, replacement);
-        let continuing_focus = if continued {
-            self.diff.context.focus.borrow().get(&gap.id).cloned()
-        } else {
-            None
-        };
+        let continuing_focus = self
+            .diff
+            .context
+            .focus
+            .borrow()
+            .get(&gap.id)
+            .map(|focus| focus.row.clone());
         self.diff.wrapped_list.splice_focusable(
             index..index + 1,
-            (0..count.saturating_sub(1))
-                .map(|_| None)
-                .chain((count > 0).then_some(continuing_focus)),
+            (0..count).map(|slot| continuing_focus.clone().filter(|_| remaining == Some(slot))),
         );
         // Once the blob shows there is no suffix, remove its speculative control.
         if rows.last().is_some_and(|row| matches!(row.kind, RowKind::Gap(tail) if tail.new_end.is_none() && tail.new_start == source.end())) {
@@ -323,8 +366,8 @@ impl FilesView {
                 self.diff_motion.set_offset(offset);
             }
         }
-        if keyboard && continued {
-            let item = index + count - 1;
+        if keyboard && let Some(slot) = remaining {
+            let item = index + slot;
             if self.diff.is_wrapped() {
                 self.diff.wrapped_list.scroll_to_reveal_item(item);
             } else {
@@ -332,6 +375,25 @@ impl FilesView {
                     .scroll_to_item_strict(item, ScrollStrategy::Nearest);
             }
         }
+    }
+}
+
+fn context_error(error: &RepositoryError) -> &'static str {
+    match error {
+        RepositoryError::LimitExceeded {
+            resource: "context line bytes",
+            ..
+        } => "Source line is too large to display",
+        RepositoryError::LimitExceeded { .. } => "Source file is too large to load",
+        RepositoryError::GitHub(
+            GitHubError::Forbidden
+            | GitHubError::NotFound
+            | GitHubError::Unauthorized
+            | GitHubError::SsoRequired { .. },
+        )
+        | RepositoryError::SsoPartial { .. } => "Source is unavailable for this account",
+        error if retryable(error) => "Could not load unchanged context",
+        _ => "Unchanged context is unavailable",
     }
 }
 

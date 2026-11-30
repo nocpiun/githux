@@ -9,6 +9,8 @@
 //! rejected as [`IssueDetailError::NotAnIssue`].
 
 pub(crate) mod commit_authors;
+mod cross_reference;
+pub(crate) mod reactions;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -81,6 +83,8 @@ struct RawIssue {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    reactions: serde_json::Value,
+    #[serde(default)]
     comments: u64,
     #[serde(default)]
     labels: Vec<RawLabel>,
@@ -101,6 +105,8 @@ struct RawComment {
     user: Option<RawUser>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    reactions: serde_json::Value,
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
@@ -297,6 +303,7 @@ pub async fn fetch_issue(
             .map(IssueStateReason::parse),
         author: map_author(raw.user),
         body: normalize_body(raw.body),
+        reactions: reactions::rest(&raw.reactions),
         comments_count: raw.comments,
         labels: raw
             .labels
@@ -349,7 +356,6 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
         "milestoned" | "demilestoned" => text(&raw["milestone"]["title"]),
         "review_requested" | "review_request_removed" => text(&raw["requested_reviewer"]["login"])
             .or_else(|| text(&raw["requested_team"]["slug"])),
-        "cross-referenced" => text(&raw["source"]["issue"]["title"]),
         "renamed" => text(&raw["rename"]["to"]),
         "committed" => text(&raw["message"])
             .and_then(|message| message.lines().next().map(str::trim).map(str::to_owned))
@@ -381,10 +387,19 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
         },
         state_reason: raw["state_reason"].as_str().map(IssueStateReason::parse),
         body: if review { text(&raw["body"]) } else { None },
+        reactions: if review {
+            reactions::rest(&raw["reactions"])
+        } else {
+            Default::default()
+        },
         commit: commit.then(|| TimelineCommit {
             oid: text(&raw["sha"]),
             verified: raw["verification"]["verified"].as_bool(),
         }),
+        cross_reference: (kind == "cross-referenced")
+            .then(|| cross_reference::decode(&raw["source"]))
+            .flatten()
+            .map(Box::new),
     }
 }
 
@@ -482,6 +497,7 @@ pub async fn fetch_timeline_page(
             id: raw.id,
             author: map_author(raw.user),
             body: normalize_body(raw.body),
+            reactions: reactions::rest(&raw.reactions),
             created_at: raw.created_at.unwrap_or_default(),
             updated_at: raw.updated_at.unwrap_or_default(),
             author_association: raw
@@ -637,6 +653,8 @@ mod tests {
                 "state_reason": null,
                 "user": { "id": 7, "login": "octocat", "avatar_url": "https://avatars.githubusercontent.com/u/7" },
                 "body": "Hello **markdown**",
+                "reactions": {"eyes": 2, "+1": 18446744073709551615, "-1": 0,
+                              "heart": null, "rocket": -1, "future": 88, "total_count": 30},
                 "comments": 2,
                 "labels": [{ "name": "bug", "color": "d73a4a", "description": "Something is broken" }],
                 "created_at": "2026-11-01T10:00:00Z",
@@ -666,6 +684,15 @@ mod tests {
             Some("octocat")
         );
         assert_eq!(response.value.body.as_deref(), Some("Hello **markdown**"));
+        use crate::domain::reactions::Reaction;
+        assert_eq!(
+            response.value.reactions.into_iter().collect::<Vec<_>>(),
+            [
+                (Reaction::ThumbsUp, u64::MAX),
+                (Reaction::ThumbsDown, 0),
+                (Reaction::Eyes, 2)
+            ]
+        );
         assert_eq!(response.value.labels.len(), 1);
         assert_eq!(
             transport.recorded()[0].url,
@@ -773,13 +800,13 @@ mod tests {
         let first = r#"[
           {"event":"labeled","id":101,"created_at":"2026-11-01T12:00:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}},
           {"event":"commented","id":101,"created_at":"2026-11-01T12:00:00Z","user":{"login":"reporter"},"body":"first"},
-          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"title":"Reference A"}}},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"number":3956,"title":"Reference A","state":"closed","state_reason":"completed","html_url":"https://github.com/cloudflare/vinext/issues/3956"}}},
           {"event":"committed","sha":"abc","author":{"name":"Git author"},"committer":{"date":"2026-10-31T12:00:00Z"},"message":"Commit subject\nBody"}
         ]"#;
         let second = r#"[
           {"event":"commented","id":101,"created_at":"2026-11-01T12:00:00Z","user":{"login":"reporter"},"body":"first"},
-          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"title":"Reference A"}}},
-          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":78,"title":"Reference B"}}},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"number":3956,"title":"Reference A","state":"closed","state_reason":"completed","html_url":"https://github.com/cloudflare/vinext/issues/3956"}}},
+          {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":78,"number":3226,"title":"Reference B","state":"open","pull_request":{"merged_at":null},"repository_url":"https://api.github.com/repos/cloudflare/vinext"}}},
           {"event":"future_event","actor":null},
           {"event":"reviewed","id":203,"user":{"login":"reviewer"},"state":"APPROVED","submitted_at":"2026-11-01T12:00:01Z","body":"Looks **good**"},
           {"event":"merged","id":304,"actor":{"login":"merger"},"created_at":"2026-11-01T12:00:02Z"},
@@ -842,10 +869,41 @@ mod tests {
         };
         assert_eq!(label.kind, "labeled");
         assert_eq!(comment.author.as_ref().unwrap().login, "reporter");
-        assert_eq!(ref_a.detail.as_deref(), Some("Reference A"));
+        let issue = ref_a.cross_reference.as_ref().unwrap();
+        assert_eq!(issue.title, "Reference A");
+        assert_eq!(issue.target.number, 3956);
+        assert!(!issue.target.pull_request);
+        assert_eq!(
+            issue.state,
+            crate::domain::issue_detail::TimelineReferenceState::Issue(
+                IssueState::Closed,
+                Some(IssueStateReason::Completed)
+            )
+        );
         assert_ne!(ref_a.identity, ref_a_again.identity);
-        assert_eq!(ref_a_again.detail, ref_a.detail);
-        assert_eq!(ref_b.detail.as_deref(), Some("Reference B"));
+        assert_eq!(ref_a_again.cross_reference, ref_a.cross_reference);
+        let pr = ref_b.cross_reference.as_ref().unwrap();
+        assert_eq!(pr.title, "Reference B");
+        assert_eq!(pr.target.number, 3226);
+        assert_eq!(pr.target.owner, "cloudflare");
+        assert_eq!(pr.target.repository, "vinext");
+        assert!(pr.target.pull_request);
+        assert_eq!(
+            pr.state,
+            crate::domain::issue_detail::TimelineReferenceState::PullRequest(
+                crate::domain::pr_conversation::State::Open,
+                false
+            )
+        );
+        let cached: TimelineEvent =
+            serde_json::from_value(serde_json::to_value(ref_b).unwrap()).unwrap();
+        assert_eq!(&cached, ref_b);
+        let mut legacy = serde_json::to_value(ref_b).unwrap();
+        legacy.as_object_mut().unwrap().remove("cross_reference");
+        legacy["detail"] = serde_json::json!("Legacy reference title");
+        let legacy: TimelineEvent = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.cross_reference.is_none());
+        assert_eq!(legacy.detail.as_deref(), Some("Legacy reference title"));
         assert_eq!(commit.occurred_at.as_deref(), Some("2026-10-31T12:00:00Z"));
         assert_eq!(commit.actor_name.as_deref(), Some("Git author"));
         assert_eq!(commit.detail.as_deref(), Some("Commit subject"));

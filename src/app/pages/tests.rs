@@ -401,6 +401,7 @@ impl Transport for PageTransport {
                             {
                                 "event": "commented",
                                 "id": 301,
+                                "reactions": {"heart": 6, "laugh": 4},
                                 "user": { "id": 2, "login": "bob", "avatar_url": null },
                                 "body": "Looks good to me!",
                                 "created_at": "2026-10-28T11:00:00Z",
@@ -420,6 +421,7 @@ impl Transport for PageTransport {
                         {
                         "event": "commented",
                         "id": 302,
+                        "reactions": {"rocket": 12, "+1": 3},
                         "user": { "id": 3, "login": "carol", "avatar_url": null },
                         "body": "Second page comment verified!",
                         "created_at": "2026-10-28T12:00:00Z",
@@ -444,6 +446,7 @@ impl Transport for PageTransport {
                         "state": "open",
                         "user": { "id": 1, "login": "alice", "avatar_url": null },
                         "body": "Detailed **Markdown** description for demo #21.",
+                        "reactions": {"eyes": 8, "+1": 18446744073709551615_u64, "-1": 2, "laugh": 3, "hooray": 4, "confused": 5, "heart": 6, "rocket": 7},
                         "comments": 1,
                         "labels": [{ "name": "bug" }],
                         "created_at": "2026-10-28T10:00:00Z",
@@ -1712,6 +1715,22 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
     });
     wait_for_bounds(cx, "pr-conversation-empty-body");
     wait_for_bounds(cx, "pr-comments-empty");
+}
+
+fn assert_reaction_order(cx: &mut VisualTestContext, selectors: &[&'static str]) {
+    let positions: Vec<_> = selectors
+        .iter()
+        .map(|selector| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            (bounds.top(), bounds.left())
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "unexpected reaction order: {positions:?}"
+    );
 }
 
 fn wait_for_bounds(cx: &mut VisualTestContext, selector: &'static str) {

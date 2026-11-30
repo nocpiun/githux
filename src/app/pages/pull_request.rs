@@ -111,6 +111,11 @@ impl PullRequestPage {
                         cx,
                     );
                 }
+                ConversationAction::Reference { context, target } => {
+                    if nav_repos.is_current(&context) {
+                        navigation(PageNavigation::timeline_reference(target), window, cx);
+                    }
+                }
                 ConversationAction::External(url) => {
                     navigation(PageNavigation::External(url), window, cx);
                 }

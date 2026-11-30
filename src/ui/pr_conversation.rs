@@ -65,6 +65,10 @@ pub(crate) enum ConversationAction {
         context: RepositoryReadContext,
         login: String,
     },
+    Reference {
+        context: RepositoryReadContext,
+        target: crate::domain::issue_detail::TimelineReferenceTarget,
+    },
     External(String),
 }
 
@@ -634,12 +638,13 @@ impl Render for ConversationView {
             window.request_animation_frame();
         }
 
-        let body_content: AnyElement = if self.summary().is_some() {
+        let body_content: AnyElement = if let Some(summary) = self.summary() {
             let body_card = render_description(
                 "pr-conversation-body",
                 "pr-conversation-empty-body",
                 self.reader.clone(),
                 "No description provided.",
+                &summary.reactions,
                 cx,
             );
             div()

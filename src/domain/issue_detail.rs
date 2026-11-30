@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{error::GitHubError, repository::RepositoryLocator};
+use super::{error::GitHubError, reactions::Reactions, repository::RepositoryLocator};
 
 /// Validated identity of a single Issue inside a repository.
 ///
@@ -189,6 +189,7 @@ pub struct IssueDetail {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    pub reactions: Reactions,
     pub comments_count: u64,
     pub labels: Vec<IssueLabel>,
     pub created_at: String,
@@ -212,6 +213,8 @@ pub struct IssueComment {
     pub author: Option<IssueAuthor>,
     /// Raw Markdown body, or `None` when GitHub returned `null` or whitespace-only text.
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     pub created_at: String,
     pub updated_at: String,
     pub author_association: Option<String>,
@@ -238,8 +241,35 @@ pub struct TimelineEvent {
     pub review_state: Option<String>,
     pub state_reason: Option<IssueStateReason>,
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Reactions::is_empty")]
+    pub reactions: Reactions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<TimelineCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cross_reference: Option<Box<TimelineCrossReference>>,
+}
+
+/// A visible source work item from GitHub's cross-reference payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimelineCrossReference {
+    pub target: TimelineReferenceTarget,
+    pub title: String,
+    pub state: TimelineReferenceState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineReferenceTarget {
+    pub owner: String,
+    pub repository: String,
+    pub number: u64,
+    pub pull_request: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TimelineReferenceState {
+    Issue(IssueState, Option<IssueStateReason>),
+    PullRequest(super::pr_conversation::State, bool),
+    Unknown,
 }
 
 /// Verification reported by the REST timeline for this exact Git commit.

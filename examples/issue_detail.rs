@@ -215,9 +215,30 @@ impl Transport for IssueDetailPreviewTransport {
                             "author":{"login":"alice","databaseId":12},"createdAt":"2026-11-16T08:00:00Z",
                             "baseRefName":"main","headRefName":"reading-column","headRef":{"name":"reading-column"},
                             "headRepository":{"nameWithOwner":"acme/widgets"},
+                            "reactionGroups":[
+                                {"content":"EYES","reactors":{"totalCount":21}},
+                                {"content":"THUMBS_UP","reactors":{"totalCount":12345}},
+                                {"content":"HOORAY","reactors":{"totalCount":17}},
+                                {"content":"HEART","reactors":{"totalCount":9}},
+                                {"content":"CONFUSED","reactors":{"totalCount":6}}
+                            ],
                             "comments":{"totalCount":2},"changedFiles":2,"additions":45,"deletions":18
                         }
                     }}})))
+                }
+                "/graphql"
+                    if request
+                        .body
+                        .as_deref()
+                        .is_some_and(|body| body.contains("query TimelineReviewReactions")) =>
+                {
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                    assert_eq!(body["variables"]["ids"], json!(["PRR_fixture_9503"]));
+                    Ok(json_ok(json!({"data":{"nodes":[{
+                        "id":"PRR_fixture_9503",
+                        "reactionGroups":[{"content":"ROCKET","reactors":{"totalCount":12}}]
+                    }]}})))
                 }
                 "/graphql"
                     if request
@@ -268,16 +289,27 @@ impl Transport for IssueDetailPreviewTransport {
                 "/repos/acme/widgets/issues"
                 | "/repositories/10/issues"
                 | "/repos/acme/other/issues" => Ok(self.repository_issues(&url)),
-                "/repos/acme/widgets/issues/5/timeline" => Ok(json_ok(json!([
-                    {"event":"review_requested","id":9501,"actor":{"login":"alice"},"requested_reviewer":{"login":"bob"},"created_at":"2026-11-16T09:00:00Z"},
-                    {"event":"commented","id":9502,"user":{"login":"carol"},"body":"The issue route now uses the same reading column.","created_at":"2026-11-16T10:00:00Z"},
-                    {"event":"reviewed","id":9503,"user":{"login":"bob"},"body":"Checked the *narrow* layout and the scroll position.","state":"approved","submitted_at":"2026-11-16T11:00:00Z"},
-                    commit_fixture::signed(),
-                    commit_fixture::unsigned(),
-                    commit_fixture::unknown(),
-                    {"event":"commented","id":9504,"user":{"login":"alice"},"body":"Thanks for checking both routes.","created_at":"2026-11-16T12:00:00Z"},
-                    {"event":"merged","id":9505,"actor":{"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"}
-                ]))),
+                "/repos/acme/widgets/issues/5/timeline" => {
+                    if url
+                        .query_pairs()
+                        .any(|(key, value)| key == "page" && value == "2")
+                    {
+                        return Ok(json_ok(json!([
+                            {"event":"commented","id":9504,"user":{"login":"alice"},"body":"Thanks for checking both routes.","created_at":"2026-11-16T12:00:00Z","reactions":{"+1":2,"rocket":13}},
+                            {"event":"merged","id":9505,"actor":{"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"}
+                        ])));
+                    }
+                    let mut response = json_ok(json!([
+                        {"event":"review_requested","id":9501,"actor":{"login":"alice"},"requested_reviewer":{"login":"bob"},"created_at":"2026-11-16T09:00:00Z"},
+                        {"event":"commented","id":9502,"user":{"login":"carol"},"body":"The issue route now uses the same reading column.","created_at":"2026-11-16T10:00:00Z","reactions":{"-1":3,"laugh":2,"rocket":4}},
+                        {"event":"reviewed","id":9503,"node_id":"PRR_fixture_9503","user":{"login":"bob"},"body":"Checked the *narrow* layout and the scroll position.","state":"approved","submitted_at":"2026-11-16T11:00:00Z"},
+                        commit_fixture::signed(),
+                        commit_fixture::unsigned(),
+                        commit_fixture::unknown()
+                    ]));
+                    response.headers.push(("link".into(), "<https://api.github.com/repos/acme/widgets/issues/5/timeline?per_page=30&page=2>; rel=\"next\"".into()));
+                    Ok(response)
+                }
                 "/repos/acme/widgets/issues/42" => Ok(json_ok(json!({
                     "id": 4201,
                     "number": 42,
@@ -286,6 +318,7 @@ impl Transport for IssueDetailPreviewTransport {
                     "state_reason": null,
                     "user": { "id": 1, "login": "octocat", "avatar_url": null },
                     "body": "## Overview\n\nClicking an issue title in **Global Issues** opens or reuses an independent `Route::Issue` tab.\n\n### Acceptance checks\n- Shows `#42`, state badge, title, author, Markdown body, and paginated comments\n- Clicking `acme/widgets` still opens the repository tab\n- Closing this tab returns to the Issues list with its state intact\n\n```rust\nRoute::Issue {\n    namespace: \"acme\".into(),\n    name: \"widgets\".into(),\n    number: 42,\n}\n```\n\nSee [GitHub Docs](https://docs.github.com/en/rest/issues/issues).",
+                    "reactions": {"+1": 12345, "-1": 2, "laugh": 3, "hooray": 4, "confused": 5, "heart": 6, "rocket": 7, "eyes": 8},
                     "comments": 3,
                     "labels": [
                         { "name": "enhancement", "color": "a2eeef" },
@@ -315,6 +348,7 @@ impl Transport for IssueDetailPreviewTransport {
                                 {
                                     "event": "commented",
                                     "id": 9001,
+                                    "reactions": {"laugh": 4, "heart": 8, "eyes": 6},
                                     "user": { "id": 12, "login": "alice", "avatar_url": null },
                                     "body": "Confirmed that **Markdown Flow** lets the whole page scroll smoothly with one scrollbar.",
                                     "created_at": "2026-11-16T10:00:00Z",
@@ -340,6 +374,7 @@ impl Transport for IssueDetailPreviewTransport {
                             {
                                 "event": "commented",
                                 "id": 9003,
+                                "reactions": {"+1": 9, "rocket": 14},
                                 "user": { "id": 14, "login": "carol", "avatar_url": null },
                                 "body": "Page 2 loaded cleanly! Closing this tab will bring you back to the Global Issues list.",
                                 "created_at": "2026-11-18T14:20:00Z",

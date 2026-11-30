@@ -9,6 +9,7 @@ use crate::domain::{
 };
 use crate::github::{
     GitHubClient,
+    issue_detail::reactions,
     profile::graphql::{ProfileLimits, run_query},
 };
 use crate::network::cancel::CancellationToken;
@@ -28,6 +29,7 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
         ... on Organization { databaseId }
       }
       body
+      reactionGroups { content reactors { totalCount } }
       baseRefName headRefName headRef { name } headRepository { nameWithOwner }
       labels(first: 20) { nodes { name color description } }
       comments { totalCount }
@@ -60,6 +62,8 @@ struct PullRequest {
     created_at: Option<String>,
     author: Option<Author>,
     body: String,
+    #[serde(default)]
+    reaction_groups: serde_json::Value,
     base_ref_name: String,
     head_ref_name: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -140,11 +144,24 @@ pub(crate) async fn fetch(
     let outcome = run_query(client, pat, QUERY, &variables, &limits, cancel)
         .await
         .map_err(query_error)?;
-    // Reject partial data and give permission failures precedence over other field errors.
-    let mut errors = outcome
-        .errors
-        .into_iter()
-        .map(|error| graphql_error(error.kind));
+    // Reaction counts are optional. Preserve the rest of the reading on a field-local
+    // error, and discard any partial counts from the failed projection.
+    let mut data = outcome.data;
+    let mut errors = outcome.errors.into_iter().filter_map(|error| {
+        if matches!(error.path.as_slice(), [repository, pr, reactions, ..]
+            if repository == "repository" && pr == "pullRequest" && reactions == "reactionGroups")
+        {
+            if let Some(pr) = data
+                .as_mut()
+                .and_then(|data| data.pointer_mut("/repository/pullRequest")?.as_object_mut())
+            {
+                pr.remove("reactionGroups");
+            }
+            None
+        } else {
+            Some(graphql_error(error.kind))
+        }
+    });
     if let Some(first) = errors.next() {
         return Err(if access_denied(&first) {
             first
@@ -152,7 +169,7 @@ pub(crate) async fn fetch(
             errors.find(access_denied).unwrap_or(first)
         });
     }
-    decode(target, outcome.data.ok_or_else(invalid_response)?)
+    decode(target, data.ok_or_else(invalid_response)?)
 }
 
 fn decode(
@@ -235,6 +252,7 @@ fn decode(
             additions: pr.additions,
             deletions: pr.deletions,
             body: (!pr.body.trim().is_empty()).then_some(pr.body),
+            reactions: reactions::graphql(&pr.reaction_groups),
             base_branch: pr.base_ref_name,
             head_branch: pr.head_ref_name,
             source_branch,
@@ -288,6 +306,8 @@ mod tests {
 
     #[test]
     fn decode_populates_metadata_labels_and_diff_totals() {
+        use crate::domain::reactions::Reaction;
+
         let data = serde_json::json!({
             "repository": {
                 "nameWithOwner": "alice/demo",
@@ -305,6 +325,13 @@ mod tests {
                         "databaseId": 42
                     },
                     "body": "## Overview\n\nBody text.",
+                    "reactionGroups": [
+                        {"content":"HEART", "reactors":{"totalCount": 1}, "users":{"totalCount": 0}},
+                        {"content":"THUMBS_UP", "reactors":{"totalCount": u64::MAX}},
+                        {"content":"EYES", "reactors":null},
+                        {"content":"CONFUSED", "reactors":{"totalCount":0}},
+                        {"content":"FUTURE_TYPE", "reactors":{"totalCount":9}}
+                    ],
                     "baseRefName": "main",
                     "headRefName": "feature/stream",
                     "headRef": null,
@@ -341,6 +368,19 @@ mod tests {
         assert_eq!(reading.changed_files, Some(12));
         assert_eq!(reading.additions, Some(340));
         assert_eq!(reading.deletions, Some(85));
+        let expected = [
+            (Reaction::ThumbsUp, u64::MAX),
+            (Reaction::Confused, 0),
+            (Reaction::Heart, 1),
+        ];
+        assert_eq!(
+            reading
+                .reactions
+                .iter()
+                .map(|(kind, count)| (*kind, *count))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
