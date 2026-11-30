@@ -370,7 +370,10 @@ pub(crate) fn label_chip(
         .items_center()
         .max_w(px(240.0))
         .h(height)
-        .px_2()
+        // 0.5rem plus 2 logical px per side at the app's 16px rem: GitHub's badge text sits
+        // too close to the pill edge without the extra breathing room. Height, border and
+        // truncation are unchanged, so the larger inset only widens the pill.
+        .px_2p5()
         .rounded_full()
         .border_1()
         .border_color(palette.border)
@@ -426,6 +429,72 @@ pub(crate) fn wcag_contrast_ratio(a: Hsla, b: Hsla) -> f32 {
 mod tests {
     use super::*;
     use ely_core::theme::Palette;
+
+    /// Owner item 13: the shared detail pill gains 2 logical px of side padding without changing
+    /// its height. The chip is rendered through the production builder; the measurement compares
+    /// its real bounds with the shaped label width from the same text system.
+    #[gpui::test]
+    fn detail_label_chip_keeps_its_height_and_gains_two_side_pixels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            ely_core::init_for_tests(cx);
+            ely_core::theme::Theme::update(cx, |theme| {
+                theme.font_family = crate::platform::fonts::UI_FAMILY.into();
+                theme.mono_family = crate::platform::fonts::CODE_FAMILY.into();
+            });
+        });
+        struct Chip;
+        impl gpui::Render for Chip {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div().p_4().child(
+                    label_chip("detail-chip", "enhancement", Some("0e8a16"), None, cx)
+                        .debug_selector(|| "detail-chip".into()),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Chip);
+        cx.run_until_parked();
+        let chip = cx.debug_bounds("detail-chip").expect("painted label chip");
+        let label = "enhancement";
+        let shaped = cx.update(|window, cx| {
+            use ely_core::theme::{ActiveTheme, TextSize};
+            let run = gpui::TextRun {
+                len: label.len(),
+                font: gpui::font(crate::platform::fonts::UI_FAMILY),
+                ..Default::default()
+            };
+            window
+                .text_system()
+                .layout_line(
+                    label,
+                    cx.theme()
+                        .text_size(TextSize::Xs)
+                        .to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                )
+                .width
+        });
+        let expected_height = cx.update(|_, cx| {
+            use ely_core::theme::{ActiveTheme, ControlSize};
+            cx.theme().control_height(ControlSize::Sm) * 0.78
+        });
+        assert_eq!(
+            chip.size.height, expected_height,
+            "pill height is unchanged"
+        );
+        // 1px border per side, then the widened 0.625rem (10px) padding: 8px + 2px.
+        let padding = (chip.size.width - shaped - gpui::px(2.0)) / 2.0;
+        assert!(
+            (padding - gpui::px(10.0)).abs() <= gpui::px(0.5),
+            "detail pill side padding must be 10 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+        );
+    }
 
     #[test]
     fn issue_state_chips_distinguish_completed_not_planned_and_unknown() {

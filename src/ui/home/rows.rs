@@ -343,7 +343,6 @@ pub(super) fn home_row(
                 status.label,
             ),
             selected,
-            show_selected_bar: true,
             on_row_click: None,
             on_title_click: Some(title_action),
         },

@@ -141,7 +141,6 @@ pub(super) fn row(
             ),
             updated_tooltip,
             selected: view.selected == Some(id),
-            show_selected_bar: false,
             on_row_click: Some(select),
             on_title_click: open_detail,
         },

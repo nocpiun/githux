@@ -130,7 +130,6 @@ pub(crate) struct Row<'a> {
     pub updated_tooltip: String,
     pub aria: String,
     pub selected: bool,
-    pub show_selected_bar: bool,
     pub on_row_click: Option<RowAction>,
     pub on_title_click: Option<TitleAction>,
 }
@@ -535,7 +534,9 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
                 .max_w(px(96.0))
                 .min_w_0()
                 .flex_shrink_1()
-                .px_1()
+                // The list row keeps a tighter pill than detail labels but still gains the
+                // same 2 logical px per side; the 17px height and 96px cap are unchanged.
+                .px_1p5()
                 .overflow_hidden(),
             );
         }
@@ -565,7 +566,6 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
     let mut container = div()
         .id(SharedString::from(selectors.row.clone()))
         .aria_label(row.aria)
-        .relative()
         .w_full()
         .h(px(WORK_ITEM_ROW_HEIGHT))
         .px_2()
@@ -587,18 +587,6 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
         })
         .when(!row.selected, |this| {
             this.hover(interaction::hover_fill(cx))
-        })
-        .when(row.selected && row.show_selected_bar, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(10.0))
-                    .bottom(px(10.0))
-                    .w(px(2.5))
-                    .rounded_r(radius)
-                    .bg(colors.accent),
-            )
         })
         .debug_selector({
             let debug = selectors.row.clone();

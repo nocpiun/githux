@@ -1345,3 +1345,211 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
             .is_none()
     );
 }
+
+/// Native DirectWrite shaping for the mixed Chinese/Latin commit subject.
+///
+/// The default test platform supplies `NoopTextSystem`, which ignores font runs and returns one
+/// synthetic font for every line, so it cannot show which family a glyph was actually painted
+/// with. This wrapper delegates to the real Windows text system and records the shaped runs it
+/// returns; those runs carry the face DirectWrite really used, including any fallback face it
+/// substituted. Reading the record for the rendered subject therefore checks the painted glyph
+/// families, not a duplicate of our own run-selection predicate.
+#[cfg(target_os = "windows")]
+mod shaped_subject_fonts {
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+
+    use gpui::{
+        Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, Hsla, LineLayout,
+        MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, Size, TextRenderingMode,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct ShapedRun {
+        font_id: FontId,
+        /// Byte indices in the shaped text of the glyphs DirectWrite attributed to this face.
+        glyphs: Vec<usize>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Shaping {
+        text: String,
+        runs: Vec<ShapedRun>,
+    }
+
+    struct RecordingTextSystem {
+        inner: Arc<dyn PlatformTextSystem>,
+        shaping: Arc<Mutex<Vec<Shaping>>>,
+    }
+
+    impl PlatformTextSystem for RecordingTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
+            self.inner.set_missing_glyph_sink(sink)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> gpui::Result<FontId> {
+            self.inner.font_id(descriptor)
+        }
+
+        fn prewarm_fonts(&self, font_ids: &[FontId]) {
+            self.inner.prewarm_fonts(font_ids)
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> gpui::Result<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> gpui::Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> gpui::Result<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> gpui::Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let layout = self.inner.layout_line(text, font_size, runs);
+            self.shaping.lock().expect("shaping log").push(Shaping {
+                text: text.to_string(),
+                runs: layout
+                    .runs
+                    .iter()
+                    .map(|run| ShapedRun {
+                        font_id: run.font_id,
+                        glyphs: run.glyphs.iter().map(|glyph| glyph.index).collect(),
+                    })
+                    .collect(),
+            });
+            layout
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+
+        fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+            self.inner.glyph_dilation_for_color(color)
+        }
+    }
+
+    #[test]
+    fn mixed_commit_subject_paints_latin_with_code_and_chinese_with_ui_family() {
+        let native = gpui_platform::current_platform(false).text_system();
+        let shaping = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::new(RecordingTextSystem {
+            inner: native.clone(),
+            shaping: shaping.clone(),
+        });
+        let mut app =
+            TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, recorder);
+        let transport = Arc::new(ReadingDetailTransport::new());
+        let (shell, accounts, cx) = open_reading_shell(&mut app, transport.clone());
+        cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+        login(&accounts, cx);
+        wait_until(&accounts, cx, |accounts| {
+            matches!(
+                &accounts.snapshot().repositories.preview,
+                crate::ui::accounts::RepositoryPreview::Ready(_)
+            )
+        });
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number: 5,
+                },
+                window,
+                cx,
+            );
+        });
+        wait_for_bounds(cx, "pr-conversation-body");
+        let subject_selector = "pr-event-committed-node:fixture-unsigned-commit-subject";
+        wait_for_bounds(cx, subject_selector);
+        let subject_bounds = cx.debug_bounds(subject_selector).unwrap();
+        assert!(subject_bounds.size.width > gpui::px(0.0));
+
+        let subject = commit_fixture::unsigned_subject();
+        let ui_family = cx.update(|_, cx| cx.theme().font_family.clone());
+        let ui_id = native
+            .font_id(&gpui::font(ui_family.clone()))
+            .expect("bundled UI family");
+        let code_id = native
+            .font_id(&gpui::font(crate::platform::fonts::CODE_FAMILY))
+            .expect("bundled code family");
+        assert_ne!(ui_id, code_id, "the two families must be distinct faces");
+
+        let shaping = shaping.lock().expect("shaping log");
+        let shaped = shaping
+            .iter()
+            .rev()
+            .find(|entry| entry.text == subject)
+            .expect("the rendered commit subject must have been shaped");
+        let mut latin = 0usize;
+        let mut chinese = 0usize;
+        for run in &shaped.runs {
+            for &index in &run.glyphs {
+                let ch = subject[index..].chars().next().expect("glyph index");
+                match crate::ui::script_runs::script_of(ch) {
+                    crate::ui::script_runs::Script::Ui => {
+                        assert_eq!(
+                            run.font_id, ui_id,
+                            "Han {ch:?} at byte {index} must use {ui_family}, not a system fallback"
+                        );
+                        chinese += 1;
+                    }
+                    crate::ui::script_runs::Script::Code => {
+                        assert_eq!(
+                            run.font_id,
+                            code_id,
+                            "Latin {ch:?} at byte {index} must use {}",
+                            crate::platform::fonts::CODE_FAMILY
+                        );
+                        latin += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            latin > 0 && chinese > 0,
+            "the fixture subject must paint both scripts (latin={latin}, chinese={chinese})"
+        );
+    }
+}
