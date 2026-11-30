@@ -6,7 +6,6 @@
 #[path = "issue_detail_tests.rs"]
 mod tests;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,7 +16,8 @@ use crate::domain::cache::{CacheCompleteness, CacheMetadata};
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
     IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail,
-    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason,
+    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineEntry,
+    extend_timeline,
 };
 use crate::domain::repository::{RepositoryError, RepositoryLocator};
 use crate::github::{
@@ -124,7 +124,40 @@ pub(crate) struct SavedComments {
     last_page: u32,
     per_page: u32,
     pub partial: bool,
-    pub comments: Vec<IssueComment>,
+    #[serde(flatten)]
+    pub timeline: SavedTimeline,
+}
+
+/// Shares the legacy `comments` field across both readers. New snapshots retain the
+/// API's mixed entry order in the `activity` field.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedTimeline {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<IssueComment>,
+    #[serde(default)]
+    activity: Option<Vec<TimelineEntry>>,
+}
+
+impl SavedTimeline {
+    pub fn new(entries: Vec<TimelineEntry>) -> Self {
+        Self {
+            comments: Vec::new(),
+            activity: Some(entries),
+        }
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.activity.is_none()
+    }
+
+    pub fn into_entries(self) -> Vec<TimelineEntry> {
+        self.activity.unwrap_or_else(|| {
+            self.comments
+                .into_iter()
+                .map(TimelineEntry::Comment)
+                .collect()
+        })
+    }
 }
 
 pub(crate) struct Refresh<T> {
@@ -588,7 +621,7 @@ impl IssueDetailSession {
         let response = self
             .repository
             .read(cancel.clone(), |pat, cancel| async move {
-                issue_detail::fetch_comments_page(&client, &pat, locator, cursor, limits, cancel)
+                issue_detail::fetch_timeline_page(&client, &pat, locator, cursor, limits, cancel)
                     .await
             })
             .await;
@@ -641,7 +674,7 @@ impl IssueDetailSession {
                             last_page: 1,
                             per_page,
                             partial: response.next.is_some(),
-                            comments: response.comments,
+                            timeline: SavedTimeline::new(response.entries),
                         });
                     } else {
                         let Some(saved) = snapshot.comments.as_mut().filter(|saved| {
@@ -652,14 +685,10 @@ impl IssueDetailSession {
                         }) else {
                             return false;
                         };
-                        let mut seen: HashSet<_> =
-                            saved.comments.iter().map(|comment| comment.id).collect();
-                        saved.comments.extend(
-                            response
-                                .comments
-                                .into_iter()
-                                .filter(|comment| seen.insert(comment.id)),
-                        );
+                        let Some(entries) = saved.timeline.activity.as_mut() else {
+                            return false;
+                        };
+                        extend_timeline(entries, response.entries);
                         saved.last_page = page;
                         saved.partial = response.next.is_some();
                     }
@@ -749,9 +778,11 @@ fn load<T: DeserializeOwned>(cache: &AccountCache, key: &CacheKey) -> Option<T> 
 
 fn completeness(comments: Option<&SavedComments>) -> CacheCompleteness {
     match comments {
-        Some(comments) if !comments.partial => CacheCompleteness::Complete,
+        Some(comments) if !comments.partial && !comments.timeline.is_legacy() => {
+            CacheCompleteness::Complete
+        }
         _ => CacheCompleteness::Partial {
-            reason: "comments have not been fully read".into(),
+            reason: "activity has not been fully read".into(),
         },
     }
 }

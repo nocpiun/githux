@@ -263,7 +263,7 @@ impl Transport for PageTransport {
             if url.ends_with("/repos/alice/demo/pulls/21/files?per_page=30&page=1") {
                 return Ok(json(200, serde_json::json!([])));
             }
-            if url.contains("/repos/alice/demo/issues/5/comments") {
+            if url.contains("/repos/alice/demo/issues/5/timeline") {
                 let status = self
                     .pr_comments_status
                     .load(std::sync::atomic::Ordering::Relaxed);
@@ -274,30 +274,36 @@ impl Transport for PageTransport {
                 let mut page = json(
                     200,
                     serde_json::json!([{
+                        "event": "commented",
                         "id": if second { 502 } else { 501 }, "user": {"id": 2, "login": "bob"},
                         "body": if second { "Second comment **page**" } else { "First comment **page**\n\n![Index diagram](index.svg)" },
                         "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
                     }]),
                 );
                 if !second {
-                    page.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/5/comments?per_page=30&page=2>; rel=\"next\"".into()));
+                    page.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/5/timeline?per_page=30&page=2>; rel=\"next\"".into()));
                 }
                 return Ok(page);
             }
-            if url.contains("/repos/alice/demo/issues/7/comments") {
+            if url.contains("/repos/alice/demo/issues/7/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
-            if url.contains("/repos/alice/demo/issues/42/comments") {
+            if url.contains("/repos/alice/demo/issues/42/timeline") {
                 return Ok(json(
                     200,
-                    serde_json::json!([{
+                    serde_json::json!([
+                        {"event":"labeled", "id":410,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-10-28T11:00:00Z"},
+                        {
+                        "event": "commented",
                         "id": 401,
                         "user": { "id": 2, "login": "bob", "avatar_url": null },
                         "body": "Notification issue comment body.",
                         "created_at": "2026-10-28T11:00:00Z",
                         "updated_at": "2026-10-28T11:00:00Z",
                         "author_association": "CONTRIBUTOR"
-                    }]),
+                        },
+                        {"event":"closed", "id":411,"actor":null,"created_at":"2026-10-28T12:00:00Z"}
+                    ]),
                 ));
             }
             if url.ends_with("/repos/alice/demo/issues/42") {
@@ -317,7 +323,7 @@ impl Transport for PageTransport {
                     }),
                 ));
             }
-            if url.contains("/repos/alice/other/issues/42/comments") {
+            if url.contains("/repos/alice/other/issues/42/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
             if url.ends_with("/repos/alice/other/issues/42") {
@@ -370,7 +376,7 @@ impl Transport for PageTransport {
                 }
                 return Ok(response);
             }
-            if url.contains("/repos/alice/demo/issues/21/comments") {
+            if url.contains("/repos/alice/demo/issues/21/timeline") {
                 let page = reqwest::Url::parse(url)
                     .ok()
                     .and_then(|parsed| {
@@ -387,23 +393,32 @@ impl Transport for PageTransport {
                             ("content-type".into(), "application/json".into()),
                             (
                                 "link".into(),
-                                r#"<https://api.github.com/repos/alice/demo/issues/21/comments?per_page=30&page=2>; rel="next""#.into(),
+                                r#"<https://api.github.com/repos/alice/demo/issues/21/timeline?per_page=30&page=2>; rel="next""#.into(),
                             ),
                         ],
-                        body: serde_json::json!([{
-                            "id": 301,
-                            "user": { "id": 2, "login": "bob", "avatar_url": null },
-                            "body": "Looks good to me!",
-                            "created_at": "2026-10-28T11:00:00Z",
-                            "updated_at": "2026-10-28T11:00:00Z",
-                            "author_association": "CONTRIBUTOR"
-                        }])
+                        body: serde_json::json!([
+                            {"event":"labeled","id":311,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-10-28T11:00:00Z"},
+                            {
+                                "event": "commented",
+                                "id": 301,
+                                "user": { "id": 2, "login": "bob", "avatar_url": null },
+                                "body": "Looks good to me!",
+                                "created_at": "2026-10-28T11:00:00Z",
+                                "updated_at": "2026-10-28T11:00:00Z",
+                                "author_association": "CONTRIBUTOR"
+                            },
+                            {"event":"cross-referenced","created_at":"2026-10-28T11:00:00Z","source":{"type":"issue","issue":{"id":99,"title":"Same-time reference"}}}
+                        ])
                         .to_string(),
                     });
                 }
                 return Ok(json(
                     200,
-                    serde_json::json!([{
+                    serde_json::json!([
+                        {"event":"assigned","id":312,"actor":{"login":"alice"},"assignee":{"login":"carol"},"created_at":"2026-10-28T11:00:00Z"},
+                        {"event":"commented","id":301,"created_at":"2026-10-28T11:00:00Z"},
+                        {
+                        "event": "commented",
                         "id": 302,
                         "user": { "id": 3, "login": "carol", "avatar_url": null },
                         "body": "Second page comment verified!",
@@ -436,7 +451,7 @@ impl Transport for PageTransport {
                     }),
                 ));
             }
-            if url.contains("/repos/alice/other/issues/21/comments") {
+            if url.contains("/repos/alice/other/issues/21/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
             if url.ends_with("/repos/alice/other/issues/21") {
@@ -1640,7 +1655,7 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
         });
         cx.run_until_parked();
     }
-    assert_eq!(transport.seen("/repos/alice/demo/issues/5/comments"), 1);
+    assert_eq!(transport.seen("/repos/alice/demo/issues/5/timeline"), 1);
     cx.update_window_entity(&shell, |shell, window, cx| {
         shell.activate_tab_for_test(first_tab.unwrap(), window, cx);
     });

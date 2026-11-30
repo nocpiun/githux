@@ -1,4 +1,4 @@
-//! Domain types for reading a single GitHub Issue and its paginated plain comments.
+//! Domain types for reading a single GitHub Issue and its paginated activity.
 //!
 //! No I/O, no credentials and no UI state live here. Pull-request responses from GitHub's
 //! `/repos/{owner}/{repo}/issues/{number}` endpoint are rejected explicitly as [`IssueDetailError::NotAnIssue`]
@@ -212,7 +212,63 @@ impl IssueComment {
     }
 }
 
-/// Validated pagination cursor for one issue's comments endpoint.
+/// An activity record other than an ordinary comment, as reported by GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub identity: TimelineEventIdentity,
+    pub kind: String,
+    pub actor: Option<IssueAuthor>,
+    pub actor_name: Option<String>,
+    pub occurred_at: Option<String>,
+    pub detail: Option<String>,
+    pub review_state: Option<String>,
+    pub state_reason: Option<IssueStateReason>,
+    pub body: Option<String>,
+}
+
+/// GitHub supplies stable IDs for most events. Anonymous records retain their source
+/// positions, since matching their contents cannot prove they are the same occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TimelineEventIdentity {
+    Upstream(String),
+    Position { page: u32, index: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TimelineKey {
+    Comment(u64),
+    Event(TimelineEventIdentity),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimelineEntry {
+    Comment(IssueComment),
+    Event(TimelineEvent),
+}
+
+impl TimelineEntry {
+    pub fn key(&self) -> TimelineKey {
+        match self {
+            Self::Comment(comment) => TimelineKey::Comment(comment.id),
+            Self::Event(event) => TimelineKey::Event(event.identity.clone()),
+        }
+    }
+
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            Self::Comment(comment) => comment.body.as_deref(),
+            Self::Event(event) => event.body.as_deref(),
+        }
+    }
+}
+
+/// Append entries in GitHub's source order, retaining the first occurrence of each ID.
+pub fn extend_timeline(entries: &mut Vec<TimelineEntry>, next: Vec<TimelineEntry>) {
+    let mut seen: std::collections::HashSet<_> = entries.iter().map(TimelineEntry::key).collect();
+    entries.extend(next.into_iter().filter(|entry| seen.insert(entry.key())));
+}
+
+/// Validated pagination cursor for one issue or PR's timeline endpoint.
 ///
 /// Bound to the exact issue locator, `per_page`, and endpoint origin so a cursor from one issue
 /// or service configuration can never be replayed against another.
@@ -234,10 +290,10 @@ impl IssueCommentsCursor {
     }
 }
 
-/// One bounded page of issue comments.
+/// One bounded page of Issue or PR activity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueCommentsPage {
-    pub comments: Vec<IssueComment>,
+    pub entries: Vec<TimelineEntry>,
     pub next: Option<IssueCommentsCursor>,
     pub page: u32,
 }

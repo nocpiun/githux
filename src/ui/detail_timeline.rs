@@ -1,0 +1,295 @@
+//! The shared activity reading surface for Issue and PR detail.
+
+use std::time::SystemTime;
+
+use ely_core::{
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
+};
+use gpui::{
+    AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+};
+
+use crate::app::{avatar::AvatarKey, pages::PageAvatars};
+use crate::domain::issue_detail::{
+    IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity, TimelineKey,
+};
+
+use super::{
+    avatar::AvatarSlot,
+    reader::ReaderView,
+    relative_time,
+    tooltip::ui_tooltip,
+    work_item_chips::{LinkCallback, render_comment_card, render_text_link},
+    work_item_visuals::{StateVisual, state_ink},
+};
+
+const NODE_SIZE: f32 = 32.;
+const RAIL_WIDTH: f32 = 2.;
+
+pub(super) fn separator(cx: &App) -> gpui::Div {
+    div()
+        .debug_selector(|| "detail-timeline-separator".into())
+        .w_full()
+        .h(px(1.))
+        .flex_none()
+        .bg(cx.theme().colors.border)
+}
+
+fn identity_suffix(identity: &TimelineEventIdentity) -> String {
+    match identity {
+        TimelineEventIdentity::Upstream(id) => id.clone(),
+        TimelineEventIdentity::Position { page, index } => format!("page-{page}-{index}"),
+    }
+}
+
+fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
+    let (icon, action) = match event.kind.as_str() {
+        "labeled" => (IconName::Tag, "added label"),
+        "unlabeled" => (IconName::Tag, "removed label"),
+        "assigned" => (IconName::User, "assigned"),
+        "unassigned" => (IconName::User, "unassigned"),
+        "closed" => match event.state_reason.as_ref() {
+            Some(IssueStateReason::Completed) => {
+                (IconName::CircleCheck, "closed this as completed")
+            }
+            Some(IssueStateReason::NotPlanned) => (IconName::Ban, "closed this as not planned"),
+            Some(IssueStateReason::Duplicate) => (IconName::Ban, "closed this as a duplicate"),
+            _ => (IconName::CircleX, "closed this"),
+        },
+        "reopened" => (IconName::CircleDot, "reopened this"),
+        "merged" => (IconName::GitMerge, "merged this pull request"),
+        "review_requested" => (IconName::User, "requested a review from"),
+        "review_request_removed" => (IconName::User, "removed the review request for"),
+        "reviewed" => match event.review_state.as_deref() {
+            Some("approved") => (IconName::Check, "approved these changes"),
+            Some("changes_requested") => (IconName::MessageSquare, "requested changes"),
+            Some("pending") => (IconName::MessageSquare, "has a pending review"),
+            Some("dismissed") => (
+                IconName::MessageSquare,
+                "submitted a review that was dismissed",
+            ),
+            _ => (IconName::MessageSquare, "reviewed these changes"),
+        },
+        "review_dismissed" => (IconName::MessageSquare, "dismissed a review"),
+        "committed" => (IconName::GitCommitHorizontal, "committed"),
+        "cross-referenced" => (IconName::Link, "referenced this from"),
+        "referenced" => (IconName::Link, "referenced this"),
+        "milestoned" => (IconName::Tag, "added this to milestone"),
+        "demilestoned" => (IconName::Tag, "removed this from milestone"),
+        "renamed" => (IconName::MessageSquare, "renamed this to"),
+        _ => return (IconName::CircleDot, event.kind.replace(['_', '-'], " ")),
+    };
+    let text = event
+        .detail
+        .as_ref()
+        .map_or_else(|| action.to_owned(), |detail| format!("{action} {detail}"));
+    (icon, text)
+}
+
+fn event_state(event: &TimelineEvent) -> StateVisual {
+    match (event.kind.as_str(), event.state_reason.as_ref()) {
+        ("merged", _) => StateVisual::Merged,
+        ("reopened", _) => StateVisual::Open,
+        ("closed", Some(IssueStateReason::Completed)) => StateVisual::Completed,
+        ("closed", Some(IssueStateReason::NotPlanned | IssueStateReason::Duplicate)) => {
+            StateVisual::NotPlanned
+        }
+        _ => StateVisual::Unknown,
+    }
+}
+
+fn icon_node(icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
+    let colors = &cx.theme().colors;
+    div()
+        .size(px(24.))
+        .rounded_full()
+        .bg(colors.surface)
+        .border_1()
+        .border_color(colors.border)
+        .flex()
+        .justify_center()
+        .items_center()
+        .child(Icon::new(icon).size(IconSize::Xs).color(ink))
+        .into_any_element()
+}
+
+fn author_link(
+    id: &str,
+    author: Option<&IssueAuthor>,
+    fallback: &str,
+    profile: &impl Fn(String) -> LinkCallback,
+    cx: &App,
+) -> AnyElement {
+    let colors = &cx.theme().colors;
+    let Some(author) = author else {
+        return div()
+            .font_weight(FontWeight::MEDIUM)
+            .child(fallback.to_owned())
+            .into_any_element();
+    };
+    let selector = format!("{id}-login");
+    render_text_link(
+        SharedString::from(selector.clone()),
+        selector,
+        author.login.clone(),
+        format!("Open profile {}", author.login),
+        colors.fg,
+        colors.fg,
+        FontWeight::MEDIUM,
+        profile(author.login.clone()),
+        cx,
+    )
+}
+
+pub(super) fn render_timeline(
+    prefix: &str,
+    entries: &[TimelineEntry],
+    now: SystemTime,
+    avatars: &PageAvatars,
+    reader: impl Fn(TimelineKey) -> Option<Entity<ReaderView>>,
+    profile: impl Fn(String) -> LinkCallback,
+    cx: &mut App,
+) -> gpui::Div {
+    let colors = cx.theme().colors.clone();
+    let text_size = cx.theme().text_size(TextSize::Xs);
+    let border = colors.border;
+    let rows = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let (id, author, fallback, action, timestamp, association, node) = match entry {
+                TimelineEntry::Comment(comment) => {
+                    let id = format!("{prefix}-comment-{}", comment.id);
+                    let node = if let Some(author) = &comment.author {
+                        let key = author
+                            .id
+                            .zip(author.avatar_url.as_ref())
+                            .map(|(id, url)| AvatarKey::new("github.com", id, url.clone()));
+                        let avatar_id = format!("{id}-avatar");
+                        let face = avatars.element(
+                            &avatar_id,
+                            &avatar_id,
+                            &author.login,
+                            key,
+                            AvatarSlot::Size(AvatarSize::Sm),
+                            cx,
+                        );
+                        div()
+                            .size(cx.theme().avatar_size(AvatarSize::Sm))
+                            .rounded_full()
+                            .bg(colors.surface)
+                            .child(face)
+                            .into_any_element()
+                    } else {
+                        icon_node(IconName::MessageSquare, colors.fg_muted, cx)
+                    };
+                    (
+                        id,
+                        comment.author.as_ref(),
+                        "Unknown author",
+                        "commented".to_owned(),
+                        Some(comment.created_at.as_str()),
+                        comment.author_association.as_deref(),
+                        node,
+                    )
+                }
+                TimelineEntry::Event(event) => {
+                    let id = format!(
+                        "{prefix}-event-{}-{}",
+                        event.kind,
+                        identity_suffix(&event.identity)
+                    );
+                    let (icon, action) = event_presentation(event);
+                    let node = icon_node(icon, state_ink(event_state(event), &colors), cx);
+                    (
+                        id,
+                        event.actor.as_ref(),
+                        event.actor_name.as_deref().unwrap_or("Unknown actor"),
+                        action,
+                        event.occurred_at.as_deref(),
+                        None,
+                        node,
+                    )
+                }
+            };
+            let metadata = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .text_size(text_size)
+                .text_color(colors.fg_muted)
+                .child(author_link(&id, author, fallback, &profile, cx))
+                .child(div().max_w_full().min_w_0().child(action))
+                .children(
+                    timestamp
+                        .filter(|time| !time.trim().is_empty())
+                        .map(|time| {
+                            div()
+                                .id(SharedString::from(format!("{id}-time")))
+                                .text_color(colors.fg_subtle)
+                                .tooltip(ui_tooltip(time.to_owned()))
+                                .child(relative_time::relative(Some(time), now))
+                        }),
+                );
+            let slot_id = format!("{id}-node");
+            let line_id = format!("{id}-rail");
+            let is_first = index == 0;
+            let is_last = index + 1 == entries.len();
+            let content = if matches!(entry, TimelineEntry::Comment(_)) || entry.body().is_some() {
+                render_comment_card(
+                    &id,
+                    metadata.into_any_element(),
+                    association,
+                    reader(entry.key()),
+                    "Empty comment.",
+                    cx,
+                )
+            } else {
+                div()
+                    .debug_selector(move || id.clone())
+                    .min_h(px(NODE_SIZE))
+                    .flex()
+                    .items_center()
+                    .child(metadata)
+                    .into_any_element()
+            };
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .gap_3()
+                .when(!is_last, |row| row.pb_3())
+                .when(entries.len() > 1, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(move || line_id.clone())
+                            .absolute()
+                            .left(px((NODE_SIZE - RAIL_WIDTH) / 2.))
+                            .w(px(RAIL_WIDTH))
+                            .bg(border)
+                            .top(px(if is_first { NODE_SIZE / 2. } else { 0. }))
+                            .when(is_last, |rail| rail.h(px(NODE_SIZE / 2.)))
+                            .when(!is_last, |rail| rail.bottom_0()),
+                    )
+                })
+                .child(
+                    div()
+                        .debug_selector(move || slot_id.clone())
+                        .size(px(NODE_SIZE))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(node),
+                )
+                .child(div().flex_1().min_w_0().child(content))
+        })
+        .collect::<Vec<_>>();
+    div().w_full().min_w_0().flex().flex_col().children(rows)
+}

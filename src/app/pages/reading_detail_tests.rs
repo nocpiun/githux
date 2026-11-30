@@ -152,11 +152,13 @@ impl Transport for ReadingDetailTransport {
                     }
                 })));
             }
-            if request.url.contains("/repos/alice/demo/issues/5/comments") {
+            if request.url.contains("/repos/alice/demo/issues/5/timeline") {
                 return Ok(json(
                     200,
                     serde_json::json!([
+                        {"event":"review_requested","id":711,"actor":{"login":"bob"},"requested_reviewer":{"login":"carol"},"created_at":"2026-11-21T10:00:00Z"},
                         {
+                            "event": "commented",
                             "id": 701,
                             "user": { "id": 22, "login": "carol", "avatar_url": "https://avatars.githubusercontent.com/u/22" },
                             "body": "First long comment with **Markdown** formatting and enough text to verify that the comment header and comment body share the exact same horizontal card inset without double padding.",
@@ -164,25 +166,30 @@ impl Transport for ReadingDetailTransport {
                             "updated_at": "2026-11-21T10:00:00Z",
                             "author_association": "MEMBER"
                         },
+                        {"event":"reviewed","id":712,"user":{"login":"carol"},"body":"**Approved** after reading the tests.","state":"approved","submitted_at":"2026-11-21T10:00:00Z"},
+                        {"event":"committed","sha":"fixture","author":{"name":"Fixture contributor"},"committer":{},"message":"Cover conversation layout"},
                         {
+                            "event": "commented",
                             "id": 702,
                             "user": { "id": 42, "login": "bob", "avatar_url": "https://avatars.githubusercontent.com/u/42" },
                             "body": "Second comment confirming lazy Files changed loading.",
                             "created_at": "2026-11-22T12:00:00Z",
                             "updated_at": "2026-11-22T12:00:00Z",
                             "author_association": "CONTRIBUTOR"
-                        }
+                        },
+                        {"event":"merged","id":713,"actor":{"login":"alice"},"created_at":"2026-11-22T12:00:00Z"}
                     ]),
                 ));
             }
-            if request.url.contains("/repos/alice/demo/issues/22/comments") {
+            if request.url.contains("/repos/alice/demo/issues/22/timeline") {
                 return Ok(json(200, serde_json::json!([])));
             }
-            if request.url.contains("/repos/alice/demo/issues/23/comments") {
+            if request.url.contains("/repos/alice/demo/issues/23/timeline") {
                 let mut response = json(
                     200,
                     serde_json::json!([
                         {
+                            "event": "commented",
                             "id": 801,
                             "user": { "id": 22, "login": "carol" },
                             "body": "First page comment on legacy partial PR.",
@@ -193,7 +200,7 @@ impl Transport for ReadingDetailTransport {
                 );
                 response.headers.push((
                     "link".into(),
-                    "<https://api.github.com/repos/alice/demo/issues/23/comments?per_page=30&page=2>; rel=\"next\""
+                    "<https://api.github.com/repos/alice/demo/issues/23/timeline?per_page=30&page=2>; rel=\"next\""
                         .into(),
                 ));
                 return Ok(response);
@@ -246,6 +253,54 @@ fn open_reading_shell(
     (view, controller, cx)
 }
 
+fn conv_comment_total(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<u64> {
+    let conversation =
+        shell.read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))?;
+    conversation.read_with(cx, |view, _| view.proven_complete_comments_count())
+}
+
+macro_rules! timeline_row {
+    ($id:literal) => {
+        ($id, concat!($id, "-node"), concat!($id, "-rail"))
+    };
+}
+
+fn assert_timeline_geometry(
+    cx: &mut VisualTestContext,
+    body: &'static str,
+    rows: &[(&'static str, &'static str, &'static str)],
+) {
+    let separator = cx.debug_bounds("detail-timeline-separator").unwrap();
+    assert_eq!(separator.size.height, gpui::px(1.));
+    assert!(separator.top() >= cx.debug_bounds(body).unwrap().bottom());
+    let mut previous_bottom = separator.bottom();
+    for (index, &(row, node, rail)) in rows.iter().enumerate() {
+        let bounds = cx
+            .debug_bounds(row)
+            .unwrap_or_else(|| panic!("missing {row}"));
+        let node = cx.debug_bounds(node).unwrap();
+        let rail = cx.debug_bounds(rail).unwrap();
+        assert!(bounds.top() >= separator.bottom());
+        assert!((rail.center().x - node.center().x).abs() <= gpui::px(1.));
+        let expected_top = if index == 0 {
+            node.center().y
+        } else {
+            previous_bottom
+        };
+        assert!(
+            (rail.top() - expected_top).abs() <= gpui::px(1.),
+            "rail gap at {row}"
+        );
+        if index + 1 == rows.len() {
+            assert!(
+                (rail.bottom() - node.center().y).abs() <= gpui::px(1.),
+                "rail must end on {row}"
+            );
+        }
+        previous_bottom = rail.bottom();
+    }
+}
+
 #[gpui::test]
 fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppContext) {
     let transport = Arc::new(ReadingDetailTransport::new());
@@ -273,6 +328,21 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     });
     wait_for_bounds(cx, "issue-detail-body");
     wait_for_bounds(cx, "issue-comment-401");
+    assert!(cx.debug_bounds("issue-detail-comments-heading").is_none());
+    assert_timeline_geometry(
+        cx,
+        "issue-detail-body",
+        &[
+            timeline_row!("issue-event-labeled-labeled:410"),
+            timeline_row!("issue-comment-401"),
+            timeline_row!("issue-event-closed-closed:411"),
+        ],
+    );
+    assert!(cx.debug_bounds("issue-comment-401-avatar").is_some());
+    assert!(
+        cx.debug_bounds("issue-event-closed-closed:411-login")
+            .is_none()
+    );
     let issue_body_wide = cx.debug_bounds("issue-detail-body").unwrap();
     assert!(
         issue_body_wide.size.width <= gpui::px(920.0),
@@ -304,6 +374,21 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     });
     wait_for_bounds(cx, "pr-conversation-body");
     wait_for_bounds(cx, "pr-comment-701");
+    let pr_rows = [
+        timeline_row!("pr-event-review_requested-review_requested:711"),
+        timeline_row!("pr-comment-701"),
+        timeline_row!("pr-event-reviewed-reviewed:712"),
+        timeline_row!("pr-event-committed-committed:fixture"),
+        timeline_row!("pr-comment-702"),
+        timeline_row!("pr-event-merged-merged:713"),
+    ];
+    assert!(cx.debug_bounds("pr-comments-heading").is_none());
+    assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
+    assert!(
+        cx.debug_bounds("pr-event-reviewed-reviewed:712-body")
+            .is_some()
+    );
+    assert_eq!(conv_comment_total(&shell, cx), Some(2));
 
     // Genuine changed-file totals/+/- appear on the Files changed tab WITHOUT fetching file pages.
     assert_eq!(transport.files_requests(), 0);
@@ -388,6 +473,19 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         "prior Conversation scroll position must survive Files changed round-trip: {restored_offset:?}"
     );
 
+    // The avatar suppresses painting outside the viewport. Scroll its row into view
+    // before checking the avatar itself, then check the timeline at the narrow width.
+    let first_comment_y = cx.debug_bounds("pr-comment-701").unwrap().top();
+    let reading_top = cx.debug_bounds("pr-tabs").unwrap().bottom() + gpui::px(64.);
+    conv_entity.update(cx, |view, cx| {
+        let max = view.max_scroll_offset().y;
+        let target =
+            (restored_offset.y - (first_comment_y - reading_top)).clamp(-max, gpui::px(0.));
+        view.set_scroll_offset(gpui::point(gpui::px(0.), target));
+        cx.notify();
+    });
+    wait_for_bounds(cx, "pr-comment-701-avatar");
+
     // Narrow viewport (760x700) + Dark/Light theme toggle without overflow.
     cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(700.0)));
     cx.run_until_parked();
@@ -397,13 +495,15 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         });
         cx.run_until_parked();
         let narrow_body = cx.debug_bounds("pr-conversation-body").unwrap();
+        assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
+        assert!(cx.debug_bounds("pr-comment-701").unwrap().right() <= gpui::px(760.0));
         assert!(
             narrow_body.right() <= gpui::px(760.0),
             "PR body must fit narrow viewport in {mode:?}: {narrow_body:?}"
         );
     }
 
-    // Empty-body Draft PR #22 renders aligned empty body card and tabs below header.
+    // Empty-body Draft PR #22 keeps the description and separator in the reading flow.
     cx.update_window_entity(&shell, |shell, window, cx| {
         shell.navigate(
             Route::PullRequest {
@@ -417,6 +517,14 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     });
     wait_for_bounds(cx, "pr-conversation-empty-body");
     wait_for_bounds(cx, "pr-comments-empty");
+    assert!(cx.debug_bounds("pr-comments-heading").is_none());
+    assert!(
+        cx.debug_bounds("detail-timeline-separator").unwrap().top()
+            >= cx
+                .debug_bounds("pr-conversation-empty-body")
+                .unwrap()
+                .bottom()
+    );
     assert!(cx.debug_bounds("pr-conversation-title").is_some());
     assert!(cx.debug_bounds("pr-tabs").is_some());
 

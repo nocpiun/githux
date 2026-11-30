@@ -12,7 +12,7 @@
 //! directory + `CacheStore`, and a deterministic fixture transport so the reviewer can:
 //! - Click issue titles in Global Issues to open/reuse `Route::Issue` tabs (while repo links still
 //!   open `Route::Repository`).
-//! - Inspect rich Markdown body + 2-page paginated comments (`acme/widgets #42`).
+//! - Inspect Markdown, authored comments and two pages of activity (`acme/widgets #42`).
 //! - Verify same number in another repo (`acme/other #42`) opens a distinct tab with empty body
 //!   and confirmed empty comments.
 //! - Verify comments failure preserves the issue body and recovers on Retry (`acme/widgets #43`).
@@ -239,7 +239,7 @@ impl Transport for IssueDetailPreviewTransport {
                     "created_at": "2026-11-15T09:00:00Z",
                     "updated_at": "2026-11-18T14:20:00Z"
                 }))),
-                "/repos/acme/widgets/issues/42/comments" => {
+                "/repos/acme/widgets/issues/42/timeline" => {
                     let page = url
                         .query_pairs()
                         .find(|(k, _)| k == "page")
@@ -252,11 +252,13 @@ impl Transport for IssueDetailPreviewTransport {
                                 ("content-type".into(), "application/json".into()),
                                 (
                                     "link".into(),
-                                    r#"<https://api.github.com/repos/acme/widgets/issues/42/comments?per_page=30&page=2>; rel="next""#.into(),
+                                    r#"<https://api.github.com/repos/acme/widgets/issues/42/timeline?per_page=30&page=2>; rel="next""#.into(),
                                 ),
                             ],
                             body: json!([
+                                {"event":"labeled","id":9201,"actor":{"login":"octocat"},"label":{"name":"bug"},"created_at":"2026-11-16T10:00:00Z"},
                                 {
+                                    "event": "commented",
                                     "id": 9001,
                                     "user": { "id": 12, "login": "alice", "avatar_url": null },
                                     "body": "Confirmed that **Markdown Flow** lets the whole page scroll smoothly with one scrollbar.",
@@ -264,10 +266,12 @@ impl Transport for IssueDetailPreviewTransport {
                                     "updated_at": "2026-11-16T10:00:00Z",
                                     "author_association": "MEMBER"
                                 },
+                                {"event":"assigned","id":9202,"actor":{"login":"octocat"},"assignee":{"login":"bob"},"created_at":"2026-11-17T15:30:00Z"},
                                 {
+                                    "event": "commented",
                                     "id": 9002,
                                     "user": { "id": 13, "login": "bob", "avatar_url": null },
-                                    "body": "Click **Load more comments** below to fetch page 2 without disturbing the issue body above.",
+                                    "body": "Click **Load more activity** below to fetch page 2 without disturbing the issue body above.",
                                     "created_at": "2026-11-17T15:30:00Z",
                                     "updated_at": "2026-11-17T15:30:00Z",
                                     "author_association": "CONTRIBUTOR"
@@ -277,7 +281,9 @@ impl Transport for IssueDetailPreviewTransport {
                         })
                     } else {
                         Ok(json_ok(json!([
+                            {"event":"reopened","id":9203,"actor":null,"created_at":"2026-11-18T14:00:00Z"},
                             {
+                                "event": "commented",
                                 "id": 9003,
                                 "user": { "id": 14, "login": "carol", "avatar_url": null },
                                 "body": "Page 2 loaded cleanly! Closing this tab will bring you back to the Global Issues list.",
@@ -301,20 +307,20 @@ impl Transport for IssueDetailPreviewTransport {
                     "created_at": "2026-11-17T08:00:00Z",
                     "updated_at": "2026-11-17T09:15:00Z"
                 }))),
-                "/repos/acme/other/issues/42/comments" => Ok(json_ok(json!([]))),
+                "/repos/acme/other/issues/42/timeline" => Ok(json_ok(json!([]))),
                 "/repos/acme/widgets/issues/43" => Ok(json_ok(json!({
                     "id": 4203,
                     "number": 43,
                     "title": "Comments fail once with 503 while body stays visible (click Retry)",
                     "state": "open",
                     "user": { "id": 1, "login": "octocat", "avatar_url": null },
-                    "body": "Even when the comments endpoint returns `503 Service Unavailable`, this issue body remains readable and the Comments section offers an independent **Retry** button.",
+                    "body": "If the activity endpoint returns `503 Service Unavailable`, the description stays readable and activity provides an independent **Retry** button.",
                     "comments": 1,
                     "labels": [{ "name": "resilience" }],
                     "created_at": "2026-11-16T17:00:00Z",
                     "updated_at": "2026-11-16T18:00:00Z"
                 }))),
-                "/repos/acme/widgets/issues/43/comments" => {
+                "/repos/acme/widgets/issues/43/timeline" => {
                     let attempt = self.flaky_comments_attempts.fetch_add(1, Ordering::AcqRel);
                     if attempt == 0 {
                         Ok(json_status(
@@ -323,6 +329,7 @@ impl Transport for IssueDetailPreviewTransport {
                         ))
                     } else {
                         Ok(json_ok(json!([{
+                            "event": "commented",
                             "id": 9101,
                             "user": { "id": 12, "login": "alice", "avatar_url": null },
                             "body": "Comments recovered on retry!",
@@ -348,7 +355,7 @@ impl Transport for IssueDetailPreviewTransport {
                     })))
                 }
                 _ if path
-                    .strip_suffix("/comments")
+                    .strip_suffix("/timeline")
                     .and_then(sample_number)
                     .is_some() =>
                 {

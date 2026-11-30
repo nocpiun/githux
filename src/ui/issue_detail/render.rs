@@ -7,7 +7,7 @@ use ely_core::{
     buttons::Button,
     motion::Spinner,
     primitives::{Icon, IconName},
-    theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
+    theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, TextSize},
 };
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -15,16 +15,17 @@ use gpui::{
 };
 
 use crate::domain::error::GitHubError;
-use crate::domain::issue_detail::{IssueComment, IssueDetail, IssueDetailError};
+use crate::domain::issue_detail::{IssueDetail, IssueDetailError};
 use crate::ui::avatar::AvatarSlot;
 use crate::ui::compact_status;
+use crate::ui::detail_timeline::{render_timeline, separator};
 use crate::ui::page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP};
 use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
 use crate::ui::tooltip::ui_tooltip;
 use crate::ui::work_item_chips::{
-    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_comment_card, render_label_chip,
-    render_markdown_card, render_state_chip, render_text_link,
+    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_description, render_label_chip,
+    render_state_chip, render_text_link,
 };
 
 use super::controller::CommentsRequestMode;
@@ -325,7 +326,7 @@ impl IssueDetailView {
         });
 
         // Issue Body (Markdown Flow or explicit "No description provided.")
-        let body_section = render_markdown_card(
+        let body_section = render_description(
             "issue-detail-body",
             "issue-detail-empty-body",
             self.body_reader.as_ref().map(|reader| reader.view.clone()),
@@ -333,8 +334,7 @@ impl IssueDetailView {
             cx,
         );
 
-        // Comments section (independent from issue body)
-        let comments_section = self.render_comments_section(issue, cx);
+        let comments_section = self.render_comments_section(cx);
 
         div()
             .flex()
@@ -356,6 +356,7 @@ impl IssueDetailView {
                     .children(labels_row),
             )
             .child(body_section)
+            .child(separator(cx))
             .child(comments_section)
             .into_any_element()
     }
@@ -461,31 +462,10 @@ impl IssueDetailView {
         row.into_any_element()
     }
 
-    fn render_comments_section(&self, issue: &IssueDetail, cx: &mut Context<Self>) -> AnyElement {
+    fn render_comments_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let radius = cx.theme().radius(Radius::Md);
-        let text_base = cx.theme().text_size(TextSize::Base);
         let text_sm = cx.theme().text_size(TextSize::Sm);
-
-        let loaded_count = self.controller.comments.len();
-        let heading_text = if self.controller.comments_loaded {
-            if loaded_count as u64 == issue.comments_count || issue.comments_count == 0 {
-                format!("Comments ({loaded_count})")
-            } else {
-                format!("Comments ({loaded_count} of {})", issue.comments_count)
-            }
-        } else {
-            format!("Comments ({})", issue.comments_count)
-        };
-
-        let mut heading = div().flex().items_center().flex_wrap().gap_2().child(
-            div()
-                .debug_selector(|| "issue-detail-comments-heading".into())
-                .text_size(text_base)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.fg)
-                .child(heading_text),
-        );
+        let mut status = Vec::new();
         let comments_mode = self
             .controller
             .comments_error
@@ -495,43 +475,55 @@ impl IssueDetailView {
             && comments_mode == Some(CommentsRequestMode::Replace)
             && !self.controller.issue_busy
         {
-            heading = heading.child(compact_status::cached(
-                "issue-detail-comments-cached",
-                self.controller
-                    .comments_origin
-                    .verified_at_ms()
-                    .and_then(|stamp| crate::ui::relative_time::snapshot_time(stamp, self.now)),
-                cx,
-            ));
+            status.push(
+                compact_status::cached(
+                    "issue-detail-comments-cached",
+                    self.controller
+                        .comments_origin
+                        .verified_at_ms()
+                        .and_then(|stamp| crate::ui::relative_time::snapshot_time(stamp, self.now)),
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
         if comments_mode == Some(CommentsRequestMode::Replace)
             && !self.controller.issue_busy
             && let Some(error) = &self.controller.comments_error
         {
             let weak = cx.weak_entity();
-            heading = heading.child(compact_status::retry(
-                "issue-detail-comments-retry",
-                "comments",
-                error_summary(error),
-                false,
-                move |_, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.request_comments(CommentsRequestMode::Replace, cx)
-                    });
-                },
-            ));
+            status.push(
+                compact_status::retry(
+                    "issue-detail-comments-retry",
+                    "activity",
+                    error_summary(error),
+                    false,
+                    move |_, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.request_comments(CommentsRequestMode::Replace, cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
         }
         if self.controller.cached_comments_partial == Some(true) {
-            heading = heading.child(
+            status.push(
                 div()
                     .debug_selector(|| "issue-detail-comments-partial".into())
                     .text_size(text_sm)
                     .text_color(colors.fg_subtle)
-                    .child("Previously read comments"),
+                    .child("Previously read activity")
+                    .into_any_element(),
             );
         }
-        if self.controller.comments_busy == Some(CommentsRequestMode::Replace) {
-            heading = heading.child(Spinner::new("issue-comments-loading").size(IconSize::Xs));
+        if self.controller.comments_loaded
+            && self.controller.comments_busy == Some(CommentsRequestMode::Replace)
+        {
+            status.push(
+                compact_status::loading("issue-comments-loading", "Loading activity", cx)
+                    .into_any_element(),
+            );
         }
 
         let mut section = div()
@@ -539,8 +531,16 @@ impl IssueDetailView {
             .flex()
             .flex_col()
             .gap_3()
-            .pt_2()
-            .child(heading);
+            .when(!status.is_empty(), |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(status),
+                )
+            });
 
         // Initial loading state (no cached comments yet).
         if !self.controller.comments_loaded
@@ -549,36 +549,57 @@ impl IssueDetailView {
             section = section.child(
                 div()
                     .debug_selector(|| "issue-detail-comments-loading".into())
-                    .py_4()
-                    .text_size(text_sm)
-                    .text_color(colors.fg_subtle)
-                    .child("Loading comments…"),
+                    .child(compact_status::loading(
+                        "issue-comments-loading",
+                        "Loading activity",
+                        cx,
+                    )),
             );
             return section.into_any_element();
         }
 
-        // Confirmed empty comments (distinct from loading and error).
-        if self.controller.comments_confirmed_empty() {
+        if self.controller.activity_confirmed_empty() {
             section = section.child(
                 div()
                     .debug_selector(|| "issue-detail-empty-comments".into())
                     .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
                     .text_size(text_sm)
                     .text_color(colors.fg_subtle)
-                    .child("No comments yet."),
+                    .child("No activity yet."),
             );
             return section.into_any_element();
         }
 
-        // Render loaded comments.
-        for comment in &self.controller.comments {
-            section = section.child(self.render_comment_card(comment, cx));
-        }
+        let context = self.controller.context().clone();
+        let weak = cx.weak_entity();
+        section = section.child(render_timeline(
+            "issue",
+            &self.controller.activity,
+            self.now,
+            &self.avatars,
+            |key| {
+                self.comment_readers
+                    .get(&key)
+                    .map(|reader| reader.view.clone())
+            },
+            move |login| {
+                let weak = weak.clone();
+                let context = context.clone();
+                Rc::new(move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.emit(
+                            IssueDetailAction::Author {
+                                context: context.clone(),
+                                login: login.clone(),
+                            },
+                            window,
+                            cx,
+                        )
+                    });
+                })
+            },
+            cx,
+        ));
 
         // A failed append is retried at the same cursor, beside the loaded comments.
         if comments_mode == Some(CommentsRequestMode::Append)
@@ -592,7 +613,7 @@ impl IssueDetailView {
                     .flex()
                     .child(compact_status::retry(
                         "issue-detail-comments-append-retry",
-                        "loading more comments",
+                        "loading more activity",
                         error_summary(error),
                         false,
                         move |_, cx| {
@@ -625,7 +646,7 @@ impl IssueDetailView {
                                     if appending {
                                         "Loading more…"
                                     } else {
-                                        "Load more comments"
+                                        "Load more activity"
                                     },
                                 )
                                 .size(ControlSize::Sm)
@@ -645,29 +666,6 @@ impl IssueDetailView {
         }
 
         section.into_any_element()
-    }
-
-    fn render_comment_card(&self, comment: &IssueComment, cx: &mut Context<Self>) -> AnyElement {
-        let id = comment.id;
-        let author_line = self.render_author_line(
-            &format!("issue-comment-{id}"),
-            comment.author.as_ref(),
-            "commented",
-            &comment.created_at,
-            None,
-            cx,
-        );
-        render_comment_card(
-            id,
-            "issue-comment",
-            author_line,
-            comment.author_association.as_deref(),
-            self.comment_readers
-                .get(&id)
-                .map(|reader| reader.view.clone()),
-            "Empty comment.",
-            cx,
-        )
     }
 
     fn render_issue_error(&self, error: &IssueDetailError, cx: &mut Context<Self>) -> AnyElement {

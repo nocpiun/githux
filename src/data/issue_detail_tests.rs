@@ -21,6 +21,40 @@ use crate::storage::{
     cache::{CacheConfig, CacheStore},
 };
 
+#[test]
+fn legacy_comment_only_snapshot_stays_readable_and_partial_for_activity() {
+    let snapshot: SavedComments = serde_json::from_value(json!({
+        "collection": vec![0; 16],
+        "last_page": 1,
+        "per_page": 30,
+        "partial": false,
+        "comments": [{
+            "id": 71,
+            "author": null,
+            "body": "Original **Markdown**",
+            "created_at": "2026-11-01T12:00:00Z",
+            "updated_at": "2026-11-01T12:00:00Z",
+            "author_association": null,
+            "html_url": null
+        }]
+    }))
+    .unwrap();
+    assert!(snapshot.timeline.is_legacy());
+    assert!(matches!(
+        completeness(Some(&snapshot)),
+        CacheCompleteness::Partial { .. }
+    ));
+    let entries = snapshot.timeline.into_entries();
+    assert!(
+        matches!(&entries[..], [TimelineEntry::Comment(comment)] if comment.id == 71 && comment.body.as_deref() == Some("Original **Markdown**"))
+    );
+    let current = SavedTimeline::new(entries.clone());
+    let roundtrip: SavedTimeline =
+        serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
+    assert!(!roundtrip.is_legacy());
+    assert_eq!(roundtrip.into_entries(), entries);
+}
+
 struct ScriptedTransport {
     routes: Mutex<HashMap<String, Vec<HttpResponse>>>,
     default_issue_body: Mutex<String>,
@@ -107,7 +141,7 @@ impl Transport for ScriptedTransport {
                     "fork": false, "archived": false
                 }).to_string()));
             }
-            if url.path().ends_with("/comments") {
+            if url.path().ends_with("/timeline") {
                 return Ok(json_response(200, "[]"));
             }
             let body = self.default_issue_body.lock().unwrap().clone();
@@ -247,7 +281,7 @@ async fn caches_complete_comments_and_isolates_account_repository_and_selection(
     assert!(cached(&session, &two).await.is_none());
     first_comments(&session, &one, &live).await.result.unwrap();
     let empty = cached(&session, &one).await.unwrap().comments.unwrap();
-    assert!(empty.comments.is_empty());
+    assert!(empty.timeline.into_entries().is_empty());
     assert!(!empty.partial);
 
     service
@@ -283,7 +317,7 @@ async fn issue_and_comments_no_store_and_denial_invalidate_the_corresponding_sna
     let session = service.repo_service().issue_detail_session().unwrap();
     let target = IssueLocator::new("acme", "widgets", 42).unwrap();
     let path = "/repos/acme/widgets/issues/42";
-    let comments = "/repos/acme/widgets/issues/42/comments";
+    let comments = "/repos/acme/widgets/issues/42/timeline";
 
     let live = read_issue(&session, &target).await.unwrap();
     first_comments(&session, &target, &live)

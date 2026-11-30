@@ -3,26 +3,15 @@ use std::rc::Rc;
 
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    theme::{ActiveTheme, AvatarSize, ControlSize, Radius, TextSize},
+    theme::{ActiveTheme, ControlSize, TextSize},
 };
-use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    prelude::*,
-};
+use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, prelude::*};
 
 use crate::data::pr_conversation::{LiveComments, Refresh};
-use crate::domain::{
-    error::GitHubError,
-    issue_detail::{IssueAuthor, IssueDetailError},
-};
+use crate::domain::{error::GitHubError, issue_detail::IssueDetailError};
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::ui::{
-    avatar::AvatarSlot,
-    compact_status,
-    issue_detail::controller::CommentsRequest,
-    relative_time,
-    tooltip::ui_tooltip,
-    work_item_chips::{render_comment_card, render_text_link},
+    compact_status, detail_timeline::render_timeline, issue_detail::controller::CommentsRequest,
 };
 
 use super::{CommentRead, CommentsRequestMode, ConversationAction, ConversationView};
@@ -78,6 +67,8 @@ impl ConversationView {
         if !self.is_current() || !self.cache_is_authorized() {
             self.clear_conversation();
             self.error = Some(GitHubError::StaleContext);
+        } else if !self.comments.matches_comments(request) {
+            return;
         } else if matches!(&refresh.result, Err(error) if error.is_missing() || error.is_auth_or_permission())
         {
             self.clear_conversation();
@@ -89,12 +80,15 @@ impl ConversationView {
             let result = refresh.result.map(|live| {
                 self.comment_collection = live.collection;
                 self.clear_comment_history();
+                if let Some(authorization) = live.authorization {
+                    self.cache_authorization = Some(authorization);
+                }
                 live.page
             });
             if self.cached_comments_partial.is_some()
                 && matches!(&result, Err(error) if refresh.no_store || !error.is_transient())
             {
-                self.comments.comments.clear();
+                self.comments.activity.clear();
                 self.comments.comments_loaded = false;
                 self.clear_comment_history();
             }
@@ -107,154 +101,43 @@ impl ConversationView {
 
     fn clear_comment_history(&mut self) {
         self.cached_comments_partial = None;
-        if self.cached_body_at_ms.is_none() {
-            self.cache_authorization = None;
-        }
     }
 
     pub(super) fn sync_comment_readers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: HashSet<_> = self
+        let documents: Vec<_> = self
             .comments
-            .comments
+            .activity
             .iter()
-            .map(|comment| comment.id)
+            .filter_map(|entry| Some((entry.key(), entry.body()?)))
             .collect();
-        self.comment_readers.retain(|id, _| ids.contains(id));
-        for comment in &self.comments.comments {
-            let Some(body) = &comment.body else {
-                self.comment_readers.remove(&comment.id);
-                continue;
-            };
+        let ids: HashSet<_> = documents.iter().map(|(key, _)| key).collect();
+        self.comment_readers.retain(|key, _| ids.contains(key));
+        for (key, body) in documents {
             if self
                 .comment_readers
-                .get(&comment.id)
+                .get(&key)
                 .is_some_and(|(text, _)| text == body)
             {
                 continue;
             }
-            let reader = self.create_reader(body.clone(), window, cx);
-            self.comment_readers
-                .insert(comment.id, (body.clone(), reader));
+            let reader = self.create_reader(body.to_owned(), window, cx);
+            self.comment_readers.insert(key, (body.to_owned(), reader));
         }
-    }
-
-    fn render_comment_author_line(
-        &self,
-        id: u64,
-        author: Option<&IssueAuthor>,
-        created_at: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let rel = relative_time::relative(Some(created_at), self.now);
-        let exact = created_at.to_string();
-
-        let mut row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .text_size(theme.text_size(TextSize::Xs))
-            .text_color(colors.fg_muted);
-
-        if let Some(author) = author {
-            let avatar_el = self.avatars.element(
-                &format!("pr-comment-{id}-avatar"),
-                &format!("pr-comment-{id}-avatar"),
-                &author.login,
-                Self::avatar_key(author),
-                AvatarSlot::Size(AvatarSize::Xs),
-                cx,
-            );
-            let login = author.login.clone();
-            let login_text = author.login.clone();
-            let context = self.comments.context().clone();
-            let selector = format!("pr-comment-{id}-login");
-            let weak = cx.entity().downgrade();
-            let author_link = render_text_link(
-                SharedString::from(selector.clone()),
-                selector,
-                login_text.clone(),
-                format!("Open profile {login_text}"),
-                colors.fg,
-                colors.fg,
-                FontWeight::MEDIUM,
-                Rc::new(move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.emit_action(
-                            ConversationAction::Author {
-                                context: context.clone(),
-                                login: login.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-                cx,
-            );
-            row = row.child(avatar_el).child(author_link);
-        } else {
-            row = row.child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.fg_subtle)
-                    .child("ghost"),
-            );
-        }
-
-        row.child("commented")
-            .child(
-                div()
-                    .id(SharedString::from(format!("pr-comment-{id}-time")))
-                    .text_color(colors.fg_subtle)
-                    .tooltip(ui_tooltip(exact))
-                    .child(rel),
-            )
-            .into_any_element()
     }
 
     pub(super) fn render_comments(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut status = Vec::new();
         let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let radius = theme.radius(Radius::Md);
-        let text_base = theme.text_size(TextSize::Base);
         let text_sm = theme.text_size(TextSize::Sm);
-
-        let loaded_count = self.comments.comments.len();
-        let total_count = self.summary().and_then(|summary| summary.comments_count);
-        let heading_text = match total_count {
-            Some(total)
-                if self.comments.comments_loaded && loaded_count as u64 != total && total > 0 =>
-            {
-                format!("Comments ({loaded_count} of {total})")
-            }
-            Some(total) => format!("Comments ({total})"),
-            None if self.proven_complete_comments_count().is_some() => {
-                format!("Comments ({loaded_count})")
-            }
-            None if self.comments.comments_loaded && loaded_count > 0 => {
-                format!("Comments ({loaded_count} loaded)")
-            }
-            None => "Comments".to_string(),
-        };
-
-        let mut heading = div().flex().items_center().flex_wrap().gap_2().child(
-            div()
-                .debug_selector(|| "pr-comments-heading".into())
-                .text_size(text_base)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.fg)
-                .child(heading_text),
-        );
+        let subtle = theme.colors.fg_subtle;
         if self.cached_comments_partial == Some(true) {
-            heading = heading.child(
+            status.push(
                 div()
                     .debug_selector(|| "pr-comments-partial".into())
                     .text_size(text_sm)
-                    .text_color(colors.fg_subtle)
-                    .child("Previously read comments"),
+                    .text_color(subtle)
+                    .child("Previously read activity")
+                    .into_any_element(),
             );
         }
         let retry = if self.pending.is_none()
@@ -265,11 +148,13 @@ impl ConversationView {
                 .comments_failed_mode
                 .unwrap_or(CommentsRequestMode::Replace);
             let scope = match mode {
-                CommentsRequestMode::Replace => "comments",
-                CommentsRequestMode::Append => "loading more comments",
+                CommentsRequestMode::Replace => "activity",
+                CommentsRequestMode::Append => "loading more activity",
             };
             if mode == CommentsRequestMode::Replace && self.cached_comments_partial.is_some() {
-                heading = heading.child(compact_status::cached("pr-comments-cached", None, cx));
+                status.push(
+                    compact_status::cached("pr-comments-cached", None, cx).into_any_element(),
+                );
             }
             let view = cx.weak_entity();
             Some((
@@ -287,78 +172,90 @@ impl ConversationView {
         } else {
             None
         };
-        let (heading_retry, append_retry) = match retry {
-            Some((CommentsRequestMode::Replace, retry)) => (Some(retry), None),
-            Some((CommentsRequestMode::Append, retry)) => (None, Some(retry)),
-            None => (None, None),
+        let append_retry = match retry {
+            Some((CommentsRequestMode::Replace, retry)) => {
+                status.push(retry.into_any_element());
+                None
+            }
+            Some((CommentsRequestMode::Append, retry)) => Some(retry),
+            None => None,
         };
+        let context = self.comments.context().clone();
+        let weak = cx.weak_entity();
         let mut content = div()
             .debug_selector(|| "pr-comments-section".into())
             .w_full()
             .flex()
             .flex_col()
             .gap_3()
-            .pt_2()
-            .child(heading.children(heading_retry));
-
-        for comment in &self.comments.comments {
-            let id = comment.id;
-            let author_line = self.render_comment_author_line(
-                id,
-                comment.author.as_ref(),
-                &comment.created_at,
-                cx,
-            );
-            content = content.child(render_comment_card(
-                id,
-                "pr-comment",
-                author_line,
-                comment.author_association.as_deref(),
-                self.comment_readers
-                    .get(&id)
-                    .map(|(_, reader)| reader.clone()),
-                "Empty comment.",
+            .when(!status.is_empty(), |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(status),
+                )
+            })
+            .child(render_timeline(
+                "pr",
+                &self.comments.activity,
+                self.now,
+                &self.avatars,
+                |key| {
+                    self.comment_readers
+                        .get(&key)
+                        .map(|(_, reader)| reader.clone())
+                },
+                move |login| {
+                    let weak = weak.clone();
+                    let context = context.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.emit_action(
+                                ConversationAction::Author {
+                                    context: context.clone(),
+                                    login: login.clone(),
+                                },
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                },
                 cx,
             ));
-        }
 
         if self.pending.is_some() {
             return content;
         }
         if let Some(mode) = self.comments.comments_busy {
             let label = match mode {
-                CommentsRequestMode::Replace => "Loading comments",
-                CommentsRequestMode::Append => "Loading more comments",
+                CommentsRequestMode::Replace => "Loading activity",
+                CommentsRequestMode::Append => "Loading more activity",
             };
             content = content.child(compact_status::loading("pr-comments-loading", label, cx));
-        } else if self.comments.comments_error.is_none()
-            && self.cached_comments_partial != Some(true)
-            && self.comments.comments_confirmed_empty()
-            && self.comments.comments_next.is_none()
+        } else if self.cached_comments_partial != Some(true)
+            && self.comments.activity_confirmed_empty()
         {
             content = content.child(
                 div()
                     .debug_selector(|| "pr-comments-empty".into())
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
                     .text_size(text_sm)
-                    .text_color(colors.fg_subtle)
-                    .child("No comments yet."),
+                    .text_color(subtle)
+                    .child("No activity yet."),
             );
         } else if let Some(retry) = append_retry {
             content = content.child(div().flex().child(retry));
         } else if self.comments.comments_next.is_some() {
-            let view = cx.entity().downgrade();
+            let view = cx.weak_entity();
             content = content.child(
                 div()
                     .debug_selector(|| "pr-comments-load-more".into())
                     .pt_1()
                     .child(
-                        Button::new("pr-comments-load-more", "Load more comments")
+                        Button::new("pr-comments-load-more", "Load more activity")
                             .size(ControlSize::Sm)
                             .variant(ButtonVariant::Secondary)
                             .on_click(move |_, window, cx| {

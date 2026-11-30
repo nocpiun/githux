@@ -40,6 +40,7 @@ use crate::network::{
 use crate::storage::cache::CacheAuthorization;
 use crate::ui::{
     compact_status,
+    detail_timeline::separator,
     issue_detail::{
         controller::{CommentsRequest, CommentsRequestMode, Controller},
         resolve_relative_issue_link,
@@ -50,7 +51,7 @@ use crate::ui::{
         ResourceContext,
     },
     scroll::{self, Bar, BarId, Bars, Motion, Placement, Style},
-    work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_markdown_card},
+    work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_description},
 };
 
 /// Typed navigation emitted by [`ConversationView`] and its host header.
@@ -100,7 +101,10 @@ pub(crate) struct ConversationView {
     comment_collection: Option<CommentCollection>,
     comments: Controller,
     comment_task: Option<CommentRead>,
-    comment_readers: std::collections::HashMap<u64, (String, Entity<ReaderView>)>,
+    comment_readers: std::collections::HashMap<
+        crate::domain::issue_detail::TimelineKey,
+        (String, Entity<ReaderView>),
+    >,
 
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -199,7 +203,18 @@ impl ConversationView {
             && self.comments.comments_next.is_none()
             && self.cached_comments_partial != Some(true)
             && self.comments.comments_error.is_none())
-        .then_some(self.comments.comments.len() as u64)
+        .then(|| {
+            self.comments
+                .activity
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        crate::domain::issue_detail::TimelineEntry::Comment(_)
+                    )
+                })
+                .count() as u64
+        })
     }
 
     pub fn now(&self) -> SystemTime {
@@ -354,7 +369,7 @@ impl ConversationView {
             cx,
         );
         if let Some(comments) = snapshot.comments {
-            self.comments.comments = comments.comments;
+            self.comments.activity = comments.entries;
             self.comments.comments_loaded = true;
             self.cached_comments_partial = Some(comments.partial);
             self.sync_comment_readers(window, cx);
@@ -437,7 +452,7 @@ impl ConversationView {
         self.comment_collection = None;
         self.comments.cancel_all();
         self.comment_task = None;
-        self.comments.comments.clear();
+        self.comments.activity.clear();
         self.comments.comments_loaded = false;
         self.comments.comments_next = None;
         self.comments.comments_error = None;
@@ -586,7 +601,7 @@ impl Render for ConversationView {
         }
 
         let body_content: AnyElement = if self.summary().is_some() {
-            let body_card = render_markdown_card(
+            let body_card = render_description(
                 "pr-conversation-body",
                 "pr-conversation-empty-body",
                 self.reader.clone(),
@@ -599,6 +614,7 @@ impl Render for ConversationView {
                 .gap_4()
                 .min_w_0()
                 .child(body_card)
+                .child(separator(cx))
                 .child(self.render_comments(cx))
                 .into_any_element()
         } else if let Some(error) = &self.error {

@@ -248,10 +248,11 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
         )],
     );
     harness.transport.set(
-        "/repos/acme/widgets/issues/42/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
         vec![response(
             200,
             &json!([{
+                "event": "commented",
                 "id": 501,
                 "user": { "id": 8, "login": "alice" },
                 "body": "First comment body",
@@ -262,18 +263,19 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
             .to_string(),
             &[(
                 "link",
-                r#"<https://api.github.com/repos/acme/widgets/issues/42/comments?per_page=30&page=2>; rel="next""#,
+                r#"<https://api.github.com/repos/acme/widgets/issues/42/timeline?per_page=30&page=2>; rel="next""#,
             )],
         )],
     );
     // Page 2 fails once with 503, then succeeds on retry.
     harness.transport.set(
-        "/repos/acme/widgets/issues/42/comments?per_page=30&page=2",
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=2",
         vec![
             json_response(503, "{}"),
             json_response(
                 200,
                 &json!([{
+                    "event": "commented",
                     "id": 502,
                     "user": { "id": 9, "login": "bob" },
                     "body": "Second comment body",
@@ -353,7 +355,7 @@ fn distinguishes_empty_body_empty_comments_and_comments_error(cx: &mut TestAppCo
     );
     // First page of comments fails once, then returns truly empty [].
     harness.transport.set(
-        "/repos/acme/widgets/issues/7/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/7/timeline?per_page=30&page=1",
         vec![json_response(503, "{}"), json_response(200, "[]")],
     );
 
@@ -438,7 +440,7 @@ fn cached_snapshot_survives_transient_error_but_clears_on_missing_or_account_swi
         ],
     );
     harness.transport.set(
-        "/repos/acme/widgets/issues/42/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
         vec![json_response(200, "[]")],
     );
 
@@ -549,10 +551,11 @@ fn attached_image_provider_receives_requests_from_issue_body_and_comments(cx: &m
         )],
     );
     harness.transport.set(
-        "/repos/acme/widgets/issues/77/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/77/timeline?per_page=30&page=1",
         vec![json_response(
             200,
             &json!([{
+                "event": "commented",
                 "id": 7701,
                 "user": { "id": 8, "login": "alice" },
                 "body": "Comment screenshot:\n\n![comment](https://example.com/comment.png)",
@@ -609,7 +612,7 @@ fn relative_markdown_link_in_issue_body_resolves_to_github_head_url(cx: &mut Tes
         )],
     );
     harness.transport.set(
-        "/repos/acme/widgets/issues/78/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/78/timeline?per_page=30&page=1",
         vec![json_response(200, "[]")],
     );
 
@@ -669,11 +672,12 @@ fn cached_comments_page_one_does_not_enable_live_append_before_revalidation(
     );
     // First call seeds cache with a next-page Link header; second call fails with 503.
     harness.transport.set(
-        "/repos/acme/widgets/issues/88/comments?per_page=30&page=1",
+        "/repos/acme/widgets/issues/88/timeline?per_page=30&page=1",
         vec![
             response(
                 200,
                 &json!([{
+                    "event": "commented",
                     "id": 8801,
                     "user": { "id": 8, "login": "alice" },
                     "body": "Cached page 1 comment",
@@ -683,7 +687,7 @@ fn cached_comments_page_one_does_not_enable_live_append_before_revalidation(
                 .to_string(),
                 &[(
                     "link",
-                    r#"<https://api.github.com/repos/acme/widgets/issues/88/comments?per_page=30&page=2>; rel="next""#,
+                    r#"<https://api.github.com/repos/acme/widgets/issues/88/timeline?per_page=30&page=2>; rel="next""#,
                 )],
             ),
             json_response(503, "{}"),
