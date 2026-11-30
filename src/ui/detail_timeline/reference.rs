@@ -13,7 +13,7 @@ use super::TimelineNavigation;
 pub(super) fn render(
     id: &str,
     event: &TimelineEvent,
-    metadata: AnyElement,
+    metadata: gpui::Div,
     navigate: &impl Fn(TimelineNavigation) -> LinkCallback,
     cx: &App,
 ) -> AnyElement {
