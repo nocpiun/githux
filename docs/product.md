@@ -1,6 +1,6 @@
 # 产品约定
 
-更新：2026-11-26。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
+更新：2026-12-01。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
 
 “已确认”表示产品决定；“已合并”表示组件存在于 main；“正式接线”表示产品 binary 的实际路由使用它；“原生已验证”必须另有真实窗口证据。四者不能互相替代。当前合并基线、源码证据和剩余缺口见[开发路线图](roadmap.md#当前证据与下一步)。
 
@@ -77,7 +77,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 - 标签只用中性色表达状态：不显示彩色（含 focus 蓝色）描边，hover/active/按下也不出现；键盘焦点用中性文字色变化表达，不把非活动但聚焦的标签画成活动状态。
 - H6 其余进阶交互（专门的溢出菜单、固定标签、拖出新窗口、前进/后退历史、重启恢复、重复资源标签扩展）仍不在本轮范围。
 
-**右侧栏（已接入正式 Shell，待集成 `main` 视觉验收）。** 作为顶部应用标签的另一种切换方式，仅展示当前账户工作区已打开的页面，不发起额外网络请求。标签树最多两层：第一层是 `owner/repo` 仓库行或独立页面，仓库已打开的 Issue/PR 标签只缩进一级（仓库页内选中文件不生成标签）。顶部为仅图标视图栏，当前仅包含标签树。默认收起且宽度为零，不保留图标列、分隔缝或隐藏热区，开关固定在应用标签栏刷新右侧；宽屏推动内容，窄窗（含 880px 最小窗）浮层覆盖以保护正文可读宽度。详细契约与验证边界见[右侧栏说明](right-sidebar.md)。
+**右侧栏（已合入 `main` #156，待负责人视觉验收）。** 作为顶部应用标签的另一种切换方式，仅展示当前账户工作区已打开的页面，不发起额外网络请求。标签树最多两层：第一层是 `owner/repo` 仓库行或独立页面，仓库已打开的 Issue/PR 标签只缩进一级（仓库页内选中文件不生成标签）。顶部为仅图标视图栏，当前仅包含标签树。默认收起且宽度为零，不保留图标列、分隔缝或隐藏热区，开关固定在应用标签栏刷新右侧；宽屏推动内容，窄窗（含 880px 最小窗）浮层覆盖以保护正文可读宽度。详细契约与验证边界见[右侧栏说明](right-sidebar.md)。
 
 ## 页面
 
@@ -85,16 +85,16 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | --- | --- |
 | Home | 启动进入首页；左栏标题严格为 **Home**，展示最近参与且有更新的 Issues/PRs；右栏标题严格为 **Feed**，展示关注动态 |
 | Repository | 顶部仓库资料与横向内容 Tabs；下方左文件树、右文件查看器，默认 README，处理没有 README 的仓库 |
-| 仓库附加资料 | Releases、Contributors 统一放在资料后的紧凑摘要区；Languages 以页面底边比例色条展示，不另开右侧纵栏，也不恢复旧的顶部 Languages 组。首版摘要范围仅这三项。版本历史/详情与 Packages 包列表、版本浏览见[后续路线](roadmap.md#仓库与用户主页的后续功能)，不把摘要当成完整页面 |
-| Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和其他内容 Tabs。后续用户仓库列表按目标用户与登录身份单独读取，不以 Pinned/Popular 或账户侧栏替代 |
+| 仓库附加资料 | Releases、Contributors 统一放在资料后的紧凑摘要区；Languages 以页面底边比例色条展示，不另开右侧纵栏，也不恢复旧的顶部 Languages 组。首版摘要范围仅这三项。版本历史/详情与 Packages 包列表、版本浏览见[下一批](roadmap.md#下一批发布物与仓库发现)，不把摘要当成完整页面 |
+| Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和除 Overview 外的内容 Tabs。用户仓库列表（Repositories）作为单独规划的下一批按目标用户与登录身份读取，不以 Pinned/Popular 或账户侧栏替代；具体入口位置与范围在任务规格中确认，Stars、Followers 等仍分别定范围 |
 | Global Settings | 借鉴 Magpie 的分类与行式设置组织，具体分类布局与首批选项待定 |
 | Repository Settings | 首轮提供简单设置，风格与全局 Settings 一致，具体选项待定 |
-| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112）。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发布评论、提交评审与合并等写操作另定。 |
+| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112），并由 #124–#157 完成分页、标签身份、时间线、排版与右侧栏导航。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发布评论、提交评审与合并等写操作另定。 |
 | 仓库其他未设计 Tabs | 除单独规划的 Issues、PR 与 Settings 外，未设计的内容区仍留空，不添加“未实现”卡片 |
 
-留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页。
+留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页；用户仓库列表（Repositories）是已单列的后续路线，具体呈现位置另定，不恢复其他 Tabs。
 
-**截至 main `d217116`（2026-11-03），正式 [`app::pages`](../src/app/pages/mod.rs) 已把 Home/Feed、Profile Overview 与统一 RepositoryPage 挂到正式 Shell 路由；[`ui::home`](../src/ui/home/mod.rs)、[`ui::profile`](../src/ui/profile/mod.rs) 与 [`ui::repository`](../src/ui/repository/mod.rs) 既是可复用组件也是正式页面实现。** 仓库 Star/Unstar 已接入正式写路径（见 [仓库 Star](repository-star.md)），Fork 仍只有禁用入口。后续 Notifications 与全局 Issues/PR 已挂载，Settings 仍走过渡 Accounts 入口，见[共享文档索引](README.md#当前状态)。组件验收不自动代表整条产品路径已验收。
+**截至 main `a1ea0d9`（2026-12-01），正式 [`app::pages`](../src/app/pages/mod.rs) 已把 Home/Feed、Profile Overview、统一 RepositoryPage、Notifications、全局 Issues/PR 与 `SettingsView`（#116）挂到正式 Shell 路由；[`ui::home`](../src/ui/home/mod.rs)、[`ui::profile`](../src/ui/profile/mod.rs) 与 [`ui::repository`](../src/ui/repository/mod.rs) 既是可复用组件也是正式页面实现。** 仓库 Star/Unstar 已接入正式写路径（见 [仓库 Star](repository-star.md)），Fork 仍只有禁用入口。右侧栏已合入 main（#156），待负责人视觉验收。仓库 Releases Tab 与 Settings 内容区仍留空，Settings 公开分类仍只有 Accounts；Releases 详情、Profile Repositories 与 Packages 按[下一批](roadmap.md#下一批发布物与仓库发现)推进。组件验收不自动代表整条产品路径已验收。
 
 ### 设置过渡边界
 
