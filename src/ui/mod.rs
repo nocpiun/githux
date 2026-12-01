@@ -211,7 +211,6 @@ pub struct Shell {
     right_sidebar_smooth: scroll::Motion<gpui::ScrollHandle>,
     right_sidebar_bars: scroll::Bars,
     right_sidebar_resize_band: Option<gpui::Bounds<gpui::Pixels>>,
-    right_sidebar_panel_right: Option<gpui::Pixels>,
     /// Ends tab drags and scrollbar visibility when the window loses activation.
     _window_activation: Option<gpui::Subscription>,
 }
@@ -407,7 +406,6 @@ impl Shell {
             right_sidebar_bars: scroll::Bars::new(),
             right_sidebar_scroll,
             right_sidebar_resize_band: None,
-            right_sidebar_panel_right: None,
             workspace: Sessions::new(cx),
             pages: HashMap::new(),
             page_observers: HashMap::new(),
@@ -1520,7 +1518,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn island_inner_width(&self, window: &Window) -> f32 {
+    fn unpartitioned_island_inner_width(&self, window: &Window) -> f32 {
         (f32::from(window.viewport_size().width)
             - self.sidebar_state.frame.width
             - geometry::ISLAND_GAP
@@ -1534,8 +1532,8 @@ impl Shell {
             || window.focused(cx).as_ref() == Some(&self.right_sidebar_panel_focus);
         let now = cx.background_executor().now();
         let reduced = cx.theme().reduced_motion || cx.reduce_motion();
-        let island_w = self.island_inner_width(window);
-        self.right_sidebar.toggle(now, island_w, reduced);
+        let available = self.unpartitioned_island_inner_width(window);
+        self.right_sidebar.toggle(now, available, reduced);
         if !self.right_sidebar.open {
             self.right_sidebar_active.reset();
             self.right_sidebar_focused_row = None;
@@ -2646,9 +2644,6 @@ impl Shell {
             None
         };
 
-        let island_inner_width = self.island_inner_width(window);
-        let right_sidebar = self.right_sidebar_elements(island_inner_width, window, cx);
-
         let page_region = div()
             .debug_selector(|| "island-scroll-region".to_string())
             .relative()
@@ -2691,19 +2686,15 @@ impl Shell {
             })
             .children(settings_bar);
 
-        let mut island_body = div()
+        let island_body = div()
             .debug_selector(|| "island-body".to_string())
             .relative()
             .flex()
-            .flex_row()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .w_full()
             .child(page_region);
-        if let Some((panel, resize_handle)) = right_sidebar {
-            island_body = island_body.child(panel).child(resize_handle);
-        }
 
         let frame = div()
             .debug_selector(|| "island".to_string())
@@ -3229,10 +3220,10 @@ impl Render for Shell {
         if self.sidebar_state.sample_sash(now, reduced) {
             window.request_animation_frame();
         }
-        let island_inner_width = self.island_inner_width(window);
+        let available = self.unpartitioned_island_inner_width(window);
         if self
             .right_sidebar
-            .sample(cx.background_executor().now(), island_inner_width, reduced)
+            .sample(cx.background_executor().now(), available, reduced)
         {
             window.request_animation_frame();
         }
@@ -3362,6 +3353,9 @@ impl Render for Shell {
         let sidebar = self.sidebar(window, cx);
         let divider = self.sidebar_divider(window, cx);
         let island = self.island(window, cx);
+        let (right_sidebar, right_sash) = self
+            .right_sidebar_elements(window, cx)
+            .map_or((None, None), |(panel, sash)| (Some(panel), sash));
         let palette = self.palette(cx);
 
         // Closing the palette puts focus back on the search entry, never on a card that left the
@@ -3460,22 +3454,15 @@ impl Render for Shell {
                                     {
                                         return;
                                     }
-                                    let panel_right = shell
-                                        .right_sidebar_panel_right
-                                        .map(f32::from)
-                                        .unwrap_or_else(|| {
-                                            f32::from(window.viewport_size().width)
-                                                - geometry::ISLAND_INSET
-                                                - geometry::ISLAND_BORDER_WIDTH
-                                        });
+                                    let panel_right = f32::from(window.viewport_size().width);
                                     let hovered = shell
                                         .right_sidebar_resize_band
                                         .is_some_and(|band| band.contains(&event.event.position));
-                                    let island_w = shell.island_inner_width(window);
+                                    let available = shell.unpartitioned_island_inner_width(window);
                                     shell.right_sidebar.resize_pointer_at(
                                         f32::from(event.event.position.x),
                                         panel_right,
-                                        island_w,
+                                        available,
                                         hovered,
                                         cx.background_executor().now(),
                                         cx.theme().reduced_motion || cx.reduce_motion(),
@@ -3529,7 +3516,9 @@ impl Render for Shell {
                                     .pl(px(geometry::ISLAND_GAP))
                                     .child(island),
                             )
-                            .child(divider),
+                            .children(right_sidebar)
+                            .child(divider)
+                            .children(right_sash),
                     )
                     .children(palette),
             )
