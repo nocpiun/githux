@@ -385,6 +385,46 @@ impl RepositorySession {
         .await
     }
 
+    /// Full repository overview metadata, including the actual license file URL.
+    pub async fn repository_summary(
+        &self,
+        locator: RepositoryLocator,
+        limits: &RepositoryLimits,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<RepositoryDetails>, RepositoryError> {
+        self.read(cancel, async move |pat, cancel| {
+            github::repository::fetch_repository_with_metadata(
+                &self.service.client,
+                &pat,
+                &locator,
+                limits,
+                None,
+                cancel,
+            )
+            .await
+            .and_then(|(details, _)| {
+                details.ok_or_else(|| {
+                    github::repository::invalid_response(
+                        "unexpected conditional repository response",
+                    )
+                })
+            })
+        })
+        .await
+    }
+
+    /// The public web read uses the session's transport without requesting a credential.
+    pub(crate) async fn public_dependents(
+        &self,
+        locator: &RepositoryLocator,
+        cancel: CancellationToken,
+    ) -> github::dependents::Dependents {
+        if !self.verify() {
+            return github::dependents::Dependents::Unavailable;
+        }
+        github::dependents::read(&self.service.client, locator, cancel).await
+    }
+
     pub async fn branches(
         &self,
         repository: &RepositoryIdentity,

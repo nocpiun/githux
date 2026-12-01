@@ -38,6 +38,144 @@ fn ready(
     panic!("overview did not settle")
 }
 #[gpui::test]
+fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = ready(cx, Scene::OverviewLong);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let sink = opened.clone();
+    page.update(cx, |page, _| {
+        page.on_action(Rc::new(move |action, _, _| {
+            if let PageAction::OpenExternal(url) = action {
+                sink.lock().unwrap().push(url);
+            }
+        }));
+    });
+    let bounds = |cx: &mut gpui::VisualTestContext, id: &'static str| cx.debug_bounds(id).unwrap();
+    for width in [1240., 560.] {
+        cx.simulate_resize(gpui::size(px(width), px(620.)));
+        frames(cx);
+        let header = bounds(cx, "repository-header");
+        let website = bounds(cx, "repository-website-row");
+        let topics = bounds(cx, "repository-topics-row");
+        let overview = bounds(cx, "repository-overview");
+        let tabs = bounds(cx, "repository-tabs");
+        assert!(header.bottom() <= website.top());
+        assert!(website.bottom() <= topics.top() && website.top() < topics.top());
+        assert!(topics.bottom() <= overview.top() && overview.bottom() <= tabs.top());
+        let commits = bounds(cx, "overview-commits");
+        let releases = bounds(cx, "overview-releases");
+        assert_eq!(commits.left(), overview.left());
+        assert!(commits.top() < releases.top() || commits.right() <= releases.left());
+        assert!(bounds(cx, "repository-branch").right() <= tabs.right());
+        let a = bounds(cx, "overview-dependent-avatar-cloverx-id");
+        let b = bounds(cx, "overview-dependent-avatar-fifacollection71-cell");
+        let row = bounds(cx, "overview-dependents-row");
+        assert_eq!(a.top(), b.top());
+        assert!(row.left() <= a.left() && a.right() <= b.left() && b.right() <= row.right());
+    }
+    let topics = bounds(cx, "repository-topics-row");
+    let first = bounds(cx, "repository-topic-accounting");
+    let last = bounds(cx, "repository-topic-small-business-accounting");
+    assert!(first.top() < last.top());
+    assert!(last.right() <= topics.right() && last.bottom() <= topics.bottom());
+    for selector in [
+        "repository-website",
+        "repository-topic-accounting",
+        "overview-license-link",
+        "overview-dependent-cloverx-id",
+        "overview-dependent-fifacollection71-cell",
+        "overview-used-by-link",
+    ] {
+        let target = bounds(cx, selector).center();
+        cx.simulate_click(target, Modifiers::none());
+    }
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [
+            "https://example.invalid/projects/ledger",
+            "https://github.com/topics/accounting",
+            "https://github.com/octo/ledger/blob/main/legal/LICENSE.md",
+            "https://github.com/cloverx-id/luminamoon",
+            "https://github.com/fifacollection71-cell/rufy-linux",
+            "https://github.com/octo/ledger/network/dependents",
+            "https://github.com/octo/ledger/network/dependents",
+        ]
+    );
+    assert_eq!(fixture.transport.count("/license"), 1);
+    assert_eq!(fixture.transport.count("/network/dependents"), 1);
+    assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 2);
+    assert_eq!(fixture.transport.count("/luminamoon"), 0);
+    assert!(fixture.transport.mismatches().is_empty());
+
+    // The summary remains readable when only the license resource is forbidden.
+    // Unsafe metadata and Used by for a private repo all disappear on refresh.
+    fixture.switch_scene(Scene::OverviewError);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
+    assert!(page.read_with(cx, |page, _| page.details().is_some()));
+    assert_eq!(fixture.transport.count("/license"), 1);
+    assert_eq!(fixture.transport.count("/network/dependents"), 0);
+    for selector in [
+        "repository-title-links",
+        "overview-license",
+        "overview-used-by",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+
+    fixture.switch_scene(Scene::Normal);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
+    assert_eq!(fixture.transport.count("/license"), 0);
+    assert!(cx.debug_bounds("repository-title-links").is_none());
+
+    for (scene, visible_row, absent_row, empty) in [
+        (
+            Scene::OverviewNoDependents,
+            "repository-website-row",
+            "repository-topics-row",
+            true,
+        ),
+        (
+            Scene::LatestUnavailable,
+            "repository-topics-row",
+            "repository-website-row",
+            false,
+        ),
+    ] {
+        fixture.switch_scene(scene);
+        page.update(cx, |page, cx| page.refresh_repository(cx));
+        settle(&page, cx, |page| {
+            !page.is_refreshing() && !page.star_is_busy()
+        });
+        assert!(cx.debug_bounds(visible_row).is_some());
+        assert!(cx.debug_bounds(absent_row).is_none());
+        assert!(cx.debug_bounds("overview-used-by-link").is_some());
+        assert!(
+            cx.debug_bounds("overview-dependent-avatar-cloverx-id")
+                .is_none()
+        );
+        page.read_with(cx, |page, _| {
+            use super::super::dependents::Observation;
+            assert!(match &page.extras.dependents.value {
+                Observation::Empty => empty,
+                Observation::Unavailable => !empty,
+                Observation::Owners(_) => false,
+            });
+        });
+        assert_eq!(fixture.transport.count("/network/dependents"), 1);
+        assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 0);
+    }
+}
+
+#[gpui::test]
 fn overview_reads_once_and_branch_changes_keep_the_embedded_entity(cx: &mut TestAppContext) {
     let (fixture, page, cx) = ready(cx, Scene::Normal);
     let overview = page.read_with(cx, |p, _| p.overview().unwrap().clone());

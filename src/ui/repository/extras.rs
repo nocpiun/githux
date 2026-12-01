@@ -70,6 +70,7 @@ struct CountsReply {
 #[derive(Default)]
 pub(super) struct Extras {
     pub view: Option<Entity<RepositoryOverview>>,
+    pub(super) dependents: super::dependents::State,
     session: Option<PageReadSession>,
     cached: Option<CachedPageReadSession>,
     binding: Option<OverviewBinding>,
@@ -91,6 +92,7 @@ impl Extras {
     /// Cancel one read pass while retaining the same authorized displayed overview and binding.
     pub fn cancel_reads(&mut self) {
         self.interruption = None;
+        self.dependents.cancel();
         for (index, work) in self.work.iter_mut().enumerate() {
             if let Some(work) = work.take() {
                 work.source.cancel();
@@ -107,6 +109,7 @@ impl Extras {
 
     pub fn stop(&mut self) {
         self.cancel_reads();
+        self.dependents = Default::default();
         self.counts = None;
         self.counts_historical = false;
         self.displayed_authorization = None;
@@ -119,7 +122,9 @@ impl Extras {
     /// Whether any overview section (Releases, Latest, Contributors, Languages) or OPEN
     /// Issues/PR count read is currently in flight.
     pub(super) fn has_in_flight(&self) -> bool {
-        self.counts_work.is_some() || self.work.iter().any(Option::is_some)
+        self.dependents.busy()
+            || self.counts_work.is_some()
+            || self.work.iter().any(Option::is_some)
     }
 
     /// Whether the displayed overview's own cache authorization is still current.
@@ -184,6 +189,7 @@ impl RepositoryPage {
             // Keep the token belonging to the retained values. A new read cannot re-authorize
             // an older displayed section by swapping its invalidation token.
             let authorization = self.extras.displayed_authorization.clone();
+            self.start_dependents(offline_only || preliminary);
             self.read_counts(offline_only, authorization.clone());
             for endpoint in Endpoint::ALL {
                 self.read_extra(
@@ -212,6 +218,12 @@ impl RepositoryPage {
         let commits = self.commit_summary();
         view.update(cx, |view, cx| {
             view.set_commit_summary(commits, cx);
+            let summary_owner = owner.clone();
+            view.set_additional_groups(std::rc::Rc::new(move |cx| {
+                summary_owner.upgrade().map_or_else(Vec::new, |page| {
+                    super::metadata::summary_groups(page.read(cx), &summary_owner, cx)
+                })
+            }));
             view.on_action(std::rc::Rc::new(move |action, window, cx| {
                 let owner = owner.clone();
                 window.defer(cx, move |window, cx| {
@@ -273,6 +285,7 @@ impl RepositoryPage {
         // retained while the values it produces are displayed.
         let authorization = self.current_authorization(repository.id());
         self.extras.displayed_authorization = authorization.clone();
+        self.start_dependents(offline_only || preliminary);
         self.read_counts(offline_only, authorization.clone());
         for endpoint in Endpoint::ALL {
             self.read_extra(
@@ -495,6 +508,7 @@ impl RepositoryPage {
     }
 
     pub(super) fn drain_overview(&mut self, cx: &mut Context<Self>) {
+        self.drain_dependents(cx);
         let mut completed = false;
         let counts: Vec<_> = self
             .extras

@@ -24,7 +24,7 @@ use std::sync::Mutex;
 
 use crate::network::cancel::CancellationToken;
 use crate::network::transport::{
-    HttpRequest, HttpResponse, Transport, TransportError, json_response,
+    HttpBytesResponse, HttpRequest, HttpResponse, Transport, TransportError, json_response,
 };
 
 /// What the preview/mounting code asks the fixture to demonstrate.
@@ -61,6 +61,7 @@ pub enum Scene {
     OverviewError,
     OverviewZero,
     OverviewLong,
+    OverviewNoDependents,
     LatestUnavailable,
     ReleasesFailure,
     ReadmeParagraphEnd,
@@ -98,7 +99,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene the preview toolbar offers, in display order.
-    pub const ALL: [Scene; 38] = [
+    pub const ALL: [Scene; 39] = [
         Scene::Normal,
         Scene::EmptyRepository,
         Scene::ReadmeUncertain,
@@ -117,6 +118,7 @@ impl Scene {
         Scene::OverviewError,
         Scene::OverviewZero,
         Scene::OverviewLong,
+        Scene::OverviewNoDependents,
         Scene::LatestUnavailable,
         Scene::ReleasesFailure,
         Scene::ReadmeParagraphEnd,
@@ -146,6 +148,7 @@ impl Scene {
             Scene::OverviewError => "Overview error",
             Scene::OverviewZero => "Overview zero",
             Scene::OverviewLong => "Overview long",
+            Scene::OverviewNoDependents => "No dependents",
             Scene::LatestUnavailable => "Latest unavailable",
             Scene::ReleasesFailure => "Releases failure",
             Scene::ReadmeParagraphEnd => "README paragraph end",
@@ -196,6 +199,9 @@ impl Scene {
             }
             Scene::OverviewZero => {
                 "No latest observed, no contributors and zero language bytes; no distribution is invented."
+            }
+            Scene::OverviewNoDependents => {
+                "Public repository with a website and no visible dependents."
             }
             Scene::OverviewLong => {
                 "Long version, many contributors and languages stay in the bounded compact strip."
@@ -548,6 +554,20 @@ impl FixtureTransport {
         let scene = self.scene();
         let url = &request.url;
         self.record(url);
+        if url == "https://github.com/octo/ledger/network/dependents" {
+            let body = match scene {
+                Scene::OverviewLong => Some(DEPENDENTS_HTML),
+                Scene::OverviewNoDependents => Some(NO_DEPENDENTS_HTML),
+                Scene::LatestUnavailable if anonymous(request) => {
+                    return Ok(json_response(403, "{}"));
+                }
+                _ => None,
+            };
+            return Ok(match body {
+                Some(body) if anonymous(request) => json_response(200, body),
+                _ => self.mismatch(url),
+            });
+        }
         if split_url(url).is_some_and(|(path, _)| path == "/user/starred/octo/ledger") {
             return self.answer_star(request, scene);
         }
@@ -669,6 +689,11 @@ impl FixtureTransport {
                 Ok(json_response(503, "{}"))
             }
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
+            "/license" if scene == Scene::OverviewLong => Ok(json_response(
+                200,
+                r#"{"html_url":"https://github.com/octo/ledger/blob/main/legal/LICENSE.md"}"#,
+            )),
+            "/license" if scene == Scene::OverviewError => Ok(json_response(403, "{}")),
             "/branches" => Ok(self.branches(scene, url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
             "/releases" | "/releases/latest" | "/contributors" | "/languages" => {
@@ -1486,6 +1511,51 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
 }
 
 impl Transport for FixtureTransport {
+    fn execute_bytes_bounded<'a>(
+        &'a self,
+        request: HttpRequest,
+        cancel: CancellationToken,
+        max_body_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpBytesResponse, TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            self.record(&request.url);
+            let color = match (anonymous(&request), request.url.as_str()) {
+                (true, "https://avatars.githubusercontent.com/u/330458045?s=40&v=4") => {
+                    [30, 138, 78, 255]
+                }
+                (true, "https://avatars.githubusercontent.com/u/230757888?s=40&v=4") => {
+                    [25, 88, 146, 255]
+                }
+                _ => {
+                    let response = self.mismatch(&request.url);
+                    return Ok(HttpBytesResponse {
+                        status: response.status,
+                        headers: response.headers,
+                        body: response.body.into_bytes(),
+                    });
+                }
+            };
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(12, 12, image::Rgba(color))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .expect("fixture PNG");
+            let body = bytes.into_inner();
+            if body.len() > max_body_bytes {
+                return Err(TransportError::ResponseTooLarge {
+                    limit: max_body_bytes,
+                });
+            }
+            Ok(HttpBytesResponse {
+                status: 200,
+                headers: Vec::new(),
+                body,
+            })
+        })
+    }
+
     fn execute<'a>(
         &'a self,
         request: HttpRequest,
@@ -1752,8 +1822,8 @@ fn long_tree_entries() -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn details_body(_scene: Scene) -> serde_json::Value {
-    serde_json::json!({
+fn details_body(scene: Scene) -> serde_json::Value {
+    let mut details = serde_json::json!({
         "id": 42,
         "name": NAME,
         "owner": { "id": 7, "login": OWNER },
@@ -1771,8 +1841,76 @@ fn details_body(_scene: Scene) -> serde_json::Value {
         "html_url": "https://example.invalid/octo/ledger",
         "clone_url": "https://example.invalid/octo/ledger.git",
         "pushed_at": "2026-10-20T10:00:00Z"
+    });
+    if scene == Scene::OverviewLong {
+        details["private"] = false.into();
+        details["visibility"] = "public".into();
+        details["homepage"] = "https://example.invalid/projects/ledger".into();
+        details["topics"] = serde_json::json!([
+            "accounting",
+            "double-entry-bookkeeping",
+            "journal-entries",
+            "ledgers",
+            "open-source-accounting",
+            "personal-finance",
+            "rust",
+            "small-business-accounting",
+        ]);
+        details["license"] = serde_json::json!({"name": "MIT License"});
+    }
+    if scene == Scene::OverviewNoDependents {
+        details["private"] = false.into();
+        details["visibility"] = "public".into();
+        details["homepage"] = "https://example.invalid/projects/ledger".into();
+    }
+    if scene == Scene::LatestUnavailable {
+        details["private"] = false.into();
+        details["visibility"] = "public".into();
+        details["topics"] = serde_json::json!(["rust"]);
+    }
+    if scene == Scene::OverviewError {
+        details["homepage"] = "javascript:alert(1)".into();
+        details["topics"] = serde_json::json!(["../ledger"]);
+        details["license"] = serde_json::json!({"name": "MIT License"});
+    }
+    details
+}
+
+fn anonymous(request: &HttpRequest) -> bool {
+    !request.headers.iter().any(|(name, _)| {
+        ["Authorization", "Cookie", "Proxy-Authorization"]
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header))
     })
 }
+
+// Minimal document in the shape observed anonymously on Tokio's Dependents page.
+// The displayed repository is the fixture ledger. The two owner and repository pairs
+// come from the public sample. The photo responses are deterministic test PNGs.
+const DEPENDENTS_HTML: &str = r#"
+<div id="dependents">
+  <nav><a href="/octo/ledger/network/dependents" aria-current="page">Dependents</a></nav>
+  <a class="btn-link selected" href="/octo/ledger/network/dependents?dependent_type=REPOSITORY">620,129 Repositories</a>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar mr-2" src="https://avatars.githubusercontent.com/u/330458045?s=40&amp;v=4" alt="@cloverx-id">
+    <a data-hovercard-type="organization" href="/cloverx-id">cloverx-id</a> /
+    <a data-hovercard-type="repository" href="/cloverx-id/luminamoon">luminamoon</a>
+  </div>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar mr-2 avatar-user" src="https://avatars.githubusercontent.com/u/230757888?s=40&amp;v=4" alt="@fifacollection71-cell">
+    <a data-hovercard-type="user" href="/fifacollection71-cell">fifacollection71-cell</a> /
+    <a data-hovercard-type="repository" href="/fifacollection71-cell/rufy-linux">rufy-linux</a>
+  </div>
+</div>
+"#;
+
+const NO_DEPENDENTS_HTML: &str = r#"
+<div id="dependents">
+  <nav><a href="/octo/ledger/network/dependents" aria-current="page">Dependents</a></nav>
+  <a class="btn-link selected" href="/octo/ledger/network/dependents?dependent_type=REPOSITORY">0 Repositories</a>
+  <h2 class="blankslate-heading">We haven’t found any dependents for this repository yet.</h2>
+</div>
+"#;
 
 fn huge_body() -> Vec<u8> {
     let mut bytes = Vec::with_capacity(3 * 1024 * 1024);

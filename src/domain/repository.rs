@@ -108,6 +108,8 @@ pub struct RepositoryDetails {
     pub identity: RepositoryIdentity,
     pub owner: RepoOwner,
     pub description: Option<String>,
+    /// Older snapshots predate these optional fields.
+    pub metadata: Option<Box<RepositoryMetadata>>,
     pub visibility: RepoVisibility,
     pub default_branch: Option<DynamicRef>,
     pub fork: bool,
@@ -121,6 +123,20 @@ pub struct RepositoryDetails {
     pub html_url: String,
     pub clone_url: Option<String>,
     pub pushed_at: Option<String>,
+}
+
+/// Optional metadata read alongside the repository summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryMetadata {
+    pub topics: Vec<String>,
+    pub homepage: Option<String>,
+    pub license: Option<RepositoryLicense>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryLicense {
+    pub name: String,
+    pub html_url: String,
 }
 
 /// Mutable reference. Slashes, spaces and Unicode are encoded as data.

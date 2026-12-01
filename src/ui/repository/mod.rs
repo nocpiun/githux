@@ -37,10 +37,12 @@
 
 #![allow(dead_code)]
 
+mod dependents;
 mod extras;
 mod history;
 mod issues;
 mod locator_index;
+mod metadata;
 mod navigation;
 mod page_tabs;
 mod pulls;
@@ -3186,7 +3188,14 @@ impl RepositoryPage {
                     let outcome = result.expect("checked Ok");
                     self.star.observed = Some(outcome.observation.state);
                     match outcome.summary {
-                        Ok(details) => {
+                        Ok(mut details) => {
+                            if let Some(previous) = &mut self.details
+                                && previous.identity == details.identity
+                            {
+                                // Star refreshes the ordinary summary. Overview metadata has
+                                // its own read lifecycle, including the license resource.
+                                details.metadata = previous.metadata.take();
+                            }
                             self.details = Some(details);
                             self.star.phase = StarPhase::Ready;
                         }
@@ -3733,7 +3742,7 @@ async fn run_job(
                         Err(RepositoryCacheError::Online(RepositoryError::InvalidResponse {
                             ..
                         })) if mode != RepositoryCacheMode::OfflineOnly => plain
-                            .repository(locator.clone(), &limits.repository, cancel)
+                            .repository_summary(locator.clone(), &limits.repository, cancel)
                             .await
                             .map(|Scoped { value, .. }| (value, None))
                             .map_err(|error| PageError::from_repository(&error)),
@@ -3767,7 +3776,7 @@ async fn run_job(
                     Err(error) => Err(PageError::from_repository(&error)),
                 },
                 _ => plain
-                    .repository(locator.clone(), &limits.repository, cancel)
+                    .repository_summary(locator.clone(), &limits.repository, cancel)
                     .await
                     .map(|Scoped { value, .. }| (value, None))
                     .map_err(|error| PageError::from_repository(&error)),

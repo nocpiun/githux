@@ -4,7 +4,7 @@
 
 ## 已确认的展示
 
-Commits、Releases、Contributors 是一个横向自然高度摘要条，嵌在仓库 identity/description **之后、内容 tabs 之前**。在正式仓库页，首项 Commits 打开[仓库提交历史](repository-browser.md#仓库提交历史)。桌面各组按内容从左紧凑排列，组间约32px，取消等宽flex-grow；长版本组宽度有界，窄窗口自然换行。无独立卡框、固定半窗高度、最小高度占位、内部滚动、常驻刷新图标、Notes/Open 按钮或 popover。沿用 Ely palette、Noto Sans / Google Sans Code。下方 Code 阅读区保持主导。
+Commits、Releases、Contributors 和适用的仓库元数据组使用同一条横向自然高度摘要，嵌在仓库 identity/description 与网站、Topics **之后、内容 tabs 之前**。在正式仓库页，首项 Commits 打开[仓库提交历史](repository-browser.md#仓库提交历史)。沿用 Ely palette、Noto Sans / Google Sans Code。桌面各组按内容从左紧凑排列，组间约32px，取消等宽flex-grow。长版本组宽度有界，窄窗口自然换行。摘要区无独立卡框、固定半窗高度、最小高度占位、内部滚动、常驻刷新图标、内嵌历史列表、Notes/Open 按钮或 popover。下方 Code 阅读区保持主导。
 
 - **Commits**：首项沿用 Releases、Contributors 的摘要外壳、标题字重、数量胶囊和有界正文行。数量是当前 ref 的完整提交数，正文显示该次读取的首条提交标题与短 SHA。缓存保留来源，确认空时显示 `0`，未知和失败不展示数量。整项可用鼠标和键盘打开原生提交历史。
 - Releases：正式概览的 **正常读取是有界 metadata 投影**（GraphQL `repository.releases(first:1){totalCount}` + `latestRelease`），不再是整份 REST Release 列表；标题计数来自 GitHub 自己的 `totalCount`（本次授权可见的 Release 总数），因此一个 Release 正文/资产超过 REST 单响应上限时仍能得到准确计数与版本，重开/刷新也不会重复已知过大的传输。宿主可另以 `ReleasesData::new(list, latest)` 提供完整 REST list（含旧版本离线快照回放），此时计数只取“完整且成功”的 list 长度、Partial 不显示伪精确总数。两种来源都只显示一个有值的 version（Tag图标+link），可信latest旁为公共Success Outline胶囊Latest；保留 draft/prerelease 且不冒充稳定Latest，不从列表排序推断 latest，不重复版本、名称、正文。无 latest 时显示中性 `No latest release`；最近一次读取失败时只显示 warning/说明图标，不把 404 或零计数当成失败。宿主可为对应 release ID 提供相对日期；组件不制造时钟或日期。
@@ -14,6 +14,15 @@ Commits、Releases、Contributors 是一个横向自然高度摘要条，嵌在�
 - 每段状态和失败独立，Ready 不带刷新 chrome。可能好转的失败原位 Retry 发出该段的 scoped Refresh（Releases 重读那一次有界摘要，不重读整份列表）；固定上限导致的 `Unavailable` 不提供无意义的重试，只保留可访问的解释；权威拒绝 `Denied` 不保留旧值、也不假装可以点一下就好。Languages 只保留内部真实失败与 Refresh 能力，无常驻文案；不会触发 HTTP、URL opener 或图像下载。
 - **缓存提示（2026-11-18 返工，2026-11-29 摘要路径）**：历史来源与当前请求失败分开保存。正常缓存首帧及后台验证静默；对应请求失败时在保留的内容旁显示分区 Retry。有历史来源的旧值同时显示 `Cached` 与可用的相对同步时间。此前成功显示的在线值在瞬态错误后保留，并显示对应 Retry。Releases 摘要与 Contributors、Languages 各自独立记录，任一失败不能把成功兄弟分区标为缓存。可重试的传输失败保留可用旧值。历史版本仍可浏览，`Latest` 和精确计数随下一次成功验证恢复。权威拒绝（`Denied`）替换旧值，不让被拒绝内容继续显示；固定上限（`Unavailable`）显示未知并只给解释，不提供重复失败的重试。真实无值失败提供 Retry、不报 Cached；确认零的 Releases 仍整组隐藏。换绑定清除失败记录；宿主始终在发布前校验账户/请求/授权，来源 provenance 不因静默 UI 改成 fresh。旧版本持久化的完整 list/latest 快照在离线时仍按历史值回放（带来源时间），新读取只写有界摘要。
 - 后续 Packages、Environments 等摘要块沿用同一规则：只在成功且完整地确认“没有内容”时整段省略（标题与间距一并省略），包括缓存/历史快照首帧，不能先画空壳再随刷新消失；未知/加载/失败/部分结果与非空快照继续显示各自的加载、重试或新鲜度入口。本轮只实现 Releases；Packages/Environments 本身仍未实现，本节不是实现授权。
+
+## 仓库元数据链接
+
+仓库名称与描述下方、摘要组上方依次是网站行和 Topics 行。两行在任何宽度都分开，Topics 自然换行。空值或无效值省略对应行。仓库摘要 `GET /repos/{owner}/{repo}` 提供 `homepage`、`topics` 和检测到的许可证名称。网站只接收带主机、无用户信息的绝对 HTTP(S) URL，Topic 链接打开 `https://github.com/topics/{topic}`。
+
+- **License** 在 GitHub 检测到许可证时，读取同仓库的 `GET /repos/{owner}/{repo}/license`，使用返回的 `html_url` 打开默认分支中的实际许可证文件。文件不可见或位置无效时省略该组。 [GitHub Licenses REST API](https://docs.github.com/en/rest/licenses/licenses#get-the-license-for-a-repository)
+- **Used by** 对公开仓库无凭据读取 `https://github.com/{owner}/{repo}/network/dependents` 的第一页。只接受当前仓库 Dependents 页面中同时包含真实 owner 头像与对应 `owner/repo` 链接的入向依赖记录。按 owner 去重，最多显示五个头像，单击头像打开该下游仓库，提示显示其完整名称。`View` 打开当前仓库的 Dependents 页。页面的近似总数不会用作精确计数或溢出数。仅当上游同时确认零个仓库与明确的空态时显示 `No dependents`。离线、403/404、无法识别网页时提供无数字的 `Dependents` 链接，私有与内部仓库省略整组。单个头像加载失败时保留该真实 owner 的首字母。 [GitHub Dependency Graph](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependency-graph#dependents-and-used-by-data)
+
+网站、Topic、License 和 Used by 通过现有外链动作交给系统浏览器。Used by 的网页与头像只使用 GitHub HTTPS 网页和头像源，沿用传输层的同源重定向限制。网页上限 1 MiB，单张头像上限 128 KiB，两阶段各有五秒读取预算。头像在后台验证并转换为有界静态图片。观察值只保留在当前账户和仓库的 overview 状态，刷新重新读取，离线快照不发起这类请求，换绑或撤权后清除。其他元数据随仓库详情快照回放和刷新，旧格式仍可读，并在下一次在线读取时补齐字段。许可证文件有独立的变化周期，含许可证读取的摘要不会使用单独的仓库 ETag 来验证两份响应。两份 API 响应的缓存指令都适用。
 
 ## 复用与自然高度嵌入
 
