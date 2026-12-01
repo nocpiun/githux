@@ -16,12 +16,12 @@ Releases、Contributors 和适用的仓库元数据组使用同一条横向自�
 
 ## 仓库元数据链接
 
-仓库名称与描述下方、摘要组上方是可换行的网站和 Topics。仓库摘要 `GET /repos/{owner}/{repo}` 提供 `homepage`、`topics` 和检测到的许可证名称。网站只接收带主机、无用户信息的绝对 HTTP(S) URL；Topic 链接打开 `https://github.com/topics/{topic}`。空值或无效值整项省略。
+仓库名称与描述下方、摘要组上方依次是网站行和 Topics 行。两行在任何宽度都分开，Topics 自然换行。空值或无效值省略对应行。仓库摘要 `GET /repos/{owner}/{repo}` 提供 `homepage`、`topics` 和检测到的许可证名称。网站只接收带主机、无用户信息的绝对 HTTP(S) URL，Topic 链接打开 `https://github.com/topics/{topic}`。
 
 - **License** 在 GitHub 检测到许可证时，读取同仓库的 `GET /repos/{owner}/{repo}/license`，使用返回的 `html_url` 打开默认分支中的实际许可证文件。文件不可见或位置无效时省略该组。 [GitHub Licenses REST API](https://docs.github.com/en/rest/licenses/licenses#get-the-license-for-a-repository)
-- **Used by** 对公开仓库打开 `https://github.com/{owner}/{repo}/network/dependents`，由 GitHub 展示可见的入向依赖。公开 REST/GraphQL API 没有文档化的仓库 dependents 总数，因此只提供 `Dependents` 入口。计数未知时不显示数字。GitHub 的 dependents 数据仅面向公开仓库，所以 Private/Internal 仓库省略该组。 [GitHub Dependency Graph](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependency-graph#dependents-and-used-by-data)
+- **Used by** 对公开仓库无凭据读取 `https://github.com/{owner}/{repo}/network/dependents` 的第一页。只接受当前仓库 Dependents 页面中同时包含真实 owner 头像与对应 `owner/repo` 链接的入向依赖记录。按 owner 去重，最多显示五个头像，单击头像打开该下游仓库，提示显示其完整名称。`View` 打开当前仓库的 Dependents 页。页面的近似总数不会用作精确计数或溢出数。仅当上游同时确认零个仓库与明确的空态时显示 `No dependents`。离线、403/404、无法识别网页时提供无数字的 `Dependents` 链接，私有与内部仓库省略整组。单个头像加载失败时保留该真实 owner 的首字母。 [GitHub Dependency Graph](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependency-graph#dependents-and-used-by-data)
 
-网站、Topic、License 和 Used by 通过现有外链动作交给系统浏览器。应用凭据仅用于 GitHub API 读取。元数据随仓库详情快照回放和刷新，旧格式仍可读，并在下一次在线读取时补齐字段。许可证文件有独立的变化周期，含许可证读取的摘要不会使用单独的仓库 ETag 来验证两份响应。两份响应的缓存指令都适用。
+网站、Topic、License 和 Used by 通过现有外链动作交给系统浏览器。Used by 的网页与头像只使用 GitHub HTTPS 网页和头像源，沿用传输层的同源重定向限制。网页上限 1 MiB，单张头像上限 128 KiB，两阶段各有五秒读取预算。头像在后台验证并转换为有界静态图片。观察值只保留在当前账户和仓库的 overview 状态，刷新重新读取，离线快照不发起这类请求，换绑或撤权后清除。其他元数据随仓库详情快照回放和刷新，旧格式仍可读，并在下一次在线读取时补齐字段。许可证文件有独立的变化周期，含许可证读取的摘要不会使用单独的仓库 ETag 来验证两份响应。两份 API 响应的缓存指令都适用。
 
 ## 复用与自然高度嵌入
 

@@ -21,6 +21,7 @@
 pub mod blob;
 pub mod branches;
 pub mod client;
+pub(crate) mod dependents;
 pub mod error;
 pub mod headers;
 pub mod home;

@@ -396,6 +396,18 @@ impl RepositorySession {
         .await
     }
 
+    /// The public web read uses the session's transport without requesting a credential.
+    pub(crate) async fn public_dependents(
+        &self,
+        locator: &RepositoryLocator,
+        cancel: CancellationToken,
+    ) -> github::dependents::Dependents {
+        if !self.verify() {
+            return github::dependents::Dependents::Unavailable;
+        }
+        github::dependents::read(&self.service.client, locator, cancel).await
+    }
+
     pub async fn branches(
         &self,
         repository: &RepositoryIdentity,

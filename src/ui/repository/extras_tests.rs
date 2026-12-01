@@ -40,7 +40,9 @@ fn ready(
 #[gpui::test]
 fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContext) {
     let (fixture, page, cx) = ready(cx, Scene::OverviewLong);
-    settle(&page, cx, |page| !page.star_is_busy());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
     let opened = Arc::new(Mutex::new(Vec::new()));
     let sink = opened.clone();
     page.update(cx, |page, _| {
@@ -50,24 +52,36 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
             }
         }));
     });
-    cx.simulate_resize(gpui::size(px(560.), px(620.)));
-    frames(cx);
     let bounds = |cx: &mut gpui::VisualTestContext, id: &'static str| cx.debug_bounds(id).unwrap();
-    let header = bounds(cx, "repository-header");
-    let links = bounds(cx, "repository-title-links");
-    let overview = bounds(cx, "repository-overview");
-    let tabs = bounds(cx, "repository-tabs");
-    assert!(header.bottom() <= links.top() && links.bottom() <= overview.top());
-    assert!(overview.bottom() <= tabs.top());
-    assert!(bounds(cx, "repository-branch").right() <= tabs.right());
+    for width in [1240., 560.] {
+        cx.simulate_resize(gpui::size(px(width), px(620.)));
+        frames(cx);
+        let header = bounds(cx, "repository-header");
+        let website = bounds(cx, "repository-website-row");
+        let topics = bounds(cx, "repository-topics-row");
+        let overview = bounds(cx, "repository-overview");
+        let tabs = bounds(cx, "repository-tabs");
+        assert!(header.bottom() <= website.top());
+        assert!(website.bottom() <= topics.top() && website.top() < topics.top());
+        assert!(topics.bottom() <= overview.top() && overview.bottom() <= tabs.top());
+        assert!(bounds(cx, "repository-branch").right() <= tabs.right());
+        let a = bounds(cx, "overview-dependent-avatar-cloverx-id");
+        let b = bounds(cx, "overview-dependent-avatar-fifacollection71-cell");
+        let row = bounds(cx, "overview-dependents-row");
+        assert_eq!(a.top(), b.top());
+        assert!(row.left() <= a.left() && a.right() <= b.left() && b.right() <= row.right());
+    }
+    let topics = bounds(cx, "repository-topics-row");
     let first = bounds(cx, "repository-topic-accounting");
     let last = bounds(cx, "repository-topic-small-business-accounting");
     assert!(first.top() < last.top());
-    assert!(last.right() <= links.right() && last.bottom() <= links.bottom());
+    assert!(last.right() <= topics.right() && last.bottom() <= topics.bottom());
     for selector in [
         "repository-website",
         "repository-topic-accounting",
         "overview-license-link",
+        "overview-dependent-cloverx-id",
+        "overview-dependent-fifacollection71-cell",
         "overview-used-by-link",
     ] {
         let target = bounds(cx, selector).center();
@@ -80,12 +94,16 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
             "https://example.invalid/projects/ledger",
             "https://github.com/topics/accounting",
             "https://github.com/octo/ledger/blob/main/legal/LICENSE.md",
+            "https://github.com/cloverx-id/luminamoon",
+            "https://github.com/fifacollection71-cell/rufy-linux",
             "https://github.com/octo/ledger/network/dependents",
             "https://github.com/octo/ledger/network/dependents",
         ]
     );
     assert_eq!(fixture.transport.count("/license"), 1);
-    assert_eq!(fixture.transport.count("/network/dependents"), 0);
+    assert_eq!(fixture.transport.count("/network/dependents"), 1);
+    assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 2);
+    assert_eq!(fixture.transport.count("/luminamoon"), 0);
     assert!(fixture.transport.mismatches().is_empty());
 
     // The summary remains readable when only the license resource is forbidden.
@@ -97,6 +115,7 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
     });
     assert!(page.read_with(cx, |page, _| page.details().is_some()));
     assert_eq!(fixture.transport.count("/license"), 1);
+    assert_eq!(fixture.transport.count("/network/dependents"), 0);
     for selector in [
         "repository-title-links",
         "overview-license",
@@ -112,6 +131,44 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
     });
     assert_eq!(fixture.transport.count("/license"), 0);
     assert!(cx.debug_bounds("repository-title-links").is_none());
+
+    for (scene, visible_row, absent_row, empty) in [
+        (
+            Scene::OverviewNoDependents,
+            "repository-website-row",
+            "repository-topics-row",
+            true,
+        ),
+        (
+            Scene::LatestUnavailable,
+            "repository-topics-row",
+            "repository-website-row",
+            false,
+        ),
+    ] {
+        fixture.switch_scene(scene);
+        page.update(cx, |page, cx| page.refresh_repository(cx));
+        settle(&page, cx, |page| {
+            !page.is_refreshing() && !page.star_is_busy()
+        });
+        assert!(cx.debug_bounds(visible_row).is_some());
+        assert!(cx.debug_bounds(absent_row).is_none());
+        assert!(cx.debug_bounds("overview-used-by-link").is_some());
+        assert!(
+            cx.debug_bounds("overview-dependent-avatar-cloverx-id")
+                .is_none()
+        );
+        page.read_with(cx, |page, _| {
+            use super::super::dependents::Observation;
+            assert!(match &page.extras.dependents.value {
+                Observation::Empty => empty,
+                Observation::Unavailable => !empty,
+                Observation::Owners(_) => false,
+            });
+        });
+        assert_eq!(fixture.transport.count("/network/dependents"), 1);
+        assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 0);
+    }
 }
 
 #[gpui::test]

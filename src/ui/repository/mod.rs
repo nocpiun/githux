@@ -37,6 +37,7 @@
 
 #![allow(dead_code)]
 
+mod dependents;
 mod extras;
 mod issues;
 mod locator_index;

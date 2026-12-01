@@ -123,6 +123,7 @@ cargo metadata --locked --offline --format-version 1
 | `fast_image_resize` | 5.1.4 | MIT OR Apache-2.0 | 经 `githux-image-resize` path crate 编译进 binary | [`MIT`](../assets/licenses/fast_image_resize-5.1.4-license-mit.txt)、[`Apache-2.0`](../assets/licenses/fast_image_resize-5.1.4-license-apache.txt) |
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 | 编译进 binary | registry（`native-tls`/`http2`/`system-proxy`，关闭默认 feature） |
 | `rusqlite` | 0.37.0 | MIT | 编译进 binary | registry `LICENSE`；`bundled` 另含公有领域 SQLite，见 [`assets/licenses/sqlite-public-domain.txt`](../assets/licenses/sqlite-public-domain.txt) |
+| `scraper` | 0.27.0 | ISC | 编译进 binary，用于解析公开的 GitHub Dependents HTML | registry `LICENSE`，关闭默认 feature |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | 编译进 binary | registry |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | 编译进 binary | registry |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | 编译进 binary | registry |
