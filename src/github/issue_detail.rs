@@ -243,14 +243,54 @@ pub(crate) async fn fetch_repository_identity(
     })
 }
 
-/// Fetch one GitHub Issue by `(owner, repo, number)`.
-pub async fn fetch_issue(
+/// Fetch the kind of one work item using GitHub's shared Issue/PR number space.
+pub async fn fetch_work_item_kind(
+    client: &GitHubClient,
+    pat: &Pat,
+    locator: &IssueLocator,
+    cancel: CancellationToken,
+) -> Result<IssueResponse<crate::domain::work_item::WorkItemKind>, IssueDetailError> {
+    use crate::domain::work_item::WorkItemKind;
+
+    #[derive(Deserialize)]
+    struct KindFields {
+        number: u64,
+        repository_url: String,
+        pull_request: Option<serde_json::Map<String, serde_json::Value>>,
+    }
+
+    let response =
+        fetch_issue_response(client, pat, locator, &IssueDetailLimits::default(), cancel).await?;
+    let fields: KindFields =
+        serde_json::from_str(&response.body).map_err(|error| GitHubError::Parse {
+            message: error.to_string(),
+        })?;
+    let repository_path = format!("/repos/{}/{}", locator.owner(), locator.name());
+    if fields.number != locator.number()
+        || !github_url(&fields.repository_url, "api.github.com")
+            .is_some_and(|url| url.path().eq_ignore_ascii_case(&repository_path))
+    {
+        return Err(IssueDetailError::InvalidResponse {
+            message: "work item identity did not match the reference".into(),
+        });
+    }
+    Ok(IssueResponse {
+        value: if fields.pull_request.is_some() {
+            WorkItemKind::PullRequest
+        } else {
+            WorkItemKind::Issue
+        },
+        no_store: response_no_store(&response),
+    })
+}
+
+async fn fetch_issue_response(
     client: &GitHubClient,
     pat: &Pat,
     locator: &IssueLocator,
     limits: &IssueDetailLimits,
     cancel: CancellationToken,
-) -> Result<IssueResponse<IssueDetail>, IssueDetailError> {
+) -> Result<HttpResponse, IssueDetailError> {
     if limits.response_bytes == 0 {
         return Err(IssueDetailError::InvalidInput {
             field: "response limit",
@@ -279,7 +319,18 @@ pub async fn fetch_issue(
         .into());
     }
     check_http_status(&response)?;
+    Ok(response)
+}
 
+/// Fetch one GitHub Issue by `(owner, repo, number)`.
+pub async fn fetch_issue(
+    client: &GitHubClient,
+    pat: &Pat,
+    locator: &IssueLocator,
+    limits: &IssueDetailLimits,
+    cancel: CancellationToken,
+) -> Result<IssueResponse<IssueDetail>, IssueDetailError> {
+    let response = fetch_issue_response(client, pat, locator, limits, cancel).await?;
     let raw: RawIssue =
         serde_json::from_str(&response.body).map_err(|error| GitHubError::Parse {
             message: error.to_string(),

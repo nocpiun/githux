@@ -8,6 +8,24 @@
 //! protocols) are refused here and never reach the system opener.
 
 use super::ResourceContext;
+use crate::domain::issue_detail::IssueLocator;
+
+pub(super) const WORK_REFERENCE_SCHEME: &str = "work-reference:";
+
+pub(super) fn repository_reference(raw: &str) -> Option<(&str, &str)> {
+    let (owner, name) = raw.split_once('/')?;
+    // GitHub App bot logins cannot own repositories. Repository names allow
+    // dots and underscores as well as alphanumerics and hyphens.
+    mention_login(owner)?;
+    (!matches!(name, "" | "." | "..")
+        && name.len() <= 100
+        && name.bytes().all(is_repository_name_byte))
+    .then_some((owner, name))
+}
+
+pub(super) fn is_repository_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
 
 /// Why an address could not be turned into a safe target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +106,8 @@ pub enum LinkTarget {
     Repository(RepositoryLink),
     /// A GitHub user mention: open the in-app profile for this login.
     User { login: String },
+    /// A GitHub issue or pull request whose kind is resolved on activation.
+    WorkReference(IssueLocator),
     /// An absolute `http`/`https` address for the integration layer to open.
     External { url: String },
     /// A fragment on the current document. Anchor scrolling is not implemented
@@ -199,6 +219,20 @@ pub fn resolve(raw: &str, context: &ResourceContext) -> LinkTarget {
                 reason: RefusalReason::Scheme,
             },
         };
+    }
+    if let Some(reference) = url.strip_prefix(WORK_REFERENCE_SCHEME)
+        && let Some((repo, number)) = reference.split_once('#')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(number) = number.parse::<u64>()
+        && let Some((owner, name)) = if repo.is_empty() {
+            Some((context.owner(), context.name()))
+        } else {
+            repository_reference(repo)
+        }
+        && let Ok(locator) = IssueLocator::new(owner, name, number)
+    {
+        return LinkTarget::WorkReference(locator);
     }
     if url.starts_with("//") {
         return LinkTarget::Refused {

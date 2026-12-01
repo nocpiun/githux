@@ -57,6 +57,10 @@ pub enum IssueDetailAction {
         context: RepositoryReadContext,
         login: String,
     },
+    WorkReference {
+        context: RepositoryReadContext,
+        locator: IssueLocator,
+    },
     Reference {
         context: RepositoryReadContext,
         target: TimelineReferenceTarget,
@@ -724,7 +728,8 @@ impl IssueDetailView {
         let context_ok = match &action {
             IssueDetailAction::Repository { context, .. }
             | IssueDetailAction::Author { context, .. }
-            | IssueDetailAction::Reference { context, .. } => self.repos.is_current(context),
+            | IssueDetailAction::Reference { context, .. }
+            | IssueDetailAction::WorkReference { context, .. } => self.repos.is_current(context),
             IssueDetailAction::External(_) => true,
         };
         if context_ok && let Some(callback) = &self.on_action {
@@ -868,41 +873,30 @@ impl IssueDetailView {
                     owner.update(cx, |_, cx| cx.notify());
                 }
             }));
-            let mention_context = author_context.clone();
-            reader.on_action(Rc::new(move |action, window, cx| {
-                if let ReaderAction::Link(LinkTarget::User { login }) = action {
-                    if let Some(owner) = link_owner.upgrade() {
-                        owner.update(cx, |view, cx| {
-                            view.emit(
-                                IssueDetailAction::Author {
-                                    context: mention_context.clone(),
-                                    login,
-                                },
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                    return;
-                }
-                let target_url = match action {
-                    ReaderAction::Link(LinkTarget::External { url }) => Some(url),
-                    ReaderAction::Link(LinkTarget::Repository(link)) => {
-                        resolve_relative_issue_link(
-                            &link.owner,
-                            &link.name,
-                            &link.path,
-                            link.anchor.as_deref(),
-                        )
-                    }
-                    ReaderAction::Link(_) => None,
+            reader.on_action(Rc::new(move |ReaderAction::Link(target), window, cx| {
+                let action = match target {
+                    LinkTarget::User { login } => Some(IssueDetailAction::Author {
+                        context: author_context.clone(),
+                        login,
+                    }),
+                    LinkTarget::WorkReference(locator) => Some(IssueDetailAction::WorkReference {
+                        context: author_context.clone(),
+                        locator,
+                    }),
+                    LinkTarget::External { url } => Some(IssueDetailAction::External(url)),
+                    LinkTarget::Repository(link) => resolve_relative_issue_link(
+                        &link.owner,
+                        &link.name,
+                        &link.path,
+                        link.anchor.as_deref(),
+                    )
+                    .map(IssueDetailAction::External),
+                    _ => None,
                 };
-                if let Some(url) = target_url
+                if let Some(action) = action
                     && let Some(owner) = link_owner.upgrade()
                 {
-                    owner.update(cx, |view, cx| {
-                        view.emit(IssueDetailAction::External(url), window, cx);
-                    });
+                    owner.update(cx, |view, cx| view.emit(action, window, cx));
                 }
             }));
             reader

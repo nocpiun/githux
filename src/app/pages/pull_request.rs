@@ -111,6 +111,13 @@ impl PullRequestPage {
                         cx,
                     );
                 }
+                ConversationAction::WorkReference { context, locator } => {
+                    navigation(
+                        PageNavigation::WorkReference { context, locator },
+                        window,
+                        cx,
+                    );
+                }
                 ConversationAction::Reference { context, target } => {
                     if nav_repos.is_current(&context) {
                         navigation(PageNavigation::timeline_reference(target), window, cx);

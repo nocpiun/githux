@@ -12,6 +12,9 @@ mod profile;
 mod pull_request;
 mod work_items;
 
+use crate::data::RepositoryReadContext;
+use crate::domain::issue_detail::IssueLocator;
+
 pub use home::HomePage;
 pub use issue_detail::IssueDetailPage;
 pub use notifications::NotificationsPage;
@@ -115,8 +118,15 @@ impl MountedPage {
 /// Navigation emitted by a page. Shell is the only writer of workspace routes.
 pub enum PageNavigation {
     Open(Route),
+    WorkReference {
+        context: RepositoryReadContext,
+        locator: IssueLocator,
+    },
     External(String),
-    CanonicalProfile { tab: TabId, login: String },
+    CanonicalProfile {
+        tab: TabId,
+        login: String,
+    },
 }
 
 impl PageNavigation {
@@ -262,6 +272,13 @@ pub fn repository_page(
                         cx,
                     );
                 }
+            }
+            PageAction::OpenWorkReference { context, locator } => {
+                navigation(
+                    PageNavigation::WorkReference { context, locator },
+                    window,
+                    cx,
+                );
             }
             PageAction::OpenIssue {
                 context,

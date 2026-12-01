@@ -804,10 +804,8 @@ pub(super) fn resolve_target(
         LinkTarget::Anchor { .. } => Err(ImageFailure::Refused(
             crate::content::images::ImageRefusal::Empty,
         )),
-        // A picture address is never a user mention; a `mention:` source is an
-        // unsupported scheme like any other, so it is refused rather than
-        // resolved into a request.
-        LinkTarget::User { .. } => Err(ImageFailure::Refused(
+        // Synthetic text-link addresses carry navigation targets, never image resources.
+        LinkTarget::User { .. } | LinkTarget::WorkReference(_) => Err(ImageFailure::Refused(
             crate::content::images::ImageRefusal::LocalOrUnsupportedScheme,
         )),
         LinkTarget::Refused { reason, .. } => Err(ImageFailure::Refused(match reason {
