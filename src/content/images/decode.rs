@@ -566,7 +566,7 @@ fn decode_svg(
     } = decode_svg_static(
         final_xml.as_bytes(),
         limits,
-        options.final_scale(),
+        SvgScale::Final(options),
         animated.then_some(limits.max_decoded_bytes / 4),
         fonts.clone(),
         font_bytes,
@@ -608,7 +608,7 @@ fn decode_svg(
                 let frame = match decode_svg_static(
                     xml.as_bytes(),
                     &frame_limits,
-                    options.device_scale(),
+                    SvgScale::Frame(options),
                     None,
                     fonts.clone(),
                     font_bytes,
@@ -691,10 +691,28 @@ fn parse_svg(text: &str) -> Result<usvg::roxmltree::Document<'_>, ImageFailure> 
     })
 }
 
+enum SvgScale {
+    Final(ImageRenderOptions),
+    Frame(ImageRenderOptions),
+}
+
+impl SvgScale {
+    fn for_intrinsic_width(&self, intrinsic_width: f32) -> f32 {
+        match self {
+            Self::Final(options) => options.final_scale().max(
+                options
+                    .svg_width()
+                    .map_or(1.0, |width| width as f32 / intrinsic_width),
+            ),
+            Self::Frame(options) => options.device_scale(),
+        }
+    }
+}
+
 fn decode_svg_static(
     bytes: &[u8],
     limits: &ImageLimits,
-    render_scale: f32,
+    scale: SvgScale,
     raster_cap: Option<usize>,
     fonts: Arc<fontdb::Database>,
     font_bytes: usize,
@@ -790,6 +808,7 @@ fn decode_svg_static(
             .max_decoded_bytes
             .min(cap.max((pixels as usize).saturating_mul(4)));
     }
+    let render_scale = scale.for_intrinsic_width(intrinsic_w);
     let (mut render_w, mut render_h) =
         compute_svg_render_size(intrinsic_w, intrinsic_h, &grid_limits, render_scale);
     let embedded_pixels = resources.lock().map_err(|_| ImageFailure::Malformed)?.1;
@@ -1487,7 +1506,7 @@ pub fn decode_for_renderer(
     } = decode_svg_static(
         final_xml.as_bytes(),
         limits,
-        options.final_scale(),
+        SvgScale::Final(options),
         animated.then_some(limits.max_decoded_bytes / 4),
         fonts.clone(),
         font_bytes,
@@ -1507,7 +1526,7 @@ pub fn decode_for_renderer(
     let reference = match decode_svg_static(
         first_xml.as_bytes(),
         &reference_limits,
-        options.device_scale(),
+        SvgScale::Frame(options),
         None,
         fonts.clone(),
         font_bytes,
@@ -1547,7 +1566,7 @@ pub fn decode_for_renderer(
         match decode_svg_static(
             first_xml.as_bytes(),
             &frame_limits,
-            options.device_scale(),
+            SvgScale::Frame(options),
             None,
             fonts.clone(),
             font_bytes,
@@ -1557,7 +1576,7 @@ pub fn decode_for_renderer(
                 let first = decode_svg_static(
                     first_xml.as_bytes(),
                     &frame_limits,
-                    options.device_scale(),
+                    SvgScale::Frame(options),
                     None,
                     fonts.clone(),
                     font_bytes,
@@ -1590,7 +1609,7 @@ pub fn decode_for_renderer(
         let frame = decode_svg_static(
             xml.as_bytes(),
             &frame_limits,
-            options.device_scale(),
+            SvgScale::Frame(options),
             None,
             fonts.clone(),
             font_bytes,
