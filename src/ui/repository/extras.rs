@@ -210,6 +210,7 @@ impl RepositoryPage {
         let view = cx.new(|cx| RepositoryOverview::new(binding.clone(), window, cx));
         let owner = cx.weak_entity();
         view.update(cx, |view, _| {
+            view.enable_commit_history();
             view.on_action(std::rc::Rc::new(move |action, window, cx| {
                 let owner = owner.clone();
                 window.defer(cx, move |window, cx| {
@@ -585,7 +586,8 @@ impl RepositoryPage {
         cx: &mut Context<Self>,
     ) {
         let binding = match &action {
-            OverviewAction::Refresh { binding, .. }
+            OverviewAction::OpenCommits { binding }
+            | OverviewAction::Refresh { binding, .. }
             | OverviewAction::OpenRelease { binding, .. }
             | OverviewAction::OpenContributor { binding, .. } => binding,
         };
@@ -594,6 +596,7 @@ impl RepositoryPage {
         }
         let authorization = self.extras.displayed_authorization.clone();
         match action {
+            OverviewAction::OpenCommits { .. } => self.open_commit_history(cx),
             OverviewAction::Refresh { section, .. } => match section {
                 // A scoped retry re-reads the same values, so it reuses the token
                 // that already authorizes the displayed overview.

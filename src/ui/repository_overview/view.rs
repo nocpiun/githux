@@ -17,6 +17,7 @@ pub struct RepositoryOverview {
     contributors: ContributorsState,
     languages: LanguagesState,
     on_action: Option<OnAction>,
+    show_commits: bool,
     last_action: Option<OverviewAction>,
     avatar_images: HashMap<u64, std::sync::Arc<RenderImage>>,
     date_label: Option<(u64, String)>,
@@ -32,6 +33,7 @@ impl RepositoryOverview {
             contributors: SectionState::Idle,
             languages: SectionState::Idle,
             on_action: None,
+            show_commits: false,
             last_action: None,
             avatar_images: HashMap::new(),
             date_label: None,
@@ -54,6 +56,9 @@ impl RepositoryOverview {
     }
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
+    }
+    pub fn enable_commit_history(&mut self) {
+        self.show_commits = true;
     }
     pub fn on_action(&mut self, handler: OnAction) {
         self.on_action = Some(handler);

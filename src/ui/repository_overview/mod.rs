@@ -350,6 +350,9 @@ impl OverviewUpdate {
 /// A typed user action. The component never opens a URL, downloads an asset or refreshes by itself.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverviewAction {
+    OpenCommits {
+        binding: OverviewBinding,
+    },
     Refresh {
         binding: OverviewBinding,
         section: OverviewSection,

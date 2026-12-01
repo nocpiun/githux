@@ -8,6 +8,7 @@ use crate::domain::repository_extras::{
 use crate::ui::tooltip::ui_tooltip;
 use crate::ui::{badge::Badge, compact_status};
 use ely_core::{
+    buttons::{Button, ButtonVariant},
     data_display::Avatar,
     data_display::Tone,
     primitives::{Icon, IconName, Tooltip},
@@ -39,6 +40,7 @@ impl Render for RepositoryOverview {
             .py_3()
             .text_color(cx.theme().colors.fg)
             .text_size(cx.theme().text_size(TextSize::Base))
+            .children(self.show_commits.then(|| self.commits_card()))
             .children(releases)
             .child(contributors)
     }
@@ -127,6 +129,35 @@ impl<'a> From<&'a ReleaseSummary> for ReleaseLine<'a> {
 }
 
 impl RepositoryOverview {
+    fn commits_card(&self) -> AnyElement {
+        let binding = self.binding.clone();
+        let owner = self.owner.clone();
+        div()
+            .debug_selector(|| "overview-commits".into())
+            .flex_none()
+            .self_start()
+            .child(
+                Button::new("overview-open-commits", "Commits")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ely_core::theme::ControlSize::Sm)
+                    .icon(IconName::GitCommitHorizontal)
+                    .on_click(move |_, window, cx| {
+                        let _ = owner.update(cx, |view, cx| {
+                            if view.binding == binding {
+                                view.emit(
+                                    OverviewAction::OpenCommits {
+                                        binding: binding.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn retry(&self, section: OverviewSection, message: &str) -> AnyElement {
         let binding = self.binding.clone();
         let this = self.owner.clone();

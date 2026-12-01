@@ -309,6 +309,7 @@ impl Preview {
 
 fn describe(action: &OverviewAction) -> String {
     match action {
+        OverviewAction::OpenCommits { .. } => {}
         OverviewAction::Refresh { section, .. } => {
             format!("refresh → {}", section.title())
         }

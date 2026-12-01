@@ -87,6 +87,8 @@ pub enum Scene {
     NoPulls,
     /// The first read of the second pull request page fails; a retry succeeds.
     PullPageFailure,
+    /// The first read of the second commit history page fails; a retry succeeds.
+    CommitPageFailure,
     /// The third issue page temporarily fails after two pages have loaded.
     IssuePageFailure,
     NumberedIssues,
@@ -96,7 +98,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene the preview toolbar offers, in display order.
-    pub const ALL: [Scene; 37] = [
+    pub const ALL: [Scene; 38] = [
         Scene::Normal,
         Scene::EmptyRepository,
         Scene::ReadmeUncertain,
@@ -130,6 +132,7 @@ impl Scene {
         Scene::StarSummaryFailure,
         Scene::NoPulls,
         Scene::PullPageFailure,
+        Scene::CommitPageFailure,
         Scene::IssuePageFailure,
         Scene::NumberedIssues,
         Scene::NumberedIssueJumpFailure,
@@ -158,6 +161,7 @@ impl Scene {
             Scene::StarSummaryFailure => "Star · summary retry",
             Scene::NoPulls => "Pull requests · none",
             Scene::PullPageFailure => "Pull requests · page retry",
+            Scene::CommitPageFailure => "Commits · page retry",
             Scene::IssuePageFailure => "Issues · page retry",
             Scene::NumberedIssues => "Issues · five pages",
             Scene::NumberedIssueJumpFailure => "Issues · jump retry",
@@ -229,6 +233,9 @@ impl Scene {
             Scene::NoPulls => "The Pull requests tab has a confirmed, complete empty list.",
             Scene::PullPageFailure => {
                 "The second pull request page fails once; Retry continues without losing page one."
+            }
+            Scene::CommitPageFailure => {
+                "The second commit page fails once. Retry continues from the same commit."
             }
             Scene::NumberedIssues => "142 issues across five pages. The last contains 22 issues.",
             Scene::NumberedIssueJumpFailure => {
@@ -427,6 +434,7 @@ enum ArmedFailure {
     File,
     StarSummary,
     PullPage,
+    CommitPage,
     IssuePage,
 }
 
@@ -638,6 +646,9 @@ impl FixtureTransport {
                 &serde_json::json!({ "id": id, "login": login }).to_string(),
             ));
         }
+        if path == "/repositories/42/commits" {
+            return Ok(self.commit_history(url, scene));
+        }
         let Some(rest) = path.strip_prefix(&base) else {
             return Ok(self.mismatch(url));
         };
@@ -672,6 +683,63 @@ impl FixtureTransport {
                 Ok(self.mismatch(url))
             }
         }
+    }
+
+    fn commit_history(&self, url: &str, scene: Scene) -> HttpResponse {
+        let query: BTreeMap<_, _> = reqwest::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        if query.get("per_page").map(String::as_str) != Some("30") {
+            return self.mismatch(url);
+        }
+        let sha = query.get("sha").map(String::as_str);
+        let page = query.get("page").map(String::as_str);
+        if scene == Scene::EmptyRepository {
+            return json_response(409, r#"{"message":"Git Repository is empty."}"#);
+        }
+        let row = |sha, message: &str, parent: Option<&str>| {
+            serde_json::json!({
+                "sha": sha,
+                "commit": { "message": message, "author": { "name": "Octo", "date": "2026-11-23T23:00:00Z" } },
+                "parents": parent.into_iter().map(|sha| serde_json::json!({ "sha": sha })).collect::<Vec<_>>()
+            })
+        };
+        const ROOT: &str = "c0ffee0000000000000000000000000000000003";
+        let (entries, next) = match (page, sha) {
+            (Some("1"), Some("refs/heads/main") | None) => (
+                vec![row(
+                    MAIN_COMMIT,
+                    "Maintain ledger\n\nWrite up the balance rules.",
+                    Some(ROOT),
+                )],
+                true,
+            ),
+            (Some("1"), Some("refs/heads/feature/docs-polish")) => (
+                vec![row(
+                    FEATURE_COMMIT,
+                    "Polish the documentation",
+                    Some(MAIN_COMMIT),
+                )],
+                false,
+            ),
+            (Some("2"), Some(MAIN_COMMIT)) => {
+                if scene == Scene::CommitPageFailure && self.take_armed(ArmedFailure::CommitPage) {
+                    return json_response(503, "{}");
+                }
+                (vec![row(ROOT, "Initialize ledger", None)], false)
+            }
+            _ => return self.mismatch(url),
+        };
+        let mut response = json_response(200, &serde_json::to_string(&entries).unwrap());
+        if next {
+            let link = url.replace("page=1", "page=2");
+            response
+                .headers
+                .push(("link".into(), format!("<{link}>; rel=\"next\"")));
+        }
+        response
     }
 
     fn issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
@@ -1272,6 +1340,7 @@ fn armed_for(scene: Scene) -> Option<ArmedFailure> {
         Scene::FileFailure => Some(ArmedFailure::File),
         Scene::StarSummaryFailure => Some(ArmedFailure::StarSummary),
         Scene::PullPageFailure => Some(ArmedFailure::PullPage),
+        Scene::CommitPageFailure => Some(ArmedFailure::CommitPage),
         Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure => Some(ArmedFailure::IssuePage),
         _ => None,
     }

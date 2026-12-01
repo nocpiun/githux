@@ -20,6 +20,16 @@
 
 切出 Code 不再绘制树与正文，但保留 Code 导航意图（分支/选中路径/展开目录）；切回时若当前授权仍有效则恢复，失效则先重新验证，绝不恢复旧授权。
 
+## 仓库提交历史
+
+正式 Shell 的仓库页从摘要条首项 **Commits** 打开页内提交历史。历史沿用 Code 中已选择的分支，未选择时使用仓库默认分支。条目展示提交标题、作者、日期和短 SHA，点按或键盘激活后可在应用内阅读完整提交消息、完整 SHA 与父提交，并打开该提交的 GitHub 页面。`Back to commits` 回到原来的一页，`Back to repository` 恢复原仓库 Tab 和 Code 的阅读位置。
+
+- 首次打开读取所选 ref，按 GitHub 返回的分页信息提供 Previous / Next。请求使用仓库数字 ID、每页最多 30 条，并从首屏提交 SHA 开始读取后续页，使一次浏览固定在同一个历史起点。分页失败保留原页，Retry 重试同一请求。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
+- Shell 的 Refresh 重读历史首屏。请求期间保留当前内容，成功后用新首屏替换。缓存按账户、仓库数字 ID 和首屏 ref 或后续页的起点 SHA 与页码保存，离线时可访问已保存的页。`Cached` 表示当前页来自保存的快照，未保存的页读取失败时仍可返回或 Retry。缓存采用现有仓库缓存的授权与淘汰策略。
+- 离开历史、切换 ref 或授权上下文变化会取消对应在途读取。结果发布、提交打开与 GitHub 链接激活复核当前仓库和授权。401 按账户凭据拒绝处理，明确的读取拒绝清空当前历史，读取失败的缓存失效限制在该请求表示。
+
+开发预览通过联合 `repository` example，Normal 含两个提交页，`Commits · page retry` 的第二页只失败一次，`Empty repository` 返回确认空仓库。 [交付与验证记录](devlog/2026-12-01-repository-history.md)
+
 ## 仓库 Issues
 
 Issues 默认选中 Open，单击 Closed 筛选关闭的问题。列表使用 GitHub GraphQL `Repository.issues`，按 `CREATED_AT` 降序，每次读取至多 30 条 Issue。`fullDatabaseId` 必须匹配当前已授权仓库。同页读取每行的 `stateReason`、作者、普通评论总数及至多三个标签与标签总数。行呈现和激活见[共享工作条目组件](global-work-items.md#共享工作条目组件)。 [仓库 GraphQL 类型](https://docs.github.com/en/graphql/reference/objects#repository)
