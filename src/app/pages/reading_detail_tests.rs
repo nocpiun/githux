@@ -335,13 +335,30 @@ impl Transport for ReadingDetailTransport {
                 ));
             }
             if request.url.contains("/repos/alice/demo/issues/25/timeline") {
-                return Ok(json(
+                if request.url.ends_with("page=2") {
+                    return Ok(json(
+                        200,
+                        serde_json::json!([
+                            {"event":"unsubscribed","id":852,"actor":{"login":"bob"}},
+                            {"event":"unlabeled","id":853,"actor":{"login":"alice"},"label":{"name":"bug","color":"d73a4a"}},
+                            {"event":"assigned","id":854,"actor":{"login":"alice"},"assignee":{"login":"carol"}},
+                            {"event":"unassigned","id":855,"actor":{"login":"alice"},"assignee":{"login":"carol"}},
+                            {"event":"milestoned","id":856,"actor":{"login":"alice"},"milestone":{"title":"First Release","html_url":"https://github.com/alice/demo/milestone/1"}}
+                        ]),
+                    ));
+                }
+                let mut response = json(
                     200,
                     serde_json::json!([
-                        {"event":"labeled","id":850,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"labeled","id":850,"actor":{"login":"alice"},"label":{"name":"bug","color":"d73a4a"},"created_at":"2026-11-21T10:00:00Z"},
                         {"event":"subscribed","id":851,"actor":{"login":"bob"},"created_at":"2026-11-21T10:05:00Z"}
                     ]),
+                );
+                response.headers.push((
+                    "link".into(),
+                    "<https://api.github.com/repos/alice/demo/issues/25/timeline?per_page=30&page=2>; rel=\"next\"".into(),
                 ));
+                return Ok(response);
             }
             if request.url.ends_with("/repos/alice/demo/issues/25") {
                 return Ok(json(
@@ -364,7 +381,8 @@ impl Transport for ReadingDetailTransport {
                 return Ok(json(
                     200,
                     serde_json::json!([
-                        {"event":"labeled","id":860,"actor":{"login":"alice","type":"User"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"labeled","id":860,"actor":{"login":"alice","type":"User"},"label":{"name":"bug","color":"d73a4a"},"created_at":"2026-11-21T10:00:00Z"},
+                        {"event":"mentioned","id":865,"actor":{"login":"alice"}},
                         {
                             "event": "commented",
                             "id": 861,
@@ -401,12 +419,13 @@ impl Transport for ReadingDetailTransport {
                                 "type": "User",
                                 "avatar_url": HUMAN_AVATAR_URL
                             },
-                            "body": "Looks good to me!",
+                            "body": "Looks good to me, @alice!",
                             "created_at": "2026-11-21T10:07:00Z",
                             "updated_at": "2026-11-21T10:07:00Z",
                             "author_association": "OWNER"
                         },
-                        {"event":"closed","id":864,"actor":{"login":"alice","type":"User"},"state_reason":"completed","created_at":"2026-11-21T10:10:00Z"}
+                        {"event":"closed","id":864,"actor":{"login":"alice","type":"User"},"state_reason":"completed","created_at":"2026-11-21T10:10:00Z"},
+                        {"event":"reopened","id":866,"actor":{"login":"alice"},"created_at":"2026-11-21T10:11:00Z"}
                     ]),
                 ));
             }
@@ -522,6 +541,13 @@ fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx.debug_bounds(selector).unwrap();
     cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     cx.run_until_parked();
+}
+
+fn profile_login(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
+    match shell.read_with(cx, |shell, _| shell.route()) {
+        Route::UserProfile { login, .. } => Some(login),
+        _ => None,
+    }
 }
 
 /// The hex a painted color holds, for exact assertions on the rendered frame.
@@ -1198,6 +1224,11 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     // Narrow viewport (760x700) + Dark/Light theme toggle without overflow.
     cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(700.0)));
     cx.run_until_parked();
+    conv_entity.update(cx, |view, cx| {
+        view.set_scroll_offset(gpui::point(gpui::px(0.), -view.max_scroll_offset().y));
+        cx.notify();
+    });
+    cx.run_until_parked();
     for mode in [Mode::Dark, Mode::Light] {
         cx.update(|_, cx| {
             Theme::set_mode(mode, cx);
@@ -1210,6 +1241,11 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         );
         let narrow_body = cx.debug_bounds("pr-conversation-body").unwrap();
         assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "pr-event-merged-merged:713-circle",
+            crate::ui::work_item_visuals::StateVisual::Merged,
+        );
         let subject = cx
             .debug_bounds("pr-event-committed-node:fixture-unsigned-commit-subject")
             .unwrap();
@@ -1721,26 +1757,45 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
             cx,
         );
     });
-    wait_for_bounds(cx, "issue-event-subscribed-subscribed:851");
+    click_selector(cx, "issue-detail-load-more");
+    wait_for_bounds(cx, "issue-event-milestoned-milestoned:856-object");
+    assert!(
+        cx.debug_bounds("issue-event-subscribed-subscribed:851-node")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("issue-event-unsubscribed-unsubscribed:852-node")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("issue-event-unassigned-unassigned:855-object")
+            .is_some()
+    );
     assert_timeline_geometry(
         cx,
         "issue-detail-body",
         &[
             timeline_row!("issue-event-labeled-labeled:850"),
-            timeline_row!("issue-event-subscribed-subscribed:851"),
+            timeline_row!("issue-event-unlabeled-unlabeled:853"),
+            timeline_row!("issue-event-assigned-assigned:854"),
+            timeline_row!("issue-event-unassigned-unassigned:855"),
+            timeline_row!("issue-event-milestoned-milestoned:856"),
         ],
     );
     let first_node = cx
         .debug_bounds("issue-event-labeled-labeled:850-node")
         .unwrap();
     let second_node = cx
-        .debug_bounds("issue-event-subscribed-subscribed:851-node")
+        .debug_bounds("issue-event-unlabeled-unlabeled:853-node")
         .unwrap();
     let pitch = second_node.center().y - first_node.center().y;
     assert!(
         pitch <= gpui::px(36.0),
         "ordinary event rows must stay moderately dense (pitch={pitch:?})"
     );
+
+    click_selector(cx, "issue-event-assigned-assigned:854-object");
+    assert_eq!(profile_login(&shell, cx).as_deref(), Some("carol"));
 
     // 4. Empty PR #22: extended divider remains, no orphan rail rendered.
     cx.update_window_entity(&shell, |shell, window, cx| {
@@ -1789,16 +1844,33 @@ fn find_painted_quad_for(
         .cloned()
 }
 
+fn assert_comment_outer_spacing(
+    cx: &mut VisualTestContext,
+    preceding_event: &'static str,
+    first_comment_header: &'static str,
+    last_comment: &'static str,
+    following_event: &'static str,
+) {
+    let event = cx.debug_bounds(preceding_event).unwrap();
+    let header = cx.debug_bounds(first_comment_header).unwrap();
+    let comment = cx.debug_bounds(last_comment).unwrap();
+    let next = cx.debug_bounds(following_event).unwrap();
+    assert!(header.top() - event.bottom() >= gpui::px(24.));
+    assert!(next.top() - comment.bottom() >= gpui::px(16.));
+}
+
 fn assert_event_circle_paints_solid_borderless_surface(
     cx: &mut VisualTestContext,
     selector: &'static str,
+    visual: crate::ui::work_item_visuals::StateVisual,
 ) {
     let bounds = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"));
     cx.update(|window, cx| {
         let colors = &cx.theme().colors;
-        let expected_fill = hex_of(colors.hover);
+        let expected_fill =
+            hex_of(crate::ui::work_item_visuals::state_chip_palette(visual, colors).fill);
         let surface_hex = hex_of(colors.surface);
         assert_ne!(
             expected_fill, surface_hex,
@@ -1813,7 +1885,7 @@ fn assert_event_circle_paints_solid_borderless_surface(
         assert_eq!(
             hex_of(bg),
             expected_fill,
-            "{selector} must use theme hover surface fill"
+            "{selector} must use the event's fill"
         );
         let half = quad.bounds.size.width.0 / 2.0;
         assert!(
@@ -1891,6 +1963,8 @@ fn assert_avatar_quad_shape_and_backing(
 
 #[gpui::test]
 fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestAppContext) {
+    use crate::ui::work_item_visuals::StateVisual;
+
     let transport = Arc::new(ReadingDetailTransport::new());
     let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
     accounts.update(cx, |accounts, _| {
@@ -1968,15 +2042,34 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
                 timeline_row!("issue-comment-862"),
                 timeline_row!("issue-comment-863"),
                 timeline_row!("issue-event-closed-closed:864"),
+                timeline_row!("issue-event-reopened-reopened:866"),
             ],
+        );
+        assert!(
+            cx.debug_bounds("issue-event-mentioned-mentioned:865-node")
+                .is_none()
+        );
+        assert_comment_outer_spacing(
+            cx,
+            "issue-event-labeled-labeled:860",
+            "issue-comment-861-header",
+            "issue-comment-863",
+            "issue-event-closed-closed:864",
         );
         assert_event_circle_paints_solid_borderless_surface(
             cx,
             "issue-event-labeled-labeled:860-circle",
+            StateVisual::Unknown,
         );
         assert_event_circle_paints_solid_borderless_surface(
             cx,
             "issue-event-closed-closed:864-circle",
+            StateVisual::Closed,
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "issue-event-reopened-reopened:866-circle",
+            StateVisual::Open,
         );
         assert_avatar_quad_shape_and_backing(
             cx,
@@ -2049,15 +2142,34 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
                 timeline_row!("pr-comment-862"),
                 timeline_row!("pr-comment-863"),
                 timeline_row!("pr-event-closed-closed:864"),
+                timeline_row!("pr-event-reopened-reopened:866"),
             ],
+        );
+        assert!(
+            cx.debug_bounds("pr-event-mentioned-mentioned:865-node")
+                .is_none()
+        );
+        assert_comment_outer_spacing(
+            cx,
+            "pr-event-labeled-labeled:860",
+            "pr-comment-861-header",
+            "pr-comment-863",
+            "pr-event-closed-closed:864",
         );
         assert_event_circle_paints_solid_borderless_surface(
             cx,
             "pr-event-labeled-labeled:860-circle",
+            StateVisual::Unknown,
         );
         assert_event_circle_paints_solid_borderless_surface(
             cx,
             "pr-event-closed-closed:864-circle",
+            StateVisual::Closed,
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "pr-event-reopened-reopened:866-circle",
+            StateVisual::Open,
         );
         assert_avatar_quad_shape_and_backing(
             cx,
@@ -2350,12 +2462,6 @@ fn mentions_in_real_issue_and_pr_pages_open_the_profile(cx: &mut TestAppContext)
         assert_eq!(boxes.len(), 1, "one painted mention rectangle: {boxes:?}");
         cx.simulate_click(boxes[0].center(), gpui::Modifiers::none());
         cx.run_until_parked();
-    };
-    let profile_login = |shell: &Entity<Shell>, cx: &mut VisualTestContext| match shell
-        .read_with(cx, |shell, _| shell.route())
-    {
-        Route::UserProfile { login, .. } => Some(login),
-        _ => None,
     };
 
     // Issue description.

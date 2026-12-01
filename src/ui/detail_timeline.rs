@@ -1,6 +1,7 @@
 //! The shared activity reading surface for Issue and PR detail.
 
 mod commit;
+mod object;
 mod reference;
 
 use std::time::SystemTime;
@@ -10,7 +11,7 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
@@ -26,12 +27,13 @@ use super::{
     relative_time,
     tooltip::ui_tooltip,
     work_item_chips::{LinkCallback, render_comment_card, render_text_link},
-    work_item_visuals::{StateVisual, state_ink},
+    work_item_visuals::{ChipPalette, StateVisual, state_chip_palette},
 };
 
 pub(super) enum TimelineNavigation {
     Author(String),
     Reference(TimelineReferenceTarget),
+    External(String),
 }
 
 const NODE_LANE_WIDTH: f32 = 32.;
@@ -39,6 +41,7 @@ const EVENT_NODE_SIZE: f32 = 24.;
 const COMMENT_NODE_SIZE: f32 = 32.;
 const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
+const COMMENT_OUTER_PADDING: f32 = 16.;
 pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
@@ -61,7 +64,7 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
     let (icon, action) = match event.kind.as_str() {
         "labeled" => (IconName::Tag, "added label"),
         "unlabeled" => (IconName::Tag, "removed label"),
-        "assigned" => (IconName::User, "assigned"),
+        "assigned" => (IconName::UserPlus, "assigned"),
         "unassigned" => (IconName::User, "unassigned"),
         "closed" => match event.state_reason.as_ref() {
             Some(IssueStateReason::Completed) => {
@@ -87,42 +90,36 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
         },
         "review_dismissed" => (IconName::MessageSquare, "dismissed a review"),
         "committed" => return (IconName::GitCommitHorizontal, String::new()),
+        "referenced" if event.object.is_some() => (IconName::Link, "referenced this in"),
         "referenced" => (IconName::Link, "referenced this"),
-        "milestoned" => (IconName::Tag, "added this to milestone"),
-        "demilestoned" => (IconName::Tag, "removed this from milestone"),
+        "milestoned" => (IconName::Flag, "added this to milestone"),
+        "demilestoned" => (IconName::Flag, "removed this from milestone"),
+        "renamed" if event.object.is_some() => (IconName::MessageSquare, "renamed this"),
         "renamed" => (IconName::MessageSquare, "renamed this to"),
         _ => return (IconName::CircleDot, event.kind.replace(['_', '-'], " ")),
     };
-    let text = event
-        .detail
-        .as_ref()
-        .map_or_else(|| action.to_owned(), |detail| format!("{action} {detail}"));
-    (icon, text)
+    (icon, action.to_owned())
 }
 
 fn event_state(event: &TimelineEvent) -> StateVisual {
-    match (event.kind.as_str(), event.state_reason.as_ref()) {
-        ("merged", _) => StateVisual::Merged,
-        ("reopened", _) => StateVisual::Open,
-        ("closed", Some(IssueStateReason::Completed)) => StateVisual::Completed,
-        ("closed", Some(IssueStateReason::NotPlanned | IssueStateReason::Duplicate)) => {
-            StateVisual::NotPlanned
-        }
+    match event.kind.as_str() {
+        "merged" => StateVisual::Merged,
+        "reopened" => StateVisual::Open,
+        "closed" => StateVisual::Closed,
         _ => StateVisual::Unknown,
     }
 }
 
-fn icon_node(selector: String, icon: IconName, ink: Hsla, cx: &App) -> AnyElement {
-    let colors = &cx.theme().colors;
+fn icon_node(selector: String, icon: IconName, palette: ChipPalette) -> AnyElement {
     div()
         .debug_selector(move || selector.clone())
         .size(px(EVENT_NODE_SIZE))
         .rounded_full()
-        .bg(colors.hover)
+        .bg(palette.fill)
         .flex()
         .justify_center()
         .items_center()
-        .child(Icon::new(icon).size(IconSize::Xs).color(ink))
+        .child(Icon::new(icon).size(IconSize::Xs).color(palette.ink))
         .into_any_element()
 }
 
@@ -241,8 +238,7 @@ pub(super) fn render_timeline(
                         icon_node(
                             format!("{id}-circle"),
                             IconName::MessageSquare,
-                            colors.fg_muted,
-                            cx,
+                            state_chip_palette(StateVisual::Unknown, &colors),
                         )
                     };
                     (
@@ -274,8 +270,7 @@ pub(super) fn render_timeline(
                     let node = icon_node(
                         format!("{id}-circle"),
                         icon,
-                        state_ink(event_state(event), &colors),
-                        cx,
+                        state_chip_palette(event_state(event), &colors),
                     );
                     (
                         id,
@@ -313,6 +308,14 @@ pub(super) fn render_timeline(
                     cx,
                 )
             });
+            let event_object = match entry {
+                TimelineEntry::Event(event)
+                    if cross_reference.is_none() && event.kind != "committed" =>
+                {
+                    object::render(&id, event, &navigate, cx)
+                }
+                _ => None,
+            };
             let metadata = if let TimelineEntry::Event(event) = entry
                 && event.kind == "committed"
             {
@@ -336,6 +339,7 @@ pub(super) fn render_timeline(
                         cx,
                     ))
                     .child(div().max_w_full().min_w_0().child(action))
+                    .children(event_object)
                     .children(timestamp)
             };
             let slot_id = format!("{id}-node");
@@ -349,7 +353,12 @@ pub(super) fn render_timeline(
             } else {
                 EVENT_NODE_SIZE
             };
-            let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. };
+            let top_lead = if is_first { TIMELINE_TOP_LEAD } else { 0. }
+                + if is_comment_card {
+                    COMMENT_OUTER_PADDING
+                } else {
+                    0.
+                };
             let node_center_y = top_lead + node_height / 2.;
             let next_needs_bottom_gap = entries
                 .get(index + 1)
@@ -435,9 +444,9 @@ pub(super) fn render_timeline(
                 .flex()
                 .items_start()
                 .gap_3()
-                .when(is_first, |row| row.pt(px(TIMELINE_TOP_LEAD)))
+                .pt(px(top_lead))
+                .when(is_comment_card, |row| row.pb(px(COMMENT_OUTER_PADDING)))
                 .when(!is_last && !is_comment_card, |row| row.pb_2())
-                .when(!is_last && is_comment_card, |row| row.pb_3())
                 .children(rails)
                 .child(
                     div()

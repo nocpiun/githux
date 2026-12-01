@@ -1,5 +1,6 @@
-use reqwest::Url;
 use serde_json::Value;
+
+use super::github_url;
 
 use crate::domain::{
     issue_detail::{
@@ -9,16 +10,6 @@ use crate::domain::{
     pr_conversation::State,
     repository::RepositoryLocator,
 };
-
-fn github_url(raw: &str, host: &str) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    (url.scheme() == "https"
-        && url.host_str() == Some(host)
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url)
-}
 
 pub(super) fn decode(source: &Value) -> Option<TimelineCrossReference> {
     if source["type"].as_str()? != "issue" {

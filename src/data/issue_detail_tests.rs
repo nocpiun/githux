@@ -56,6 +56,34 @@ fn legacy_comment_only_snapshot_stays_readable_and_partial_for_activity() {
 }
 
 #[test]
+fn legacy_mixed_timeline_snapshot_drops_only_notification_events() {
+    let legacy_event = |kind: &str, detail: Option<&str>| {
+        json!({"Event": {
+            "identity": {"Upstream": format!("{kind}:42")},
+            "kind": kind, "actor": null, "actor_name": null, "occurred_at": null,
+            "detail": detail, "review_state": null, "state_reason": null, "body": null
+        }})
+    };
+    let timeline: SavedTimeline = serde_json::from_value(json!({"activity": [
+        legacy_event("mentioned", None),
+        legacy_event("unlabeled", Some("bug")),
+        legacy_event("subscribed", None),
+        legacy_event("unassigned", Some("octocat")),
+        legacy_event("cross-referenced", Some("Another work item")),
+        legacy_event("unsubscribed", None)
+    ]}))
+    .unwrap();
+    assert!(!timeline.is_legacy());
+    let entries = timeline.into_entries();
+    assert!(
+        matches!(&entries[..], [TimelineEntry::Event(label), TimelineEntry::Event(assignment), TimelineEntry::Event(reference)]
+        if label.kind == "unlabeled" && label.detail.as_deref() == Some("bug") && label.object.is_none()
+        && assignment.kind == "unassigned" && assignment.detail.as_deref() == Some("octocat") && assignment.object.is_none()
+        && reference.kind == "cross-referenced" && reference.detail.as_deref() == Some("Another work item"))
+    );
+}
+
+#[test]
 fn legacy_issue_description_snapshot_defaults_to_unknown_reactions() {
     let dto: IssueSnapshotDto = serde_json::from_value(json!({
         "id": 10, "number": 5, "owner": "alice", "name": "demo", "title": "Cached issue",

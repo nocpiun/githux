@@ -20,7 +20,7 @@ use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
     IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail,
     IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineCommit,
-    TimelineEntry, TimelineEvent, TimelineEventIdentity, extend_timeline,
+    TimelineEntry, TimelineEvent, TimelineEventIdentity, TimelineEventObject, extend_timeline,
 };
 use crate::github::{
     client::GitHubClient,
@@ -327,21 +327,95 @@ pub async fn fetch_issue(
     })
 }
 
+fn github_url(raw: &str, host: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn timeline_text(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn timeline_user(value: &serde_json::Value) -> Option<IssueAuthor> {
+    serde_json::from_value(value.clone())
+        .ok()
+        .and_then(map_author)
+}
+
+fn timeline_commit_link(raw: &serde_json::Value, oid: &str) -> Option<String> {
+    let url = github_url(raw["commit_url"].as_str()?, "api.github.com")?;
+    let ["repos", owner, repo, "commits", target] = url.path_segments()?.collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    if !target.eq_ignore_ascii_case(oid) {
+        return None;
+    }
+    let repository = crate::domain::repository::RepositoryLocator::new(owner, repo).ok()?;
+    Some(format!(
+        "https://github.com/{}/{}/commit/{oid}",
+        repository.owner(),
+        repository.name()
+    ))
+}
+
+fn timeline_event_object(raw: &serde_json::Value, kind: &str) -> Option<TimelineEventObject> {
+    use TimelineEventObject as Object;
+
+    let web_url = |value: &serde_json::Value| {
+        github_url(value["html_url"].as_str()?, "github.com").map(String::from)
+    };
+    match kind {
+        "labeled" | "unlabeled" => Some(Object::Label(IssueLabel {
+            name: timeline_text(&raw["label"]["name"])?,
+            color: timeline_text(&raw["label"]["color"]),
+            description: timeline_text(&raw["label"]["description"]),
+        })),
+        "assigned" | "unassigned" => timeline_user(&raw["assignee"]).map(Object::User),
+        "milestoned" | "demilestoned" => Some(Object::Milestone {
+            title: timeline_text(&raw["milestone"]["title"])?,
+            url: web_url(&raw["milestone"]),
+        }),
+        "review_requested" | "review_request_removed" => timeline_user(&raw["requested_reviewer"])
+            .map(Object::User)
+            .or_else(|| {
+                let team = &raw["requested_team"];
+                Some(Object::Team {
+                    slug: timeline_text(&team["slug"])?,
+                    url: web_url(team),
+                })
+            }),
+        "renamed" => Some(Object::Rename {
+            from: timeline_text(&raw["rename"]["from"]),
+            to: timeline_text(&raw["rename"]["to"])?,
+        }),
+        "referenced" | "closed" | "merged" => {
+            let oid = timeline_text(&raw["commit_id"]).filter(|oid| {
+                oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })?;
+            let url = timeline_commit_link(raw, &oid);
+            Some(Object::CommitReference { oid, url })
+        }
+        _ => None,
+    }
+}
+
 fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) -> TimelineEvent {
     let review = kind == "reviewed";
     let commit = kind == "committed";
-    let text = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    };
+    let text = timeline_text;
     let actor = if commit {
         None
     } else {
-        serde_json::from_value(raw[if review { "user" } else { "actor" }].clone())
-            .ok()
-            .and_then(map_author)
+        timeline_user(&raw[if review { "user" } else { "actor" }])
     };
     let occurred_at = if review {
         text(&raw["submitted_at"])
@@ -350,17 +424,12 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
     } else {
         text(&raw["created_at"])
     };
-    let detail = match kind {
-        "labeled" | "unlabeled" => text(&raw["label"]["name"]),
-        "assigned" | "unassigned" => text(&raw["assignee"]["login"]),
-        "milestoned" | "demilestoned" => text(&raw["milestone"]["title"]),
-        "review_requested" | "review_request_removed" => text(&raw["requested_reviewer"]["login"])
-            .or_else(|| text(&raw["requested_team"]["slug"])),
-        "renamed" => text(&raw["rename"]["to"]),
-        "committed" => text(&raw["message"])
+    let detail = if commit {
+        text(&raw["message"])
             .and_then(|message| message.lines().next().map(str::trim).map(str::to_owned))
-            .filter(|subject| !subject.is_empty()),
-        _ => None,
+            .filter(|subject| !subject.is_empty())
+    } else {
+        None
     };
     let upstream_id = text(&raw["node_id"])
         .map(|node| format!("node:{node}"))
@@ -380,6 +449,7 @@ fn timeline_event(raw: &serde_json::Value, kind: &str, page: u32, index: usize) 
         },
         occurred_at,
         detail,
+        object: timeline_event_object(raw, kind).map(Box::new),
         review_state: if review {
             text(&raw["state"]).map(|state| state.to_ascii_lowercase())
         } else {
@@ -798,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn keeps_mixed_source_order_and_distinct_anonymous_events_across_pages() {
         let first = r#"[
-          {"event":"labeled","id":101,"created_at":"2026-11-01T12:00:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}},
+          {"event":"labeled","id":101,"created_at":"2026-11-01T12:00:00Z","actor":{"login":"maintainer"},"label":{"name":"bug","color":"d73a4a"}},
           {"event":"commented","id":101,"created_at":"2026-11-01T12:00:00Z","user":{"login":"reporter"},"body":"first"},
           {"event":"cross-referenced","created_at":"2026-11-01T12:00:00Z","source":{"type":"issue","issue":{"id":77,"number":3956,"title":"Reference A","state":"closed","state_reason":"completed","html_url":"https://github.com/cloudflare/vinext/issues/3956"}}},
           {"event":"committed","sha":"abc","author":{"name":"Git author"},"committer":{"date":"2026-10-31T12:00:00Z"},"message":"Commit subject\nBody"}
@@ -868,6 +938,12 @@ mod tests {
             panic!("unexpected source order: {:?}", first.entries);
         };
         assert_eq!(label.kind, "labeled");
+        let saved_label: TimelineEvent =
+            serde_json::from_value(serde_json::to_value(label).unwrap()).unwrap();
+        assert!(
+            matches!(saved_label.object.as_deref(), Some(TimelineEventObject::Label(label))
+            if label.name == "bug" && label.color.as_deref() == Some("d73a4a"))
+        );
         assert_eq!(comment.author.as_ref().unwrap().login, "reporter");
         let issue = ref_a.cross_reference.as_ref().unwrap();
         assert_eq!(issue.title, "Reference A");
@@ -921,6 +997,31 @@ mod tests {
         assert_eq!(merge.actor.as_ref().unwrap().login, "merger");
         assert!(ghost.author.is_none() && ghost.created_at.is_empty());
         assert!(second.next.is_none());
+    }
+
+    #[test]
+    fn timeline_commit_reference_uses_only_a_matching_upstream_target() {
+        let oid = "1234567890abcdef1234567890abcdef12345678";
+        let mut event = serde_json::json!({
+            "commit_id": oid,
+            "commit_url": format!("https://api.github.com/repos/fork/widgets/commits/{oid}")
+        });
+        assert_eq!(
+            timeline_event_object(&event, "referenced"),
+            Some(TimelineEventObject::CommitReference {
+                oid: oid.into(),
+                url: Some(format!("https://github.com/fork/widgets/commit/{oid}")),
+            })
+        );
+        event["commit_url"] =
+            serde_json::json!("https://api.github.com/repos/fork/widgets/commits/another-object");
+        assert_eq!(
+            timeline_event_object(&event, "referenced"),
+            Some(TimelineEventObject::CommitReference {
+                oid: oid.into(),
+                url: None
+            })
+        );
     }
 
     #[tokio::test]

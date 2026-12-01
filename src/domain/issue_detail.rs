@@ -238,6 +238,8 @@ pub struct TimelineEvent {
     pub actor_name: Option<String>,
     pub occurred_at: Option<String>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object: Option<Box<TimelineEventObject>>,
     pub review_state: Option<String>,
     pub state_reason: Option<IssueStateReason>,
     pub body: Option<String>,
@@ -247,6 +249,17 @@ pub struct TimelineEvent {
     pub commit: Option<TimelineCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cross_reference: Option<Box<TimelineCrossReference>>,
+}
+
+/// The target supplied by a timeline event, separate from its actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TimelineEventObject {
+    Label(IssueLabel),
+    User(IssueAuthor),
+    Team { slug: String, url: Option<String> },
+    Milestone { title: String, url: Option<String> },
+    Rename { from: Option<String>, to: String },
+    CommitReference { oid: String, url: Option<String> },
 }
 
 /// A visible source work item from GitHub's cross-reference payload.
@@ -300,6 +313,10 @@ pub enum TimelineEntry {
 }
 
 impl TimelineEntry {
+    pub(crate) fn is_visible(&self) -> bool {
+        !matches!(self, Self::Event(event) if matches!(event.kind.as_str(), "mentioned" | "subscribed" | "unsubscribed"))
+    }
+
     pub fn key(&self) -> TimelineKey {
         match self {
             Self::Comment(comment) => TimelineKey::Comment(comment.id),
@@ -315,10 +332,13 @@ impl TimelineEntry {
     }
 }
 
-/// Append entries in GitHub's source order, retaining the first occurrence of each ID.
+/// Append visible entries in GitHub's source order, retaining the first occurrence of each ID.
 pub fn extend_timeline(entries: &mut Vec<TimelineEntry>, next: Vec<TimelineEntry>) {
     let mut seen: std::collections::HashSet<_> = entries.iter().map(TimelineEntry::key).collect();
-    entries.extend(next.into_iter().filter(|entry| seen.insert(entry.key())));
+    entries.extend(
+        next.into_iter()
+            .filter(|entry| entry.is_visible() && seen.insert(entry.key())),
+    );
 }
 
 /// Validated pagination cursor for one issue or PR's timeline endpoint.

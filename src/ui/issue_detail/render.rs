@@ -623,6 +623,9 @@ impl IssueDetailView {
                                     context: context.clone(),
                                     login: login.clone(),
                                 },
+                                TimelineNavigation::External(url) => {
+                                    IssueDetailAction::External(url.clone())
+                                }
                                 TimelineNavigation::Reference(target) => {
                                     IssueDetailAction::Reference {
                                         context: context.clone(),
