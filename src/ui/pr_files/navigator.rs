@@ -43,6 +43,8 @@ pub(super) struct Navigator {
     /// Directories whose disclosure is still moving, keyed by their full path. A directory
     /// with no entry here rests at its `collapsed` state.
     reveals: HashMap<String, Ease>,
+    /// Filtered results are flat and have no directory control, so they ignore disclosure state.
+    filtering: bool,
     entries: Vec<Entry>,
     pub(super) cursor: usize,
     input: Option<Entity<TextInput>>,
@@ -126,6 +128,7 @@ impl Navigator {
             pane: Ease::settled(1.0),
             collapsed: HashSet::new(),
             reveals: HashMap::new(),
+            filtering: false,
             entries: Vec::new(),
             cursor: 0,
             input: None,
@@ -187,10 +190,14 @@ impl Navigator {
     }
 
     /// How much of one row is presented, from its ancestor directories' disclosure progress.
+    /// Filtered rows are flat results with no folder to expand, so they always present fully.
     fn factor(&self, page: Option<&Page>, at: usize) -> f32 {
         let (Some(page), Some(entry)) = (page, self.entries.get(at)) else {
             return 1.0;
         };
+        if self.filtering {
+            return 1.0;
+        }
         let path = match entry {
             Entry::Directory { path, .. } => path.as_str(),
             Entry::File { index, .. } => page
@@ -244,6 +251,7 @@ impl Navigator {
             .input
             .as_ref()
             .map_or("", |input| input.read(cx).text());
+        self.filtering = !query.trim().is_empty();
         self.entries = page.map_or_else(Vec::new, |page| entries(page, query, self));
         self.cursor = 0;
     }
@@ -569,6 +577,7 @@ impl FilesView {
                 .id(("pr-tree-row", at))
                 .w_full()
                 .h(px(0.0))
+                .flex_none()
                 .into_any_element();
         }
         let row_height = px(TREE_ROW_HEIGHT * factor);
@@ -585,6 +594,7 @@ impl FilesView {
                     .gap_1p5()
                     .w_full()
                     .h(row_height)
+                    .flex_none()
                     .opacity(factor)
                     .overflow_hidden()
                     .pl(indent(*depth))
@@ -672,6 +682,7 @@ impl FilesView {
                     .gap_1p5()
                     .w_full()
                     .h(row_height)
+                    .flex_none()
                     .opacity(factor)
                     .overflow_hidden()
                     .pl(indent(*depth))

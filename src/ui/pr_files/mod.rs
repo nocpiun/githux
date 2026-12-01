@@ -562,7 +562,9 @@ impl Render for FilesView {
                     .bg(colors.surface)
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(navigator.w(navigator_width).h(content_height));
+                    // The inner navigator fills the capped frame so its list scrolls within the
+                    // visible pane instead of an oversized viewport clipped below it.
+                    .child(navigator.w(navigator_width).h_full());
                 body = body.child(pane);
             } else {
                 let frame_width = px(f32::from(navigator_width) * openness);

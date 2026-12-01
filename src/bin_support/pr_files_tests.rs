@@ -911,6 +911,17 @@ fn files_changed_folder_disclosure_animates_rows_inside_the_pane_and_reverses(
         below_top,
         "re-expanding restores the rows below to their original position"
     );
+
+    // Filtered results are flat: a collapsed ancestor must not hide a matching file that has no
+    // directory control left to expand it.
+    click(cx, "pr-dir-docs");
+    settle_tree(cx, &view);
+    assert!(cx.debug_bounds("pr-file-7").is_none());
+    click(cx, "pr-files-filter");
+    cx.simulate_input("pr-files-changed.md");
+    paint(cx);
+    assert_eq!(row_height(cx, "pr-file-7"), Some(26.0));
+    assert!(cx.debug_bounds("pr-dir-docs").is_none());
 }
 
 #[gpui::test]
@@ -983,4 +994,82 @@ fn files_changed_navigator_pane_motion_keeps_bounds_and_snaps_under_reduced_moti
     step_motion(cx, &view, 1);
     frame(cx);
     assert!(cx.debug_bounds("pr-files-navigator").is_none());
+}
+
+#[gpui::test]
+fn files_changed_stacked_tree_scrolls_inside_its_capped_pane(cx: &mut TestAppContext) {
+    // The multi-page fixture has more rows than the stacked pane can show.
+    let (view, cx, _runtime) = open_files(cx, FIRST);
+    cx.simulate_resize(gpui::size(px(490.), px(640.)));
+    paint(cx);
+
+    assert!(cx.debug_bounds("pr-files-sash").is_none());
+    let pane = cx.debug_bounds("pr-files-navigator").unwrap();
+    let tree = cx.debug_bounds("pr-files-tree").unwrap();
+    assert!(
+        tree.bottom() <= pane.bottom() + px(0.5),
+        "the tree viewport must end inside the capped pane: tree {tree:?}, pane {pane:?}"
+    );
+    let max = view.read_with(cx, |view, _| view.file_motion.max_offset().y);
+    assert!(
+        max > px(0.),
+        "a capped stacked tree must have its own scroll range: pane {pane:?}, tree {tree:?}",
+    );
+
+    // Scrolling the tree moves only the tree, and it can reach the end of the list.
+    let focus = view.read_with(cx, |view, _| {
+        view.navigator
+            .focus
+            .get()
+            .expect("navigator is rendered")
+            .clone()
+    });
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.simulate_keystrokes("end");
+    paint(cx);
+    let offset = view.read_with(cx, |view, _| view.file_motion.offset().y);
+    assert!(offset < px(0.), "reaching the last row scrolls the tree");
+    assert!(
+        -offset >= max - px(8.),
+        "the end of the list is reachable: offset {offset:?}, max {max:?}"
+    );
+    let pane = cx.debug_bounds("pr-files-navigator").unwrap();
+    let tree = cx.debug_bounds("pr-files-tree").unwrap();
+    assert!(tree.bottom() <= pane.bottom() + px(0.5));
+    assert!(tree.top() >= pane.top());
+}
+
+#[gpui::test]
+fn files_changed_full_page_tree_keeps_row_height_and_scroll_range(cx: &mut TestAppContext) {
+    // 30 files overflow the wide pane too; rows must keep their 26px height and the tree must
+    // scroll instead of compressing every row to fit.
+    let (view, cx, _runtime) = open_files(cx, FIRST);
+    let row = cx
+        .debug_bounds("pr-file-3")
+        .expect("a row on the full page");
+    assert_eq!(
+        row.size.height,
+        px(26.0),
+        "rows never compress to fit the viewport"
+    );
+    let max = view.read_with(cx, |view, _| view.file_motion.max_offset().y);
+    assert!(max > px(0.), "a full page needs its own tree scroll range");
+
+    let focus = view.read_with(cx, |view, _| {
+        view.navigator
+            .focus
+            .get()
+            .expect("navigator is rendered")
+            .clone()
+    });
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.simulate_keystrokes("end");
+    paint(cx);
+    let offset = view.read_with(cx, |view, _| view.file_motion.offset().y);
+    assert!(
+        -offset >= max - px(8.),
+        "the end of the list is reachable: offset {offset:?}, max {max:?}"
+    );
+    let pane = cx.debug_bounds("pr-files-navigator").unwrap();
+    assert!(cx.debug_bounds("pr-diff-viewport").unwrap().left() >= pane.right());
 }

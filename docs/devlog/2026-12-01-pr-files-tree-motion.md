@@ -21,6 +21,12 @@ PR Files changed 左侧文件树此前是瞬时展开/收起目录，工具栏�
   - 收起/展开行与面板移动都会请求动画帧；reduced motion 时两者在点击的同一帧直接到达目标。
 - **测试时钟**：`FilesView` 增加 `#[cfg(test)] clock_pinned`（与 Shell 的 tab 时钟同一模式），回归用 `step_motion`/`settle_tree` 逐步推进 motion 时钟并逐帧断言，不依赖真实等待。
 
+## PR #169 审查修复
+
+- **筛选结果忽略目录披露状态**（P2）：`entries()` 在筛选时返回平面文件行，但行高系数仍乘以祖先目录的披露进度，收起目录后筛选其内部文件会得到 0 高度、无命中区的结果，且平面结果里没有可展开的目录。`Navigator` 现在在 `rebuild` 时记录当前是否筛选，`factor()` 对筛选结果恒为 1；`stacked_height` 走同一入口。回归：收起 `docs` 后筛选 `pr-files-changed.md`，结果行仍为 26px 且不再出现目录行。
+- **窄布局树的滚动视口以实际可见高度为准**（P2）：外层面板被 `max_h(38%)` 限制，但内层导航仍使用未截断的 `stacked_height`，树的滚动视口落在可视区域之外并被裁掉，底部文件无法滚入。内层改为 `h_full()` 填满已截断的面板。回归：多页 fixture 在 490×640 下树视口不超过面板，`max_offset > 0`，`End` 能滚到列表末尾。
+- **行不参与 flex 压缩**（自查发现，与上一条同源）：树改为普通 flex 列后，行默认 `flex_shrink: 1`，满页 30 个文件时会被压扁且滚动范围变成 0。行与占位行都加 `flex_none()`。回归：满页宽布局下 `pr-file-3` 仍为 26px、树有滚动范围且可到达末尾。
+
 ## 验证
 
 均通过 `node scripts/verify.mjs`：
@@ -28,6 +34,8 @@ PR Files changed 左侧文件树此前是瞬时展开/收起目录，工具栏�
 - `cargo test --locked --bin githux -- files_changed_folder_disclosure files_changed_navigator_pane files_changed_navigates_filters files_changed_redesign` — PASS，4/4（run `93d301b0-3538-4d1d-ac3a-300346fc67fb`：running 89.9s，slot wait 5.3s）。覆盖：目录收起后子行高度落在 (0, 26) 内、行始终在面板边界内、面板宽度不变；中途反向从当前高度继续增长；静止后 26px、再次收起后子行与命中区消失且光标仍在目录行；键盘再次激活同一行恢复子树；面板宽度在 (0, full) 内变化、diff 左缘跟随、反向连续、关闭后导航/sash/搜索框/树全部不渲染、reduced motion 单帧到达目标。
 - `cargo test --locked --bin githux -- files_changed_shell_tabs_load_lazily` — PASS（run `7c08eac9-6f88-4f29-bfa5-13a1dd46c994`：running 95.7s，slot wait 0.2s）。正式 Shell 挂载的 Files changed 面：收起 `assets` 后 `pr-file-3` 与命中区消失、目录行仍在，再次展开恢复且不重复读取 `/pulls/5/files`。
 - 既有 `files_changed_navigates_filters_and_copies_rendered_code` 在收起目录后改为推进 motion 时钟再断言子行消失，其余键盘/筛选/复制断言不变。
+
+- 修复后的聚焦回归：`cargo test --locked --bin githux -- files_changed_full_page_tree files_changed_stacked_tree files_changed_folder_disclosure` — PASS（run `86e4617a-ddbf-4254-a94f-bc8e2ab19df1`）。
 
 验证边界：GPUI 测试平台不经过 Windows 原生输入分发，真实窗口的动画手感、DPI 与鼠标交互仍由负责人在 main 上视觉验收；滚动位置上方的目录收起时内容会随动画平滑上移（不重置滚动偏移），该行为未单独做原生手感验收。
 
