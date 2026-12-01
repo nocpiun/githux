@@ -197,6 +197,12 @@ pub(crate) async fn replay(
     filter: IssueFilter,
     cancel: CancellationToken,
 ) -> Result<super::IssuePage, RepositoryError> {
+    if filter == IssueFilter::Active {
+        return Err(GitHubError::Network {
+            message: "legacy REST replay does not support active issue filter".into(),
+        }
+        .into());
+    }
     let page = fetch(client, token, repository, filter, None, cancel).await?;
     Ok(super::IssuePage {
         rows: page.rows,
@@ -205,5 +211,6 @@ pub(crate) async fn replay(
         previous: None,
         tail: None,
         total_count: None,
+        counts: super::IssueFilterCounts::default(),
     })
 }

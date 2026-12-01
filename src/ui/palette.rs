@@ -451,7 +451,12 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 let command = &view.commands[*index];
                 let status = view.open_states.get(&command.value);
                 let icon = status.map_or_else(
-                    || Icon::new(command.icon).size(IconSize::Sm).color(subtle),
+                    || {
+                        Icon::new(command.icon)
+                            .size(IconSize::Sm)
+                            .color(subtle)
+                            .into_any_element()
+                    },
                     |status| status.glyph(IconSize::Sm, colors),
                 );
                 let selected = position == cursor;

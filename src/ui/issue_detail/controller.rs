@@ -13,7 +13,8 @@ use crate::data::{RepositoryReadContext, Scoped};
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
     IssueCommentsCursor, IssueCommentsPage, IssueDetail, IssueDetailError, IssueLocator,
-    TimelineEntry, extend_timeline,
+    IssueStatusCapabilities, IssueStatusMetadata, IssueStatusUpdate, PlanningStatus, TimelineEntry,
+    extend_timeline,
 };
 use crate::github::issue_detail::{
     IssueDetailLimits,
@@ -69,6 +70,7 @@ pub enum CommentsRequestMode {
 #[derive(Clone)]
 pub struct IssueRequest {
     pub generation: u64,
+    pub write_generation: u64,
     pub locator: IssueLocator,
     pub session: IssueDetailSession,
     pub cancel: CancellationToken,
@@ -84,6 +86,52 @@ impl IssueRequest {
     pub async fn execute_cache(&self, limits: &IssueDetailLimits) -> Option<CachedReading> {
         self.session
             .cached(&self.locator, limits, &self.cancel)
+            .await
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusMetadataRequest {
+    pub generation: u64,
+    pub write_generation: u64,
+    pub locator: IssueLocator,
+    pub session: IssueDetailSession,
+    pub cancel: CancellationToken,
+}
+
+impl StatusMetadataRequest {
+    pub async fn execute(&self) -> Result<IssueStatusMetadata, IssueDetailError> {
+        self.session
+            .fetch_status_metadata(&self.locator, self.cancel.clone())
+            .await
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusMutationRequest {
+    pub write_generation: u64,
+    pub locator: IssueLocator,
+    repository_id: Option<u64>,
+    scope: Option<ReadingScope>,
+    issue_node_id: String,
+    status_id: String,
+    duplicate_target: Option<IssueLocator>,
+    pub session: IssueDetailSession,
+    pub cancel: CancellationToken,
+}
+
+impl StatusMutationRequest {
+    pub async fn execute(&self) -> Result<IssueStatusUpdate, IssueDetailError> {
+        self.session
+            .set_status(
+                &self.locator,
+                self.repository_id,
+                self.scope.as_ref(),
+                &self.issue_node_id,
+                &self.status_id,
+                self.duplicate_target.as_ref(),
+                self.cancel.clone(),
+            )
             .await
     }
 }
@@ -140,6 +188,15 @@ pub struct Controller {
     issue_generation: u64,
     issue_cancel: Option<CancellationTokenSource>,
 
+    pub status_capabilities: Option<IssueStatusCapabilities>,
+    status_metadata_generation: u64,
+    status_metadata_cancel: Option<CancellationTokenSource>,
+    pub status_metadata_busy: bool,
+    status_write_generation: u64,
+    pub status_mutation_busy: bool,
+    pub status_mutation_error: Option<String>,
+    status_mutation_cancel: Option<CancellationTokenSource>,
+
     pub activity: Vec<TimelineEntry>,
     commit_author_reads: Vec<CommitAuthorRead>,
     pub comments_origin: IssueOrigin,
@@ -169,6 +226,14 @@ impl Controller {
             issue_error: None,
             issue_generation: 0,
             issue_cancel: None,
+            status_capabilities: None,
+            status_metadata_generation: 0,
+            status_metadata_cancel: None,
+            status_metadata_busy: false,
+            status_write_generation: 0,
+            status_mutation_busy: false,
+            status_mutation_error: None,
+            status_mutation_cancel: None,
             activity: Vec::new(),
             commit_author_reads: Vec::new(),
             comments_origin: IssueOrigin::Network,
@@ -199,6 +264,10 @@ impl Controller {
         self.current() && (self.issue_busy || self.comments_busy.is_some())
     }
 
+    pub fn has_status_work(&self) -> bool {
+        self.current() && (self.status_metadata_busy || self.status_mutation_busy)
+    }
+
     /// Revoked stamps can never authorize a reply or a retained reader again.
     pub fn enforce_cache_authorization(&mut self) -> bool {
         if !self.reading_is_authorized() {
@@ -225,6 +294,8 @@ impl Controller {
         self.repository = None;
         self.scope = None;
         self.authorization = None;
+        self.status_capabilities = None;
+        self.status_mutation_error = None;
         self.clear_comments();
     }
 
@@ -252,6 +323,18 @@ impl Controller {
             cancel.cancel();
         }
         self.comments_busy = None;
+
+        self.status_metadata_generation = self.status_metadata_generation.wrapping_add(1);
+        if let Some(cancel) = self.status_metadata_cancel.take() {
+            cancel.cancel();
+        }
+        self.status_metadata_busy = false;
+
+        self.status_write_generation = self.status_write_generation.wrapping_add(1);
+        if let Some(cancel) = self.status_mutation_cancel.take() {
+            cancel.cancel();
+        }
+        self.status_mutation_busy = false;
     }
 
     pub fn begin_issue(&mut self) -> Option<IssueRequest> {
@@ -287,10 +370,176 @@ impl Controller {
         }
         Some(IssueRequest {
             generation: self.issue_generation,
+            write_generation: self.status_write_generation,
             locator: self.locator.clone(),
             session: self.session.clone(),
             cancel: token,
         })
+    }
+
+    pub fn begin_status_metadata(&mut self) -> Option<StatusMetadataRequest> {
+        if !self.current() || !self.reading_is_authorized() || self.issue.is_none() {
+            return None;
+        }
+        self.status_metadata_generation = self.status_metadata_generation.wrapping_add(1);
+        if let Some(previous) = self.status_metadata_cancel.take() {
+            previous.cancel();
+        }
+        let (token, source) = CancellationToken::new();
+        self.status_metadata_cancel = Some(source);
+        self.status_metadata_busy = true;
+        Some(StatusMetadataRequest {
+            generation: self.status_metadata_generation,
+            write_generation: self.status_write_generation,
+            locator: self.locator.clone(),
+            session: self.session.clone(),
+            cancel: token,
+        })
+    }
+
+    pub fn finish_status_metadata(
+        &mut self,
+        request: &StatusMetadataRequest,
+        result: Result<IssueStatusMetadata, IssueDetailError>,
+    ) -> bool {
+        if request.generation != self.status_metadata_generation
+            || request.write_generation != self.status_write_generation
+            || !self.current()
+            || !self.reading_is_authorized()
+            || !request.locator.same_resource(&self.locator)
+        {
+            return false;
+        }
+        self.status_metadata_busy = false;
+        self.status_metadata_cancel = None;
+        match result {
+            Ok(metadata) => {
+                if let Some(issue) = &mut self.issue {
+                    if metadata.status.is_some() {
+                        issue.status = metadata.status;
+                    }
+                    issue.duplicate_of = metadata.duplicate_of;
+                }
+                self.status_capabilities = Some(metadata.capabilities);
+            }
+            Err(_) => {
+                // Keep the issue readable with whatever REST returned; never expose fake write
+                // controls when live capabilities could not be verified.
+                self.status_capabilities = None;
+            }
+        }
+        true
+    }
+
+    pub fn begin_status_mutation(
+        &mut self,
+        target: &PlanningStatus,
+        duplicate_target: Option<IssueLocator>,
+    ) -> Result<StatusMutationRequest, String> {
+        if !self.current() || !self.reading_is_authorized() {
+            return Err("Sign in again to change the issue status.".into());
+        }
+        if self.status_mutation_busy {
+            return Err("A status update is already in progress.".into());
+        }
+        let Some(issue) = self.issue.as_ref() else {
+            return Err("Issue details are not loaded yet.".into());
+        };
+        let Some(capabilities) = self.status_capabilities.as_ref() else {
+            return Err("Issue status permissions have not been verified.".into());
+        };
+        if !capabilities.can_select(&issue.state, issue.status.as_ref(), target) {
+            return Err("You don't have permission to set that status on this issue.".into());
+        }
+        let Some(issue_node_id) = capabilities.issue_node_id.clone() else {
+            return Err("Issue identifier is unavailable for status updates.".into());
+        };
+        let Some(status_id) = target.id.clone() else {
+            return Err("Selected status is unavailable for updates.".into());
+        };
+        if target.requires_duplicate_target() && duplicate_target.is_none() {
+            return Err("Choose the issue this issue duplicates.".into());
+        }
+        let duplicate_target = if target.requires_duplicate_target() {
+            duplicate_target
+        } else {
+            None
+        };
+        // Advance write-intent generation so any older in-flight issue or metadata read cannot
+        // overwrite the post-write state (L019).
+        self.status_write_generation = self.status_write_generation.wrapping_add(1);
+        self.status_metadata_generation = self.status_metadata_generation.wrapping_add(1);
+        if let Some(cancel) = self.status_metadata_cancel.take() {
+            cancel.cancel();
+        }
+        self.status_metadata_busy = false;
+        let (token, source) = CancellationToken::new();
+        self.status_mutation_cancel = Some(source);
+        self.status_mutation_busy = true;
+        self.status_mutation_error = None;
+        Ok(StatusMutationRequest {
+            write_generation: self.status_write_generation,
+            locator: self.locator.clone(),
+            repository_id: self.repository,
+            scope: self.scope.clone(),
+            issue_node_id,
+            status_id,
+            duplicate_target,
+            session: self.session.clone(),
+            cancel: token,
+        })
+    }
+
+    pub fn finish_status_mutation(
+        &mut self,
+        request: &StatusMutationRequest,
+        result: Result<IssueStatusUpdate, IssueDetailError>,
+    ) -> (bool, bool) {
+        if request.write_generation != self.status_write_generation
+            || !self.current()
+            || !self.reading_is_authorized()
+            || !request.locator.same_resource(&self.locator)
+        {
+            return (false, false);
+        }
+        self.status_mutation_busy = false;
+        self.status_mutation_cancel = None;
+        match result {
+            Ok(update) => {
+                self.status_write_generation = self.status_write_generation.wrapping_add(1);
+                if let Some(issue) = &mut self.issue {
+                    issue.state = update.state;
+                    issue.state_reason = update.state_reason;
+                    issue.status = update.status;
+                    issue.duplicate_of = update.duplicate_of;
+                    if let Some(updated_at) = update.updated_at {
+                        issue.updated_at = updated_at;
+                    }
+                    issue.closed_at = update.closed_at;
+                }
+                if let Some(caps) = &mut self.status_capabilities {
+                    if let Some(can_set) = update.viewer_can_set_status {
+                        caps.viewer_can_set_status = can_set;
+                    }
+                    if let Some(can_close) = update.viewer_can_close {
+                        caps.viewer_can_close = can_close;
+                    }
+                    if let Some(can_reopen) = update.viewer_can_reopen {
+                        caps.viewer_can_reopen = can_reopen;
+                    }
+                }
+                self.status_mutation_error = None;
+                (true, true)
+            }
+            Err(error) if error.is_cancelled() => (true, false),
+            Err(error) => {
+                if matches!(error, IssueDetailError::GitHub(GitHubError::Forbidden)) {
+                    self.status_capabilities = None;
+                }
+                self.status_mutation_error = Some(safe_status_mutation_error(&error));
+                (true, false)
+            }
+        }
     }
 
     pub fn begin_comments(&mut self, mode: CommentsRequestMode) -> Option<CommentsRequest> {
@@ -409,6 +658,7 @@ impl Controller {
 
     fn matches_issue(&self, request: &IssueRequest) -> bool {
         request.generation == self.issue_generation
+            && request.write_generation == self.status_write_generation
             && self.current()
             && request.locator.same_resource(&self.locator)
     }
@@ -603,5 +853,38 @@ impl Controller {
             && self.comments_next.is_none()
             && self.comments_error.is_none()
             && self.comments_busy.is_none()
+    }
+}
+
+fn safe_status_mutation_error(error: &IssueDetailError) -> String {
+    match error {
+        IssueDetailError::GitHub(GitHubError::Unauthorized) => {
+            "Your GitHub token was rejected. Re-authenticate to change the issue status.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::Forbidden) => {
+            "You don't have permission to change this issue's status.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::SsoRequired { .. }) => {
+            "Organization SSO authorization is required before updating this issue's status.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::NotFound) => {
+            "The issue or duplicate target could not be found or is not accessible.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::RateLimited { .. }) => {
+            "GitHub rate limit reached. Try updating the status again later.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::Timeout { .. }) => {
+            "Updating the issue status timed out. Try again.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::Network { .. }) => {
+            "Could not reach GitHub to update the issue status.".into()
+        }
+        IssueDetailError::GitHub(GitHubError::StaleContext) => {
+            "The active account changed. Status update was not applied.".into()
+        }
+        IssueDetailError::InvalidInput { field } => {
+            format!("Invalid {field}. Check your selection and try again.")
+        }
+        _ => "Could not update the issue status. Try again.".into(),
     }
 }

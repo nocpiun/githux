@@ -48,13 +48,17 @@ impl MountedPage {
         &self,
         cx: &'a App,
     ) -> Option<(&'a str, crate::ui::work_item_visuals::StateChipSpec)> {
-        use crate::ui::work_item_visuals::{issue_state_chip, pull_request_state_chip};
+        use crate::ui::work_item_visuals::{issue_planning_status_chip, pull_request_state_chip};
         match self {
             Self::IssueDetail(page) => {
                 let issue = page.read(cx).summary(cx)?;
                 Some((
                     &issue.title,
-                    issue_state_chip(&issue.state, issue.state_reason.as_ref()),
+                    issue_planning_status_chip(
+                        &issue.state,
+                        issue.state_reason.as_ref(),
+                        issue.status.as_ref(),
+                    ),
                 ))
             }
             Self::PullRequest(page) => {
