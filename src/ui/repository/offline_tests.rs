@@ -1863,9 +1863,16 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
             let strip = cx
                 .debug_bounds("repository-overview")
                 .expect("the overview strip renders");
+            let commits = cx
+                .debug_bounds("overview-commits")
+                .expect("the first summary card renders without releases");
             assert!(
-                (people.origin.x - strip.origin.x).abs() < gpui::px(0.5),
-                "contributors take the leading edge while releases is omitted"
+                (commits.left() - strip.left()).abs() < gpui::px(0.5),
+                "Commits keeps the leading edge while releases is omitted"
+            );
+            assert!(
+                (people.left() - commits.right() - gpui::px(32.0)).abs() < gpui::px(0.5),
+                "Contributors follows Commits at the shared gap without a Releases slot"
             );
             // Other summary reads finish after the release observation; the omission must hold
             // for every frame, not only after the whole strip settles.

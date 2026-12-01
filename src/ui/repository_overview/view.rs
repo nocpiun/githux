@@ -5,7 +5,7 @@ use std::{collections::HashMap, rc::Rc};
 type AdditionalGroups = Rc<dyn Fn(&App) -> Vec<AnyElement>>;
 
 use super::{
-    ContributorsState, LanguagesState, LatestReleaseState, OnAction, OverviewAction,
+    CommitSummary, ContributorsState, LanguagesState, LatestReleaseState, OnAction, OverviewAction,
     OverviewBinding, OverviewSection, OverviewUpdate, ReleasesState, SectionState,
 };
 
@@ -19,6 +19,8 @@ pub struct RepositoryOverview {
     contributors: ContributorsState,
     languages: LanguagesState,
     on_action: Option<OnAction>,
+    commits: Option<CommitSummary>,
+    commits_focus: gpui::FocusHandle,
     pub(super) additional_groups: Option<AdditionalGroups>,
     last_action: Option<OverviewAction>,
     avatar_images: HashMap<u64, std::sync::Arc<RenderImage>>,
@@ -35,6 +37,8 @@ impl RepositoryOverview {
             contributors: SectionState::Idle,
             languages: SectionState::Idle,
             on_action: None,
+            commits: None,
+            commits_focus: cx.focus_handle().tab_stop(true),
             additional_groups: None,
             last_action: None,
             avatar_images: HashMap::new(),
@@ -58,6 +62,16 @@ impl RepositoryOverview {
     }
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
+    }
+    pub(crate) fn set_commit_summary(&mut self, summary: CommitSummary, cx: &mut Context<Self>) {
+        if self.commits.as_ref() != Some(&summary) {
+            self.commits = Some(summary);
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn commit_focus(&self) -> &gpui::FocusHandle {
+        &self.commits_focus
     }
     /// Supplies groups backed by the host's repository summary observation.
     pub fn set_additional_groups(&mut self, render: AdditionalGroups) {
@@ -118,6 +132,7 @@ impl RepositoryOverview {
             return;
         }
         self.binding = binding;
+        self.commits = self.commits.as_ref().map(|_| CommitSummary::Loading);
         self.failures = [false; 4];
         self.releases = SectionState::Idle;
         self.latest = None;

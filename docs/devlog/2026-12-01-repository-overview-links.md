@@ -14,4 +14,6 @@
 
 初版 Windows 共享 runner 的 `cargo fmt --all -- --check` 通过。`cargo test --locked --bin githux -- repository_metadata ui::repository::tests::star_tests ui::repository::tests::header_tests` 在 `d5a285f` 上通过 18 项（执行 81 秒，构建槽等待 386 秒）。新版 fixture 在 1240px 与 560px 分别校验网站与 Topics 的独立纵坐标、两个不同 owner 的实际图片槽位和外链目标，并校验无凭据请求、近似计数、已知空、403 与私有仓库。新版 Windows 共享 runner 通过 `cargo fmt --all -- --check` 和 `cargo test --locked --bin githux -- repository_metadata repository_dependents ui::repository::tests::header_tests` 共 10 项（测试执行 81 秒，构建槽等待 0.2 秒）。
 
+与 `main@1bf9d21` 的提交历史合并后，Windows 联合校验通过 11 项。仓库 fixture 在桌面与窄窗都确认 Commits 位于概览组首位，Website、Topics、Used by 的行级断言继续生效。历史回归同时打开了独立历史页、选择提交并返回原仓库页。
+
 联合 GPUI fixture 覆盖窄窗换行、标题区与概览层级、四类鼠标链接、Dependents 的 Enter 激活、私有仓库、缺省数据，以及许可证拒绝和无效 URL 后的刷新。仓库缓存用例覆盖在线写入、离线回放以及许可证响应的 `no-store`。仓库概要的授权读取、离线回放和刷新负责这些字段。Star 状态校验复用概要读取得到的链接，Feed 与 Profile 的普通仓库读取无需单独请求许可证文件。保留独立 Website/Topics 行和 Code 尾随分支选择器，Commits 卡片由 `repository-history` 的独立交付放在摘要最前。项目的完整行为契约在 [仓库概要](../repository-overview.md#仓库元数据链接)。负责人在 `main` 做最后的原生视觉验收。

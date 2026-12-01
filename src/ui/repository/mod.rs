@@ -39,6 +39,7 @@
 
 mod dependents;
 mod extras;
+mod history;
 mod issues;
 mod locator_index;
 mod metadata;
@@ -544,6 +545,8 @@ pub struct RepositoryPage {
     tab: RepositoryTab,
     issues: issues::Issues,
     pulls: pulls::Pulls,
+    history: history::History,
+    commit_overview: history::CommitOverview,
     /// True while a browsing generation is running.
     active: bool,
     /// Set when authorization changed under a running generation.
@@ -647,6 +650,8 @@ impl RepositoryPage {
             tab: RepositoryTab::Code,
             issues: issues::Issues::new(cx.focus_handle().tab_stop(true)),
             pulls: pulls::Pulls::new(cx.focus_handle().tab_stop(true)),
+            history: history::History::default(),
+            commit_overview: history::CommitOverview::default(),
             active: false,
             authorization_lost: false,
             displayed_authorizations: Default::default(),
@@ -937,6 +942,8 @@ impl RepositoryPage {
             || self.extras.has_in_flight()
             || self.issues.busy()
             || self.pulls.busy()
+            || self.history.busy()
+            || self.commit_overview.busy()
     }
 
     pub(crate) fn use_shell_refresh(&mut self) {
@@ -964,6 +971,8 @@ impl RepositoryPage {
             self.activate(cx);
             return;
         }
+        self.refresh_commit_history(cx);
+        self.sync_commit_summary(true, cx);
         self.request_issues(cx);
         self.request_pulls(true, cx);
         self.stop_star();
@@ -1667,6 +1676,7 @@ impl RepositoryPage {
         self.readme_path = None;
         self.reader_status = ReaderStatus::Loading;
         self.error = None;
+        self.sync_commit_summary(false, cx);
         self.cursor = None;
         self.invalidate_rows();
         // Every resolution gets its own identity, so a slower reply for an
@@ -1741,6 +1751,8 @@ impl RepositoryPage {
         self.extras.authorization_current()
             && self.issues.current()
             && self.pulls.current()
+            && self.history.current()
+            && self.commit_overview.current()
             && self
                 .displayed_authorizations
                 .iter()
@@ -1759,6 +1771,8 @@ impl RepositoryPage {
     fn reset_authorization(&mut self) {
         self.issues.clear();
         self.pulls.clear();
+        self.history.clear();
+        self.commit_overview = Default::default();
         self.cache_failures = [false; 3];
         self.displayed_authorizations = Default::default();
     }
@@ -1878,10 +1892,12 @@ impl RepositoryPage {
         for message in messages {
             self.apply(message, window, cx);
         }
+        self.drain_commit_summary(cx);
         self.drain_overview(cx);
         self.drain_star(cx);
         self.drain_issues(cx);
         self.drain_pulls(cx);
+        self.drain_history(cx);
         if was_refreshing != self.is_refreshing() {
             cx.notify();
         }
@@ -4204,8 +4220,12 @@ impl Render for RepositoryPage {
         // are in-memory checks; a paint never takes the cache store mutex or runs
         // SQLite.
         self.check_authorization(cx);
-        let rows = self.refresh_rows();
-        let view = view::render(self, rows, window, cx);
+        let view = if self.history.open {
+            self.render_history(cx)
+        } else {
+            let rows = self.refresh_rows();
+            view::render(self, rows, window, cx)
+        };
         // Easing wheel motion and the bar's fade each ask for their own frames;
         // a settled region requests nothing.
         if self.tree_bars.is_animating() || self.tree_motion.is_animating() {

@@ -64,6 +64,10 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
         assert!(header.bottom() <= website.top());
         assert!(website.bottom() <= topics.top() && website.top() < topics.top());
         assert!(topics.bottom() <= overview.top() && overview.bottom() <= tabs.top());
+        let commits = bounds(cx, "overview-commits");
+        let releases = bounds(cx, "overview-releases");
+        assert_eq!(commits.left(), overview.left());
+        assert!(commits.top() < releases.top() || commits.right() <= releases.left());
         assert!(bounds(cx, "repository-branch").right() <= tabs.right());
         let a = bounds(cx, "overview-dependent-avatar-cloverx-id");
         let b = bounds(cx, "overview-dependent-avatar-fifacollection71-cell");

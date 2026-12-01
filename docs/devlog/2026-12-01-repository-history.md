@@ -1,0 +1,13 @@
+# Repository commit history
+
+The mounted Repository page opens in-page commit history from its first Overview card. Commits shares the Releases and Contributors summary shell including its heading, count badge, body row and width limit. It shows the selected Code branch or default branch’s commit count beside the heading and the latest subject and short SHA in the body. Pointer activation and Enter or Space open history. Back returns through the displayed history page to the underlying Repository tab.
+
+The count and history use the account-bound repository session and existing `CacheStore`. A separate one-item REST response provides the latest commit and exact count from the validated last page. The response can confirm zero or one without a continuation. An unconfirmed total has no count badge. The count and history representations have independent cache keys. History validates continuations and builds subsequent requests with the first page’s SHA so an update to the ref cannot shift rows during paging. Details show the original message, author, date, full SHA and parent SHAs and link to the same commit on GitHub. [Behavior and cache contract](../repository-browser.md#仓库提交历史)
+
+The shared preview fixture has 31 commits on `main` and two on `feature/docs-polish`. It includes a confirmed empty repository and a one-time failure on history page two.
+
+## Verification
+
+- Verified public GitHub REST responses for branch-qualified and SHA-pinned history. The one-item `BurntSushi/ripgrep` `master` response returned page 2 as next and 2381 as last for the same repository, ref and page size.
+- `node scripts/verify.mjs -- cargo test --locked --bin githux repository` passed 436 tests with two ignored. The run waited 56 s for the shared build slot and took 95 s after acquiring it. Production Overview coverage includes first-card order, shared heading and body geometry, narrow width, body click and Enter routing, exact totals beyond one history page, the confirmed zero badge, ref changes and refresh. Data tests cover accepted and untrusted count links plus persisted read isolation, transient fallback, permission denial and failed `no-store` responses.
+- A native Windows preview used live public `BurntSushi/ripgrep` REST data under an isolated synthetic account. The card showed `2381` and tip `3e85c6c` on `master`. Commits, Releases and Contributors occupied the same heading pixels (361–376 in a 150% capture); their production body containers share the same top in GPUI. A click in the body and Enter on the focused card each opened the populated history. The preview obtained Releases metadata from a captured public REST response and the count from the live one-item commits response. Owner visual acceptance is on `main`.
