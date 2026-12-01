@@ -48,7 +48,7 @@ use crate::workspace::{Route, TabId};
 
 use super::geometry::{
     TAB_CLOSE_SIZE, TAB_GAP, TAB_HEIGHT, TAB_ICON_GAP, TAB_LABEL_GAP, TAB_SCROLLBAR_BAND,
-    TAB_STRIP_HEIGHT, TAB_STRIP_INSET, TAB_TOOLBAR_WIDTH, TAB_WIDTH,
+    TAB_STRIP_HEIGHT, TAB_STRIP_INSET, TAB_TOOLBAR_GAP, TAB_TOOLBAR_WIDTH, TAB_WIDTH,
 };
 use super::interaction;
 
@@ -356,35 +356,45 @@ pub(super) fn strip(
         .into_any_element()
 }
 
-/// The toolbar pinned to the strip's right edge. It holds the active-page `tab-refresh` control:
-/// an enabled `RotateCw` button when the active tab has refreshable mounted data, an animated
-/// `Spinner` in the same fixed slot while that page's refresh is in flight, and a disabled button
-/// when the active route has no remote data source (or is in server cooldown / logged out).
-pub(super) fn toolbar(refresh: RefreshState, on_refresh: Run, cx: &App) -> AnyElement {
+/// The toolbar pinned to the strip's right edge. It holds the active-page `tab-refresh` control
+/// immediately followed by the `right-sidebar-toggle` button:
+/// - `tab-refresh`: enabled `RotateCw` when the active tab has refreshable mounted data, animated
+///   `Spinner` in the same fixed slot while refreshing, and disabled otherwise.
+/// - `right-sidebar-toggle`: fixed ghost `PanelRight` toggle with visible selected state when open,
+///   tooltip and accessible name reflecting expand/collapse, and a stable focus handle.
+pub(super) fn toolbar(
+    refresh: RefreshState,
+    on_refresh: Run,
+    right_sidebar_open: bool,
+    right_sidebar_toggle_focus: FocusHandle,
+    on_toggle_right_sidebar: Run,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = &theme.colors;
     let tooltip = refresh.tooltip();
-    let control = match refresh {
-        RefreshState::Refreshing { .. } => {
-            let side = cx.theme().control_height(ControlSize::Sm);
-            div()
-                .id("tab-refresh-slot")
-                .debug_selector(|| "tab-refresh".to_string())
-                .role(Role::ProgressIndicator)
-                .aria_label(tooltip)
-                .tooltip(ui_tooltip(tooltip))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(side)
-                .child(
-                    div()
-                        .debug_selector(|| "tab-refresh-spinner".to_string())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Spinner::new("tab-refresh-loading").size(IconSize::Sm)),
-                )
-                .into_any_element()
-        }
+    let side = theme.control_height(ControlSize::Sm);
+    let radius = theme.radius(Radius::Md);
+    let refresh_control = match refresh {
+        RefreshState::Refreshing { .. } => div()
+            .id("tab-refresh-slot")
+            .debug_selector(|| "tab-refresh".to_string())
+            .role(Role::ProgressIndicator)
+            .aria_label(tooltip)
+            .tooltip(ui_tooltip(tooltip))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(side)
+            .child(
+                div()
+                    .debug_selector(|| "tab-refresh-spinner".to_string())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new("tab-refresh-loading").size(IconSize::Sm)),
+            )
+            .into_any_element(),
         RefreshState::Ready { .. } => div()
             .id("tab-refresh-slot")
             .debug_selector(|| "tab-refresh".to_string())
@@ -410,12 +420,64 @@ pub(super) fn toolbar(refresh: RefreshState, on_refresh: Run, cx: &App) -> AnyEl
             .into_any_element(),
     };
 
+    let toggle_label = if right_sidebar_open {
+        "Collapse right sidebar"
+    } else {
+        "Expand right sidebar"
+    };
+    let toggle_hover = colors.hover;
+    let toggle_active = colors.active;
+    let toggle_fg = if right_sidebar_open {
+        colors.fg
+    } else {
+        colors.fg_muted
+    };
+    let toggle_key_run = on_toggle_right_sidebar.clone();
+    let toggle_control = div()
+        .id("right-sidebar-toggle")
+        .debug_selector(|| "right-sidebar-toggle".to_string())
+        .role(Role::Button)
+        .aria_label(toggle_label)
+        .aria_selected(right_sidebar_open)
+        .tooltip(ui_tooltip(toggle_label))
+        .track_focus(&right_sidebar_toggle_focus)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(side)
+        .rounded(radius)
+        .cursor_pointer()
+        .when(right_sidebar_open, |button| button.bg(toggle_active))
+        .when(!right_sidebar_open, |button| {
+            button
+                .hover(move |style| style.bg(toggle_hover))
+                .active(interaction::pressed_fill(cx))
+        })
+        .focus(interaction::focus_ring(cx))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(move |_, window, cx| on_toggle_right_sidebar(window, cx))
+        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                toggle_key_run(window, cx);
+            }
+        })
+        .child(
+            Icon::new(IconName::PanelRight)
+                .size(IconSize::Sm)
+                .color(toggle_fg),
+        );
+
     div()
         .debug_selector(|| "tab-toolbar-content".to_string())
         .flex()
+        .flex_row()
         .items_center()
         .justify_center()
-        .child(control)
+        .gap(px(TAB_TOOLBAR_GAP))
+        .child(refresh_control)
+        .child(toggle_control)
         .into_any_element()
 }
 

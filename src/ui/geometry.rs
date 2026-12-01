@@ -120,6 +120,43 @@ pub const TAB_SCROLLBAR_BAND: f32 = super::scroll::THICKNESS + 2.0;
 /// The strip's total height: the inset, the tabs, then the scrollbar band.
 pub const TAB_STRIP_HEIGHT: f32 = TAB_STRIP_INSET + TAB_HEIGHT + TAB_SCROLLBAR_BAND;
 
-/// Width of the toolbar pinned to the strip's right edge, outside the scrolling viewport. It is one
-/// square slot matching the tab height, so its centered icon has equal top and right gaps.
-pub const TAB_TOOLBAR_WIDTH: f32 = TAB_HEIGHT;
+/// Gap between controls inside the pinned tab-strip toolbar.
+pub const TAB_TOOLBAR_GAP: f32 = 4.0;
+
+/// Width of the toolbar pinned to the strip's right edge, outside the scrolling viewport. It holds
+/// two square slots matching the tab height (active-page refresh and the right workspace sidebar
+/// toggle), separated by [`TAB_TOOLBAR_GAP`].
+pub const TAB_TOOLBAR_WIDTH: f32 = TAB_HEIGHT * 2.0 + TAB_TOOLBAR_GAP;
+
+/// Initial expanded width of the right workspace sidebar.
+pub const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
+
+/// Narrowest user-resizable width of the right workspace sidebar.
+pub const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 180.0;
+
+/// Widest user-resizable width of the right workspace sidebar.
+pub const RIGHT_SIDEBAR_MAX_WIDTH: f32 = 420.0;
+
+/// Minimum readable content width preserved inside the island when the right sidebar pushes
+/// content. Below `RIGHT_SIDEBAR_CONTENT_MIN_WIDTH + RIGHT_SIDEBAR_MIN_WIDTH` the right sidebar
+/// overlays the content's trailing edge so Home/Feed and Repository readers stay readable at the
+/// 880px minimum window width.
+pub const RIGHT_SIDEBAR_CONTENT_MIN_WIDTH: f32 = 540.0;
+
+/// Height of the right sidebar's icon-only view switcher header.
+pub const RIGHT_SIDEBAR_HEADER_HEIGHT: f32 = 34.0;
+
+/// Height of one tree row inside the right workspace sidebar.
+pub const RIGHT_SIDEBAR_ROW_HEIGHT: f32 = 28.0;
+
+/// Horizontal padding inside the right workspace sidebar's tree rows.
+pub const RIGHT_SIDEBAR_PADDING: f32 = 8.0;
+
+/// Additional indentation for Level 1 child rows (open Issue/PR tabs under a repository group).
+pub const RIGHT_SIDEBAR_CHILD_INDENT: f32 = 20.0;
+
+/// Width of the mirrored resize hit band along the right sidebar's left edge.
+pub const RIGHT_SIDEBAR_RESIZE_HIT_WIDTH: f32 = SIDEBAR_RESIZE_HIT_WIDTH;
+
+/// Visible round sash width on the right sidebar's left edge, mirrored from the left sidebar.
+pub const RIGHT_SIDEBAR_SASH_WIDTH: f32 = SIDEBAR_SASH_WIDTH;

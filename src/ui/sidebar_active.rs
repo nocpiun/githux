@@ -363,24 +363,24 @@ fn has_area(bounds: Rect) -> bool {
     bounds.size.width > Pixels::ZERO && bounds.size.height > Pixels::ZERO
 }
 
-struct Spring {
-    position: f32,
+pub(crate) struct Spring {
+    pub(crate) position: f32,
     velocity: f32,
 }
 
 impl Spring {
-    fn at(target: Pixels) -> Self {
+    pub(crate) fn at(target: Pixels) -> Self {
         Self {
             position: target.into(),
             velocity: 0.0,
         }
     }
 
-    fn settled(&self, target: Pixels) -> bool {
+    pub(crate) fn settled(&self, target: Pixels) -> bool {
         self.position == f32::from(target) && self.velocity == 0.0
     }
 
-    fn step(&mut self, target: Pixels, elapsed: f32) {
+    pub(crate) fn step(&mut self, target: Pixels, elapsed: f32) {
         if self.settled(target) || elapsed == 0.0 {
             return;
         }

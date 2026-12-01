@@ -2286,7 +2286,13 @@ fn dragging_a_tab_reorders_it_without_touching_its_state(cx: &mut TestAppContext
         "reordering does not change the active page"
     );
 
-    // Drag it back to the front.
+    // Drag it back to the front (reset the strip's horizontal scroll so `row.left() + 2px`
+    // targets the first tab's leading half even with the two-button pinned toolbar).
+    view.update(cx, |shell, _| {
+        let offset = shell.tab_scroll_offset();
+        shell.scroll_tabs_by(-offset.x);
+    });
+    cx.run_until_parked();
     let row = bounds("tab-scroll", cx);
     let start = bounds("tab-3", cx).center();
     cx.update_window_entity(&view, |shell, window, cx| {
