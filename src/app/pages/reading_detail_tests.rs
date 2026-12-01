@@ -20,6 +20,24 @@ struct ReadingDetailTransport {
     commit_avatar_requests: AtomicUsize,
     hold_commit_authors: AtomicBool,
     release_commit_authors: tokio::sync::Notify,
+    work_references: Option<ReferenceFixtures>,
+}
+
+#[derive(Default)]
+struct ReferenceFixtures {
+    same_repo_reads: AtomicUsize,
+    retry_reads: AtomicUsize,
+    held_reads: AtomicUsize,
+    held_finished: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+struct HeldReference<'a>(&'a AtomicUsize);
+
+impl Drop for HeldReference<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl ReadingDetailTransport {
@@ -34,6 +52,7 @@ impl ReadingDetailTransport {
             commit_avatar_requests: AtomicUsize::new(0),
             hold_commit_authors: AtomicBool::new(false),
             release_commit_authors: tokio::sync::Notify::new(),
+            work_references: None,
         }
     }
 
@@ -88,6 +107,71 @@ impl Transport for ReadingDetailTransport {
                 return Err(TransportError::Network {
                     message: "synthetic offline".into(),
                 });
+            }
+            if let Some(references) = &self.work_references {
+                let path = request.url.as_str();
+                if path.ends_with("/user")
+                    && request.headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case("authorization")
+                            && value.ends_with("synthetic-second-reference-token")
+                    })
+                {
+                    return Ok(json(200, serde_json::json!({"id": 2, "login": "bob"})));
+                }
+                if path.contains("/repos/alice/demo/issues/28/timeline") {
+                    return Ok(json(
+                        200,
+                        serde_json::json!([{
+                            "event": "reviewed", "id": 728, "user": {"login": "carol"}, "state": "APPROVED",
+                            "body": "#610说的，另见 fork/widgets#610。重试 #611。切账户 #612。",
+                            "submitted_at": "2026-11-21T10:00:00Z"
+                        }]),
+                    ));
+                }
+                if path.ends_with("/repos/fork/widgets/issues/610") {
+                    return Ok(json(
+                        200,
+                        serde_json::json!({
+                            "id": 6100, "number": 610, "title": "Cross repository issue", "state": "open",
+                            "repository_url": "https://api.github.com/repos/fork/widgets", "comments": 0,
+                            "body": "The issue destination.", "user": {"login": "carol"},
+                            "created_at": "2026-11-21T10:00:00Z", "updated_at": "2026-11-21T10:00:00Z"
+                        }),
+                    ));
+                }
+                if path.contains("/repos/fork/widgets/issues/610/") {
+                    return Ok(json(200, serde_json::json!([])));
+                }
+                if [610, 611, 612].iter().any(|number| {
+                    path.contains(&format!("/repos/alice/demo/issues/{number}/timeline"))
+                }) {
+                    return Ok(json(200, serde_json::json!([])));
+                }
+                let number = if path.ends_with("/repos/alice/demo/issues/610") {
+                    references.same_repo_reads.fetch_add(1, Ordering::AcqRel);
+                    Some(610)
+                } else if path.ends_with("/repos/alice/demo/issues/611") {
+                    if references.retry_reads.fetch_add(1, Ordering::AcqRel) == 0 {
+                        return Ok(json(503, serde_json::json!({})));
+                    }
+                    Some(611)
+                } else if path.ends_with("/repos/alice/demo/issues/612") {
+                    references.held_reads.fetch_add(1, Ordering::AcqRel);
+                    let _held = HeldReference(&references.held_finished);
+                    references.release.notified().await;
+                    Some(612)
+                } else {
+                    None
+                };
+                if let Some(number) = number {
+                    return Ok(json(
+                        200,
+                        serde_json::json!({
+                            "number": number, "repository_url": "https://api.github.com/repos/alice/demo",
+                            "pull_request": {"url": format!("https://api.github.com/repos/alice/demo/pulls/{number}")}
+                        }),
+                    ));
+                }
             }
             if request.url.contains("/pulls/5/files") {
                 self.files_requests.fetch_add(1, Ordering::AcqRel);
@@ -164,7 +248,25 @@ impl Transport for ReadingDetailTransport {
                         "databaseId": 42
                     })
                 };
-                let (title, state, draft, body, comments_total, pr_author) = if number == 26 {
+                let (title, state, draft, body, comments_total, pr_author) = if number == 28 {
+                    (
+                        "Review with work references",
+                        "OPEN",
+                        false,
+                        "Review below.".to_string(),
+                        0,
+                        default_pr_author(),
+                    )
+                } else if matches!(number, 610..=612) {
+                    (
+                        "Referenced pull request",
+                        "OPEN",
+                        false,
+                        "The pull request destination.".to_string(),
+                        0,
+                        default_pr_author(),
+                    )
+                } else if number == 26 {
                     (
                         "Reference timeline",
                         "OPEN",
@@ -2797,6 +2899,115 @@ mod shaped_subject_fonts {
             "native truncation must keep its ellipsis: {shaped_text:?}"
         );
     }
+}
+
+#[gpui::test]
+fn work_references_from_a_review_open_native_tabs_and_respect_account_switches(
+    cx: &mut TestAppContext,
+) {
+    let transport = Arc::new(ReadingDetailTransport {
+        work_references: Some(ReferenceFixtures::default()),
+        ..ReadingDetailTransport::new()
+    });
+    let observed = transport.clone();
+    let references = observed.work_references.as_ref().unwrap();
+    let (shell, accounts, cx) = open_reading_shell(cx, transport);
+    cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+    login(&accounts, cx);
+    let pr = |number| Route::PullRequest {
+        namespace: "alice".into(),
+        name: "demo".into(),
+        number,
+    };
+    let review = |cx: &mut VisualTestContext| {
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(pr(28), window, cx);
+        });
+        wait_for_bounds(cx, "markdown-work-reference-#610");
+    };
+    let await_route = |cx: &mut VisualTestContext, target: Route| {
+        for _ in 0..600 {
+            pump(&accounts, cx);
+            if shell.read_with(cx, |shell, _| shell.route()) == target {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!(
+            "expected {target:?}, got {:?}",
+            shell.read_with(cx, |shell, _| shell.route())
+        );
+    };
+    review(cx);
+    assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 0);
+    assert_eq!(references.retry_reads.load(Ordering::Acquire), 0);
+
+    click_selector(cx, "markdown-work-reference-#610");
+    await_route(cx, pr(610));
+    wait_for_bounds(cx, "pr-conversation-body");
+    let opened = shell.read_with(cx, |shell, _| shell.active_tab_id());
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#610");
+    await_route(cx, pr(610));
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.active_tab_id()),
+        opened
+    );
+    assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 1);
+    // A closed tab removes known detail metadata and leaves only the lookup cache.
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.close_tab(opened, window, cx)
+    });
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#610");
+    await_route(cx, pr(610));
+    assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 1);
+
+    review(cx);
+    click_selector(cx, "markdown-work-reference-fork/widgets#610");
+    await_route(
+        cx,
+        Route::Issue {
+            namespace: "fork".into(),
+            name: "widgets".into(),
+            number: 610,
+        },
+    );
+    wait_for_bounds(cx, "issue-detail-body");
+
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#611");
+    wait_for_bounds(cx, "work-reference-retry");
+    assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr(28));
+    click_selector(cx, "work-reference-retry");
+    await_route(cx, pr(611));
+    assert_eq!(references.retry_reads.load(Ordering::Acquire), 2);
+
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#612");
+    click_selector(cx, "markdown-work-reference-#612");
+    wait_until(&accounts, cx, |_| {
+        references.held_reads.load(Ordering::Acquire) == 1
+    });
+    let input = accounts.read_with(cx, |accounts, _| accounts.token_input().clone());
+    input.update(cx, |input, cx| {
+        input.set_text("synthetic-second-reference-token", cx)
+    });
+    cx.update_window_entity(&accounts, |accounts, window, cx| {
+        accounts.submit(window, cx)
+    });
+    wait_until(&accounts, cx, |accounts| {
+        accounts.snapshot().active == Some(AccountKey::new(2, HostId::github()))
+            && references.held_finished.load(Ordering::Acquire) == 1
+    });
+    references.release.notify_waiters();
+    assert_eq!(shell.read_with(cx, |shell, _| shell.route()), Route::Home);
+    assert_eq!(references.held_reads.load(Ordering::Acquire), 1);
+    assert!(cx.debug_bounds("work-reference-retry").is_none());
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#610");
+    await_route(cx, pr(610));
+    assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 2);
 }
 
 #[gpui::test]

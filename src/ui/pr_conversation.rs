@@ -65,6 +65,10 @@ pub(crate) enum ConversationAction {
         context: RepositoryReadContext,
         login: String,
     },
+    WorkReference {
+        context: RepositoryReadContext,
+        locator: crate::domain::issue_detail::IssueLocator,
+    },
     Reference {
         context: RepositoryReadContext,
         target: crate::domain::issue_detail::TimelineReferenceTarget,
@@ -528,7 +532,7 @@ impl ConversationView {
         let context =
             ResourceContext::new(repository.owner(), repository.name(), "", "conversation.md");
         let images = self.images.clone();
-        let mention_context = self.context().clone();
+        let read_context = self.context().clone();
         cx.new(|cx| {
             let mut reader = ReaderView::new(
                 PreparedBody::Utf8 {
@@ -546,46 +550,33 @@ impl ConversationView {
                 let _ = view.update(cx, |_, cx| cx.notify());
             }));
             reader.on_action(Rc::new(move |ReaderAction::Link(target), window, cx| {
-                if let LinkTarget::User { login } = target {
-                    if let Some(view) = link_view.upgrade() {
-                        let (valid, callback) = {
-                            let v = view.read(cx);
-                            (v.summary().is_some(), v.on_action.clone())
-                        };
-                        if valid && let Some(callback) = callback {
-                            callback(
-                                ConversationAction::Author {
-                                    context: mention_context.clone(),
-                                    login,
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    return;
-                }
-                let url = match target {
-                    LinkTarget::External { url } => Some(url),
+                let action = match target {
+                    LinkTarget::User { login } => Some(ConversationAction::Author {
+                        context: read_context.clone(),
+                        login,
+                    }),
+                    LinkTarget::WorkReference(locator) => Some(ConversationAction::WorkReference {
+                        context: read_context.clone(),
+                        locator,
+                    }),
+                    LinkTarget::External { url } => Some(ConversationAction::External(url)),
                     LinkTarget::Repository(link) => resolve_relative_issue_link(
                         &link.owner,
                         &link.name,
                         &link.path,
                         link.anchor.as_deref(),
-                    ),
+                    )
+                    .map(ConversationAction::External),
                     _ => None,
                 };
-                if let Some(url) = url
+                if let Some(action) = action
                     && let Some(view) = link_view.upgrade()
                 {
-                    let (valid, callback) = {
-                        let v = view.read(cx);
-                        (v.summary().is_some(), v.on_action.clone())
-                    };
-                    if valid {
-                        if let Some(callback) = callback {
-                            callback(ConversationAction::External(url), window, cx);
-                        } else {
+                    let view = view.read(cx);
+                    if view.summary().is_some() {
+                        if let Some(callback) = view.on_action.clone() {
+                            callback(action, window, cx);
+                        } else if let ConversationAction::External(url) = action {
                             cx.open_url(&url);
                         }
                     }

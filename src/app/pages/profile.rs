@@ -556,6 +556,20 @@ impl ProfilePage {
             ProfileActionKind::ExternalLink { url } => {
                 (self.navigation)(PageNavigation::External(url), window, cx)
             }
+            ProfileActionKind::Readme(ReaderAction::Link(LinkTarget::WorkReference(locator))) => {
+                if self.active
+                    && let Some(session) = &self.session
+                {
+                    (self.navigation)(
+                        PageNavigation::WorkReference {
+                            context: session.context().clone(),
+                            locator,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
             ProfileActionKind::Readme(action) => {
                 let active = self
                     .services

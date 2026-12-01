@@ -85,6 +85,7 @@ pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
 pub(crate) mod work_item_visuals;
 pub(crate) mod work_list_pager;
+mod work_references;
 
 #[cfg(test)]
 mod sidebar_tests;
@@ -109,6 +110,7 @@ pub struct Shell {
     workspace: Sessions,
     /// Real mounted page hosts, keyed by the never-reused workspace TabId.
     pages: HashMap<TabId, crate::app::pages::MountedPage>,
+    work_references: work_references::WorkReferences,
     /// Per-tab observers that notify `Shell` when the active tab's refresh state changes.
     page_observers: HashMap<TabId, gpui::Subscription>,
     /// Last authorization/service context mounted into page hosts. A change clears old data
@@ -412,6 +414,7 @@ impl Shell {
             right_sidebar_resize_band: None,
             workspace: Sessions::new(cx),
             pages: HashMap::new(),
+            work_references: work_references::WorkReferences::default(),
             page_observers: HashMap::new(),
             page_services: None,
             page_intents: HashMap::new(),
@@ -539,6 +542,7 @@ impl Shell {
             .and_then(|accounts| accounts.read(cx).services())
             .and_then(|services| services.accounts().active_context());
         if self.page_services != auth {
+            self.work_references = work_references::WorkReferences::default();
             if self
                 .palette
                 .as_ref()
@@ -569,6 +573,7 @@ impl Shell {
         }
         let active = self.workspace.active_id();
         if self.active_page != Some(active) {
+            self.work_references.leave_page();
             if let Some(previous) = self.active_page.and_then(|id| self.pages.get(&id)) {
                 previous.suspend(cx);
             }
@@ -751,6 +756,7 @@ impl Shell {
 
     fn page_navigation_sink(&self, cx: &Context<Self>) -> crate::app::pages::NavigationSink {
         let weak = cx.weak_entity();
+        let source_tab = self.workspace.active_id();
         Rc::new(move |action, window, cx| {
             // A page can emit a typed navigation while its own entity is still being updated
             // (for example a contributor action handled by RepositoryPage). Shell navigation may
@@ -760,6 +766,9 @@ impl Shell {
                 let _ = weak.update(cx, |shell, cx| match action {
                     crate::app::pages::PageNavigation::Open(route) => {
                         shell.navigate(route, window, cx);
+                    }
+                    crate::app::pages::PageNavigation::WorkReference { context, locator } => {
+                        shell.open_work_reference(source_tab, context, locator, window, cx);
                     }
                     crate::app::pages::PageNavigation::External(url) => {
                         if url.starts_with("https://") || url.starts_with("http://") {
@@ -817,6 +826,7 @@ impl Shell {
     /// visible. The remembered tabs themselves keep their scroll, focus and repository selection;
     /// what is dropped is the shell's own transient state and any pending background reveal.
     fn cancel_account_scoped_view_state(&mut self, cx: &mut Context<Self>) {
+        self.work_references = work_references::WorkReferences::default();
         self.close_palette(cx);
         // Account publication has no Window borrow. End only this shell's exact platform payload
         // after the observer returns. Dropping/replacing it invalidates the captured lifetime, so
@@ -1441,6 +1451,9 @@ impl Shell {
         let id = match self.workspace.open(route, cx) {
             OpenResult::Opened(id) | OpenResult::Activated(id) => id,
         };
+        if previous != id {
+            self.work_references.leave_page();
+        }
         self.follow_page_focus(previous, id, window, cx);
         self.focus_page_if_other_strip_focused(id, window, cx);
         self.reveal_tab(id);
@@ -1500,6 +1513,7 @@ impl Shell {
         self.right_sidebar_row_focus
             .remove(&right_sidebar::RowFocusKey::Tab(id));
         if self.active_page == Some(id) {
+            self.work_references.leave_page();
             self.active_page = None;
             self.pages_dirty = true;
         }
@@ -2806,7 +2820,8 @@ impl Shell {
             .when(outer_scroll, |region| {
                 region.child(scroll::wheel_overlay("page", gpui::Axis::Vertical, smooth))
             })
-            .children(settings_bar);
+            .children(settings_bar)
+            .children(self.work_reference_status(cx));
 
         let island_body = div()
             .debug_selector(|| "island-body".to_string())
@@ -3254,6 +3269,9 @@ impl Shell {
         let previous = self.workspace.active_id();
         if !self.workspace.activate(id) {
             return;
+        }
+        if previous != id {
+            self.work_references.leave_page();
         }
         self.tab_motion.cancel();
         self.follow_page_focus(previous, id, window, cx);

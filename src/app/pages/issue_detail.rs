@@ -116,6 +116,13 @@ impl IssueDetailPage {
                             cx,
                         );
                     }
+                    IssueDetailAction::WorkReference { context, locator } => {
+                        navigation(
+                            PageNavigation::WorkReference { context, locator },
+                            window,
+                            cx,
+                        );
+                    }
                     IssueDetailAction::Reference { context, target } => {
                         if repos.is_current(&context) {
                             navigation(PageNavigation::timeline_reference(target), window, cx);

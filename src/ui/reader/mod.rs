@@ -721,7 +721,10 @@ fn build_state(
             DocumentKind::Markdown => {
                 let context = context.clone();
                 let document = cx.new(|cx| markdown::MarkdownView::new(window, cx));
-                document.update(cx, |document, cx| document.reset(text, cx));
+                document.update(cx, |document, cx| {
+                    document.set_resource_context(context.clone());
+                    document.reset(text, cx);
+                });
                 let pending: Option<Task<()>> = None;
                 document.update(cx, |document, _| {
                     document.on_link(move |url, window, cx| {
@@ -805,12 +808,11 @@ impl ReaderView {
         self.ensure_image_pump(cx);
     }
 
-    /// Hands the board and the fixed resource context to the Markdown document.
+    /// Hands the board to the Markdown document.
     fn attach_images_to_document(&self, cx: &mut Context<Self>) {
         if let Some(document) = self.markdown().cloned() {
             let board = self.images.clone();
-            let context = self.context.clone();
-            document.update(cx, |document, _| document.set_images(board, context));
+            document.update(cx, |document, _| document.set_images(board));
         }
     }
 
