@@ -3,6 +3,7 @@ use crate::app::accounts::runtime::open_accounts_with_cache;
 use crate::auth::token::Pat;
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{CacheConfig, CacheStore};
+use crate::ui::work_item_visuals::StateVisual;
 use ely_core::theme::{ActiveTheme, Mode, Theme};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -251,7 +252,7 @@ impl Transport for ReadingDetailTransport {
                             "updated_at": "2026-11-21T10:00:00Z",
                             "author_association": "MEMBER"
                         },
-                        {"event":"reviewed","id":712,"user":{"login":"carol"},"body":"**Approved** after reading the tests.","state":"approved","submitted_at":"2026-11-21T10:00:00Z"},
+                        {"event":"reviewed","id":712,"user":{"login":"carol"},"body":"**Approved** after reading the tests.","state":"APPROVED","submitted_at":"2026-11-21T10:00:00Z"},
                         commit_fixture::signed(),
                         commit_fixture::unsigned(),
                         commit_fixture::unknown(),
@@ -264,7 +265,9 @@ impl Transport for ReadingDetailTransport {
                             "updated_at": "2026-11-22T12:00:00Z",
                             "author_association": "CONTRIBUTOR"
                         },
-                        {"event":"merged","id":713,"actor":{"login":"alice"},"created_at":"2026-11-22T12:00:00Z"}
+                        {"event":"reviewed","id":714,"user":{"login":"bob"},"state":"approved","submitted_at":"2026-11-22T12:00:00Z"},
+                        {"event":"merged","id":713,"actor":{"login":"alice"},"created_at":"2026-11-22T12:00:00Z"},
+                        {"event":"unlabeled","id":715,"actor":{"login":"alice"},"label":{"name":"pending","color":"097cc4"}}
                     ]),
                 ));
             }
@@ -313,7 +316,7 @@ impl Transport for ReadingDetailTransport {
                 return Ok(json(
                     200,
                     serde_json::json!([
-                        {"event":"labeled","id":840,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-11-21T10:00:00Z"}
+                        {"event":"reopened","id":840,"actor":{"login":"alice"},"created_at":"2026-11-21T10:00:00Z"}
                     ]),
                 ));
             }
@@ -425,7 +428,9 @@ impl Transport for ReadingDetailTransport {
                             "author_association": "OWNER"
                         },
                         {"event":"closed","id":864,"actor":{"login":"alice","type":"User"},"state_reason":"completed","created_at":"2026-11-21T10:10:00Z"},
-                        {"event":"reopened","id":866,"actor":{"login":"alice"},"created_at":"2026-11-21T10:11:00Z"}
+                        {"event":"subscribed","id":867,"actor":{"login":"alice"}},
+                        {"event":"reopened","id":866,"actor":{"login":"alice"},"created_at":"2026-11-21T10:11:00Z"},
+                        {"event":"unlabeled","id":868,"actor":{"login":"alice"},"label":{"name":"bug","color":"d73a4a"}}
                     ]),
                 ));
             }
@@ -669,6 +674,15 @@ macro_rules! timeline_row {
             concat!($id, "-rail-top"),
             concat!($id, "-rail-bottom"),
         )
+    };
+}
+
+macro_rules! assert_timeline_fade {
+    ($cx:expr, $rail:literal, top, $visual:expr) => {
+        assert_timeline_rail_fade($cx, $rail, concat!($rail, "-fade-top"), true, $visual)
+    };
+    ($cx:expr, $rail:literal, bottom, $visual:expr) => {
+        assert_timeline_rail_fade($cx, $rail, concat!($rail, "-fade-bottom"), false, $visual)
     };
 }
 
@@ -1046,7 +1060,9 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         timeline_row!("pr-event-committed-node:fixture-unsigned-commit"),
         timeline_row!("pr-event-committed-committed:fixture-unknown"),
         timeline_row!("pr-comment-702"),
+        timeline_row!("pr-event-reviewed-reviewed:714"),
         timeline_row!("pr-event-merged-merged:713"),
+        timeline_row!("pr-event-unlabeled-unlabeled:715"),
     ];
     assert!(cx.debug_bounds("pr-comments-heading").is_none());
     assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
@@ -1224,14 +1240,14 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
     // Narrow viewport (760x700) + Dark/Light theme toggle without overflow.
     cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(700.0)));
     cx.run_until_parked();
-    conv_entity.update(cx, |view, cx| {
-        view.set_scroll_offset(gpui::point(gpui::px(0.), -view.max_scroll_offset().y));
-        cx.notify();
-    });
-    cx.run_until_parked();
     for mode in [Mode::Dark, Mode::Light] {
         cx.update(|_, cx| {
             Theme::set_mode(mode, cx);
+        });
+        cx.run_until_parked();
+        conv_entity.update(cx, |view, cx| {
+            view.set_scroll_offset(gpui::point(gpui::px(0.), -view.max_scroll_offset().y));
+            cx.notify();
         });
         cx.run_until_parked();
         assert_state_chip_paints_one_solid_fill(
@@ -1243,8 +1259,32 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         assert_timeline_geometry(cx, "pr-conversation-body", &pr_rows);
         assert_event_circle_paints_solid_borderless_surface(
             cx,
+            "pr-event-reviewed-reviewed:714-circle",
+            StateVisual::Open,
+        );
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
             "pr-event-merged-merged:713-circle",
-            crate::ui::work_item_visuals::StateVisual::Merged,
+            StateVisual::Merged,
+        );
+        assert_timeline_fade!(cx, "pr-comment-702-rail", bottom, StateVisual::Open);
+        assert_timeline_fade!(
+            cx,
+            "pr-event-reviewed-reviewed:714-rail-bottom",
+            top,
+            StateVisual::Open
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-reviewed-reviewed:714-rail-bottom",
+            bottom,
+            StateVisual::Merged
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-merged-merged:713-rail-bottom",
+            top,
+            StateVisual::Merged
         );
         let subject = cx
             .debug_bounds("pr-event-committed-node:fixture-unsigned-commit-subject")
@@ -1255,6 +1295,40 @@ fn issue_and_pr_share_column_alignment_pinned_tabs_and_routes(cx: &mut TestAppCo
         assert!(
             narrow_body.right() <= gpui::px(760.0),
             "PR body must fit narrow viewport in {mode:?}: {narrow_body:?}"
+        );
+
+        let review = cx
+            .debug_bounds("pr-event-reviewed-reviewed:712-circle")
+            .unwrap();
+        let tabs = cx.debug_bounds("pr-tabs").unwrap();
+        let shift = tabs.bottom() + gpui::px(48.) - review.top();
+        conv_entity.update(cx, |view, cx| {
+            let offset =
+                (view.scroll_offset().y + shift).clamp(-view.max_scroll_offset().y, gpui::px(0.));
+            view.set_scroll_offset(gpui::point(gpui::px(0.), offset));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_event_circle_paints_solid_borderless_surface(
+            cx,
+            "pr-event-reviewed-reviewed:712-circle",
+            StateVisual::Open,
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-reviewed-reviewed:712-rail-top",
+            bottom,
+            StateVisual::Open
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-reviewed-reviewed:712-rail-bottom",
+            top,
+            StateVisual::Open
+        );
+        assert!(
+            cx.debug_bounds("pr-event-committed-committed:fixture-unknown-rail-bottom-fade-top")
+                .is_none()
         );
     }
 
@@ -1719,11 +1793,21 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
             cx,
         );
     });
-    wait_for_bounds(cx, "issue-event-labeled-labeled:840");
+    wait_for_bounds(cx, "issue-event-reopened-reopened:840");
     assert_timeline_geometry(
         cx,
         "issue-detail-body",
-        &[timeline_row!("issue-event-labeled-labeled:840")],
+        &[timeline_row!("issue-event-reopened-reopened:840")],
+    );
+    assert_timeline_fade!(
+        cx,
+        "issue-event-reopened-reopened:840-rail-top",
+        bottom,
+        StateVisual::Open
+    );
+    assert!(
+        cx.debug_bounds("issue-event-reopened-reopened:840-rail-bottom-fade-top")
+            .is_none()
     );
 
     // 2. Single-event PR #24: extended divider + rail from separator to single node.
@@ -1738,11 +1822,21 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
             cx,
         );
     });
-    wait_for_bounds(cx, "pr-event-labeled-labeled:840");
+    wait_for_bounds(cx, "pr-event-reopened-reopened:840");
     assert_timeline_geometry(
         cx,
         "pr-conversation-body",
-        &[timeline_row!("pr-event-labeled-labeled:840")],
+        &[timeline_row!("pr-event-reopened-reopened:840")],
+    );
+    assert_timeline_fade!(
+        cx,
+        "pr-event-reopened-reopened:840-rail-top",
+        bottom,
+        StateVisual::Open
+    );
+    assert!(
+        cx.debug_bounds("pr-event-reopened-reopened:840-rail-bottom-fade-top")
+            .is_none()
     );
 
     // 3. Consecutive ordinary events on Issue #25 stay compact (pitch <= 36px vs old 44px).
@@ -1842,6 +1936,52 @@ fn find_painted_quad_for(
                 && predicate(quad)
         })
         .cloned()
+}
+
+fn assert_timeline_rail_fade(
+    cx: &mut VisualTestContext,
+    rail: &'static str,
+    fade: &'static str,
+    at_top: bool,
+    visual: StateVisual,
+) {
+    let rail_bounds = cx.debug_bounds(rail).unwrap();
+    let fade_bounds = cx
+        .debug_bounds(fade)
+        .unwrap_or_else(|| panic!("missing {fade}"));
+    assert_eq!(fade_bounds.left(), rail_bounds.left());
+    assert_eq!(fade_bounds.size.width, rail_bounds.size.width);
+    assert!(fade_bounds.size.height > gpui::px(0.) && fade_bounds.size.height <= gpui::px(12.));
+    if at_top {
+        assert_eq!(fade_bounds.top(), rail_bounds.top());
+    } else {
+        assert_eq!(fade_bounds.bottom(), rail_bounds.bottom());
+    }
+    cx.update(|window, cx| {
+        let colors = &cx.theme().colors;
+        let neutral = colors.border;
+        let fill = crate::ui::work_item_visuals::state_chip_palette(visual, colors).fill;
+        let tint = neutral.blend(fill.opacity(0.75));
+        assert_ne!(tint, neutral);
+        let (top, bottom) = if at_top {
+            (tint, neutral)
+        } else {
+            (neutral, tint)
+        };
+        let expected = gpui::linear_gradient(
+            180.,
+            gpui::linear_color_stop(top, 0.),
+            gpui::linear_color_stop(bottom, 1.),
+        );
+        let center = fade_bounds.center().y.scale(window.scale_factor());
+        assert!(
+            find_painted_quad_for(window, fade_bounds, |quad| {
+                (quad.bounds.center().y.0 - center.0).abs() < 1. && quad.background == expected
+            })
+            .is_some(),
+            "{fade} must paint a vertical gradient with the tint at the node-facing end"
+        );
+    });
 }
 
 fn assert_comment_outer_spacing(
@@ -1963,8 +2103,6 @@ fn assert_avatar_quad_shape_and_backing(
 
 #[gpui::test]
 fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestAppContext) {
-    use crate::ui::work_item_visuals::StateVisual;
-
     let transport = Arc::new(ReadingDetailTransport::new());
     let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
     accounts.update(cx, |accounts, _| {
@@ -2043,6 +2181,7 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
                 timeline_row!("issue-comment-863"),
                 timeline_row!("issue-event-closed-closed:864"),
                 timeline_row!("issue-event-reopened-reopened:866"),
+                timeline_row!("issue-event-unlabeled-unlabeled:868"),
             ],
         );
         assert!(
@@ -2070,6 +2209,37 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
             cx,
             "issue-event-reopened-reopened:866-circle",
             StateVisual::Open,
+        );
+        assert!(
+            cx.debug_bounds("issue-event-subscribed-subscribed:867-node")
+                .is_none()
+        );
+        assert_timeline_fade!(cx, "issue-comment-863-rail", bottom, StateVisual::Closed);
+        assert_timeline_fade!(
+            cx,
+            "issue-event-closed-closed:864-rail-bottom",
+            top,
+            StateVisual::Closed
+        );
+        assert_timeline_fade!(
+            cx,
+            "issue-event-closed-closed:864-rail-bottom",
+            bottom,
+            StateVisual::Open
+        );
+        assert_timeline_fade!(
+            cx,
+            "issue-event-reopened-reopened:866-rail-bottom",
+            top,
+            StateVisual::Open
+        );
+        assert_eq!(
+            cx.debug_bounds("issue-event-closed-closed:864-rail-bottom-fade-top")
+                .unwrap()
+                .bottom(),
+            cx.debug_bounds("issue-event-closed-closed:864-rail-bottom-fade-bottom")
+                .unwrap()
+                .top(),
         );
         assert_avatar_quad_shape_and_backing(
             cx,
@@ -2143,6 +2313,7 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
                 timeline_row!("pr-comment-863"),
                 timeline_row!("pr-event-closed-closed:864"),
                 timeline_row!("pr-event-reopened-reopened:866"),
+                timeline_row!("pr-event-unlabeled-unlabeled:868"),
             ],
         );
         assert!(
@@ -2170,6 +2341,29 @@ fn timeline_nodes_bot_avatars_and_comment_padding_across_themes(cx: &mut TestApp
             cx,
             "pr-event-reopened-reopened:866-circle",
             StateVisual::Open,
+        );
+        assert!(
+            cx.debug_bounds("pr-event-subscribed-subscribed:867-node")
+                .is_none()
+        );
+        assert_timeline_fade!(cx, "pr-comment-863-rail", bottom, StateVisual::Closed);
+        assert_timeline_fade!(
+            cx,
+            "pr-event-closed-closed:864-rail-bottom",
+            top,
+            StateVisual::Closed
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-closed-closed:864-rail-bottom",
+            bottom,
+            StateVisual::Open
+        );
+        assert_timeline_fade!(
+            cx,
+            "pr-event-reopened-reopened:866-rail-bottom",
+            top,
+            StateVisual::Open
         );
         assert_avatar_quad_shape_and_backing(
             cx,

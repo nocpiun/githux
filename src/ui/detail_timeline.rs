@@ -2,6 +2,7 @@
 
 mod commit;
 mod object;
+mod rail;
 mod reference;
 
 use std::time::SystemTime;
@@ -78,8 +79,8 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
         "merged" => (IconName::GitMerge, "merged this pull request"),
         "review_requested" => (IconName::User, "requested a review from"),
         "review_request_removed" => (IconName::User, "removed the review request for"),
+        "reviewed" if approved_review(event) => (IconName::Check, "approved these changes"),
         "reviewed" => match event.review_state.as_deref() {
-            Some("approved") => (IconName::Check, "approved these changes"),
             Some("changes_requested") => (IconName::MessageSquare, "requested changes"),
             Some("pending") => (IconName::MessageSquare, "has a pending review"),
             Some("dismissed") => (
@@ -101,11 +102,22 @@ fn event_presentation(event: &TimelineEvent) -> (IconName, String) {
     (icon, action.to_owned())
 }
 
-fn event_state(event: &TimelineEvent) -> StateVisual {
+fn approved_review(event: &TimelineEvent) -> bool {
+    event
+        .review_state
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("approved"))
+}
+
+fn entry_state(entry: &TimelineEntry) -> StateVisual {
+    let TimelineEntry::Event(event) = entry else {
+        return StateVisual::Unknown;
+    };
     match event.kind.as_str() {
         "merged" => StateVisual::Merged,
         "reopened" => StateVisual::Open,
         "closed" => StateVisual::Closed,
+        "reviewed" if approved_review(event) => StateVisual::Open,
         _ => StateVisual::Unknown,
     }
 }
@@ -194,6 +206,9 @@ pub(super) fn render_timeline(
         .map(|(index, entry)| {
             let is_comment_card = entry_is_comment_card(entry);
             let is_icon_circle = entry_is_icon_circle(entry);
+            let visual = entry_state(entry);
+            let palette = state_chip_palette(visual, &colors);
+            let tint = (visual != StateVisual::Unknown).then_some(palette.fill);
             let cross_reference = match entry {
                 TimelineEntry::Event(event) if event.kind == "cross-referenced" => Some(event),
                 _ => None,
@@ -235,11 +250,7 @@ pub(super) fn render_timeline(
                                 .into_any_element(),
                         }
                     } else {
-                        icon_node(
-                            format!("{id}-circle"),
-                            IconName::MessageSquare,
-                            state_chip_palette(StateVisual::Unknown, &colors),
-                        )
+                        icon_node(format!("{id}-circle"), IconName::MessageSquare, palette)
                     };
                     (
                         id,
@@ -267,11 +278,7 @@ pub(super) fn render_timeline(
                     } else {
                         event_presentation(event)
                     };
-                    let node = icon_node(
-                        format!("{id}-circle"),
-                        icon,
-                        state_chip_palette(event_state(event), &colors),
-                    );
+                    let node = icon_node(format!("{id}-circle"), icon, palette);
                     (
                         id,
                         event.actor.as_ref(),
@@ -360,27 +367,27 @@ pub(super) fn render_timeline(
                     0.
                 };
             let node_center_y = top_lead + node_height / 2.;
-            let next_needs_bottom_gap = entries
+            // Compact circles start at their row edge. The previous row owns the rail
+            // above them. Cards and the first row have their own segment above the circle.
+            let next_compact_circle = entries
                 .get(index + 1)
-                .is_some_and(|next| entry_is_icon_circle(next) && !entry_is_comment_card(next));
-            let next_gap = if next_needs_bottom_gap {
+                .filter(|next| entry_is_icon_circle(next) && !entry_is_comment_card(next));
+            let next_gap = if next_compact_circle.is_some() {
                 EVENT_RAIL_GAP
             } else {
                 0.
             };
-            let rail_left = px((NODE_LANE_WIDTH - RAIL_WIDTH) / 2.);
+            let next_tint = next_compact_circle
+                .map(entry_state)
+                .filter(|visual| *visual != StateVisual::Unknown)
+                .map(|visual| state_chip_palette(visual, &colors).fill);
             let mut rails = Vec::new();
             if is_icon_circle {
                 let circle_top = top_lead + (node_height - EVENT_NODE_SIZE) / 2.;
                 let circle_bottom = circle_top + EVENT_NODE_SIZE;
                 if circle_top > EVENT_RAIL_GAP {
                     rails.push(
-                        div()
-                            .debug_selector(move || line_top_id.clone())
-                            .absolute()
-                            .left(rail_left)
-                            .w(px(RAIL_WIDTH))
-                            .bg(border)
+                        rail::segment(line_top_id, border, None, tint)
                             .top_0()
                             .h(px(circle_top - EVENT_RAIL_GAP))
                             .into_any_element(),
@@ -388,12 +395,7 @@ pub(super) fn render_timeline(
                 }
                 if !is_last {
                     rails.push(
-                        div()
-                            .debug_selector(move || line_bottom_id.clone())
-                            .absolute()
-                            .left(rail_left)
-                            .w(px(RAIL_WIDTH))
-                            .bg(border)
+                        rail::segment(line_bottom_id, border, tint, next_tint)
                             .top(px(circle_bottom + EVENT_RAIL_GAP))
                             .bottom(px(next_gap))
                             .into_any_element(),
@@ -401,12 +403,7 @@ pub(super) fn render_timeline(
                 }
             } else {
                 rails.push(
-                    div()
-                        .debug_selector(move || line_id.clone())
-                        .absolute()
-                        .left(rail_left)
-                        .w(px(RAIL_WIDTH))
-                        .bg(border)
+                    rail::segment(line_id, border, None, next_tint)
                         .top_0()
                         .when(is_last, |rail| rail.h(px(node_center_y)))
                         .when(!is_last, |rail| rail.bottom(px(next_gap)))
