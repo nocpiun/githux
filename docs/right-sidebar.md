@@ -2,13 +2,13 @@
 
 已实现并接入正式 Shell（2026-12-01；原设计稿 2026-11-24）。目标场景：同时阅读几个仓库的 PR、Issue 时，顶部标签可能滚出视野；知道「在哪个仓库」就能从右侧找到原来的标签。左栏继续用于发现和打开资源。真实 Windows 窗口的视觉验收将在合并入 `main` 后由负责人统一完成。
 
-![展开与收起两态：刷新右侧为固定开关；展开时 Home、Feed 让出空间，下方树仅有两层：完整仓库名与其已打开的标签；收起时正文恢复全宽。](design/right-sidebar-states.svg)
+[早期两态概念图](design/right-sidebar-states.svg)展示了既有开关和两层树。正式布局中，面板与完整 island 并排。
 
-**开关位置：应用标签栏最右，紧跟刷新（[`src/ui/tabs.rs`](../src/ui/tabs.rs)）。** 使用「矩形右侧带分隔线」的 ghost 图标（`IconName::PanelRight`）；打开时显示选中底色，两态分别提供 `"Expand right sidebar"` / `"Collapse right sidebar"` 的 tooltip 与可访问名称。开关位于标签横向滚动区外、与刷新共用固定 `tab-toolbar`，右栏开合、标签溢出或刷新图标转动时都不移动。仓库页 Code 的分支选择器仍保持在页内尾端 inset（PR #142），与本开关互不干扰。不在 sash 中间放按钮。
+**开关位置：应用标签栏最右，紧跟刷新（[`src/ui/tabs.rs`](../src/ui/tabs.rs)）。** 使用「矩形右侧带分隔线」的 ghost 图标（`IconName::PanelRight`）；打开时显示选中底色，两态分别提供 `"Expand right sidebar"` / `"Collapse right sidebar"` 的 tooltip 与可访问名称。开关位于标签横向滚动区外、与刷新共用固定 `tab-toolbar`。工具栏随 island 的右边缘一起移动，开关始终紧跟刷新。仓库页 Code 的实际分支选择按钮仍对齐页头尾端内边距（PR #142）。
 
-**面板形态（[`src/ui/right_sidebar/`](../src/ui/right_sidebar/mod.rs)、[`src/ui/geometry.rs`](../src/ui/geometry.rs)）。** 首次默认收起且宽度为零，不留图标轨、分隔缝、透明拖拽热区或键盘停靠点。初始展开宽度为 280 logical px（可调范围 180–420px），关闭再展开恢复本窗口上次手调宽度，并与左栏宽度、收起状态和滚动完全独立。宽屏时右栏与页面正文并排并推动内容；窄窗优先限制右栏宽度以保护至少 540px 正文可读宽度，当 island 内部宽度低于 720px（例如 880×560 最小窗且左栏展开）时自动切换为右侧浮层覆盖（带主题 `Elevation::Floating` 阴影），保证 Home/Feed 与阅读器不被挤窄，仍可用同一开关收起。
+**面板形态（[`src/ui/right_sidebar/`](../src/ui/right_sidebar/mod.rs)、[`src/ui/geometry.rs`](../src/ui/geometry.rs)）。** 首次默认收起且宽度为零，不留图标轨、分隔缝、透明拖拽热区或键盘停靠点。初始展开宽度为 280 logical px（可调范围 180–420px），关闭再展开恢复本窗口上次手调宽度。右栏紧贴窗口右缘，与整个 island 并排，开合和 resize 都同时调整应用标签条、页头及正文的宽度。窗口宽度保持不变。宽度预算优先留给 island 至少 540px 内宽；到达右栏 180px 最小宽度后，island 使用剩余空间。在 880px 最小窗口下，两栏仍并排。左栏开合独立，随左栏宽度重新计算右栏可用宽度。
 
-**动效。** 展开/收起复用 200ms `ease_out_cubic` 可逆过渡；右栏左缘提供镜像的 8px resize 命中带与圆头 sash（140ms 淡入淡出，向左拖变宽，向右拖变窄），快速反向从当前画面继续。切换树中活动标签时，行的共享选中背景由与左栏共用的阻尼弹簧（[`src/ui/sidebar_active.rs`](../src/ui/sidebar_active.rs) 的 `Spring`）平滑移动，左侧 2px 细指示条当帧立即换行；启用 reduced-motion 时直接落到终态。右栏顶部为仅图标视图栏，目前只包含标签树（`IconName::Workflow`），带 tooltip 与可访问名称，不添加占位视图。
+**动效。** 展开/收起复用 200ms `ease_out_cubic` 可逆过渡；右栏左缘提供镜像的 8px resize 命中带与圆头 sash（140ms 淡入淡出，向左拖变宽，向右拖变窄），快速反向从当前画面继续。切换树中活动标签时，行的共享选中背景由与左栏共用的阻尼弹簧（[`src/ui/sidebar_active.rs`](../src/ui/sidebar_active.rs) 的 `Spring`）平滑移动，右侧窗口边缘的 2px 细指示条当帧立即换行；启用 reduced-motion 时直接落到终态。右栏顶部为仅图标视图栏，目前只包含标签树（`IconName::Workflow`），带 tooltip 与可访问名称，不添加占位视图。
 
 **树怎样对应顶部标签（[`src/workspace/tree.rs`](../src/workspace/tree.rs)）：**
 
