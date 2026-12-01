@@ -55,7 +55,14 @@ async fn restart_restores_directory_explicit_selection_and_removal_without_secre
     }
     a.set_active(key(1)).await.unwrap();
     let before = a.active_context().unwrap();
+    a.set_repository_pin(before.clone(), u64::MAX, true)
+        .await
+        .unwrap();
     a.set_active(key(2)).await.unwrap();
+    assert!(a.repository_pins(&key(2)).is_empty());
+    a.set_repository_pin(a.active_context().unwrap(), 10, true)
+        .await
+        .unwrap();
     a.set_active(key(1)).await.unwrap();
     assert_ne!(Some(before), a.active_context());
     assert_eq!(
@@ -71,6 +78,8 @@ async fn restart_restores_directory_explicit_selection_and_removal_without_secre
             .all(|a| a.authorization == AuthorizationState::PendingVerification)
     );
     assert_eq!(b.active_context().unwrap().account, key(1));
+    assert_eq!(b.repository_pins(&key(1)), [u64::MAX].into());
+    assert_eq!(b.repository_pins(&key(2)), [10].into());
     let pending_epoch = b.summaries()[0].epoch;
     user(&mock, 1).await;
     let verified = b.revalidate(key(1)).await.unwrap();
@@ -81,6 +90,12 @@ async fn restart_restores_directory_explicit_selection_and_removal_without_secre
     let c = open(cfg, store, mock, exec).await;
     assert_eq!(c.summaries().len(), 1);
     assert_eq!(c.active_context().unwrap().account, key(2));
+    assert!(c.repository_pins(&key(1)).is_empty());
+    assert_eq!(c.repository_pins(&key(2)), [10].into());
+    c.set_repository_pin(c.active_context().unwrap(), 10, false)
+        .await
+        .unwrap();
+    assert!(c.repository_pins(&key(2)).is_empty());
     c.close().await.unwrap();
     for entry in std::fs::read_dir(temp.path()).unwrap() {
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
@@ -383,7 +398,9 @@ fn v1_migration_preserves_accounts_and_rejection_is_cleared_with_catalog_commit(
     // Construct the genuine previous schema while retaining a saved account.
     let connection = rusqlite::Connection::open(&cfg.path).unwrap();
     connection
-        .execute_batch("DROP TABLE cache_recovery; PRAGMA user_version=1;")
+        .execute_batch(
+            "DROP TABLE sidebar_repository_pins; DROP TABLE cache_recovery; PRAGMA user_version=1;",
+        )
         .unwrap();
     drop(connection);
     let mut db = AccountDatabase::open(cfg.clone()).unwrap();
@@ -426,13 +443,20 @@ fn schema_migration_future_corrupt_readonly_and_real_busy_errors_preserve_file()
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
-    conn.pragma_update(None, "user_version", 3).unwrap();
+    assert_eq!(version, 3);
+    conn.execute_batch("DROP TABLE sidebar_repository_pins; PRAGMA user_version=2;")
+        .unwrap();
+    drop(conn);
+    let db = AccountDatabase::open(cfg.clone()).unwrap();
+    assert!(db.repository_pins().unwrap().is_empty());
+    db.close();
+    let conn = rusqlite::Connection::open(&cfg.path).unwrap();
+    conn.pragma_update(None, "user_version", 4).unwrap();
     drop(conn);
     let before = std::fs::read(&cfg.path).unwrap();
     assert!(matches!(
         AccountDatabase::open(cfg.clone()),
-        Err(StorageError::FutureSchema(3))
+        Err(StorageError::FutureSchema(4))
     ));
     assert_eq!(std::fs::read(&cfg.path).unwrap(), before);
     std::fs::write(&cfg.path, b"invalid sqlite fixture").unwrap();

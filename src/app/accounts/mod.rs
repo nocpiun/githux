@@ -20,7 +20,7 @@
 
 pub(crate) mod runtime;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,11 +92,6 @@ impl Repositories {
         }
     }
 
-    /// Number of rows, for the `Repositories (N)` heading.
-    pub fn len(&self) -> usize {
-        self.rows().len()
-    }
-
     /// A short, honest line for a replayed historical snapshot: the rows are the last synced copy,
     /// not a live complete read. `None` for a live read or a state without rows.
     pub fn historical_status(&self) -> Option<String> {
@@ -163,6 +158,7 @@ enum Success {
 enum Message {
     Opened(Result<Arc<AccountRuntime>, String>),
     Operation(Box<Reply>),
+    RepositoryPinSaved(AccountKey, u64, bool),
     /// A cancelled operation's background future ended. A durable commit may already have
     /// happened, so the foreground reconciles authoritative state without publishing its reply.
     Settled(u64),
@@ -299,6 +295,8 @@ pub(crate) struct Accounts {
     /// The list that was on screen before an account mutation discarded it. If the mutation fails
     /// without changing the authorization, this is restored instead of leaving an idle placeholder
     /// that the automatic loader will not refill (its key already matched).
+    pending_pins: HashSet<(AccountKey, u64)>,
+    pin_error: Option<AccountKey>,
     previous_repositories: Option<Repositories>,
     repository_authorization: Option<CacheAuthorization>,
     repository_context: Option<RepositoryReadContext>,
@@ -334,6 +332,71 @@ impl Accounts {
     /// The service state as the UI should render it.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    pub fn repository_pins(&self) -> HashSet<u64> {
+        match (&self.runtime, &self.snapshot.active) {
+            (Some(runtime), Some(account)) => runtime.accounts.repository_pins(account),
+            _ => HashSet::new(),
+        }
+    }
+
+    pub fn repository_pin_save_failed(&self) -> bool {
+        self.pin_error.is_some() && self.pin_error == self.snapshot.active
+    }
+
+    pub fn toggle_repository_pin(
+        &mut self,
+        account: AccountKey,
+        repo_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let Some(context) = runtime
+            .accounts
+            .active_context()
+            .filter(|context| context.account == account)
+        else {
+            return;
+        };
+        if self.snapshot.repositories.account.as_ref() != Some(&account)
+            || !self
+                .snapshot
+                .repositories
+                .rows()
+                .iter()
+                .any(|repo| repo.id == repo_id)
+            || !self.pending_pins.insert((account.clone(), repo_id))
+        {
+            return;
+        }
+        self.pin_error = None;
+        let pinned = !runtime
+            .accounts
+            .repository_pins(&account)
+            .contains(&repo_id);
+        let service = runtime.accounts.clone();
+        let inbox = self.inbox.clone();
+        let alive = self.alive.clone();
+        let saved_account = account.clone();
+        let result = runtime.spawn(CancellationToken::new().1, || {}, async move {
+            let saved = service
+                .set_repository_pin(context, repo_id, pinned)
+                .await
+                .is_ok();
+            enqueue(
+                &inbox,
+                &alive,
+                Message::RepositoryPinSaved(saved_account, repo_id, saved),
+            );
+        });
+        if result.is_err() {
+            self.pending_pins.remove(&(account.clone(), repo_id));
+            self.pin_error = Some(account);
+        }
+        cx.notify();
     }
 
     /// The masked PAT field. The caller renders it; this controller owns its lifecycle.
@@ -483,6 +546,8 @@ impl Accounts {
             avatar_source_override: None,
             avatar_bound: None,
             avatar_permits: Arc::new(tokio::sync::Semaphore::new(6)),
+            pending_pins: HashSet::new(),
+            pin_error: None,
             previous_repositories: None,
             repository_authorization: None,
             repository_context: None,
@@ -579,10 +644,35 @@ impl Accounts {
             let mut inbox = self.inbox.lock().expect("account inbox");
             inbox.drain(..).collect()
         };
-        for message in messages {
-            self.receive(message, cx);
+        if !messages.is_empty() {
+            for message in messages {
+                self.receive(message, cx);
+            }
+            self.retain_sidebar_avatars();
         }
         self.drain_avatars(cx);
+    }
+
+    fn retain_sidebar_avatars(&self) {
+        let Some(active) = self.snapshot.active.as_ref() else {
+            self.avatars.retain_sidebar(HashSet::new());
+            return;
+        };
+        let mut keys = HashSet::new();
+        if self.snapshot.repositories.account.as_ref() == Some(active) {
+            keys.extend(self.snapshot.repositories.rows().iter().filter_map(|repo| {
+                crate::ui::avatar::owner_key(&repo.owner, active.host.as_str())
+            }));
+        }
+        if let Some(summary) = self
+            .snapshot
+            .accounts
+            .iter()
+            .find(|summary| &summary.identity.key == active)
+        {
+            keys.extend(crate::ui::avatar::account_key(&summary.identity));
+        }
+        self.avatars.retain_sidebar(keys);
     }
 
     /// Applies finished avatar fetches and starts the ones the renderer queued. Decoding happened
@@ -661,6 +751,13 @@ impl Accounts {
                 cx.notify();
             }
             Message::Operation(reply) => self.apply(*reply, cx),
+            Message::RepositoryPinSaved(account, repo_id, saved) => {
+                self.pending_pins.remove(&(account.clone(), repo_id));
+                if !saved && self.snapshot.active.as_ref() == Some(&account) {
+                    self.pin_error = Some(account);
+                }
+                cx.notify();
+            }
             Message::Settled(generation) => self.reconcile(generation, cx),
             Message::CleanupPending => {
                 self.append_cleanup_warning();
@@ -733,6 +830,7 @@ impl Accounts {
         self.snapshot.accounts = accounts.summaries();
         let active = accounts.active_context().map(|context| context.account);
         if self.snapshot.active != active {
+            self.pin_error = None;
             // The published account changed: any list on screen belonged to the previous one.
             self.selection = self.selection.saturating_add(1);
             self.snapshot.repositories = Repositories::idle(
@@ -815,6 +913,7 @@ impl Accounts {
         self.avatars = Arc::new(AvatarCache::new());
         self.avatar_queue.clear();
         self.avatar_inbox = Arc::new(Mutex::new(Vec::new()));
+        self.retain_sidebar_avatars();
     }
 
     fn reconcile(&mut self, generation: u64, cx: &mut Context<Self>) {
@@ -911,6 +1010,7 @@ impl Accounts {
             if !in_flight {
                 self.loaded = None;
             }
+            self.retain_sidebar_avatars();
             cx.notify();
         }
     }
