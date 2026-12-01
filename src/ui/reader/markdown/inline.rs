@@ -19,6 +19,13 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::ast::{Inline, Style};
+use super::document::OnLink;
+use crate::ui::reader::links::WORK_REFERENCE_SCHEME;
+
+struct LinkRect {
+    start: usize,
+    bounds: Bounds<Pixels>,
+}
 
 /// Horizontal inset of a code box, on each side.
 const PAD_X: f32 = 3.5;
@@ -45,7 +52,7 @@ pub struct LocalLayout {
     /// The painted rectangles of the interactive link runs, relative to the
     /// paragraph origin. One rectangle per wrapped row segment, so a link that
     /// wraps stays a link on every row and nothing beside it becomes one.
-    links: Vec<Bounds<Pixels>>,
+    links: Vec<LinkRect>,
     line_height: Pixels,
     /// Font families requested for code pieces, for the test snapshot.
     code_fonts: Vec<SharedString>,
@@ -154,7 +161,7 @@ impl LocalLayout {
             return false;
         }
         let local = position - self.bounds.origin;
-        self.links.iter().any(|rect| rect.contains(&local))
+        self.links.iter().any(|rect| rect.bounds.contains(&local))
     }
 
     /// The painted link rectangles, in window coordinates (tests/geometry).
@@ -162,7 +169,7 @@ impl LocalLayout {
     pub fn link_boxes(&self) -> Vec<Bounds<Pixels>> {
         self.links
             .iter()
-            .map(|rect| Bounds::new(self.bounds.origin + rect.origin, rect.size))
+            .map(|rect| Bounds::new(self.bounds.origin + rect.bounds.origin, rect.bounds.size))
             .collect()
     }
 
@@ -234,6 +241,7 @@ pub struct ParagraphView {
     link_cursor: bool,
     /// Shown before the inline text, such as a list bullet.
     prefix: Option<SharedString>,
+    on_work_reference: Option<OnLink>,
 }
 
 impl ParagraphView {
@@ -253,6 +261,7 @@ impl ParagraphView {
             links: Vec::new(),
             link_cursor: true,
             prefix: None,
+            on_work_reference: None,
             syntax: Vec::new(),
             mono: false,
             nowrap: false,
@@ -271,6 +280,11 @@ impl ParagraphView {
         links.dedup();
         self.links = links;
         self.link_cursor = allowed;
+        self
+    }
+
+    pub fn on_work_reference(mut self, on_link: Option<OnLink>) -> Self {
+        self.on_work_reference = on_link;
         self
     }
 
@@ -318,6 +332,7 @@ impl RenderOnce for ParagraphView {
             mono: self.mono,
             nowrap,
             align: self.align,
+            on_work_reference: self.on_work_reference,
         };
         div()
             .id(self.id)
@@ -357,6 +372,7 @@ struct Paragraph {
     mono: bool,
     nowrap: bool,
     align: TextAlign,
+    on_work_reference: Option<OnLink>,
 }
 
 impl IntoElement for Paragraph {
@@ -505,6 +521,86 @@ fn highlight(style: Style) -> HighlightStyle {
     }
 }
 
+impl Paragraph {
+    // Keyboard and accessibility nodes share the painted link geometry. The
+    // document keeps mouse activation so a drag over a link still selects text.
+    fn prepaint_work_references(&self, window: &mut Window, cx: &mut App) -> Vec<gpui::AnyElement> {
+        let Some(on_link) = &self.on_work_reference else {
+            return Vec::new();
+        };
+        let mut references: Vec<_> = self
+            .inline
+            .links
+            .iter()
+            .filter(|(_, url)| url.starts_with(WORK_REFERENCE_SCHEME))
+            .collect();
+        references.sort_unstable_by_key(|(range, _)| range.start);
+        if references.is_empty() {
+            return Vec::new();
+        }
+        let layout = self.layout.borrow();
+        let mask = window.content_mask().bounds;
+        let focus = cx.theme().colors.focus;
+        let mut rects = layout.links.iter().peekable();
+        let mut elements = Vec::new();
+        for (range, url) in references {
+            while rects.peek().is_some_and(|rect| rect.start < range.start) {
+                rects.next();
+            }
+            while rects.peek().is_some_and(|rect| rect.start == range.start) {
+                let rect = rects
+                    .next()
+                    .expect("the reference rectangle was just peeked");
+                let bounds = mask.intersect(&Bounds::new(
+                    layout.bounds.origin + rect.bounds.origin,
+                    rect.bounds.size,
+                ));
+                if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+                    continue;
+                }
+                let label = self.inline.text[range.clone()].to_string();
+                let selector = format!("markdown-work-reference-{label}");
+                let key_link = on_link.clone();
+                let accessible_link = on_link.clone();
+                let key_url = url.clone();
+                let accessible_url = url.clone();
+                let mut element = div()
+                    .id(("markdown-work-reference", range.start))
+                    .debug_selector(move || selector.clone())
+                    .role(gpui::Role::Link)
+                    .aria_label(label)
+                    .tab_index(0)
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .rounded_sm()
+                    .focus_visible(move |style| style.border_1().border_color(focus))
+                    .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                        if !event.is_held
+                            && !event.keystroke.modifiers.modified()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            cx.stop_propagation();
+                            key_link(&key_url, window, cx);
+                        }
+                    })
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
+                        accessible_link(&accessible_url, window, cx);
+                    })
+                    .into_any_element();
+                element.prepaint_as_root(
+                    bounds.origin,
+                    bounds.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                elements.push(element);
+                break;
+            }
+        }
+        elements
+    }
+}
+
 impl Element for Paragraph {
     type RequestLayoutState = ();
     /// One hitbox per painted link rectangle (per link run, per row).
@@ -513,7 +609,7 @@ impl Element for Paragraph {
     /// pointer, not from the mouse position at paint time, so moving quickly
     /// from one paragraph's link straight to another's is still correct
     /// without an intervening repaint.
-    type PrepaintState = Vec<Hitbox>;
+    type PrepaintState = (Vec<Hitbox>, Vec<gpui::AnyElement>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -740,10 +836,13 @@ impl Element for Paragraph {
                             continue;
                         }
                         let pad = if piece.code { px(PAD_X) } else { Pixels::ZERO };
-                        links.push(Bounds::new(
-                            point(piece.origin.x + x0 - pad, piece.origin.y),
-                            size(x1 - x0 + pad * 2.0, line_height),
-                        ));
+                        links.push(LinkRect {
+                            start: range.start,
+                            bounds: Bounds::new(
+                                point(piece.origin.x + x0 - pad, piece.origin.y),
+                                size(x1 - x0 + pad * 2.0, line_height),
+                            ),
+                        });
                     }
                 }
                 *layout.borrow_mut() = LocalLayout {
@@ -778,7 +877,7 @@ impl Element for Paragraph {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<Hitbox> {
+    ) -> Self::PrepaintState {
         self.layout.borrow_mut().bounds = bounds;
         self.layout.borrow_mut().align = self.align;
         // Each link run gets its own hitbox, so a wrapped link is clickable
@@ -790,7 +889,7 @@ impl Element for Paragraph {
                 .iter()
                 .map(|rect| {
                     window.insert_hitbox(
-                        Bounds::new(bounds.origin + rect.origin, rect.size),
+                        Bounds::new(bounds.origin + rect.bounds.origin, rect.bounds.size),
                         HitboxBehavior::Normal,
                     )
                 })
@@ -830,9 +929,8 @@ impl Element for Paragraph {
                 .0
                 .insert(snapshot.text.clone(), snapshot);
         }
-        #[cfg(not(test))]
-        let _ = cx;
-        hitboxes
+        let work_links = self.prepaint_work_references(window, cx);
+        (hitboxes, work_links)
     }
 
     fn paint(
@@ -841,7 +939,7 @@ impl Element for Paragraph {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        hitboxes: &mut Vec<Hitbox>,
+        (hitboxes, work_links): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -858,6 +956,9 @@ impl Element for Paragraph {
             for hitbox in hitboxes.iter() {
                 window.set_cursor_style(CursorStyle::PointingHand, hitbox);
             }
+        }
+        for link in work_links {
+            link.paint(window, cx);
         }
         let layout = self.layout.borrow();
         // The document's selection, translated into this paragraph's bytes.

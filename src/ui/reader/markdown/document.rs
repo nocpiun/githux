@@ -270,15 +270,13 @@ impl MarkdownView {
         cx.notify();
     }
 
-    /// Attaches the reader's shared picture state and the fixed context its
-    /// relative picture addresses resolve against.
-    pub(crate) fn set_images(
-        &mut self,
-        board: Rc<RefCell<ImageBoard>>,
-        context: crate::ui::reader::ResourceContext,
-    ) {
-        self.image_board = Some(board);
+    pub(crate) fn set_resource_context(&mut self, context: crate::ui::reader::ResourceContext) {
         self.resource_context = Some(context);
+    }
+
+    /// Attaches the reader's shared picture state.
+    pub(crate) fn set_images(&mut self, board: Rc<RefCell<ImageBoard>>) {
+        self.image_board = Some(board);
     }
 
     /// Re-measures one top-level block after a picture changed size. The list
@@ -310,6 +308,10 @@ impl MarkdownView {
         self.paragraphs.borrow_mut().clear();
         let generation = self.generation;
         let text = self.text.clone();
+        let repository_context = self
+            .resource_context
+            .as_ref()
+            .is_some_and(|context| !context.owner().is_empty() && !context.name().is_empty());
         if text.len() > LARGEST_READ {
             self.parsing = None;
             self.adopt(
@@ -324,7 +326,7 @@ impl MarkdownView {
         }
         if text.len() <= AT_ONCE {
             self.parsing = None;
-            let read = ast::parse(&text);
+            let read = ast::parse_with_repository(&text, repository_context);
             self.adopt(
                 Parsed {
                     text,
@@ -337,7 +339,11 @@ impl MarkdownView {
             return;
         }
         self.parsing = Some(cx.spawn(async move |view, cx| {
-            let read = cx.background_spawn(async move { ast::parse(&text) }).await;
+            let read = cx
+                .background_spawn(
+                    async move { ast::parse_with_repository(&text, repository_context) },
+                )
+                .await;
             let _ = view.update(cx, |view, cx| {
                 let text = view.text.clone();
                 view.adopt(
@@ -2280,6 +2286,7 @@ impl MarkdownView {
             .unwrap_or_default();
         ParagraphView::new(key, inline.clone(), doc, self.selection(), layout)
             .link_ranges(links, !self.dragging)
+            .on_work_reference(self.on_link.clone())
             .align(if centered {
                 TextAlign::Center
             } else {

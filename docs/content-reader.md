@@ -127,6 +127,12 @@ GitHub 用户提及在渲染的 Markdown 中是可导航链接。实现放在同
 
 验证边界：`cargo test` 的 GPUI 测试平台不暴露平台光标状态，因此自动化覆盖的是「指针落在哪个矩形」「hover 状态」「拖动时不再请求」这些决策与几何（`ui::reader::typography_tests`）；原生光标外观、真实窗口中的间距观感与 callout 颜色由负责人在 Windows 窗口验收。
 
+## Issue 和 PR 引用
+
+仓库 Markdown、Issue 详情和 PR Conversation 中，裸写的 `#610` 使用正文所属仓库，`owner/repo#610` 指向指定仓库。正文、评论和评审使用同一链接行为。Profile README 使用该 README 所属的仓库。引用保留原始显示和复制文本，可单击，或用 Tab 聚焦后按 Enter 或 Space 打开。显式链接仍使用作者给出的目标。代码、转义的 `#`、图片替代文字、标题标记、锚点和含十六进制字母的颜色值保留原有行为。纯数字 `#610` 按工作项编号解释。
+
+打开时，Shell 优先使用已有详情中的已确认类型；否则在当前账户下用一次 `GET /repos/{owner}/{repo}/issues/{number}` 读取 Issue/PR 类型。类型查询只在主动打开引用时发起。重复点击合并到同一个在途查询，成功解析的类型在当前授权上下文内存中复用（遵守 `no-store`）。随后打开或激活对应的原生详情标签，详情页照常加载自己的数据。查询失败时保留原页并显示重试入口。离开原标签或切换账户会取消在途导航，过期结果直接丢弃。
+
 ## HTML 子集（2026-10-29）
 
 README 中常见的原始 HTML 由本地 `src/ui/reader/markdown/html.rs` 规范化后交给同一套 `Block`/`Inline` 渲染，不再作为惰性文本显示。规则按 WHATWG HTML 的语法/分词章节实现，不引入 HTML 解析依赖；解析只产生节点树，URL 从不在这里解析。
