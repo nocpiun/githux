@@ -46,7 +46,7 @@ enum RawRow {
     Issue {
         state: String,
         #[serde(flatten)]
-        row: IssueRow,
+        row: Box<IssueRow>,
     },
 }
 
@@ -123,7 +123,7 @@ async fn fetch(
                 if row.number == 0 || state != filter.value() {
                     return Err(invalid_response("invalid repository issue number or state"));
                 }
-                issues.push(row);
+                issues.push(*row);
             }
         }
         let link = response.header("link");
