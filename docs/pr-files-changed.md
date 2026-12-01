@@ -14,7 +14,7 @@ Diff 面板顶部提供独立的单文件标题栏（与页面级工具栏分离
 
 `src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
 
-Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和 diff 视口，接入公共 wheel motion 和滚动条。导航和 diff 分别滚动，滚动时保持当前文件。顶部刷新只刷新当前 PR 页签，选中 Files changed 时重新读取第一页。
+Conversation 和 Files changed 共用固定页头，渲染同一份已获授权的 PR 快照，包括标签与顶部留白。标签按页头可用空间换行，同一宽度和快照下，切换标签页或刷新文件时标签条保持在原位。初次挂载即开始读取该快照，即使在它返回前切到 Files changed 也会更新页头。切换不重复请求 PR。Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和 diff 视口，接入公共 wheel motion 和滚动条。导航和 diff 分别滚动，滚动时保持当前文件。顶部刷新只刷新当前 PR 页签，选中 Files changed 时重新读取第一页。
 
 ## 展开未改动的源码
 

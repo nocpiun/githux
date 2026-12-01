@@ -17,12 +17,37 @@ use gpui::{
     px,
 };
 
-use crate::domain::reactions::Reactions;
+use crate::domain::{issue_detail::IssueLabel, reactions::Reactions};
 use crate::ui::{badge::Badge, reaction_chips, reader::ReaderView};
 
 pub(crate) use super::work_item_visuals::{
     issue_state_chip, pull_request_state_chip, render_label_chip, render_state_chip,
 };
+
+/// Render a wrapping label row for Issue and PR headers.
+pub(crate) fn render_label_row(
+    prefix: &'static str,
+    labels: &[IssueLabel],
+    cx: &App,
+) -> Option<gpui::Div> {
+    (!labels.is_empty()).then(|| {
+        div()
+            .debug_selector(move || format!("{prefix}-labels"))
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .children(labels.iter().enumerate().map(|(index, label)| {
+                render_label_chip(
+                    format!("{prefix}-label-{index}"),
+                    &label.name,
+                    label.color.as_deref(),
+                    label.description.as_deref(),
+                    cx,
+                )
+            }))
+    })
+}
 
 /// Shared reading column width used by Issue detail and PR Conversation.
 pub(crate) const DETAIL_COLUMN_MAX_WIDTH: f32 = 920.0;

@@ -343,16 +343,7 @@ pub(crate) fn render_label_chip(
     description: Option<&str>,
     cx: &App,
 ) -> AnyElement {
-    label_chip(id, name, color, description, cx).into_any_element()
-}
-
-pub(crate) fn label_chip(
-    id: impl Into<SharedString>,
-    name: &str,
-    color: Option<&str>,
-    description: Option<&str>,
-    cx: &App,
-) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
     let theme = cx.theme();
     let colors = &theme.colors;
     let palette = label_chip_colors(
@@ -365,11 +356,16 @@ pub(crate) fn label_chip(
     );
     let height = theme.control_height(ControlSize::Sm) * 0.78;
     let mut chip = div()
-        .id(id.into())
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
+        .aria_label(name.to_owned())
         .flex()
         .flex_none()
+        .flex_shrink_1()
         .items_center()
+        .min_w_0()
         .max_w(px(240.0))
+        .overflow_hidden()
         .h(height)
         // 0.5rem plus 2 logical px per side at the app's 16px rem: GitHub's badge text sits
         // too close to the pill edge without the extra breathing room. Height, border and
@@ -379,15 +375,17 @@ pub(crate) fn label_chip(
         .border_1()
         .border_color(palette.border)
         .bg(palette.bg)
+        .font_family(theme.font_family.clone())
         .text_size(theme.text_size(TextSize::Xs))
+        .line_height(theme.text_size(TextSize::Xs) * 1.5)
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.fg)
-        .child(div().min_w_0().truncate().child(name.to_string()));
+        .child(div().min_w_0().truncate().child(name.to_owned()));
 
     if let Some(desc) = description.map(str::trim).filter(|text| !text.is_empty()) {
         chip = chip.tooltip(ui_tooltip(desc.to_string()));
     }
-    chip
+    chip.into_any_element()
 }
 
 fn hsla_to_rgba(color: Hsla) -> (f32, f32, f32, f32) {
@@ -455,10 +453,13 @@ mod tests {
             ) -> impl gpui::IntoElement {
                 // A flex row keeps the pill at its own content width; a block parent would
                 // stretch it to the maximum width instead.
-                gpui::div().p_4().flex().child(
-                    label_chip("detail-chip", "enhancement", Some("0e8a16"), None, cx)
-                        .debug_selector(|| "detail-chip".into()),
-                )
+                gpui::div().p_4().flex().child(render_label_chip(
+                    "detail-chip",
+                    "enhancement",
+                    Some("0e8a16"),
+                    None,
+                    cx,
+                ))
             }
         }
         let (_, cx) = cx.add_window_view(|_, _| Chip);
@@ -469,7 +470,10 @@ mod tests {
             use ely_core::theme::{ActiveTheme, TextSize};
             let run = gpui::TextRun {
                 len: label.len(),
-                font: gpui::font(crate::platform::fonts::UI_FAMILY),
+                font: gpui::Font {
+                    weight: gpui::FontWeight::MEDIUM,
+                    ..gpui::font(crate::platform::fonts::UI_FAMILY)
+                },
                 ..Default::default()
             };
             window
@@ -686,17 +690,19 @@ mod tests {
                     "label #{hex} in dark={is_dark} had insufficient contrast {ratio:.2}"
                 );
             }
-            // Invalid or missing hex falls back cleanly to neutral tokens.
-            let fallback = label_chip_colors(
-                Some("not-a-color"),
-                is_dark,
-                palette.surface,
-                palette.hover,
-                palette.border,
-                palette.fg_muted,
-            );
-            assert_eq!(fallback.bg, palette.hover);
-            assert_eq!(fallback.fg, palette.fg_muted);
+            for color in [None, Some("not-a-color")] {
+                let fallback = label_chip_colors(
+                    color,
+                    is_dark,
+                    palette.surface,
+                    palette.hover,
+                    palette.border,
+                    palette.fg_muted,
+                );
+                assert_eq!(fallback.bg, palette.hover);
+                assert_eq!(fallback.fg, palette.fg_muted);
+                assert_eq!(fallback.border, palette.border);
+            }
         }
     }
 }
