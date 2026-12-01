@@ -24,12 +24,16 @@ use crate::storage::{
 
 struct FixtureTransport {
     routes: Mutex<HashMap<String, Vec<HttpResponse>>>,
+    graphql: Mutex<HashMap<String, Vec<HttpResponse>>>,
+    recorded_graphql: Mutex<Vec<serde_json::Value>>,
 }
 
 impl FixtureTransport {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             routes: Mutex::new(HashMap::new()),
+            graphql: Mutex::new(HashMap::new()),
+            recorded_graphql: Mutex::new(Vec::new()),
         })
     }
 
@@ -38,6 +42,17 @@ impl FixtureTransport {
             .lock()
             .unwrap()
             .insert(key.to_string(), responses);
+    }
+
+    fn set_graphql(&self, operation: &str, responses: Vec<HttpResponse>) {
+        self.graphql
+            .lock()
+            .unwrap()
+            .insert(operation.to_string(), responses);
+    }
+
+    fn graphql_requests(&self) -> Vec<serde_json::Value> {
+        self.recorded_graphql.lock().unwrap().clone()
     }
 }
 
@@ -62,6 +77,30 @@ impl Transport for FixtureTransport {
                     })
                     .to_string(),
                 ));
+            }
+            if url.path() == "/graphql" {
+                let body: serde_json::Value =
+                    serde_json::from_str(request.body.as_deref().unwrap_or("")).unwrap_or_default();
+                self.recorded_graphql.lock().unwrap().push(body.clone());
+                let query = body["query"].as_str().unwrap_or_default();
+                let op = [
+                    "IssueStatusMetadata",
+                    "ResolveDuplicateIssue",
+                    "SetIssueStatus",
+                ]
+                .into_iter()
+                .find(|name| query.contains(name));
+                if let Some(op) = op {
+                    let mut map = self.graphql.lock().unwrap();
+                    if let Some(queue) = map.get_mut(op) {
+                        if queue.len() > 1 {
+                            return Ok(queue.remove(0));
+                        }
+                        if let Some(last) = queue.first() {
+                            return Ok(last.clone());
+                        }
+                    }
+                }
             }
             let key = match url.query() {
                 Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
@@ -735,6 +774,863 @@ fn cached_comments_page_one_does_not_enable_live_append_before_revalidation(
         assert!(
             !view.request_comments(CommentsRequestMode::Append, cx),
             "append must be rejected while comments are from a cached snapshot"
+        );
+    });
+}
+
+fn all_seven_planning_statuses_json() -> serde_json::Value {
+    json!([
+        { "id": "IS_kgAC", "name": "Backlog", "category": { "key": "backlog" } },
+        { "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } },
+        { "id": "IS_kgAE", "name": "In progress", "category": { "key": "started" } },
+        { "id": "IS_kgAI", "name": "In review", "category": { "key": "started" } },
+        { "id": "IS_kgAF", "name": "Done", "category": { "key": "completed" } },
+        { "id": "IS_kgAG", "name": "Not planned", "category": { "key": "not_planned" } },
+        { "id": "IS_kgAH", "name": "Duplicate", "category": { "key": "duplicate" } }
+    ])
+}
+
+fn status_metadata_response(
+    number: u64,
+    status: serde_json::Value,
+    can_set: bool,
+    can_close: bool,
+    can_reopen: bool,
+) -> HttpResponse {
+    json_response(
+        200,
+        &json!({
+            "data": {
+                "repository": {
+                    "planningStatuses": { "nodes": all_seven_planning_statuses_json() },
+                    "issue": {
+                        "id": format!("I_issue_{number}"),
+                        "number": number,
+                        "viewerCanSetStatus": can_set,
+                        "viewerCanClose": can_close,
+                        "viewerCanReopen": can_reopen,
+                        "status": status,
+                        "duplicateOf": null
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+}
+
+#[gpui::test]
+fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut TestAppContext) {
+    use crate::domain::issue_detail::{IssueState, PlanningStatusKind};
+
+    let harness = Harness::new(true);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Planning status issue",
+                "state": "open",
+                "state_reason": null,
+                "status": { "id": 3, "name": "Todo", "category": "planned" },
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2026-11-01T10:00:00Z",
+                "updated_at": "2026-11-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            true,
+            true,
+            true,
+        )],
+    );
+    harness.transport.set_graphql(
+        "SetIssueStatus",
+        vec![json_response(
+            200,
+            &json!({
+                "data": {
+                    "setIssueStatus": {
+                        "issue": {
+                            "id": "I_issue_42",
+                            "number": 42,
+                            "state": "OPEN",
+                            "stateReason": null,
+                            "updatedAt": "2026-11-01T13:00:00Z",
+                            "closedAt": null,
+                            "viewerCanSetStatus": true,
+                            "viewerCanClose": true,
+                            "viewerCanReopen": true,
+                            "status": { "id": "IS_kgAE", "name": "In progress", "category": { "key": "started" } },
+                            "duplicateOf": null
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator.clone(), cx);
+    harness.settle(cx);
+
+    // Seed an open repository-issues cache entry so we can verify invalidation on status write.
+    let repo_keys = crate::data::page_cache::repository_issues::repository_issues_first_page_keys(
+        10,
+        "acme",
+        "widgets",
+        "account-a",
+        &crate::github::GitHubConfig::default(),
+    );
+    let repos = harness.service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let cache = repos.cache(session.context()).unwrap();
+    let ticket = cache
+        .store()
+        .begin_write(cache.scope(), &repo_keys[0])
+        .unwrap();
+    cache
+        .store()
+        .put(
+            ticket,
+            b"stale-repo-issues",
+            crate::domain::cache::CacheMetadata {
+                representation_version: 1,
+                fetched_at_ms: 1,
+                verified_at_ms: 1,
+                completeness: crate::domain::cache::CacheCompleteness::Complete,
+                etag: None,
+                last_modified: None,
+                cache_control: None,
+            },
+        )
+        .unwrap();
+
+    // Trigger opens the menu with all 7 GitHub statuses.
+    let trigger = cx
+        .debug_bounds("issue-detail-state")
+        .expect("status trigger");
+    cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_some());
+    for selector in [
+        "issue-detail-status-option-backlog",
+        "issue-detail-status-option-todo",
+        "issue-detail-status-option-in-progress",
+        "issue-detail-status-option-in-review",
+        "issue-detail-status-option-done",
+        "issue-detail-status-option-not-planned",
+        "issue-detail-status-option-duplicate",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing status option {selector}"
+        );
+    }
+
+    // Choose "In progress" and verify server-confirmed update + cache invalidation.
+    let in_progress = cx
+        .debug_bounds("issue-detail-status-option-in-progress")
+        .expect("in-progress option");
+    cx.simulate_click(in_progress.center(), gpui::Modifiers::none());
+    harness.settle(cx);
+
+    view.read_with(cx, |view, _| {
+        let issue = view.controller.issue.as_ref().expect("issue");
+        assert_eq!(issue.state, IssueState::Open);
+        assert_eq!(
+            issue.status.as_ref().map(|s| s.kind()),
+            Some(PlanningStatusKind::InProgress)
+        );
+        assert!(view.controller.status_mutation_error.is_none());
+    });
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+
+    // Confirm the GraphQL mutation sent the exact issueId + statusId.
+    let mut_req = harness
+        .transport
+        .graphql_requests()
+        .into_iter()
+        .find(|body| {
+            body["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("SetIssueStatus"))
+        })
+        .expect("SetIssueStatus request");
+    assert_eq!(mut_req["variables"]["input"]["issueId"], "I_issue_42");
+    assert_eq!(mut_req["variables"]["input"]["statusId"], "IS_kgAE");
+    assert!(mut_req["variables"]["input"]["duplicateIssueId"].is_null());
+
+    // Both the issue reading cache and the repository issues cache must be invalidated.
+    let cached_issue = harness.runtime.block_on(session.cached(
+        &locator,
+        &IssueDetailLimits::default(),
+        &CancellationToken::default(),
+    ));
+    assert!(
+        cached_issue.is_none(),
+        "issue detail cache must be invalidated after confirmed status write"
+    );
+    assert!(
+        matches!(
+            cache.store().read(cache.scope(), &repo_keys[0]).unwrap(),
+            crate::storage::cache::CacheRead::Miss(_)
+        ),
+        "repository issues cache must be invalidated after confirmed status write"
+    );
+}
+
+#[gpui::test]
+fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut TestAppContext) {
+    use crate::domain::issue_detail::{IssueState, IssueStateReason, PlanningStatusKind};
+
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Old no-status issue",
+                "state": "open",
+                "state_reason": null,
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2024-01-01T10:00:00Z",
+                "updated_at": "2024-01-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            serde_json::Value::Null,
+            true,
+            true,
+            true,
+        )],
+    );
+    harness.transport.set_graphql(
+        "ResolveDuplicateIssue",
+        vec![json_response(
+            200,
+            &json!({
+                "data": {
+                    "repository": {
+                        "issue": {
+                            "id": "I_target_12",
+                            "number": 12,
+                            "title": "Canonical issue",
+                            "repository": { "owner": { "login": "acme" }, "name": "widgets" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set_graphql(
+        "SetIssueStatus",
+        vec![json_response(
+            200,
+            &json!({
+                "data": {
+                    "setIssueStatus": {
+                        "issue": {
+                            "id": "I_issue_42",
+                            "number": 42,
+                            "state": "CLOSED",
+                            "stateReason": "DUPLICATE",
+                            "updatedAt": "2026-11-01T14:00:00Z",
+                            "closedAt": "2026-11-01T14:00:00Z",
+                            "viewerCanSetStatus": true,
+                            "viewerCanClose": true,
+                            "viewerCanReopen": true,
+                            "status": { "id": "IS_kgAH", "name": "Duplicate", "category": { "key": "duplicate" } },
+                            "duplicateOf": {
+                                "number": 12,
+                                "title": "Canonical issue",
+                                "repository": { "owner": { "login": "acme" }, "name": "widgets" }
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle(cx);
+
+    // Old no-status issue starts with status = None and can still open the picker when permitted.
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.controller.issue.as_ref().unwrap().status, None);
+    });
+    let trigger = cx
+        .debug_bounds("issue-detail-state")
+        .expect("status trigger");
+    cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let dup = cx
+        .debug_bounds("issue-detail-status-option-duplicate")
+        .expect("duplicate option");
+    cx.simulate_click(dup.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-duplicate-form").is_some());
+
+    // Self-duplicate must be rejected locally without sending any mutation.
+    view.update(cx, |view, cx| {
+        let input = view.duplicate_prompt.as_ref().unwrap().input.clone();
+        input.update(cx, |field, cx| field.set_text("#42", cx));
+    });
+    cx.run_until_parked();
+    let submit = cx
+        .debug_bounds("issue-detail-duplicate-submit")
+        .expect("duplicate submit button");
+    cx.simulate_click(submit.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-duplicate-error").is_some());
+    assert!(!harness.transport.graphql_requests().iter().any(|body| {
+        body["query"]
+            .as_str()
+            .is_some_and(|q| q.contains("SetIssueStatus"))
+    }));
+
+    // Valid target "#12" resolves target ID and executes SetIssueStatus with duplicateIssueId.
+    view.update(cx, |view, cx| {
+        let input = view.duplicate_prompt.as_ref().unwrap().input.clone();
+        input.update(cx, |field, cx| field.set_text("#12", cx));
+    });
+    cx.run_until_parked();
+    let submit = cx
+        .debug_bounds("issue-detail-duplicate-submit")
+        .expect("duplicate submit button");
+    cx.simulate_click(submit.center(), gpui::Modifiers::none());
+    harness.settle(cx);
+
+    view.read_with(cx, |view, _| {
+        let issue = view.controller.issue.as_ref().unwrap();
+        assert_eq!(issue.state, IssueState::Closed);
+        assert_eq!(issue.state_reason, Some(IssueStateReason::Duplicate));
+        assert_eq!(
+            issue.status.as_ref().map(|s| s.kind()),
+            Some(PlanningStatusKind::Duplicate)
+        );
+        assert_eq!(issue.duplicate_of.as_ref().map(|d| d.number), Some(12));
+    });
+    assert!(cx.debug_bounds("issue-detail-duplicate-of").is_some());
+
+    let mut_req = harness
+        .transport
+        .graphql_requests()
+        .into_iter()
+        .find(|body| {
+            body["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("SetIssueStatus"))
+        })
+        .expect("SetIssueStatus request");
+    assert_eq!(mut_req["variables"]["input"]["statusId"], "IS_kgAH");
+    assert_eq!(
+        mut_req["variables"]["input"]["duplicateIssueId"],
+        "I_target_12"
+    );
+}
+
+#[gpui::test]
+fn issue_detail_status_failure_never_fakes_success_and_readonly_viewer_cannot_edit(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::PlanningStatusKind;
+
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Permission test",
+                "state": "open",
+                "state_reason": null,
+                "status": { "id": 3, "name": "Todo", "category": "planned" },
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2026-11-01T10:00:00Z",
+                "updated_at": "2026-11-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    // Start with read-only viewer (viewerCanSetStatus: false).
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            false,
+            false,
+            false,
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator.clone(), cx);
+    harness.settle(cx);
+
+    let chip = cx
+        .debug_bounds("issue-detail-state")
+        .expect("read-only chip");
+    cx.simulate_click(chip.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("issue-detail-status-menu").is_none(),
+        "read-only viewer must never open the status picker"
+    );
+
+    // Now test a 403 mutation failure: previous status must stay intact and capabilities cleared.
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            true,
+            true,
+            true,
+        )],
+    );
+    harness.transport.set_graphql(
+        "SetIssueStatus",
+        vec![json_response(
+            200,
+            &json!({
+                "data": { "setIssueStatus": null },
+                "errors": [{ "type": "FORBIDDEN", "path": ["setIssueStatus"], "message": "Forbidden" }]
+            })
+            .to_string(),
+        )],
+    );
+    view.update(cx, |view, cx| {
+        view.request_status_metadata(cx);
+    });
+    harness.settle(cx);
+
+    let trigger = cx
+        .debug_bounds("issue-detail-state")
+        .expect("writable trigger");
+    cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let done = cx
+        .debug_bounds("issue-detail-status-option-done")
+        .expect("done option");
+    cx.simulate_click(done.center(), gpui::Modifiers::none());
+    harness.settle(cx);
+
+    view.read_with(cx, |view, _| {
+        let issue = view.controller.issue.as_ref().unwrap();
+        assert_eq!(
+            issue.status.as_ref().map(|s| s.kind()),
+            Some(PlanningStatusKind::Todo),
+            "failed mutation must not fake success"
+        );
+        assert!(view.controller.status_mutation_error.is_some());
+        assert!(
+            view.controller.status_capabilities.is_none(),
+            "403 mutation failure must revoke write capabilities"
+        );
+    });
+    assert!(cx.debug_bounds("issue-detail-status-error").is_some());
+}
+
+#[gpui::test]
+fn issue_detail_status_write_rejects_stale_prewrite_metadata_and_account_switch(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::{
+        IssueStatusMetadata, IssueStatusUpdate, PlanningStatus, PlanningStatusCategory,
+        PlanningStatusKind,
+    };
+
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Generation guard test",
+                "state": "open",
+                "state_reason": null,
+                "status": { "id": 3, "name": "Todo", "category": "planned" },
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2026-11-01T10:00:00Z",
+                "updated_at": "2026-11-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            true,
+            true,
+            true,
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle(cx);
+
+    let in_review = PlanningStatus {
+        id: Some("IS_kgAI".into()),
+        rest_id: Some(8),
+        name: "In review".into(),
+        category: PlanningStatusCategory::Started,
+    };
+    let stale_todo = PlanningStatus {
+        id: Some("IS_kgAD".into()),
+        rest_id: Some(3),
+        name: "Todo".into(),
+        category: PlanningStatusCategory::Planned,
+    };
+
+    // Start a metadata read before a write, then start + finish the write, then deliver the
+    // older metadata read: write-intent generation must discard the stale read (L019).
+    view.update(cx, |view, _| {
+        let stale_meta_req = view.controller.begin_status_metadata().unwrap();
+        let write_req = view
+            .controller
+            .begin_status_mutation(&in_review, None)
+            .unwrap();
+        assert!(view.controller.status_mutation_busy);
+        // While pending, the previous confirmed status ("Todo") stays visible.
+        assert_eq!(
+            view.controller
+                .issue
+                .as_ref()
+                .unwrap()
+                .status
+                .as_ref()
+                .map(|s| s.kind()),
+            Some(PlanningStatusKind::Todo)
+        );
+        let (changed, succeeded) = view.controller.finish_status_mutation(
+            &write_req,
+            Ok(IssueStatusUpdate {
+                state: crate::domain::issue_detail::IssueState::Open,
+                state_reason: None,
+                status: Some(in_review.clone()),
+                duplicate_of: None,
+                updated_at: Some("2026-11-01T15:00:00Z".into()),
+                closed_at: None,
+                viewer_can_set_status: Some(true),
+                viewer_can_close: Some(true),
+                viewer_can_reopen: Some(true),
+            }),
+        );
+        assert!(changed && succeeded);
+        assert!(
+            !view.controller.finish_status_metadata(
+                &stale_meta_req,
+                Ok(IssueStatusMetadata {
+                    status: Some(stale_todo.clone()),
+                    duplicate_of: None,
+                    capabilities: view.controller.status_capabilities.clone().unwrap(),
+                }),
+            ),
+            "stale pre-write metadata must be rejected after a confirmed write"
+        );
+        assert_eq!(
+            view.controller
+                .issue
+                .as_ref()
+                .unwrap()
+                .status
+                .as_ref()
+                .map(|s| s.kind()),
+            Some(PlanningStatusKind::InReview)
+        );
+
+        // Now start another write and switch accounts before it returns: reply must be discarded.
+        let account_write_req = view
+            .controller
+            .begin_status_mutation(&stale_todo, None)
+            .unwrap();
+        harness
+            .runtime
+            .block_on(harness.service.login(Pat::from_str("pat-account-b")))
+            .unwrap();
+        let (changed, succeeded) = view.controller.finish_status_mutation(
+            &account_write_req,
+            Ok(IssueStatusUpdate {
+                state: crate::domain::issue_detail::IssueState::Open,
+                state_reason: None,
+                status: Some(stale_todo),
+                duplicate_of: None,
+                updated_at: None,
+                closed_at: None,
+                viewer_can_set_status: Some(true),
+                viewer_can_close: Some(true),
+                viewer_can_reopen: Some(true),
+            }),
+        );
+        assert!(
+            !changed && !succeeded,
+            "stale account must discard mutation reply"
+        );
+    });
+}
+
+#[gpui::test]
+fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_restarts_metadata(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::{
+        IssueStatusUpdate, PlanningStatus, PlanningStatusCategory, PlanningStatusKind,
+    };
+
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Concurrency regression test",
+                "state": "open",
+                "state_reason": null,
+                "status": { "id": 3, "name": "Todo", "category": "planned" },
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2026-11-01T10:00:00Z",
+                "updated_at": "2026-11-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            true,
+            true,
+            true,
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle(cx);
+
+    let in_progress = PlanningStatus {
+        id: Some("IS_kgAE".into()),
+        rest_id: Some(4),
+        name: "In progress".into(),
+        category: PlanningStatusCategory::Started,
+    };
+
+    // 1) In-flight IssueRequest and CommentsRequestMode::Replace are canceled and cleared when
+    //    starting/completing a status mutation so neither `issue_busy` nor `comments_busy` blocks
+    //    the post-write timeline refresh.
+    view.update(cx, |view, _| {
+        let stale_issue_req = view.controller.begin_issue().unwrap();
+        assert!(view.controller.issue_busy);
+        let stale_comments_req = view
+            .controller
+            .begin_comments(CommentsRequestMode::Replace)
+            .unwrap();
+        assert_eq!(
+            view.controller.comments_busy,
+            Some(CommentsRequestMode::Replace)
+        );
+
+        let write_req = view
+            .controller
+            .begin_status_mutation(&in_progress, None)
+            .unwrap();
+        assert!(
+            !view.controller.issue_busy,
+            "begin_status_mutation must clear superseded issue_busy"
+        );
+        assert!(
+            view.controller.begin_issue().is_none(),
+            "begin_issue must be blocked while a status mutation is pending"
+        );
+        assert!(stale_issue_req.cancel.is_cancelled());
+        assert!(stale_comments_req.cancel.is_cancelled());
+        assert!(view.controller.comments_busy.is_none());
+
+        // Even if another timeline read started mid-mutation, completing the write cancels it so
+        // the post-write replacement read is never rejected.
+        let mid_comments_req = view
+            .controller
+            .begin_comments(CommentsRequestMode::Replace)
+            .unwrap();
+        let (changed, succeeded) = view.controller.finish_status_mutation(
+            &write_req,
+            Ok(IssueStatusUpdate {
+                state: crate::domain::issue_detail::IssueState::Open,
+                state_reason: None,
+                status: Some(in_progress.clone()),
+                duplicate_of: None,
+                updated_at: Some("2026-11-01T16:00:00Z".into()),
+                closed_at: None,
+                viewer_can_set_status: Some(true),
+                viewer_can_close: Some(true),
+                viewer_can_reopen: Some(true),
+            }),
+        );
+        assert!(changed && succeeded);
+        assert!(mid_comments_req.cancel.is_cancelled());
+        assert!(view.controller.comments_busy.is_none());
+        assert!(!view.controller.matches_comments(&mid_comments_req));
+        assert!(
+            view.controller
+                .begin_comments(CommentsRequestMode::Replace)
+                .is_some(),
+            "post-write timeline replacement must succeed"
+        );
+        assert_eq!(
+            view.controller
+                .issue
+                .as_ref()
+                .unwrap()
+                .status
+                .as_ref()
+                .map(|s| s.kind()),
+            Some(PlanningStatusKind::InProgress)
+        );
+    });
+
+    // 2) Simulating a tab switch that canceled IssueStatusMetadata before it settled: returning
+    //    to the tab must restart status metadata and restore edit capabilities.
+    view.update(cx, |view, cx| {
+        view.controller.status_capabilities = None;
+        view.controller.status_metadata_loaded = false;
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+    });
+    harness.settle(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.controller.status_metadata_loaded);
+        assert!(
+            view.controller
+                .status_capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.can_edit()),
+            "reactivating tab must restart canceled status metadata read"
+        );
+    });
+
+    // 3) If a status mutation interrupts an unloaded initial activity read and then fails,
+    //    activity loading must resume automatically instead of staying unloaded.
+    harness.transport.set_graphql(
+        "SetIssueStatus",
+        vec![json_response(
+            500,
+            &json!({ "message": "upstream failure" }).to_string(),
+        )],
+    );
+    view.update(cx, |view, cx| {
+        view.controller.comments_loaded = false;
+        view.controller.comments_error = None;
+        view.controller.comments_busy = None;
+        let todo = PlanningStatus {
+            id: Some("IS_kgAD".into()),
+            rest_id: Some(3),
+            name: "Todo".into(),
+            category: PlanningStatusCategory::Planned,
+        };
+        view.submit_status_mutation(todo, None, cx);
+    });
+    harness.settle(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.controller.status_mutation_error.is_some());
+        assert!(
+            view.controller.comments_loaded,
+            "failed status mutation must resume an interrupted initial activity read"
+        );
+    });
+
+    // 4) Deactivating a tab while a status mutation is in flight must mark the issue for
+    //    revalidation on reactivation instead of keeping pre-write state indefinitely.
+    view.update(cx, |view, cx| {
+        let todo = PlanningStatus {
+            id: Some("IS_kgAD".into()),
+            rest_id: Some(3),
+            name: "Todo".into(),
+            category: PlanningStatusCategory::Planned,
+        };
+        let _pending = view.controller.begin_status_mutation(&todo, None).unwrap();
+        assert!(view.controller.status_mutation_busy);
+        view.set_active(false, cx);
+        assert!(!view.controller.status_mutation_busy);
+        assert!(
+            !view.controller.issue_loaded && !view.controller.status_metadata_loaded,
+            "canceling an in-flight status mutation must schedule revalidation on reactivation"
         );
     });
 }

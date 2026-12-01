@@ -603,7 +603,12 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                     Action::Open(Target::Code(_) | Target::Commit(_) | Target::Organization(_))
                 );
                 let icon = status.map_or_else(
-                    || Icon::new(command.icon).size(IconSize::Sm).color(subtle),
+                    || {
+                        Icon::new(command.icon)
+                            .size(IconSize::Sm)
+                            .color(subtle)
+                            .into_any_element()
+                    },
                     |status| status.glyph(IconSize::Sm, colors),
                 );
                 let selected = position == cursor;

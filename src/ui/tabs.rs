@@ -147,7 +147,12 @@ impl Render for TabGhost {
         let text = theme.text_size(TextSize::Sm);
         let font_family = theme.font_family.clone();
         let icon = self.status.as_ref().map_or_else(
-            || Icon::new(self.icon).size(IconSize::Xs).color(colors.fg),
+            || {
+                Icon::new(self.icon)
+                    .size(IconSize::Xs)
+                    .color(colors.fg)
+                    .into_any_element()
+            },
             |status| status.glyph(IconSize::Xs, colors),
         );
         let label = label_row(
@@ -551,6 +556,7 @@ fn tab(entry: &Entry, view: &View, owner: gpui::EntityId, cx: &App) -> AnyElemen
             Icon::new(entry.icon)
                 .size(IconSize::Xs)
                 .color(if active { fg } else { muted })
+                .into_any_element()
         },
         |status| status.glyph(IconSize::Xs, colors),
     );

@@ -166,3 +166,209 @@ async fn repository_issue_empty_failed_and_invalid_continuation_are_distinct() {
     ));
     assert_eq!(read().await.unwrap().rows[0].number, 42);
 }
+
+#[tokio::test]
+async fn active_filter_reads_planning_statuses_counts_and_rejects_non_active_rows() {
+    use crate::domain::issue_detail::{PlanningStatusCategory, PlanningStatusKind};
+
+    let transport = Arc::new(MockTransport::new());
+    transport
+        .enqueue(Ok(json_response(
+            200,
+            &json!({
+                "data": {
+                    "repository": {
+                        "fullDatabaseId": REPOSITORY_ID.to_string(),
+                        "openIssues": { "totalCount": 4 },
+                        "closedIssues": { "totalCount": 141 }
+                    },
+                    "activeIssues": {
+                        "issueCount": 3,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "number": 610,
+                                "title": "Todo issue",
+                                "state": "OPEN",
+                                "updatedAt": "2026-11-29T14:34:16Z",
+                                "stateReason": null,
+                                "status": { "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }
+                            },
+                            {
+                                "number": 609,
+                                "title": "In progress issue",
+                                "state": "OPEN",
+                                "updatedAt": "2026-11-29T14:34:09Z",
+                                "stateReason": null,
+                                "status": { "id": "IS_kgAE", "name": "In progress", "category": { "key": "started" } }
+                            },
+                            {
+                                "number": 608,
+                                "title": "In review issue",
+                                "state": "OPEN",
+                                "updatedAt": "2026-11-29T14:34:01Z",
+                                "stateReason": null,
+                                "status": { "id": "IS_kgAI", "name": "In review", "category": { "key": "started" } }
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )))
+        .await;
+    // A Backlog issue must never be accepted inside the Active filter response.
+    transport
+        .enqueue(Ok(json_response(
+            200,
+            &json!({
+                "data": {
+                    "repository": {
+                        "fullDatabaseId": REPOSITORY_ID.to_string(),
+                        "openIssues": { "totalCount": 4 },
+                        "closedIssues": { "totalCount": 141 }
+                    },
+                    "activeIssues": {
+                        "issueCount": 1,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "number": 559,
+                                "title": "Backlog issue",
+                                "state": "OPEN",
+                                "updatedAt": "2026-11-27T05:31:52Z",
+                                "stateReason": null,
+                                "status": { "id": "IS_kgAC", "name": "Backlog", "category": { "key": "backlog" } }
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )))
+        .await;
+
+    let client = GitHubClient::new(GitHubConfig::default(), transport.clone());
+    let pat = Pat::from_str("synthetic");
+    let repository = repo(REPOSITORY_ID);
+
+    let page = fetch(
+        &client,
+        &pat,
+        &repository,
+        IssueFilter::Active,
+        None,
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.counts.open, Some(4));
+    assert_eq!(page.counts.active, Some(3));
+    assert_eq!(page.counts.closed, Some(141));
+    assert_eq!(page.total_count, Some(3));
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|row| row.status.as_ref().map(|status| status.kind()))
+            .collect::<Vec<_>>(),
+        vec![
+            Some(PlanningStatusKind::Todo),
+            Some(PlanningStatusKind::InProgress),
+            Some(PlanningStatusKind::InReview),
+        ]
+    );
+    assert_eq!(
+        page.rows[0].status.as_ref().map(|s| &s.category),
+        Some(&PlanningStatusCategory::Planned)
+    );
+
+    let requests = transport.recorded_requests().await;
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+    assert!(
+        body["query"]
+            .as_str()
+            .unwrap()
+            .contains("search(type: ISSUE_ADVANCED")
+    );
+    assert_eq!(
+        body["variables"]["activeQuery"],
+        "repo:example/repo is:issue is:open (status:Todo OR status:\"In progress\" OR status:\"In review\") sort:created-desc"
+    );
+
+    assert!(matches!(
+        fetch(
+            &client,
+            &pat,
+            &repository,
+            IssueFilter::Active,
+            None,
+            CancellationToken::default(),
+        )
+        .await,
+        Err(RepositoryError::InvalidResponse { .. })
+    ));
+}
+
+#[tokio::test]
+async fn open_list_keeps_old_no_status_issues_and_tolerates_partial_active_count_error() {
+    let transport = Arc::new(MockTransport::new());
+    transport
+        .enqueue(Ok(json_response(
+            200,
+            &json!({
+                "data": {
+                    "repository": {
+                        "fullDatabaseId": REPOSITORY_ID.to_string(),
+                        "openIssues": { "totalCount": 2 },
+                        "closedIssues": { "totalCount": 10 },
+                        "issues": {
+                            "nodes": [
+                                {
+                                    "number": 55,
+                                    "title": "Legacy open issue without status",
+                                    "state": "OPEN",
+                                    "updatedAt": "2024-01-01T00:00:00Z",
+                                    "stateReason": null,
+                                    "status": null
+                                },
+                                {
+                                    "number": 54,
+                                    "title": "Older issue omitting status field",
+                                    "state": "OPEN",
+                                    "updatedAt": "2023-01-01T00:00:00Z"
+                                }
+                            ],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "totalCount": 2
+                        }
+                    },
+                    "activeIssues": null
+                },
+                "errors": [
+                    { "type": "RATE_LIMITED", "path": ["activeIssues"], "message": "search rate limit" }
+                ]
+            })
+            .to_string(),
+        )))
+        .await;
+    let client = GitHubClient::new(GitHubConfig::default(), transport);
+    let pat = Pat::from_str("synthetic");
+    let repository = repo(REPOSITORY_ID);
+
+    let page = fetch(
+        &client,
+        &pat,
+        &repository,
+        IssueFilter::Open,
+        None,
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.rows.len(), 2);
+    assert!(page.rows.iter().all(|row| row.status.is_none()));
+    assert_eq!(page.counts.open, Some(2));
+    assert_eq!(page.counts.active, None);
+    assert_eq!(page.counts.closed, Some(10));
+}

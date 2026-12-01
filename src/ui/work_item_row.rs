@@ -19,7 +19,7 @@ use super::{
     work_item_visuals::{self, StateChipSpec},
 };
 use crate::domain::{
-    issue_detail::{IssueState, IssueStateReason},
+    issue_detail::{IssueState, IssueStateReason, PlanningStatus},
     pr_conversation::State as PullState,
     work_item::RowMetadata,
 };
@@ -51,10 +51,21 @@ impl Glyph {
 
 impl Glyph {
     pub(crate) fn status(self, state: &str, draft: bool, reason: Option<&str>) -> StateChipSpec {
+        self.status_with_planning(state, draft, reason, None)
+    }
+
+    pub(crate) fn status_with_planning(
+        self,
+        state: &str,
+        draft: bool,
+        reason: Option<&str>,
+        planning_status: Option<&PlanningStatus>,
+    ) -> StateChipSpec {
         match self {
-            Self::Issue => work_item_visuals::issue_state_chip(
+            Self::Issue => work_item_visuals::issue_planning_status_chip(
                 &IssueState::parse(state),
                 reason.map(IssueStateReason::parse).as_ref(),
+                planning_status,
             ),
             Self::PullRequest => work_item_visuals::pull_request_state_chip(
                 match state.to_ascii_lowercase().as_str() {

@@ -557,6 +557,13 @@ impl FixtureTransport {
             }
             if body["query"]
                 .as_str()
+                .is_some_and(|query| query.starts_with("query RepositoryActiveIssueList"))
+            {
+                self.record("RepositoryActiveIssueList");
+                return Ok(self.active_issues(&body["variables"], url));
+            }
+            if body["query"]
+                .as_str()
                 .is_some_and(|query| query.starts_with("query PullListComments"))
             {
                 self.record("PullListComments");
@@ -680,6 +687,27 @@ impl FixtureTransport {
         }
         let state = variables["states"][0].as_str();
         let row = |number, state| {
+            let status = match (state, number) {
+                ("OPEN", 100) => {
+                    serde_json::json!({"id": "IS_kgAD", "name": "Todo", "category": {"key": "planned"}})
+                }
+                ("OPEN", 99) => {
+                    serde_json::json!({"id": "IS_kgAE", "name": "In progress", "category": {"key": "started"}})
+                }
+                ("OPEN", 98) => {
+                    serde_json::json!({"id": "IS_kgAI", "name": "In review", "category": {"key": "started"}})
+                }
+                ("OPEN", 97) => {
+                    serde_json::json!({"id": "IS_kgAC", "name": "Backlog", "category": {"key": "backlog"}})
+                }
+                ("CLOSED", 42) => {
+                    serde_json::json!({"id": "IS_kgAG", "name": "Not planned", "category": {"key": "not_planned"}})
+                }
+                ("CLOSED", 41) => {
+                    serde_json::json!({"id": "IS_kgAF", "name": "Done", "category": {"key": "completed"}})
+                }
+                _ => serde_json::Value::Null,
+            };
             serde_json::json!({
                 "number": number, "title": format!("Fixture issue {number}"),
                 "state": state, "updatedAt": "2026-11-01T12:00:00Z",
@@ -688,6 +716,7 @@ impl FixtureTransport {
                     ("CLOSED", 41) => Some("COMPLETED"),
                     _ => None,
                 },
+                "status": status,
                 "author": {"login": "fixture-issue-author"},
                 "comments": {"totalCount": 0},
                 "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
@@ -737,25 +766,32 @@ impl FixtureTransport {
                 .collect::<Vec<_>>();
             return json_response(
                 200,
-                &serde_json::json!({"data":{"repository":{
-                    "fullDatabaseId":"42", "issues": {
-                        "nodes": nodes,
-                        "pageInfo": {"hasPreviousPage": start > 0, "startCursor": cursor(start),
-                            "hasNextPage": end < total, "endCursor": cursor(end - 1)},
-                        "totalCount": total
-                    }
-                }}})
+                &serde_json::json!({"data":{
+                    "repository":{
+                        "fullDatabaseId":"42",
+                        "openIssues": {"totalCount": total},
+                        "closedIssues": {"totalCount": 2},
+                        "issues": {
+                            "nodes": nodes,
+                            "pageInfo": {"hasPreviousPage": start > 0, "startCursor": cursor(start),
+                                "hasNextPage": end < total, "endCursor": cursor(end - 1)},
+                            "totalCount": total
+                        }
+                    },
+                    "activeIssues": {"issueCount": 3}
+                }})
                 .to_string(),
             );
         }
         if variables["first"] != 30 {
             return self.mismatch(url);
         }
+        let open_total = if needs_retry { 32 } else { 31 };
         let (nodes, end, total) = match (state, &variables["after"]) {
             (Some("OPEN"), after) if after.is_null() => (
                 (71..=100).rev().map(|n| row(n, "OPEN")).collect::<Vec<_>>(),
                 Some("fixture:end:71"),
-                if needs_retry { 32 } else { 31 },
+                open_total,
             ),
             (Some("OPEN"), after) if after == "fixture:end:71" && needs_retry => {
                 (vec![row(69, "OPEN")], Some("fixture:end:69"), 32)
@@ -772,9 +808,87 @@ impl FixtureTransport {
             }
             _ => return self.mismatch(url),
         };
-        json_response(200, &serde_json::json!({"data":{"repository":{"fullDatabaseId":"42","issues":{
-            "nodes": nodes, "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end}, "totalCount": total
-        }}}}).to_string())
+        json_response(
+            200,
+            &serde_json::json!({"data":{
+                "repository":{
+                    "fullDatabaseId":"42",
+                    "openIssues": {"totalCount": open_total},
+                    "closedIssues": {"totalCount": 2},
+                    "issues":{
+                        "nodes": nodes,
+                        "pageInfo": {"hasNextPage": end.is_some(), "endCursor": end},
+                        "totalCount": total
+                    }
+                },
+                "activeIssues": {"issueCount": 3}
+            }})
+            .to_string(),
+        )
+    }
+
+    fn active_issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
+        if variables["owner"] != OWNER || variables["name"] != NAME || variables["first"] != 30 {
+            return self.mismatch(url);
+        }
+        let expected_query = format!(
+            "repo:{OWNER}/{NAME} is:issue is:open (status:Todo OR status:\"In progress\" OR status:\"In review\") sort:created-desc"
+        );
+        if variables["activeQuery"].as_str() != Some(expected_query.as_str())
+            || !variables["after"].is_null()
+        {
+            return self.mismatch(url);
+        }
+        let open_total = if self.scene() == Scene::IssuePageFailure {
+            32
+        } else {
+            31
+        };
+        let nodes = vec![
+            serde_json::json!({
+                "number": 100, "title": "Fixture issue 100",
+                "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
+                "stateReason": null,
+                "status": {"id": "IS_kgAD", "name": "Todo", "category": {"key": "planned"}},
+                "author": {"login": "fixture-issue-author"},
+                "comments": {"totalCount": 0},
+                "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
+            }),
+            serde_json::json!({
+                "number": 99, "title": "Fixture issue 99",
+                "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
+                "stateReason": null,
+                "status": {"id": "IS_kgAE", "name": "In progress", "category": {"key": "started"}},
+                "author": {"login": "fixture-issue-author"},
+                "comments": {"totalCount": 0},
+                "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
+            }),
+            serde_json::json!({
+                "number": 98, "title": "Fixture issue 98",
+                "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
+                "stateReason": null,
+                "status": {"id": "IS_kgAI", "name": "In review", "category": {"key": "started"}},
+                "author": {"login": "fixture-issue-author"},
+                "comments": {"totalCount": 0},
+                "labels": {"nodes": [{"name": "documentation", "color": "0075ca"}], "totalCount": 1}
+            }),
+        ];
+        json_response(
+            200,
+            &serde_json::json!({"data":{
+                "repository":{
+                    "fullDatabaseId":"42",
+                    "openIssues": {"totalCount": open_total},
+                    "closedIssues": {"totalCount": 2}
+                },
+                "activeIssues": {
+                    "issueCount": nodes.len(),
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": nodes
+                }
+            }})
+            .to_string(),
+        )
     }
 
     /// The bounded metadata-only release summary the overview actually reads.

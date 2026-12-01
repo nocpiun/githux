@@ -46,7 +46,7 @@ enum RawRow {
     Issue {
         state: String,
         #[serde(flatten)]
-        row: IssueRow,
+        row: Box<IssueRow>,
     },
 }
 
@@ -123,7 +123,7 @@ async fn fetch(
                 if row.number == 0 || state != filter.value() {
                     return Err(invalid_response("invalid repository issue number or state"));
                 }
-                issues.push(row);
+                issues.push(*row);
             }
         }
         let link = response.header("link");
@@ -197,6 +197,12 @@ pub(crate) async fn replay(
     filter: IssueFilter,
     cancel: CancellationToken,
 ) -> Result<super::IssuePage, RepositoryError> {
+    if filter == IssueFilter::Active {
+        return Err(GitHubError::Network {
+            message: "legacy REST replay does not support active issue filter".into(),
+        }
+        .into());
+    }
     let page = fetch(client, token, repository, filter, None, cancel).await?;
     Ok(super::IssuePage {
         rows: page.rows,
@@ -205,5 +211,6 @@ pub(crate) async fn replay(
         previous: None,
         tail: None,
         total_count: None,
+        counts: super::IssueFilterCounts::default(),
     })
 }

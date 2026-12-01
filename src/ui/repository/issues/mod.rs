@@ -19,7 +19,7 @@ use crate::domain::{
     repository::{RepositoryError, RepositoryIdentity},
 };
 use crate::github::repository_issues::{
-    IssueCursor, IssueFilter, IssuePage, IssuePosition, IssueRow,
+    IssueCursor, IssueFilter, IssueFilterCounts, IssuePage, IssuePosition, IssueRow,
 };
 use crate::network::cancel::{CancellationToken, CancellationTokenSource};
 use crate::storage::cache::{CacheAuthorization, CacheError};
@@ -57,6 +57,7 @@ pub(super) struct Issues {
     collection: Option<CollectionGeneration>,
     partial: bool,
     total_count: Option<u64>,
+    counts: IssueFilterCounts,
     selected: Option<usize>,
     positions: BTreeMap<usize, IssueCursor>,
     tail: Option<IssueCursor>,
@@ -87,6 +88,7 @@ impl Issues {
             collection: None,
             partial: false,
             total_count: None,
+            counts: IssueFilterCounts::default(),
             selected: None,
             positions: BTreeMap::new(),
             tail: None,
@@ -200,6 +202,7 @@ impl Issues {
         self.history.select(previous);
         self.partial |= page.partial;
         self.total_count = page.total_count.or(self.total_count);
+        self.counts = self.counts.merge(page.counts);
         for cursor in page.next.into_iter().chain(page.previous) {
             if self.history.contains(cursor.page()) || self.positions.contains_key(&cursor.page()) {
                 continue;
@@ -520,8 +523,10 @@ impl RepositoryPage {
 
     fn filter_issues(&mut self, filter: IssueFilter, cx: &mut Context<Self>) {
         if self.tab == RepositoryTab::Issues && self.issues.filter != filter {
+            let counts = self.issues.counts;
             self.issues.clear();
             self.issues.filter = filter;
+            self.issues.counts = counts;
             self.sync_issues(cx);
             cx.notify();
         }

@@ -15,9 +15,9 @@ use super::{AccountCache, RepoService, RepositoryReadContext, RepositorySession,
 use crate::domain::cache::{CacheCompleteness, CacheMetadata};
 use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{
-    IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage, IssueDetail,
-    IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason, TimelineEntry,
-    extend_timeline,
+    DuplicateIssueRef, IssueAuthor, IssueComment, IssueCommentsCursor, IssueCommentsPage,
+    IssueDetail, IssueDetailError, IssueLabel, IssueLocator, IssueState, IssueStateReason,
+    IssueStatusMetadata, IssueStatusUpdate, PlanningStatus, TimelineEntry, extend_timeline,
 };
 use crate::domain::reactions::Reactions;
 use crate::domain::repository::{RepositoryError, RepositoryLocator};
@@ -45,6 +45,10 @@ struct IssueSnapshotDto {
     title: String,
     state: IssueState,
     state_reason: Option<IssueStateReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<PlanningStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duplicate_of: Option<DuplicateIssueRef>,
     author: Option<IssueAuthor>,
     body: Option<String>,
     #[serde(default, skip_serializing_if = "Reactions::is_empty")]
@@ -67,6 +71,8 @@ impl IssueSnapshotDto {
             title: detail.title.clone(),
             state: detail.state.clone(),
             state_reason: detail.state_reason.clone(),
+            status: detail.status.clone(),
+            duplicate_of: detail.duplicate_of.clone(),
             author: detail.author.clone(),
             body: detail.body.clone(),
             reactions: detail.reactions.clone(),
@@ -89,6 +95,8 @@ impl IssueSnapshotDto {
             title: self.title,
             state: self.state,
             state_reason: self.state_reason,
+            status: self.status,
+            duplicate_of: self.duplicate_of,
             author: self.author,
             body: self.body,
             reactions: self.reactions,
@@ -736,6 +744,127 @@ impl IssueDetailSession {
             }),
             no_store,
         }
+    }
+
+    pub(crate) async fn fetch_status_metadata(
+        &self,
+        locator: &IssueLocator,
+        cancel: CancellationToken,
+    ) -> Result<IssueStatusMetadata, IssueDetailError> {
+        self.check(&cancel)?;
+        let client = self.repository.client();
+        let locator = locator.clone();
+        let response = self
+            .repository
+            .read(cancel.clone(), |pat, cancel| async move {
+                issue_detail::status::fetch_metadata(client, &pat, &locator, cancel).await
+            })
+            .await
+            .map(|scoped| scoped.value);
+        self.reject_credential(&response).await;
+        self.check(&cancel)?;
+        response
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn set_status(
+        &self,
+        locator: &IssueLocator,
+        repository_id: Option<u64>,
+        scope: Option<&ReadingScope>,
+        issue_node_id: &str,
+        status_id: &str,
+        duplicate_target: Option<&IssueLocator>,
+        cancel: CancellationToken,
+    ) -> Result<IssueStatusUpdate, IssueDetailError> {
+        self.check(&cancel)?;
+        let client = self.repository.client();
+        let expected_number = locator.number();
+        let issue_node_id = issue_node_id.to_string();
+        let status_id = status_id.to_string();
+        let duplicate_target = duplicate_target.cloned();
+        let response = self
+            .repository
+            .read(cancel.clone(), |pat, cancel| async move {
+                let duplicate_id = if let Some(target) = duplicate_target.as_ref() {
+                    let (resolved_id, _) = issue_detail::status::resolve_duplicate_target(
+                        client,
+                        &pat,
+                        target,
+                        cancel.clone(),
+                    )
+                    .await?;
+                    if resolved_id == issue_node_id {
+                        return Err(IssueDetailError::InvalidInput {
+                            field: "duplicate target issue",
+                        });
+                    }
+                    Some(resolved_id)
+                } else {
+                    None
+                };
+                issue_detail::status::set_issue_status(
+                    client,
+                    &pat,
+                    expected_number,
+                    &issue_node_id,
+                    &status_id,
+                    duplicate_id.as_deref(),
+                    cancel,
+                )
+                .await
+            })
+            .await
+            .map(|scoped| scoped.value);
+        self.reject_credential(&response).await;
+        if response.is_ok() {
+            self.invalidate_after_status_write(locator, repository_id, scope)
+                .await;
+        }
+        self.check(&cancel)?;
+        response
+    }
+
+    async fn invalidate_after_status_write(
+        &self,
+        locator: &IssueLocator,
+        repository_id: Option<u64>,
+        scope: Option<&ReadingScope>,
+    ) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let mut keys = Vec::new();
+        if let Some(route_key) = self.key(locator, None) {
+            keys.push(route_key);
+        }
+        if let Some(reading_scope) = scope
+            && let Some(reading_key) = self.key(locator, Some(reading_scope))
+        {
+            keys.push(reading_key);
+        }
+        let repo_id = repository_id.or_else(|| scope.map(|reading_scope| reading_scope.repository));
+        if let Some(repo_id) = repo_id {
+            let config = self.repository.client().config();
+            keys.extend(
+                crate::data::page_cache::repository_issues::repository_issues_first_page_keys(
+                    repo_id,
+                    locator.owner(),
+                    locator.name(),
+                    self.context().active_login(),
+                    config,
+                ),
+            );
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for key in &keys {
+                let _ = cache.store().invalidate(cache.scope(), key);
+            }
+        })
+        .await;
     }
 
     pub(crate) async fn read_commit_authors(
