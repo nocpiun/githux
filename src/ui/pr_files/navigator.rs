@@ -1,5 +1,6 @@
 use super::{FilesView, Page, Status, status, visible_text};
 use crate::ui::scroll;
+use ely_core::motion::ease_out_cubic;
 use ely_core::{
     buttons::IconButton,
     forms::{Input, InputEvent, TextInput},
@@ -9,12 +10,11 @@ use ely_core::{
 };
 use gpui::{
     ClipboardItem, Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, IntoElement,
-    Pixels, Subscription, Window, div, prelude::*, px, uniform_list,
+    Pixels, Subscription, Window, div, prelude::*, px,
 };
 use std::{
     cell::{Cell, OnceCell},
-    collections::HashSet,
-    ops::Range,
+    collections::{HashMap, HashSet},
 };
 
 #[derive(Clone)]
@@ -23,27 +23,109 @@ enum Entry {
     File { index: usize, depth: usize },
 }
 
+impl Entry {
+    /// The stable identity a cursor keeps while rows below it appear or leave.
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Directory { path: a, .. }, Self::Directory { path: b, .. }) => a == b,
+            (Self::File { index: a, .. }, Self::File { index: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Navigator {
     pub(super) width: Pixels,
     pub(super) shown: bool,
+    /// Presented pane openness, 0..1.
+    pane: Ease,
     collapsed: HashSet<String>,
+    /// Directories whose disclosure is still moving, keyed by their full path. A directory
+    /// with no entry here rests at its `collapsed` state.
+    reveals: HashMap<String, Ease>,
     entries: Vec<Entry>,
-    cursor: usize,
+    pub(super) cursor: usize,
     input: Option<Entity<TextInput>>,
     subscription: Option<Subscription>,
-    focus: OnceCell<FocusHandle>,
+    pub(super) focus: OnceCell<FocusHandle>,
 }
 
 const TREE_ROW_HEIGHT: f32 = 26.0;
 const INDENT: f32 = 14.0;
 const CHEVRON_SLOT: f32 = 16.0;
+/// A disclosure is shorter than a pane move: one folder reveals its own rows, while the pane
+/// changes the whole reading surface. Both reuse the project's eased motion curve.
+const DISCLOSURE_MS: u64 = 160;
+const PANE_MS: u64 = 200;
+
+/// One eased 0..1 value. Retargeting starts from the value already presented, so reversing a
+/// collapse or a pane move mid-flight continues from what is drawn instead of jumping to an end
+/// point. Reduced motion snaps to the target on the next sample.
+#[derive(Clone, Copy, Debug)]
+struct Ease {
+    presented: f32,
+    from: f32,
+    to: f32,
+    started: u64,
+}
+
+impl Ease {
+    fn settled(value: f32) -> Self {
+        Self {
+            presented: value,
+            from: value,
+            to: value,
+            started: 0,
+        }
+    }
+
+    fn retarget(&mut self, now: u64, to: f32) {
+        self.from = self.presented;
+        self.to = to;
+        self.started = now;
+    }
+
+    /// Returns true while another frame is needed.
+    fn sample(&mut self, now: u64, milliseconds: u64, reduced: bool) -> bool {
+        if self.presented == self.to {
+            return false;
+        }
+        if reduced {
+            self.presented = self.to;
+            self.from = self.to;
+            return false;
+        }
+        let progress =
+            (now.saturating_sub(self.started) as f32 / milliseconds as f32).clamp(0.0, 1.0);
+        self.presented = self.from + (self.to - self.from) * ease_out_cubic(progress);
+        if progress >= 1.0 {
+            self.presented = self.to;
+            self.from = self.to;
+            return false;
+        }
+        true
+    }
+
+    fn value(self) -> f32 {
+        self.presented
+    }
+}
+
+/// What one sampling step changed. `structural` reports a collapse that settled, so the rows
+/// below that folder can leave the entry list now that they are drawn at zero height.
+pub(super) struct Sample {
+    pub(super) moving: bool,
+    pub(super) structural: bool,
+}
 
 impl Navigator {
     pub(super) fn new() -> Self {
         Self {
             width: px(268.),
             shown: true,
+            pane: Ease::settled(1.0),
             collapsed: HashSet::new(),
+            reveals: HashMap::new(),
             entries: Vec::new(),
             cursor: 0,
             input: None,
@@ -52,8 +134,103 @@ impl Navigator {
         }
     }
 
-    pub(super) fn stacked_height(&self) -> Pixels {
-        px(50.0 + self.entries.len().max(1) as f32 * TREE_ROW_HEIGHT + 14.0)
+    /// Presented pane openness (0 closed .. 1 open).
+    pub(super) fn pane_openness(&self) -> f32 {
+        self.pane.value()
+    }
+
+    /// Toggles the pane target and returns true when it is now closing.
+    fn toggle_pane(&mut self, now: u64, reduced: bool) -> bool {
+        self.shown = !self.shown;
+        let to = if self.shown { 1.0 } else { 0.0 };
+        self.pane.retarget(now, to);
+        // Reduced motion settles in the click's own frame; normal motion keeps the presented
+        // value and advances on the next frame.
+        let _ = self.pane.sample(now, PANE_MS, reduced);
+        !self.shown
+    }
+
+    /// Advances the pane move and every folder disclosure. Call once per frame before the rows
+    /// are drawn.
+    pub(super) fn sample(&mut self, now: u64, reduced: bool) -> Sample {
+        let mut moving = self.pane.sample(now, PANE_MS, reduced);
+        let mut structural = false;
+        self.reveals.retain(|_, ease| {
+            let running = ease.sample(now, DISCLOSURE_MS, reduced);
+            moving |= running;
+            if !running && ease.to <= 0.0 {
+                structural = true;
+            }
+            running
+        });
+        Sample { moving, structural }
+    }
+
+    /// Presented progress for one directory. Missing entries rest at their target.
+    fn reveal(&self, path: &str) -> f32 {
+        self.reveals.get(path).map_or_else(
+            || {
+                if self.collapsed.contains(path) {
+                    0.0
+                } else {
+                    1.0
+                }
+            },
+            |ease| ease.value(),
+        )
+    }
+
+    /// A collapsed folder keeps its rows in the list until its disclosure settles, so they can
+    /// shrink in place instead of disappearing in one frame.
+    fn settled_collapsed(&self, path: &str) -> bool {
+        self.collapsed.contains(path) && !self.reveals.contains_key(path)
+    }
+
+    /// How much of one row is presented, from its ancestor directories' disclosure progress.
+    fn factor(&self, page: Option<&Page>, at: usize) -> f32 {
+        let (Some(page), Some(entry)) = (page, self.entries.get(at)) else {
+            return 1.0;
+        };
+        let path = match entry {
+            Entry::Directory { path, .. } => path.as_str(),
+            Entry::File { index, .. } => page
+                .files
+                .get(*index)
+                .map_or("", |file| file.filename.as_str()),
+        };
+        path.match_indices('/')
+            .fold(1.0, |factor, (end, _)| factor * self.reveal(&path[..end]))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Height of the stacked pane above the diff, following the rows still presented.
+    pub(super) fn stacked_height(&self, page: &Page) -> Pixels {
+        let rows: f32 = (0..self.entries.len())
+            .map(|at| self.factor(Some(page), at) * TREE_ROW_HEIGHT)
+            .sum();
+        px(50.0 + rows.max(TREE_ROW_HEIGHT) + 14.0)
+    }
+
+    /// Flips one directory's target, continuing from its presented progress. Returns true when
+    /// the folder is now collapsing.
+    fn toggle_directory(&mut self, now: u64, path: &str) -> bool {
+        let before = self.reveal(path);
+        let collapsing = !self.collapsed.remove(path);
+        if collapsing {
+            self.collapsed.insert(path.to_owned());
+        }
+        let to = if collapsing { 0.0 } else { 1.0 };
+        if before == to {
+            self.reveals.remove(path);
+        } else {
+            let mut ease = self
+                .reveals
+                .remove(path)
+                .unwrap_or_else(|| Ease::settled(before));
+            ease.retarget(now, to);
+            self.reveals.insert(path.to_owned(), ease);
+        }
+        collapsing
     }
 
     fn is_filtering(&self, cx: &Context<FilesView>) -> bool {
@@ -67,12 +244,27 @@ impl Navigator {
             .input
             .as_ref()
             .map_or("", |input| input.read(cx).text());
-        self.entries = page.map_or_else(Vec::new, |page| entries(page, query, &self.collapsed));
+        self.entries = page.map_or_else(Vec::new, |page| entries(page, query, self));
         self.cursor = 0;
+    }
+
+    /// Rebuilds after a disclosure settles without moving the keyboard cursor off its row.
+    pub(super) fn rebuild_preserving_cursor(
+        &mut self,
+        page: Option<&Page>,
+        cx: &Context<FilesView>,
+    ) {
+        let cursor = self.entries.get(self.cursor).cloned();
+        self.rebuild(page, cx);
+        if let Some(cursor) = cursor
+            && let Some(at) = self.entries.iter().position(|entry| entry.same_as(&cursor))
+        {
+            self.cursor = at;
+        }
     }
 }
 
-fn entries(page: &Page, query: &str, collapsed: &HashSet<String>) -> Vec<Entry> {
+fn entries(page: &Page, query: &str, navigator: &Navigator) -> Vec<Entry> {
     let query = query.trim().to_lowercase();
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
@@ -107,7 +299,7 @@ fn entries(page: &Page, query: &str, collapsed: &HashSet<String>) -> Vec<Entry> 
                     depth,
                 });
             }
-            if collapsed.contains(path) {
+            if navigator.settled_collapsed(path) {
                 hidden = true;
                 break;
             }
@@ -132,8 +324,34 @@ struct NavigatorDrag {
 impl FilesView {
     pub(super) fn reset_navigator(&mut self, cx: &mut Context<Self>) {
         self.navigator.collapsed.clear();
+        self.navigator.reveals.clear();
         self.navigator.rebuild(self.page.as_ref(), cx);
         self.file_motion.set_offset(gpui::Point::default());
+    }
+
+    /// Hides or reveals the navigator pane, animating its width (or, when stacked, its height)
+    /// and returning keyboard focus to the diff when the pane leaves the element tree.
+    pub(super) fn toggle_navigator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+        let focus_inside = self
+            .navigator
+            .focus
+            .get()
+            .is_some_and(|focus| focus.is_focused(window))
+            || self
+                .navigator
+                .input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus().is_focused(window));
+        let collapsing = self.navigator.toggle_pane(self.now_ms(), reduced);
+        scroll::cancel_region(&mut self.file_bars, &self.file_motion);
+        if collapsing
+            && focus_inside
+            && let Some(focus) = self.diff.focus.get()
+        {
+            window.focus(focus, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn reset_filter(&mut self, cx: &mut Context<Self>) {
@@ -147,11 +365,12 @@ impl FilesView {
             self.navigator.focus.get().expect("navigator is rendered"),
             cx,
         );
+        let now = self.now_ms();
         match self.navigator.entries.get(at).cloned() {
             Some(Entry::Directory { path, .. }) => {
-                if !self.navigator.collapsed.remove(&path) {
-                    self.navigator.collapsed.insert(path.clone());
-                }
+                self.navigator.toggle_directory(now, &path);
+                // Expanding re-inserts the children at zero height; collapsing keeps them until
+                // the disclosure settles. Either way the row list follows the new target.
                 self.navigator.rebuild(self.page.as_ref(), cx);
                 if let Some(position) = self.navigator.entries.iter().position(|entry| {
                     matches!(entry, Entry::Directory { path: candidate, .. } if *candidate == path)
@@ -229,18 +448,21 @@ impl FilesView {
             });
 
         let entries_len = self.navigator.entries.len();
-        let files = uniform_list(
-            "pr-files-list",
-            entries_len,
-            cx.processor(|view, range: Range<usize>, window, cx| {
-                range
-                    .map(|at| view.navigator_entry(at, window, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.file_scroll)
-        .size_full()
-        .py(edge_gap);
+        let rows = (0..entries_len)
+            .map(|at| self.navigator_entry(at, window, cx))
+            .collect::<Vec<_>>();
+        // Rows are direct children so the tree's scroll handle can reveal one by index; a
+        // disclosure changes their heights instead of replacing the list.
+        let files = div()
+            .id("pr-files-list")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .py(edge_gap)
+            .overflow_y_scroll()
+            .track_scroll(&self.file_scroll)
+            .children(rows);
 
         let opacity = self.file_bars.opacity(self.now_ms());
         let body = if entries_len == 0 {
@@ -264,7 +486,6 @@ impl FilesView {
             .into_any_element()
         };
         div()
-            .debug_selector(|| "pr-files-navigator".into())
             .flex()
             .flex_col()
             .min_w_0()
@@ -310,8 +531,7 @@ impl FilesView {
                         };
                         view.navigator.cursor = next;
                         view.file_motion.cancel();
-                        view.file_scroll
-                            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+                        view.file_scroll.scroll_to_item(next);
                         cx.stop_propagation();
                         cx.notify();
                     }))
@@ -341,6 +561,17 @@ impl FilesView {
             view.navigator.cursor = at;
             view.toggle_entry(at, window, cx);
         });
+        let factor = self.navigator.factor(self.page.as_ref(), at);
+        if factor <= 0.0 {
+            // A row whose folder is fully collapsed keeps its slot so scroll indices stay
+            // stable, but draws no content, height, hit target or focus stop.
+            return div()
+                .id(("pr-tree-row", at))
+                .w_full()
+                .h(px(0.0))
+                .into_any_element();
+        }
+        let row_height = px(TREE_ROW_HEIGHT * factor);
         match &self.navigator.entries[at] {
             Entry::Directory { path, depth } => {
                 let collapsed = self.navigator.collapsed.contains(path);
@@ -353,7 +584,9 @@ impl FilesView {
                     .items_center()
                     .gap_1p5()
                     .w_full()
-                    .min_h(px(TREE_ROW_HEIGHT))
+                    .h(row_height)
+                    .opacity(factor)
+                    .overflow_hidden()
                     .pl(indent(*depth))
                     .pr_2()
                     .rounded(radius)
@@ -438,7 +671,9 @@ impl FilesView {
                     .items_center()
                     .gap_1p5()
                     .w_full()
-                    .min_h(px(TREE_ROW_HEIGHT))
+                    .h(row_height)
+                    .opacity(factor)
+                    .overflow_hidden()
                     .pl(indent(*depth))
                     .pr_1p5()
                     .rounded(radius)

@@ -260,8 +260,10 @@ fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppCont
         "navigator {navigator:?}, tree {tree:?}, viewport {viewport:?}"
     );
     click(cx, "pr-dir-assets");
+    settle_tree(cx, &view);
     assert!(cx.debug_bounds("pr-file-3").is_none());
     cx.simulate_keystrokes("enter down enter");
+    settle_tree(cx, &view);
     paint(cx);
     assert!(cx.debug_bounds("pr-text-diff-unavailable").is_some());
     assert_eq!(view.read_with(cx, |view, _| view.selected), 3);
@@ -754,4 +756,231 @@ fn files_changed_blob_denial_clears_source_only_when_files_access_is_denied(
             .count(),
         3
     );
+}
+
+/// Steps the navigator's own motion clock, then paints, so an animation is observed frame by
+/// frame instead of being waited out in real time.
+fn step_motion(
+    cx: &mut gpui::VisualTestContext,
+    view: &gpui::Entity<FilesView>,
+    milliseconds: u64,
+) -> bool {
+    view.update(cx, |view, cx| {
+        let now = view.now_ms() + milliseconds;
+        view.pin_clock(Some(now));
+        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+        let sample = view.navigator.sample(now, reduced);
+        if sample.structural {
+            view.navigator
+                .rebuild_preserving_cursor(view.page.as_ref(), cx);
+        }
+        cx.notify();
+        sample.moving || sample.structural
+    })
+}
+
+/// Drives the navigator clock until every disclosure and pane move is at rest, then returns the
+/// view to the real clock.
+fn settle_tree(cx: &mut gpui::VisualTestContext, view: &gpui::Entity<FilesView>) {
+    for _ in 0..40 {
+        if !step_motion(cx, view, 40) {
+            break;
+        }
+        frame(cx);
+    }
+    frame(cx);
+    view.update(cx, |view, _| view.pin_clock(None));
+}
+
+fn frame(cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+fn open_files(
+    cx: &mut TestAppContext,
+    id: u64,
+) -> (
+    gpui::Entity<FilesView>,
+    &mut gpui::VisualTestContext,
+    tokio::runtime::Runtime,
+) {
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(id);
+    let page = runtime.block_on(session.page(1, CancellationToken::default()));
+    cx.update(ely_core::init_for_tests);
+    let (harness, cx) = cx.add_window_view(|_, cx| FilesHarness {
+        files: cx.new(|_| FilesView::new(session.clone(), fixture.executor.clone())),
+        focus: cx.focus_handle(),
+    });
+    let view = harness.read_with(cx, |harness, _| harness.files.clone());
+    cx.simulate_resize(gpui::size(px(1000.), px(720.)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, page, cx);
+        view.pin_clock(Some(0));
+    });
+    paint(cx);
+    (view, cx, runtime)
+}
+
+#[gpui::test]
+fn files_changed_folder_disclosure_animates_rows_inside_the_pane_and_reverses(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _runtime) = open_files(cx, ONE_PAGE);
+
+    let row_height = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+        cx.debug_bounds(name)
+            .map(|bounds| f32::from(bounds.size.height))
+    };
+    assert_eq!(row_height(cx, "pr-file-1"), Some(26.0));
+    let open_pane = cx.debug_bounds("pr-files-navigator").unwrap();
+
+    // Collapsing keeps the children in the list while they shrink, so nothing below jumps.
+    click(cx, "pr-dir-src");
+    assert!(cx.debug_bounds("pr-file-1").is_some());
+    step_motion(cx, &view, 80);
+    frame(cx);
+    let mid = row_height(cx, "pr-file-1").unwrap();
+    assert!(
+        mid > 0.0 && mid < 26.0,
+        "child row should be shrinking, got {mid}"
+    );
+    // The folder row keeps its own height while its disclosure is the one moving.
+    assert_eq!(row_height(cx, "pr-dir-src"), Some(26.0));
+    // Rows stay inside the pane bounds throughout the move rather than escaping it.
+    let pane = cx.debug_bounds("pr-files-navigator").unwrap();
+    let child = cx.debug_bounds("pr-file-1").unwrap();
+    assert!(child.left() >= pane.left() && child.right() <= pane.right());
+    assert!(child.top() >= pane.top() && child.bottom() <= pane.bottom());
+    assert_eq!(
+        pane.size.width, open_pane.size.width,
+        "rows never shrink the pane itself"
+    );
+
+    // Reversing mid-flight grows from the presented height instead of restarting from zero.
+    click(cx, "pr-dir-src");
+    step_motion(cx, &view, 40);
+    frame(cx);
+    let reversed = row_height(cx, "pr-file-1").unwrap();
+    assert!(
+        reversed > mid,
+        "reversing must grow from {mid}, got {reversed}"
+    );
+
+    step_motion(cx, &view, 400);
+    frame(cx);
+    assert_eq!(row_height(cx, "pr-file-1"), Some(26.0));
+
+    // A settled collapse removes hidden rows and their hit targets, lifts the rows below the
+    // folder, and leaves the keyboard cursor on the folder row it collapsed from.
+    let below_top = cx.debug_bounds("pr-dir-src").unwrap().top();
+    click(cx, "pr-dir-docs");
+    let collapsing = view.read_with(cx, |view, _| view.navigator.cursor);
+    settle_tree(cx, &view);
+    // `docs/pr-files-changed.md` is the only file on this page under the docs folder.
+    assert!(cx.debug_bounds("pr-file-7").is_none());
+    assert!(cx.debug_bounds("pr-dir-docs").is_some());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.navigator.cursor),
+        collapsing,
+        "the cursor stays on the folder that was collapsed"
+    );
+    assert!(
+        cx.debug_bounds("pr-dir-src").unwrap().top() < below_top,
+        "rows below the collapsed folder move up by the hidden row"
+    );
+
+    // Keyboard activation of the same row reveals the children again.
+    let tree_focus = view.read_with(cx, |view, _| {
+        view.navigator
+            .focus
+            .get()
+            .expect("navigator is rendered")
+            .clone()
+    });
+    cx.update(|window, cx| window.focus(&tree_focus, cx));
+    frame(cx);
+    cx.simulate_keystrokes("enter");
+    settle_tree(cx, &view);
+    assert!(cx.debug_bounds("pr-file-7").is_some());
+    assert_eq!(
+        cx.debug_bounds("pr-dir-src").unwrap().top(),
+        below_top,
+        "re-expanding restores the rows below to their original position"
+    );
+}
+
+#[gpui::test]
+fn files_changed_navigator_pane_motion_keeps_bounds_and_snaps_under_reduced_motion(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, _runtime) = open_files(cx, ONE_PAGE);
+
+    let width = |cx: &mut gpui::VisualTestContext| {
+        cx.debug_bounds("pr-files-navigator").unwrap().size.width
+    };
+    let full = width(cx);
+    assert!(cx.debug_bounds("pr-files-sash").is_some());
+
+    click(cx, "pr-toggle-navigator");
+    step_motion(cx, &view, 100);
+    frame(cx);
+    let mid = width(cx);
+    assert!(
+        mid > px(0.0) && mid < full,
+        "pane should be mid-move, got {mid:?} of {full:?}"
+    );
+    let pane = cx.debug_bounds("pr-files-navigator").unwrap();
+    let diff = cx.debug_bounds("pr-diff-viewport").unwrap();
+    assert_eq!(
+        pane.left(),
+        gpui::px(0.0),
+        "the pane stays flush with the left edge"
+    );
+    assert_eq!(
+        pane.right(),
+        diff.left(),
+        "the diff keeps following the shrinking pane"
+    );
+
+    click(cx, "pr-toggle-navigator");
+    step_motion(cx, &view, 40);
+    frame(cx);
+    let reversed = width(cx);
+    assert!(
+        reversed > mid,
+        "reversing must grow from {mid:?}, got {reversed:?}"
+    );
+
+    step_motion(cx, &view, 400);
+    frame(cx);
+    assert_eq!(width(cx), full);
+    assert!(cx.debug_bounds("pr-files-sash").is_some());
+
+    // A settled close leaves no pane, sash, filter, or tree hit target behind.
+    click(cx, "pr-toggle-navigator");
+    step_motion(cx, &view, 400);
+    frame(cx);
+    assert!(cx.debug_bounds("pr-files-navigator").is_none());
+    assert!(cx.debug_bounds("pr-files-sash").is_none());
+    assert!(cx.debug_bounds("pr-files-filter").is_none());
+    assert!(cx.debug_bounds("pr-dir-src").is_none());
+
+    // Reduced motion snaps: one frame reaches the target with no intermediate width.
+    cx.update(|_, cx| {
+        ely_core::theme::Theme::update(cx, |theme| theme.reduced_motion = true);
+    });
+    step_motion(cx, &view, 0);
+    frame(cx);
+    click(cx, "pr-toggle-navigator");
+    step_motion(cx, &view, 1);
+    frame(cx);
+    assert_eq!(width(cx), full);
+    click(cx, "pr-toggle-navigator");
+    step_motion(cx, &view, 1);
+    frame(cx);
+    assert!(cx.debug_bounds("pr-files-navigator").is_none());
 }

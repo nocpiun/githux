@@ -6,6 +6,8 @@
 
 文件导航沿用仓库浏览树（`src/ui/repository/view.rs`）的视觉与排版密度：顶部内嵌 Ely `Input` 搜索框（带搜索图标与清除按钮，不劫持 Tab 到树的焦点跳转），筛选仅匹配当前已载入页的现路径及原路径，筛选期间以平面结果显示并在文件名后附带截断父目录以便区分同名文件。树行使用 `TextSize::Xs`（11px）与 26px 紧凑单行高度、14px 层级缩进、Lucide 展开/收起箭头与目录/文件图标、中性选中/悬停/焦点环状态，右侧以紧凑单字母状态标记（`A`/`M`/`D`/`R`/`C`）替代双行统计，行悬停与完整路径复制按钮（选中或悬停时显示）保留完整路径发现与复制。导航获得焦点后，方向键与 Home/End 移动高亮，Enter 或 Space 打开文件或切换目录。宽布局中，文件面板和补丁共用一条细分隔线。5px 拖动区覆盖 diff 左缘，标题与补丁行从同一分界处起画。窄布局在 diff 上方放置导航。可隐藏导航以留出更多阅读空间。
 
+目录展开/收起与导航显隐复用项目共享的缓动 motion（`ely_core::motion::ease_out_cubic`）。目录行始终保持自身高度，其子树行在 160ms 内把 26px 行高缩放到 0 并同步淡出；收起结束后子树才从条目列表、命中区与焦点树中移除，展开时子树以 0 高度插回再长到 26px，因此行数变化时下移/上移的行不会跳变。动画中途再次点击从当前呈现高度反向，不会回到端点重新开始。行高变化期间文件选择、diff 内容与滚动目标不变，键盘光标留在被切换的目录行上；完全收起的行不再绘制内容，也没有命中区或独立焦点。导航显隐在 200ms 内移动面板宽度（窄布局为高度），分割线跟随同一分界；关闭动画结束后导航、分割线、搜索框与文件树都不再渲染，原本在树或搜索框内的键盘焦点交给 diff 面板。系统或主题启用 reduced motion 时两段动画都直接到达目标状态。文件树按当前页渲染（每页最多 30 个文件），行高动画不需要虚拟列表重测量。
+
 Diff 面板顶部提供独立的单文件标题栏（与页面级工具栏分离，底部发丝线与文件树搜索栏对齐）：展示文件图标、可选取并横向滚动的完整路径、路径复制按钮、状态徽章、当前文件增删统计（不与外层 PR Tab 汇总统计或树行重复）以及 `Wrap` 切换按钮；重命名文件额外展示 `Renamed from` 旧路径及独立复制按钮。Diff 正文对齐生产源码阅读器（`src/ui/reader/source.rs`）：显式使用 `TextSize::Sm`（12px）代码字号与 1.6 倍行高（100% DPI 下约 19px），旧/新行号槽带右侧细分隔线，增删标记与背景区分改动，hunk 单独成带。Ely 按路径识别语言，对可见行按行着色，单行词法着色上限为 1 KiB。词级强调只用于同一 hunk 内邻近、等量且有相同词的短增删块，每侧最多 8 行，每行最多 512 字节及 48 个词法单元。超出着色预算的行仍可阅读和复制。
 
 默认横向滚动，Wrap 切换到可变行高的虚拟列表。选择使用原始行索引和 UTF-8 偏移，滚动与换行时保留。复制保留选中的代码和空白，略去行号、增删标记、hunk 和补丁说明。跨行复制使用换行连接选取的代码行。方向控制字符与制表符在界面上转义或展开，复制使用原始文本。
@@ -34,6 +36,8 @@ Conversation 和 Files changed 共用固定页头，渲染同一份已获授权�
 node scripts/verify.mjs -- cargo test --locked --bin githux files_changed_
 node scripts/verify.mjs -- cargo run --locked --example pr_files_changed
 ```
+
+离线回归 `files_changed_folder_disclosure_animates_rows_inside_the_pane_and_reverses`、`files_changed_navigator_pane_motion_keeps_bounds_and_snaps_under_reduced_motion` 用可注入的 motion 时钟逐步断言目录展开/收起与面板显隐的中间高度、反向连续性、reduced motion、行内边界与隐藏后的命中/焦点树；正式 Shell 挂载面由 `files_changed_shell_tabs_load_lazily_and_keeps_diffs_scoped_to_the_pr` 覆盖（收起后子行与命中区消失，再次展开不重复读取文件）。GPUI 测试平台不经过 Windows 原生输入分发，真实窗口手感仍由负责人验收。
 
 在 PR #5 选择 `src/ui/pr_files/mod.rs`，第二个 hunk 在旧侧 990、新侧 994 开始。向下展开它前面的区间会出现 `pub mod issue_detail;`（旧侧 46、新侧 50）。向上展开会显示直到旧侧 989、新侧 993 的 20 行，可交替展开并检查与上下 hunk 的衔接。切换 Wrap 可检查紧跟 `pub mod issue_detail;` 的长行。首尾展开条可检查首行和末行，Ctrl+C 复制所选的源码。离线回归还注入暂时性故障、旧文件的在途成功和 blob/Files 权限差异。
 
