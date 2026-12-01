@@ -662,6 +662,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
     {
         rows.push(
             div()
+                .id("palette-status")
                 .role(Role::Status)
                 .px_2()
                 .py_3()
@@ -712,6 +713,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
         )
         .child(
             div()
+                .id("palette-categories")
                 .role(Role::TabList)
                 .flex()
                 .flex_none()
