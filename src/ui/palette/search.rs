@@ -86,9 +86,7 @@ impl Search {
     }
 
     pub fn status(&self, query: &str) -> Option<&str> {
-        if self.category.is_none() {
-            return None;
-        }
+        let category = self.category?;
         if !self.authorized() {
             return Some("Sign in with a valid GitHub account to search.");
         }
@@ -105,7 +103,7 @@ impl Search {
             (_, true, true) => Some("GitHub results are incomplete. Up to 1,000 can be loaded."),
             (_, true, false) => Some("GitHub results are incomplete."),
             (_, false, true) => Some("GitHub returns the first 1,000 results."),
-            (true, false, false) if self.category == Some(Category::Code) => {
+            (true, false, false) if category == Category::Code => {
                 Some("No results in GitHub’s code index.")
             }
             (true, false, false) => Some("No matching GitHub results."),
