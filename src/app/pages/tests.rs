@@ -780,7 +780,7 @@ impl Transport for PageTransport {
 
 fn open_shell(
     cx: &mut TestAppContext,
-    transport: Arc<PageTransport>,
+    transport: Arc<dyn Transport>,
 ) -> (Entity<Shell>, Entity<Accounts>, &mut VisualTestContext) {
     setup(cx);
     let temp = tempfile::tempdir().unwrap();
@@ -794,10 +794,7 @@ fn open_shell(
             AccountService::open(
                 AccountDatabaseConfig::at(temp.path().join("accounts.sqlite3")),
                 Arc::new(InMemoryCredentialStore::new()),
-                Arc::new(GitHubClient::new(
-                    GitHubConfig::default(),
-                    transport as Arc<dyn Transport>,
-                )),
+                Arc::new(GitHubClient::new(GitHubConfig::default(), transport)),
                 executor.clone(),
             )
             .await
@@ -1011,6 +1008,63 @@ fn production_shell_composes_real_star_and_keeps_fork_disabled(cx: &mut TestAppC
     cx.simulate_click(fork.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(transport.seen("/forks"), 0, "Fork remains disabled");
+}
+
+#[gpui::test]
+fn production_shell_right_sidebar_keeps_the_code_selector_at_the_header_inset(
+    cx: &mut TestAppContext,
+) {
+    use crate::repository_modules::fixture::{FixtureTransport, NAME, OWNER, Scene};
+    use gpui::{Modifiers, UpdateGlobal, px, size};
+
+    let (view, controller, cx) = open_shell(cx, Arc::new(FixtureTransport::new(Scene::Normal)));
+    login(&controller, cx);
+    cx.update(|_, cx| {
+        ely_core::theme::Theme::update_global(cx, |theme, _| theme.reduced_motion = true);
+    });
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.navigate(
+            Route::Repository {
+                namespace: OWNER.into(),
+                name: NAME.into(),
+            },
+            window,
+            cx,
+        );
+    });
+    for _ in 0..400 {
+        cx.update_window_entity(&view, |shell, window, cx| {
+            shell.drain_repository_star_for_test(window, cx);
+        });
+        cx.run_until_parked();
+        if cx.debug_bounds("field-root").is_some() && cx.debug_bounds("repository-fork").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    for width in [1280.0, 880.0] {
+        cx.simulate_resize(size(px(width), px(560.0)));
+        cx.run_until_parked();
+        for panel_open in [false, true] {
+            assert_eq!(cx.debug_bounds("right-sidebar").is_some(), panel_open);
+            let trigger = cx
+                .debug_bounds("field-root")
+                .expect("painted branch trigger");
+            let fork = cx
+                .debug_bounds("repository-fork")
+                .expect("trailing header action");
+            let header = cx.debug_bounds("repository-header").expect("page header");
+            assert!((trigger.right() - fork.right()).abs() <= px(0.5));
+            assert!((header.right() - trigger.right() - px(20.0)).abs() <= px(0.5));
+
+            let toggle = cx
+                .debug_bounds("right-sidebar-toggle")
+                .expect("sidebar toggle");
+            cx.simulate_click(toggle.center(), Modifiers::none());
+            cx.run_until_parked();
+        }
+    }
 }
 
 #[gpui::test]
