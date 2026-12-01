@@ -25,7 +25,8 @@
 - `cargo test --locked --bin githux ui::reaction_chips`：1 passed / 0 failed；暗色 Geek Neutral 与浅色 palette 下断言 emoji/计数到上下边框的实际距离为 5 logical px（1px 描边 + 4px 内缩），垂直居中 ≤0.5px、等高、`colors.border` 描边、全圆角，以及长计数在 210px 宿主中整颗换行且不越界。运行 `e422af0c`。
 - `cargo test --locked --bin githux app::pages::`：110 passed / 0 failed / 1 ignored；正式 Issue 与 PR 页面的反应胶囊断言同步收紧到 4.5 logical px 垂直带，标签行、页头几何与阅读布局回归全部保留。运行 `cbed849d`。
 - `cargo fmt --all -- --check` 通过（运行 `b83718e0` 先暴露只由一次性编辑造成的 import 顺序差异，修正后复跑通过）。
-- 未执行：`cargo clippy --all-targets`、四平台构建与真实 Windows 原生窗口复核。本轮只改两个共享常量与对应断言，依赖最新提交的 CI 覆盖编译与 lint；原生观感由负责人在合并后的 `main` 验收。
+- 同步基线 `ba1b7c6`（PR #162 命令面板搜索）后的组合复跑：`cargo test --locked --bin githux six_side_pixels` 2 passed（运行 `25e8d2ed`）、`cargo test --locked --bin githux app::pages::` 117 passed / 0 failed / 1 ignored（运行 `b432e4f0`，用例数因上游新增测试增加）、`cargo fmt --all -- --check` 通过（运行 `1a4f5628`）。
+- 未执行：`cargo clippy --all-targets` 本地直跑、四平台本地构建与真实 Windows 原生窗口复核。本轮只改两个共享常量与对应断言，依赖最新提交的 CI 覆盖编译与 lint；原生观感由负责人在合并后的 `main` 验收。
 
 验证边界：测试平台使用确定性文本系统，断言的是真实布局/绘制 bounds（胶囊、emoji、计数、边框 quad），不是 Windows 原生 emoji 字形与像素观感。共享控件没有独立 example，本轮也不新增预览；密度调整按负责人截图与真实列表/详情/时间线消费方在同一套断言上核验。
 
