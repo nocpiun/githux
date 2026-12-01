@@ -152,11 +152,24 @@ impl Transport for ConversationTransport {
                 if mode != UPDATED {
                     if second {
                         items.insert(0, serde_json::json!({"event":"committed","sha":"fixture2","author":{"name":"Fixture author"},"committer":{"date":"2026-10-28T10:00:00Z"},"message":"Commit subject"}));
-                        items.push(serde_json::json!({"event":"merged","id":554,"actor":{"login":"alex"},"created_at":"2026-10-28T12:00:00Z"}));
+                        items.push(serde_json::json!({"event":"closed","id":556,"actor":{"id":8,"login":"alex"},"created_at":"2026-10-28T11:55:00Z"}));
+                        items.push(serde_json::json!({"event":"reopened","id":557,"actor":{"id":8,"login":"alex"},"created_at":"2026-10-28T11:56:00Z"}));
+                        items.push(serde_json::json!({"event":"merged","id":554,"actor":{"id":8,"login":"alex"},"created_at":"2026-10-28T12:00:00Z","commit_id":"3ad156cbc8ebff2f30a659a13ebfddf484520e89","commit_url":"https://api.github.com/repos/alice/demo/commits/3ad156cbc8ebff2f30a659a13ebfddf484520e89"}));
                     } else {
                         items.push(serde_json::json!({"event":"reviewed","id":553,"node_id":"review-553","user":{"login":"alice"},"submitted_at":"2026-10-28T11:00:00Z","state":"approved","body":"Looks good."}));
                         items.push(serde_json::json!({"event":"reviewed","id":555,"node_id":"hidden-555","user":{"login":"bob"},"state":"commented","body":"Review with unavailable reaction counts."}));
                     }
+                }
+                if mode == ONLINE && request.url.ends_with("&page=3") {
+                    let mut response = json(
+                        200,
+                        serde_json::json!([
+                            {"event":"closed","id":558,"actor":{"id":8,"login":"alex"},"created_at":"2026-10-28T12:00:00Z","commit_id":null,"state_reason":null},
+                            {"event":"head_ref_deleted","id":559,"actor":{"id":8,"login":"alex"},"created_at":"2026-10-28T12:02:00Z"}
+                        ]),
+                    );
+                    response.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/5/timeline?per_page=30&page=4>; rel=\"next\"".into()));
+                    return Ok(response);
                 }
                 let mut response = json(200, serde_json::json!(items));
                 if mode == ONLINE {
@@ -270,8 +283,31 @@ fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
         "pr-event-reviewed-node:review-553",
         "pr-event-committed-committed:fixture2",
         "pr-comment-502",
+        "pr-event-closed-closed:556",
+        "pr-event-reopened-reopened:557",
         "pr-event-merged-merged:554",
+        "pr-event-head_ref_deleted-head_ref_deleted:559",
     ];
+    assert!(cx.debug_bounds("pr-event-closed-closed:558").is_none());
+    let merge = cx
+        .debug_bounds("pr-event-merged-merged:554-circle")
+        .unwrap();
+    let deletion = cx
+        .debug_bounds("pr-event-head_ref_deleted-head_ref_deleted:559-circle")
+        .unwrap();
+    assert_eq!(deletion.top() - merge.bottom(), gpui::px(8.));
+    let actor = cx.debug_bounds("pr-event-merged-merged:554-login").unwrap();
+    let action = cx
+        .debug_bounds("pr-event-merged-merged:554-action")
+        .unwrap();
+    let sha = cx
+        .debug_bounds("pr-event-merged-merged:554-object")
+        .unwrap();
+    let time = cx.debug_bounds("pr-event-merged-merged:554-time").unwrap();
+    let word_gap = action.left() - actor.right();
+    assert!(word_gap > gpui::px(0.) && word_gap < gpui::px(8.));
+    assert!((sha.left() - action.right() - word_gap).abs() <= gpui::px(1.));
+    assert_eq!(time.left() - sha.right(), gpui::px(8.));
     let positions = rows.map(|row| {
         cx.debug_bounds(row)
             .unwrap_or_else(|| panic!("missing {row}"))
@@ -365,6 +401,21 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
             gpui::Modifiers::none(),
         );
         wait_for_bounds(cx, "pr-comment-502");
+        assert!(cx.debug_bounds("pr-event-merged-merged:554").is_some());
+        let conversation = shell
+            .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
+            .unwrap();
+        conversation.update(cx, |view, cx| {
+            view.set_scroll_offset(gpui::point(gpui::px(0.), -view.max_scroll_offset().y));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let more = cx.debug_bounds("pr-comments-load-more").unwrap();
+        cx.simulate_click(
+            gpui::point(more.left() + gpui::px(35.), more.center().y),
+            gpui::Modifiers::none(),
+        );
+        wait_for_bounds(cx, "pr-event-head_ref_deleted-head_ref_deleted:559");
         assert_pr_timeline_order(cx);
     }
     harness.clock.block_on(original.accounts.close()).unwrap();
@@ -522,8 +573,11 @@ fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
                 true,
             )
         };
-        assert!(continuation(ONLINE).await.result.is_ok());
-        assert_eq!(cached().await.unwrap().comments.unwrap().entries.len(), 6);
+        let second = continuation(ONLINE).await.result.unwrap();
+        assert_eq!(
+            cached().await.unwrap().comments.unwrap().entries.len(),
+            first.page.value.entries.len() + second.page.value.entries.len()
+        );
         let no_store_append = continuation(NO_STORE_FAILURE).await;
         assert!(no_store_append.no_store && no_store_append.result.is_err());
         let retained = cached().await.unwrap().comments.unwrap();
