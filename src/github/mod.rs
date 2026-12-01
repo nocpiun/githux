@@ -33,6 +33,7 @@ pub mod profile;
 pub mod readme;
 pub mod repos;
 pub mod repository;
+pub(crate) mod repository_commits;
 pub mod repository_counts;
 pub mod repository_extras;
 pub(crate) mod repository_issues;

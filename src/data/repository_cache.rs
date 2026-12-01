@@ -2,6 +2,8 @@
 //! unchanged; this adapter adds explicit snapshot provenance and offline reads.
 //! All storage work runs on Tokio's blocking pool, never on the caller/UI thread.
 
+pub(crate) mod commits;
+
 use super::repository::{RepositorySession, Scoped};
 use crate::content::{PreparedContent, prepare_content};
 use crate::domain::blob::{BlobBody, BlobIdentity, BlobLimits, BlobRead};

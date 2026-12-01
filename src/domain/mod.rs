@@ -27,6 +27,7 @@ pub mod reactions;
 pub mod repo;
 pub mod repository;
 pub mod repository_actions;
+pub(crate) mod repository_commits;
 pub mod repository_counts;
 pub mod repository_extras;
 pub mod repository_pulls;

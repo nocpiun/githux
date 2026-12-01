@@ -1,4 +1,7 @@
 //! Real RepositorySession + CacheStore composition; synthetic PAT/HTTP only.
+
+#[path = "repository_history_cache_tests.rs"]
+mod history;
 use super::account_tests::{config, key};
 use super::*;
 use crate::auth::memory::InMemoryCredentialStore;

@@ -39,6 +39,11 @@ impl Render for RepositoryOverview {
             .py_3()
             .text_color(cx.theme().colors.fg)
             .text_size(cx.theme().text_size(TextSize::Base))
+            .children(
+                self.commits
+                    .as_ref()
+                    .map(|summary| self.commits_card(summary, cx)),
+            )
             .children(releases)
             .child(contributors)
     }
@@ -53,6 +58,15 @@ fn group_with_count(
     content: AnyElement,
     cx: &App,
 ) -> AnyElement {
+    group_shell(id, title, count, content, cx).into_any_element()
+}
+fn group_shell(
+    id: &'static str,
+    title: String,
+    count: Option<String>,
+    content: AnyElement,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -65,6 +79,7 @@ fn group_with_count(
         .overflow_hidden()
         .child(
             div()
+                .debug_selector(move || format!("{id}-heading"))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -73,12 +88,22 @@ fn group_with_count(
                 .child(title)
                 .children(count.map(|count| {
                     div()
-                        .debug_selector(|| "overview-release-count".into())
+                        .debug_selector(move || {
+                            if id == "overview-releases" {
+                                "overview-release-count".into()
+                            } else {
+                                format!("{id}-count")
+                            }
+                        })
                         .child(Badge::new(count))
                 })),
         )
-        .child(content)
-        .into_any_element()
+        .child(
+            div()
+                .min_w_0()
+                .debug_selector(move || format!("{id}-body"))
+                .child(content),
+        )
 }
 fn activation_key(event: &gpui::KeyDownEvent) -> bool {
     !event.is_held
@@ -127,6 +152,109 @@ impl<'a> From<&'a ReleaseSummary> for ReleaseLine<'a> {
 }
 
 impl RepositoryOverview {
+    fn commits_card(&self, summary: &CommitSummary, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.colors.fg_muted;
+        let hover = theme.colors.hover;
+        let focus = theme.colors.focus.opacity(0.16);
+        let body = match summary {
+            CommitSummary::Loading => {
+                compact_status::loading("overview-commits-loading", "Loading commit count…", cx)
+            }
+            CommitSummary::Empty { cached } => div()
+                .debug_selector(|| "overview-commits-empty".into())
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(text("No commits", cx))
+                .when(*cached, |row| {
+                    row.child(compact_status::cached("overview-commits-cached", None, cx))
+                })
+                .into_any_element(),
+            CommitSummary::Unavailable => text("Commit count unavailable", cx),
+            CommitSummary::Tip {
+                subject,
+                short_sha,
+                cached,
+                ..
+            } => div()
+                .id("overview-commits-tip")
+                .debug_selector(|| "overview-commits-tip".into())
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .tooltip(ui_tooltip(format!("{subject} · {short_sha}")))
+                .child(
+                    div().flex_none().child(
+                        Icon::new(IconName::GitCommitHorizontal)
+                            .size(IconSize::Xs)
+                            .color(muted),
+                    ),
+                )
+                .child(div().min_w_0().child(Ellipsis::new(subject.clone())))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(muted)
+                        .font_family(theme.mono_family.clone())
+                        .child(short_sha.clone()),
+                )
+                .when(*cached, |row| {
+                    row.child(compact_status::cached("overview-commits-cached", None, cx))
+                })
+                .into_any_element(),
+        };
+        let click_binding = self.binding.clone();
+        let key_binding = click_binding.clone();
+        let count = summary.count();
+        group_shell(
+            "overview-commits",
+            "Commits".into(),
+            count.map(|count| count.to_string()),
+            body,
+            cx,
+        )
+        .role(gpui::Role::Link)
+        .aria_label("Commits")
+        .when_some(count, |card, count| {
+            card.aria_description(format!("{count} commits"))
+        })
+        .track_focus(&self.commits_focus)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .focus_visible(move |style| style.bg(focus))
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.open_commits(&click_binding, window, cx);
+        }))
+        .on_key_down(
+            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                if activation_key(event) {
+                    cx.stop_propagation();
+                    view.open_commits(&key_binding, window, cx);
+                }
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn open_commits(
+        &mut self,
+        binding: &OverviewBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.binding == binding {
+            self.emit(
+                OverviewAction::OpenCommits {
+                    binding: binding.clone(),
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn retry(&self, section: OverviewSection, message: &str) -> AnyElement {
         let binding = self.binding.clone();
         let this = self.owner.clone();

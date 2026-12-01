@@ -3,7 +3,7 @@ use gpui::{Context, RenderImage, Window};
 use std::collections::HashMap;
 
 use super::{
-    ContributorsState, LanguagesState, LatestReleaseState, OnAction, OverviewAction,
+    CommitSummary, ContributorsState, LanguagesState, LatestReleaseState, OnAction, OverviewAction,
     OverviewBinding, OverviewSection, OverviewUpdate, ReleasesState, SectionState,
 };
 
@@ -17,6 +17,8 @@ pub struct RepositoryOverview {
     contributors: ContributorsState,
     languages: LanguagesState,
     on_action: Option<OnAction>,
+    commits: Option<CommitSummary>,
+    commits_focus: gpui::FocusHandle,
     last_action: Option<OverviewAction>,
     avatar_images: HashMap<u64, std::sync::Arc<RenderImage>>,
     date_label: Option<(u64, String)>,
@@ -32,6 +34,8 @@ impl RepositoryOverview {
             contributors: SectionState::Idle,
             languages: SectionState::Idle,
             on_action: None,
+            commits: None,
+            commits_focus: cx.focus_handle().tab_stop(true),
             last_action: None,
             avatar_images: HashMap::new(),
             date_label: None,
@@ -54,6 +58,16 @@ impl RepositoryOverview {
     }
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
+    }
+    pub(crate) fn set_commit_summary(&mut self, summary: CommitSummary, cx: &mut Context<Self>) {
+        if self.commits.as_ref() != Some(&summary) {
+            self.commits = Some(summary);
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn commit_focus(&self) -> &gpui::FocusHandle {
+        &self.commits_focus
     }
     pub fn on_action(&mut self, handler: OnAction) {
         self.on_action = Some(handler);
@@ -110,6 +124,7 @@ impl RepositoryOverview {
             return;
         }
         self.binding = binding;
+        self.commits = self.commits.as_ref().map(|_| CommitSummary::Loading);
         self.failures = [false; 4];
         self.releases = SectionState::Idle;
         self.latest = None;
