@@ -10,7 +10,7 @@
 
 ```mermaid
 flowchart TD
-    UI[ui::avatar / Shell 组件] -->|AvatarKey| Cache[app::avatar::AvatarCache (内存解码 LRU)]
+    UI[ui::avatar / Shell 组件] -->|AvatarKey| Cache[app::avatar::AvatarCache（当前侧栏身份与有界页面缓存）]
     Cache -->|未命中 / 启动拉取| Fetcher[app::avatar::AvatarFetcher]
     Fetcher -->|1. 尝试读取| Disk[data::avatar_cache::AvatarDiskCache]
     Disk -->|spawn_blocking| Store[storage::cache::CacheStore]
@@ -58,6 +58,6 @@ flowchart TD
 
 1. `cancel()` 旧 `AvatarFetcher`，停止在途下载；
 2. 用当前 `AccountCache` 的 `store`/`scope` 构造 `AvatarDiskCache`，并通过 `AvatarFetcher::with_source(...).with_cache(disk)` 重建 fetcher；
-3. 重置内存解码 `AvatarCache`、清空头像请求队列，并换新 `AvatarInbox`，使旧 fetcher 的迟到完成不再写入新账户展示。
+3. 重置内存 `AvatarCache`、清空头像请求队列，并换新 `AvatarInbox`，使旧 fetcher 的迟到完成不再写入新账户展示。在一个绑定内，当前可见仓库列表的所有者和底部账户身份保留各自已加载的图像。页面头像使用另外的 128 个槽位，仍共享按身份去重的取图路径。
 
 因此选择、替换、重验或移除账户后，已解码显示、在途读取和旧 scope 副本都不会在新账户下被复用。生产组装、回退与验证边界见 [app-cache-integration](app-cache-integration.md)。

@@ -3,12 +3,13 @@
 use crate::auth::token::Pat;
 use crate::domain::error::GitHubError;
 use crate::domain::repo::{PartialReason, ReposReadiness};
-use crate::domain::repo::{RepoOwner, RepoSummary, RepoVisibility, ReposOutcome};
+use crate::domain::repo::{RepoOwner, RepoOwnerKind, RepoSummary, RepoVisibility, ReposOutcome};
 use crate::github::client::GitHubClient;
 use crate::github::error::{classify_status, classify_transport};
 use crate::github::headers::{parse_link_next, parse_sso_header};
 use crate::network::cancel::CancellationToken;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 const AFFILIATION: &str = "owner,collaborator,organization_member";
 const PER_PAGE: u32 = 100;
@@ -38,6 +39,23 @@ struct OwnerResponse {
     login: String,
     #[serde(default)]
     avatar_url: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
+impl From<OwnerResponse> for RepoOwner {
+    fn from(owner: OwnerResponse) -> Self {
+        Self {
+            id: owner.id,
+            login: owner.login,
+            avatar_url: owner.avatar_url,
+            kind: match owner.kind.as_deref() {
+                Some("Organization") => RepoOwnerKind::Organization,
+                Some("User") => RepoOwnerKind::User,
+                _ => RepoOwnerKind::Unknown,
+            },
+        }
+    }
 }
 
 /// Project only the fields consumed by this adapter into a durable response.
@@ -70,6 +88,7 @@ pub async fn fetch_user_repos(
 
     let mut url = initial_url;
     let mut all_repos: Vec<RepoSummary> = Vec::new();
+    let mut seen = HashSet::new();
     let mut partial_reason: Option<PartialReason> = None;
     let mut page = 0usize;
 
@@ -149,16 +168,12 @@ pub async fn fetch_user_repos(
             }
         };
 
-        for r in page_repos {
+        for r in page_repos.into_iter().filter(|repo| seen.insert(repo.id)) {
             all_repos.push(RepoSummary {
                 id: r.id,
                 full_name: r.full_name,
                 name: r.name,
-                owner: RepoOwner {
-                    id: r.owner.id,
-                    login: r.owner.login,
-                    avatar_url: r.owner.avatar_url,
-                },
+                owner: r.owner.into(),
                 visibility: classify_visibility(r.visibility.as_deref()),
                 fork: r.fork,
                 archived: r.archived,
@@ -209,6 +224,31 @@ mod tests {
     use crate::network::transport::{HttpResponse, MockTransport};
     use std::sync::Arc;
 
+    #[test]
+    fn repository_owner_type_survives_snapshot_projection_and_legacy_rows_stay_unknown() {
+        let body = r#"[
+            {"id":1,"name":"org","full_name":"studio/org","owner":{"id":1,"login":"studio","type":"Organization"}},
+            {"id":2,"name":"own","full_name":"alice/own","owner":{"id":2,"login":"alice","type":"User"}},
+            {"id":3,"name":"old","full_name":"friend/old","owner":{"id":3,"login":"friend"}},
+            {"id":4,"name":"new","full_name":"other/new","owner":{"id":4,"login":"other","type":"FutureOwner"}}
+        ]"#;
+        let projected = snapshot_body(body);
+        let repos: Vec<RepoResponse> = serde_json::from_str(&projected).unwrap();
+        let kinds: Vec<_> = repos
+            .into_iter()
+            .map(|repo| RepoOwner::from(repo.owner).kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                RepoOwnerKind::Organization,
+                RepoOwnerKind::User,
+                RepoOwnerKind::Unknown,
+                RepoOwnerKind::Unknown
+            ]
+        );
+    }
+
     fn page_body(repos: &[(u64, &str)]) -> String {
         let arr: Vec<_> = repos
             .iter()
@@ -245,7 +285,7 @@ mod tests {
         mock.enqueue(Ok(HttpResponse {
             status: 200,
             headers: vec![],
-            body: page_body(&[(3, "gamma")]),
+            body: page_body(&[(2, "beta"), (3, "gamma")]),
         }))
         .await;
 
