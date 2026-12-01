@@ -204,6 +204,9 @@ pub struct Shell {
     right_sidebar_toggle_focus: FocusHandle,
     right_sidebar_panel_focus: FocusHandle,
     right_sidebar_row_focus: HashMap<right_sidebar::RowFocusKey, FocusHandle>,
+    /// The tree row that last took keyboard focus, so Tab/Shift+Tab onto an offscreen row reveals
+    /// it once without fighting manual scrolling on subsequent frames.
+    right_sidebar_focused_row: Option<right_sidebar::RowFocusKey>,
     right_sidebar_scroll: ScrollHandle,
     right_sidebar_smooth: scroll::Motion<gpui::ScrollHandle>,
     right_sidebar_bars: scroll::Bars,
@@ -399,6 +402,7 @@ impl Shell {
             right_sidebar_toggle_focus: cx.focus_handle().tab_stop(true),
             right_sidebar_panel_focus: cx.focus_handle(),
             right_sidebar_row_focus: HashMap::new(),
+            right_sidebar_focused_row: None,
             right_sidebar_smooth: scroll::Motion::new(right_sidebar_scroll.clone()),
             right_sidebar_bars: scroll::Bars::new(),
             right_sidebar_scroll,
@@ -817,6 +821,7 @@ impl Shell {
             .set_offset(gpui::Point::new(gpui::Pixels::ZERO, gpui::Pixels::ZERO));
         self.right_sidebar_active.reset();
         self.right_sidebar.on_account_switched();
+        self.right_sidebar_focused_row = None;
     }
 
     /// The active account's identity, for the sidebar row and the Profile page.
@@ -1533,6 +1538,7 @@ impl Shell {
         self.right_sidebar.toggle(now, island_w, reduced);
         if !self.right_sidebar.open {
             self.right_sidebar_active.reset();
+            self.right_sidebar_focused_row = None;
             scroll::cancel_region(&mut self.right_sidebar_bars, &self.right_sidebar_smooth);
             if focus_inside {
                 window.focus(&self.right_sidebar_toggle_focus, cx);

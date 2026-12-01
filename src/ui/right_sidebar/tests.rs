@@ -452,6 +452,82 @@ fn focus_returns_to_toggle_when_collapsing_from_inside_and_unrelated_updates_do_
 }
 
 #[gpui::test]
+fn tab_focusing_an_offscreen_tree_row_scrolls_it_into_view(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    set_reduced_motion(cx, true);
+    cx.simulate_resize(size(px(1280.0), px(360.0)));
+    cx.run_until_parked();
+
+    let home = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    let mut last_issue = home;
+    for number in 1..=18 {
+        last_issue = open_route(
+            &view,
+            Route::Issue {
+                namespace: "org".into(),
+                name: "many".into(),
+                number,
+            },
+            cx,
+        );
+    }
+
+    // Activate Home so the tree starts scrolled to the top and `last_issue` is offscreen below.
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.activate_tab(home, window, cx);
+    });
+    cx.run_until_parked();
+    click("right-sidebar-toggle", cx);
+
+    let max_offset = view.read_with(cx, |shell, _| shell.right_sidebar_scroll.max_offset().y);
+    assert!(
+        max_offset > px(0.0),
+        "tree viewport must overflow vertically with 20 rows in a 360px window: {max_offset:?}"
+    );
+    let scroll_before = view.read_with(cx, |shell, _| shell.right_sidebar_scroll.offset().y);
+    assert_eq!(scroll_before, px(0.0));
+
+    // Focus the offscreen bottom row directly (as Tab traversal does, without arrow keys or
+    // activating it) and verify the tree scrolls to reveal it.
+    let target_focus = view.read_with(cx, |shell, _| {
+        shell
+            .right_sidebar_row_focus
+            .get(&RowFocusKey::Tab(last_issue))
+            .cloned()
+            .expect("offscreen row focus handle")
+    });
+    cx.update(|window, cx| target_focus.focus(window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            window.focused(cx).as_ref() == Some(&target_focus),
+            "target row must hold window focus before refresh"
+        );
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let (scroll_after, scroll_bounds, focused_row) = view.read_with(cx, |shell, _| {
+        (
+            shell.right_sidebar_scroll.offset().y,
+            shell.right_sidebar_scroll.bounds(),
+            shell.right_sidebar_focused_row.clone(),
+        )
+    });
+    assert!(
+        scroll_after < px(0.0),
+        "focusing an offscreen row via Tab must scroll the tree viewport: offset={scroll_after:?}, bounds={scroll_bounds:?}, focused_row={focused_row:?}"
+    );
+    let viewport = bounds("right-sidebar-tree", cx);
+    let target_row = bounds(selector(format!("right-tree-tab-{}", last_issue.get())), cx);
+    assert!(
+        target_row.top() >= viewport.top() - px(1.0)
+            && target_row.bottom() <= viewport.bottom() + px(1.0),
+        "focused row must be scrolled fully into the tree viewport: row={target_row:?}, viewport={viewport:?}"
+    );
+}
+
+#[gpui::test]
 fn wide_pushes_narrow_880px_overlays_and_resize_width_persists_independently_of_left_sidebar(
     cx: &mut TestAppContext,
 ) {

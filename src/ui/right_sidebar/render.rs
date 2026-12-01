@@ -175,6 +175,27 @@ impl crate::ui::Shell {
 
         self.sync_right_sidebar_row_focus(&visible_rows, cx);
 
+        // Reveal a row when keyboard focus (e.g. Tab/Shift+Tab) lands on a new tree row.
+        let focused_entry = visible_rows.iter().enumerate().find(|(_, row)| {
+            self.right_sidebar_row_focus
+                .get(&row.focus_key)
+                .is_some_and(|handle| handle.is_focused(window))
+        });
+        let focused_key = focused_entry.map(|(_, row)| row.focus_key.clone());
+        if focused_key != self.right_sidebar_focused_row {
+            if let Some((index, row)) = focused_entry {
+                if self.reveal_right_tree_row(index) {
+                    self.right_sidebar_focused_row = Some(row.focus_key.clone());
+                    // Explicit keyboard focus reveal supersedes any stale pending active-tab reveal.
+                    self.right_sidebar.pending_reveal = None;
+                } else {
+                    window.request_animation_frame();
+                }
+            } else {
+                self.right_sidebar_focused_row = None;
+            }
+        }
+
         // Apply one-shot reveal when the active tab changed.
         if let Some(reveal_id) = self.right_sidebar.pending_reveal {
             if let Some(index) = visible_rows
@@ -435,6 +456,8 @@ impl crate::ui::Shell {
             .id("right-sidebar-tree-viewport")
             .debug_selector(|| "right-sidebar-tree-viewport".to_string())
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -452,6 +475,8 @@ impl crate::ui::Shell {
                     .role(Role::Tree)
                     .aria_label("Open tabs")
                     .relative()
+                    .flex()
+                    .flex_col()
                     .size_full()
                     .overflow_y_scroll()
                     .overflow_x_hidden()
