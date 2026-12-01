@@ -539,6 +539,13 @@ impl Shell {
             .and_then(|accounts| accounts.read(cx).services())
             .and_then(|services| services.accounts().active_context());
         if self.page_services != auth {
+            if self
+                .palette
+                .as_ref()
+                .is_some_and(|session| session.search.retired())
+            {
+                self.close_palette(cx);
+            }
             // Drop hosts first: this cancels their work and guarantees no old-authorized data can
             // survive into the next workspace incarnation, including a same-account PAT replace.
             // Settings binds to the single app-wide Accounts controller rather than an
@@ -1760,6 +1767,19 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub(crate) fn palette_has_result_for_test(&self, label: &str, cx: &App) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|session| session.shown(cx).iter().any(|row| row.label == label))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_search_status_for_test(&self) -> Option<&str> {
+        let session = self.palette.as_ref()?;
+        session.search.status(&session.last_query)
+    }
+
+    #[cfg(test)]
     pub fn palette_input(&self) -> gpui::Entity<ely_core::forms::TextInput> {
         self.palette
             .as_ref()
@@ -1904,22 +1924,31 @@ impl Shell {
         // The palette returns focus to the entry, not to whatever transient node holds it.
         window.focus(&self.search_focus, cx);
         let open = self.open_palette_tabs(cx);
-        let mut session =
-            palette::Session::new(window, cx, palette::commands(&self.repositories, &open));
-        // The query field notifies only itself; the shell owns the filtered rows, so it must redraw
-        // whenever the query changes.
+        let services = self
+            .accounts
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|accounts| accounts.read(cx).services());
+        let mut session = palette::Session::new(
+            window,
+            cx,
+            palette::commands(&self.repositories, &open),
+            services,
+        );
         let input = session.input.clone();
-        session.changed = Some(cx.subscribe(&input, |shell, _, _: &InputEvent, cx| {
-            if let Some(session) = shell.palette.as_mut() {
+        session.changed = Some(cx.subscribe(&input, |shell, _, event: &InputEvent, cx| {
+            if *event == InputEvent::Changed
+                && let Some(session) = shell.palette.as_mut()
+            {
                 session.sync(cx);
+                cx.notify();
             }
-            cx.notify();
         }));
         // Keys are intercepted before bindings so the query field's own Enter binding cannot run a
         // row, and so an input-method composition can keep Enter for its candidate list.
-        let this = cx.entity();
+        let this = cx.weak_entity();
         session.keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
-            this.update(cx, |shell, cx| shell.on_palette_key(event, window, cx));
+            let _ = this.update(cx, |shell, cx| shell.on_palette_key(event, window, cx));
         }));
         self.palette = Some(session);
         cx.notify();
@@ -1936,12 +1965,25 @@ impl Shell {
             return;
         };
         let cursor = session.cursor;
-        let composing = session.composing(window, cx);
-        match event.keystroke.key.as_str() {
-            // While an input method composes, Enter confirms its candidate, Up/Down walk the
-            // candidate list and Escape cancels the composition. Those keys belong to the input
-            // method then, so the palette lets them through instead of acting on its own list.
-            _ if composing => {}
+        let key = &event.keystroke.key;
+        if session.composing(window, cx) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.shift
+            && let Ok(number @ 1..=7) = key.parse::<usize>()
+        {
+            cx.stop_propagation();
+            let category = number
+                .checked_sub(2)
+                .map(|index| crate::github::search::Category::ALL[index]);
+            self.select_palette_category(category, cx);
+            return;
+        }
+        match key.as_str() {
             "escape" => {
                 cx.stop_propagation();
                 self.close_palette(cx);
@@ -1953,38 +1995,80 @@ impl Shell {
             }
             "enter" => {
                 cx.stop_propagation();
-                self.pick_palette(cursor, window, cx);
+                self.pick_palette(cursor, None, window, cx);
             }
             _ => {}
+        }
+    }
+
+    fn select_palette_category(
+        &mut self,
+        category: Option<crate::github::search::Category>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.palette.as_mut()
+            && session.search.category != category
+        {
+            let query = session.query(cx);
+            session.last_query = query.clone();
+            session.search.category = category;
+            session.search.reset();
+            session.reset_cursor();
+            session.search.start(&query, 1, true, cx);
+            cx.notify();
         }
     }
 
     /// Wraps the highlight by `by` and keeps it in view.
     fn move_palette_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
         if let Some(session) = self.palette.as_mut() {
-            let query = session.query(cx);
-            let entries = palette::layout(&session.commands, &query);
-            let count = entries
-                .iter()
-                .filter(|entry| matches!(entry, palette::Entry::Command(_)))
-                .count();
-            session.move_cursor(by, count, &entries);
+            let rows = session.shown(cx);
+            let entries = palette::ordered_layout(&rows, 0..rows.len());
+            session.move_cursor(by, rows.len(), &entries);
         }
         cx.notify();
     }
 
-    /// Runs the result at `position` in the current query's order, then closes the palette.
-    fn pick_palette(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.palette.as_ref().and_then(|session| {
-            session
-                .shown(cx)
-                .get(position)
-                .and_then(|index| session.commands.get(*index))
-                .map(|command| command.value.clone())
-        });
-        match value {
-            Some(value) => self.run_command(&value, window, cx),
-            None => self.close_palette(cx),
+    fn pick_palette(
+        &mut self,
+        position: usize,
+        expected: Option<&palette::Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.palette.as_mut() else {
+            return;
+        };
+        let rows = session.shown(cx);
+        let position = if expected.is_none() {
+            position.min(rows.len().saturating_sub(1))
+        } else {
+            position
+        };
+        let action = rows.get(position).map(|row| &row.action);
+        if expected.is_some() && expected != action {
+            return;
+        }
+        match action {
+            Some(palette::Action::Local(value)) => self.run_command(value, window, cx),
+            Some(palette::Action::Open(target)) => {
+                match palette::destination(target.clone(), self.active_account()) {
+                    palette::Destination::Native(route) => {
+                        self.navigate(route, window, cx);
+                    }
+                    palette::Destination::Browser(url) => {
+                        self.close_palette(cx);
+                        cx.open_url(url.as_str());
+                    }
+                }
+            }
+            Some(palette::Action::Page(page)) => {
+                let query = session.query(cx);
+                session.search.start(&query, *page, false, cx);
+                cx.notify();
+            }
+            None if session.search.category.is_none() => self.close_palette(cx),
+            None => {}
         }
     }
 
@@ -1999,9 +2083,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Runs one palette destination through the same open-or-activate path as every other entry.
-    /// Only local navigation is reachable: no network call is made and the future search scope is
-    /// not decided here.
+    /// Runs a local palette command through the shell's open-or-activate path.
     pub fn run_command(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         // An open-tab command focuses the session it names and nothing else. It is resolved against
         // the current workspace, so a value from another account or one whose tab has gone can
@@ -3181,8 +3263,7 @@ impl Shell {
     }
 
     fn palette(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let mut session = self.palette.take()?;
-        session.sync(cx);
+        let session = self.palette.take()?;
         let this = cx.entity();
         let close = {
             let this = this.clone();
@@ -3198,8 +3279,21 @@ impl Shell {
         };
         let picked = {
             let this = this.clone();
-            Rc::new(move |position: usize, window: &mut Window, cx: &mut App| {
-                this.update(cx, |shell, cx| shell.pick_palette(position, window, cx));
+            Rc::new(
+                move |position: usize,
+                      action: &palette::Action,
+                      window: &mut Window,
+                      cx: &mut App| {
+                    this.update(cx, |shell, cx| {
+                        shell.pick_palette(position, Some(action), window, cx)
+                    });
+                },
+            )
+        };
+        let category = {
+            let this = this.clone();
+            Rc::new(move |category, cx: &mut App| {
+                this.update(cx, |shell, cx| shell.select_palette_category(category, cx));
             })
         };
         let view = palette::View {
@@ -3208,7 +3302,13 @@ impl Shell {
             scroll: session.scroll.clone(),
             smooth: session.smooth.clone(),
             cursor: session.cursor,
-            commands: session.commands.clone(),
+            commands: session.shown(cx),
+            category: session.search.category,
+            status: session
+                .search
+                .status(&session.last_query)
+                .map(str::to_owned),
+            on_category: category,
             open_states: self
                 .workspace
                 .sessions()
