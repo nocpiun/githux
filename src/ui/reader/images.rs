@@ -48,10 +48,11 @@ mod publication;
 /// Markdown `![...](...)` images carry no hints; only parsed HTML `<img>`
 /// attributes can request a size, so intrinsic-only pictures and explicit
 /// requests stay distinguishable all the way to the renderer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ImageHints {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub density: Option<f32>,
 }
 
 impl ImageHints {
@@ -66,7 +67,7 @@ pub(super) enum ImageState {
     /// A provider is fetching or decoding it.
     Loading,
     /// Ready to draw, with its intrinsic pixel size.
-    Ready(ImageSource, u32, u32),
+    Ready(ImageSource, u32, u32, bool),
     /// The load failed or the address was refused.
     Failed(ImageFailure),
     /// Released to keep the document's decoded-picture budget.
@@ -147,6 +148,7 @@ pub(crate) struct ImageBoard {
     observation_order: Vec<ImageKey>,
     use_clock: u64,
     sizes: HashMap<ImageKey, (u32, u32)>,
+    vector_images: HashSet<ImageKey>,
     grids: HashMap<ImageKey, u32>,
     requested_options: HashMap<ImageKey, ImageRenderOptions>,
     retired: HashMap<gpui::ImageId, Arc<gpui::RenderImage>>,
@@ -190,6 +192,7 @@ impl ImageBoard {
             observation_order: Vec::new(),
             use_clock: 0,
             sizes: HashMap::new(),
+            vector_images: HashSet::new(),
             grids: HashMap::new(),
             requested_options: HashMap::new(),
             retired: HashMap::new(),
@@ -324,6 +327,7 @@ impl ImageBoard {
         self.observations.clear();
         self.observation_order.clear();
         self.sizes.clear();
+        self.vector_images.clear();
         self.grids.clear();
         self.requested_options.clear();
         self.completed_options.clear();
@@ -533,6 +537,11 @@ impl ImageBoard {
                 let mut bytes = decoded.decoded_bytes();
                 self.sizes
                     .insert(key.clone(), (decoded.width, decoded.height));
+                if decoded.source_svg {
+                    self.vector_images.insert(key.clone());
+                } else {
+                    self.vector_images.remove(&key);
+                }
                 let grid = decoded
                     .pixels
                     .as_ref()
@@ -552,7 +561,7 @@ impl ImageBoard {
                     .saturating_mul(decoded.height as usize)
                     .saturating_mul(4);
                 if decoded.raster_frames.is_empty()
-                    && (decoded.animation.is_some() || bytes != native)
+                    && (decoded.source_svg || decoded.animation.is_some() || bytes != native)
                 {
                     self.density_dependent.insert(key.clone());
                 } else {
@@ -614,7 +623,8 @@ impl ImageBoard {
                     displayed =
                         ImageSource::Image(Arc::new(Image::from_bytes(format, decoded.bytes)));
                 }
-                *state = ImageState::Ready(displayed, decoded.width, decoded.height);
+                *state =
+                    ImageState::Ready(displayed, decoded.width, decoded.height, decoded.source_svg);
                 self.completed_options.insert(
                     key.clone(),
                     self.requested_options
@@ -828,19 +838,12 @@ pub(super) fn image_element(
     frame_selector: String,
 ) -> AnyElement {
     match state {
-        ImageState::Ready(image, width, height) => {
-            // The real pixels are drawn at their intrinsic or author-requested
-            // size, never upscaled and never wrapped in a placeholder panel. A
-            // ready picture keeps no background, no rounding and no forced
-            // frame: success is pixels and alpha only.
-            //
-            // The box only reserves the displayed area (its width and aspect
-            // ratio), so a picture wider than the reading column shrinks to
-            // fit while a small picture keeps its own size. HTML `width`/
-            // `height` hints are honoured but still bounded by the intrinsic
-            // dimensions, so an author can shrink a picture without upscaling
-            // or distorting it.
-            let (display_width, display_ratio) = measurement::dimensions(*width, *height, hints);
+        ImageState::Ready(image, width, height, is_svg) => {
+            // The box follows the author size and fits the reading column.
+            // Explicit dimensions can enlarge SVGs. Rasters stay at or below
+            // their native size, and transparent pixels retain their alpha.
+            let (display_width, display_ratio) =
+                measurement::dimensions(*width, *height, hints, *is_svg);
             let frame = div()
                 .debug_selector(move || frame_selector.clone())
                 .relative()
@@ -853,7 +856,6 @@ pub(super) fn image_element(
                 .inset_0()
                 .size_full()
                 .object_fit(ObjectFit::Contain);
-            // Retain #81's requested/intrinsic sizing and transparent frame.
             // A successful image has an inline-sized box and no forced caption.
             div()
                 .debug_selector(move || selector.clone())
@@ -892,8 +894,9 @@ pub(super) fn image_element(
 pub(super) fn painted_when_visible(
     picture: AnyElement,
     visibility: Option<(Rc<RefCell<ImageBoard>>, ImageKey)>,
+    hints: ImageHints,
 ) -> AnyElement {
-    measurement::measured(picture, visibility, true)
+    measurement::measured(picture, visibility, hints)
 }
 
 /// A debug selector for a drawn picture block, stable per top-level block.

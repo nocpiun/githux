@@ -18,6 +18,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use super::super::images;
 use super::super::links;
 use super::html::{self, Element, Node};
+use super::picture::{PictureSource, Source, image_hints};
 
 /// How a stretch of inline text prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +94,7 @@ impl Inline {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellImage {
     pub alt: String,
-    pub url: String,
+    pub url: PictureSource,
     /// HTML `width`/`height` hints, if the author wrote them.
     pub hints: images::ImageHints,
     /// Bytes of the owning cell's `Inline::text` that hold the alt text.
@@ -225,14 +226,14 @@ pub enum Block {
     },
     /// A row of pictures that were written together in one paragraph, drawn
     /// side by side.
-    ImageRow(Vec<(String, String, images::ImageHints)>),
+    ImageRow(Vec<(String, PictureSource, images::ImageHints)>),
     /// A centred container from raw HTML; children keep their own blocks.
     Centered(Vec<Block>),
     /// A picture outside a table cell: it is drawn as its own block after the
     /// paragraph, which shows its alt text as a note until the picture lands.
     Image {
         alt: String,
-        url: String,
+        url: PictureSource,
         /// HTML `width`/`height` hints, if the author wrote an `<img>` tag
         /// with them. Markdown images leave this empty.
         hints: images::ImageHints,
@@ -433,6 +434,7 @@ struct HtmlOpen {
 enum HtmlKind {
     Style(Style),
     Link(String),
+    Picture(Option<Vec<Source>>),
 }
 
 impl Building {
@@ -675,12 +677,12 @@ impl Building {
                         let link = self.enclosing_markdown_link().or_else(|| {
                             self.html.iter().rev().find_map(|open| match &open.kind {
                                 HtmlKind::Link(url) => Some(url.clone()),
-                                HtmlKind::Style(_) => None,
+                                _ => None,
                             })
                         });
                         self.inline.cell_images.push(CellImage {
                             alt,
-                            url,
+                            url: url.into(),
                             hints: images::ImageHints::default(),
                             alt_range: start..start.max(end),
                             link,
@@ -698,7 +700,7 @@ impl Building {
                     }
                     self.notes.push(Block::Image {
                         alt,
-                        url,
+                        url: url.into(),
                         hints: images::ImageHints::default(),
                     });
                     self.inline.text.truncate(start);
@@ -2043,7 +2045,7 @@ fn block_from_element(element: &Element, out: &mut Vec<Block>) {
 
 fn push_html_image(element: &Element, out: &mut Vec<Block>) {
     let alt = element.attr("alt").unwrap_or_default();
-    let url = element.attr("src").unwrap_or_default().trim();
+    let url = PictureSource::from_html(element, Vec::new());
     if url.is_empty() {
         if !alt.trim().is_empty() {
             out.push(Block::Paragraph(Inline {
@@ -2055,25 +2057,9 @@ fn push_html_image(element: &Element, out: &mut Vec<Block>) {
     }
     out.push(Block::Image {
         alt: alt.to_string(),
-        url: url.to_string(),
-        hints: html_image_hints(element),
+        url,
+        hints: image_hints(element),
     });
-}
-
-/// The `width`/`height` an `<img>` tag asks for, as CSS pixel hints. A value
-/// that is not a positive integer is ignored, matching how a browser treats a
-/// malformed dimension; percentages and units are intentionally unsupported.
-fn html_image_hints(element: &Element) -> images::ImageHints {
-    let parse = |name: &str| {
-        element
-            .attr(name)
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|value| *value > 0)
-    };
-    images::ImageHints {
-        width: parse("width"),
-        height: parse("height"),
-    }
 }
 
 fn push_html_code(element: &Element, out: &mut Vec<Block>) {
@@ -2304,9 +2290,35 @@ fn append_html_element(
     match name {
         "br" => inline.text.push('\n'),
         "wbr" | "hr" => {}
+        "picture" => open_html(
+            element,
+            HtmlKind::Picture(Some(Vec::new())),
+            inline,
+            notes,
+            opens,
+            in_cell,
+        ),
+        "source" => {
+            if let Some(HtmlKind::Picture(Some(sources))) =
+                opens.last_mut().map(|open| &mut open.kind)
+                && let Some(source) = Source::parse(element)
+            {
+                sources.push(source);
+            }
+        }
         "img" => {
+            let sources = match opens.last_mut().map(|open| &mut open.kind) {
+                Some(HtmlKind::Picture(sources)) => {
+                    let Some(sources) = sources.take() else {
+                        return;
+                    };
+                    sources
+                }
+                _ => Vec::new(),
+            };
             let alt = element.attr("alt").unwrap_or_default();
-            let url = element.attr("src").unwrap_or_default().trim();
+            let url = PictureSource::from_html(element, sources);
+            let hints = image_hints(element);
             if url.is_empty() {
                 push_html_text(inline, alt);
             } else if in_cell {
@@ -2317,20 +2329,20 @@ fn append_html_element(
                 let alt = inline.text[start..].to_string();
                 let link = opens.iter().rev().find_map(|open| match &open.kind {
                     HtmlKind::Link(url) => Some(url.clone()),
-                    HtmlKind::Style(_) => None,
+                    _ => None,
                 });
                 inline.cell_images.push(CellImage {
                     alt,
-                    url: url.to_string(),
-                    hints: html_image_hints(element),
+                    url,
+                    hints,
                     alt_range: start..inline.text.len(),
                     link,
                 });
             } else {
                 notes.push(Block::Image {
                     alt: alt.to_string(),
-                    url: url.to_string(),
-                    hints: html_image_hints(element),
+                    url,
+                    hints,
                 });
             }
         }
@@ -2409,6 +2421,7 @@ fn close_html_to(opens: &mut Vec<HtmlOpen>, position: usize, inline: &mut Inline
         match open.kind {
             HtmlKind::Style(style) => inline.styles.push((start..end, style)),
             HtmlKind::Link(url) => inline.links.push((start..end, url)),
+            HtmlKind::Picture(_) => {}
         }
     }
 }
@@ -2803,7 +2816,7 @@ mod tests {
     fn pictures_keep_only_alt_text_and_never_load() {
         let doc = parse("![alt 图](file://attacker/share/a.png)\n\ntext");
         assert!(
-            matches!(&doc.blocks[0], Block::Image { alt, url, .. } if alt == "alt 图" && url.contains("file:"))
+            matches!(&doc.blocks[0], Block::Image { alt, url, .. } if alt == "alt 图" && url.fallback.contains("file:"))
         );
         assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.text == "text"));
     }
@@ -2853,7 +2866,7 @@ mod tests {
         assert_eq!(cell.text, "Dashboard");
         assert_eq!(cell.cell_images.len(), 1, "{cell:?}");
         let image = &cell.cell_images[0];
-        assert_eq!(image.url, "./images/preview-dashboard.png");
+        assert_eq!(image.url.fallback, "./images/preview-dashboard.png");
         assert_eq!(image.alt, "Dashboard");
         assert_eq!(image.alt_range, 0..9);
     }
@@ -2870,7 +2883,7 @@ mod tests {
         let shapes: Vec<_> = parts
             .iter()
             .map(|part| match part.image {
-                Some(image) => format!("<{}>", image.url),
+                Some(image) => format!("<{}>", image.url.fallback),
                 None => part.text.to_string(),
             })
             .collect();
@@ -2891,7 +2904,7 @@ mod tests {
         assert_eq!(cell.text, "badge");
         assert_eq!(cell.cell_images.len(), 1, "{cell:?}");
         let image = &cell.cell_images[0];
-        assert_eq!(image.url, "images/badge.png");
+        assert_eq!(image.url.fallback, "images/badge.png");
         assert_eq!(image.hints.width, Some(64));
         assert_eq!(image.hints.height, Some(36));
     }
@@ -2906,7 +2919,7 @@ mod tests {
         // A header-less HTML table promotes its first row to the header row.
         assert_eq!(head[0].text, "A");
         assert_eq!(head[0].cell_images.len(), 1, "{:?}", head[0]);
-        assert_eq!(head[0].cell_images[0].url, "a.png");
+        assert_eq!(head[0].cell_images[0].url.fallback, "a.png");
         assert_eq!(head[1].text, "plain");
         assert!(head[1].cell_images.is_empty(), "{:?}", head[1]);
     }
@@ -3143,12 +3156,12 @@ mod profile_media_regressions {
             panic!("{:?}", read.blocks);
         };
         assert!(matches!(&body[0], Block::Heading(1, _)));
-        assert!(matches!(&body[1],Block::Image{url,..} if url == "card.svg"));
+        assert!(matches!(&body[1],Block::Image{url,..} if url.fallback == "card.svg"));
         assert!(
-            matches!(&body[2],Block::ImageRow(images) if images.len() == 2 && images[0].1 == "a.svg" && images[1].1 == "b.svg")
+            matches!(&body[2],Block::ImageRow(images) if images.len() == 2 && images[0].1.fallback == "a.svg" && images[1].1.fallback == "b.svg")
         );
         assert!(
-            matches!(&body[3],Block::ImageRow(images) if images.len() == 2 && images[0].1 == "c.svg")
+            matches!(&body[3],Block::ImageRow(images) if images.len() == 2 && images[0].1.fallback == "c.svg")
         );
         assert_eq!(body.len(), 4, "no comment/alt-only/whitespace paragraphs");
         assert!(

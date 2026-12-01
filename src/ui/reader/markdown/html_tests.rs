@@ -9,6 +9,57 @@ use super::super::fixtures;
 use super::ast::{Align, Block, Inline, Style, parse};
 use super::doctext::DocText;
 use super::html;
+use super::picture::ImageEnvironment;
+
+#[test]
+fn responsive_picture_source_order_fallback_and_descriptors_survive_html_fragments() {
+    let text = r#"Before <picture><source media="(prefers-color-scheme: dark)" type="image/avif" srcset="unsupported.avif"><source media="(prefers-color-scheme: dark) and (min-width: 400px)" srcset="one.svg, two.svg 2x" height="60"><source media="(max-width: 399px)" srcset="small.png 200w, wide.png 400w" width="180"><img src="fallback.svg" srcset="fallback-2x.svg 2x" alt="Wordmark" height="30"></picture> after"#;
+    let doc = parse(text);
+    let Block::Image { url, hints, .. } = &doc.blocks[1] else {
+        panic!("expected the inline picture, got {:?}", doc.blocks);
+    };
+    let dark = ImageEnvironment {
+        dark: true,
+        viewport: 800.0,
+        scale: 1.0,
+    };
+    let light = ImageEnvironment {
+        dark: false,
+        ..dark
+    };
+    assert_eq!(url.select(dark, *hints).0, "one.svg");
+    let (selected, dimensions) = url.select(ImageEnvironment { scale: 1.5, ..dark }, *hints);
+    assert_eq!(selected, "two.svg");
+    assert_eq!(dimensions.height, Some(60));
+    assert_eq!(dimensions.density, Some(2.0));
+    let narrow = ImageEnvironment {
+        viewport: 320.0,
+        scale: 2.0,
+        ..dark
+    };
+    assert_eq!(url.select(narrow, *hints).0, "wide.png");
+    assert_eq!(url.select(light, *hints), ("fallback.svg", *hints));
+    assert_eq!(
+        url.select(
+            ImageEnvironment {
+                scale: 2.0,
+                ..light
+            },
+            *hints
+        )
+        .0,
+        "fallback-2x.svg"
+    );
+    assert_eq!(copied(&doc.blocks).matches("Wordmark").count(), 1);
+
+    let table = parse(&format!("| Banner |\n| --- |\n| {text} |").replace("Before ", ""));
+    let Block::Table { rows, .. } = &table.blocks[0] else {
+        panic!("expected table");
+    };
+    let images = &rows[0][0].cell_images;
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].url.select(dark, images[0].hints).0, "one.svg");
+}
 
 /// Records the actual requests handed out by ReaderView; failed completion is
 /// intentional so the test exercises identity and refusal without network I/O.
@@ -170,7 +221,7 @@ fn containers_emphasis_links_and_pictures_keep_their_semantics() {
     let picture = semantic_blocks(&doc.blocks)
         .into_iter()
         .find_map(|block| match block {
-            Block::Image { alt, url, .. } => Some((alt.clone(), url.clone())),
+            Block::Image { alt, url, .. } => Some((alt.clone(), url.fallback.clone())),
             _ => None,
         })
         .expect("the centred image is a picture block");
@@ -295,7 +346,8 @@ fn scripts_handlers_and_frames_are_not_visible_or_active() {
     assert!(visible.contains("go"), "{visible}");
     assert!(!visible.contains("onclick"), "{visible}");
     assert!(!visible.contains("steal"), "{visible}");
-    assert!(!visible.contains("fallback"), "{visible}");
+    let text = copied(&doc.blocks);
+    assert!(!text.contains("fallback"), "{text}");
     assert!(
         doc.blocks
             .iter()
