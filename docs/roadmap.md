@@ -1,6 +1,6 @@
 # 开发路线图
 
-更新：2026-12-01（第二次修订，纳入负责人当日确认的本批工作范围）。**Issue/PR 阅读与右侧栏基础批次已合入 `main@a1ea0d9`（#124–#157）；当前另有一批已确认、仍在实现中的工作（[当前批次](#当前批次搜索仓库历史与阅读打磨进行中)）：多资源搜索与打开任意仓库、仓库提交历史与首张概览卡、License/Used by/Topics/站点、Issue 状态（含已授权写操作）、侧栏 Pin 与所有者分组、永远推挤且右缘指示的外置右栏，以及 Markdown 引用、头像、时间线与 diff 动效。这批在 PR 合入前一律记为进行中，不以本地 worktree 改动或单测当作完成；标为全部交付前先与负责人对齐。** 右侧栏窄窗浮层（#156）是历史实现，不是新目标。下一批仍是[发布物与仓库发现](#下一批发布物与仓库发现)与[N5 Windows 日常试用](#windows-日常试用issuepr-阅读清单)。
+更新于 2026-12-01。仓库导航与阅读改动已进入 `main`，负责人下一步统一验收。[本批交付](#搜索仓库历史与阅读更新) · [后续里程碑](#下一批发布物与仓库发现) · [Windows 试用清单](#windows-日常试用issuepr-阅读清单)
 
 功能范围以 [产品约定](product.md#首版范围) 为准；状态边界、数据策略及交付规则分别见 [架构方案](architecture.md)、[缓存策略](cache-strategy.md)、[Agent 工作流](agent-workflow.md)。路线图只维护顺序、依赖和完成标准，不复制另一套产品规则。
 
@@ -16,12 +16,12 @@ Notifications 与全局 Issues/PRs 的现有功能保留；其余筛选、搜索
 
 ## 当前证据与下一步
 
-以下能力以 2026-12-01 的 `main@a1ea0d9` 为基线（含 #124–#157 的阅读与导航批次、#115 PR Conversation 离线缓存、#116 正式 Shell 挂载 `SettingsView`、#118 Issue 详情离线缓存、#119 通知离线缓存与 #121 第三方 notices）。下表区分已进入正式应用的能力、下一批计划，以及需要真实账户验证的体验。
+阅读基础来自 #105–#157。本次导航、仓库发现与阅读打磨已在 `main@ca13a7b` 汇合。下表区分正式应用、后续排期和真实账户待验项目。
 
 | 批次 | 状态（以基线核验） |
 | --- | --- |
 | 仓库导航与 Issue/PR 阅读（#124–#157） | 已合入 main；右栏与阅读视觉验收待负责人 |
-| 搜索、仓库历史/元数据、Issue 状态、侧栏分组、外置右栏与阅读打磨 | 负责人已确认范围，实现进行中；尚无合入 PR，最终集成证据待补，见[当前批次](#当前批次搜索仓库历史与阅读打磨进行中) |
+| 搜索、仓库历史与阅读打磨 | 已合入，见[功能与 PR 对照](#搜索仓库历史与阅读更新)。原生视觉验收由负责人进行。 |
 | Releases / Profile Repositories / Packages | 只有现有摘要、Profile 服务与路线图，尚无实现 PR |
 | 试用剩余范围（Settings / Notifications / New / 其他 H7 动作） | 未决定；由 N4 产出决定 |
 | Windows 日常试用与 R6 | 未开始 |
@@ -29,7 +29,7 @@ Notifications 与全局 Issues/PRs 的现有功能保留；其余筛选、搜索
 | 能力 | 已合并与源码证据 | 正式接线 / 原生验证边界 |
 | --- | --- | --- |
 | 正式 Rust / GPUI / Ely 外壳 | 单 Cargo package、固定依赖；[`app::run`](../src/app/mod.rs)、[`ui::Shell`](../src/ui/mod.rs) 与 workspace 标签已存在 | 窗口拖动、双击最大化、贴靠、Tall 标题栏等已有各自原生证据，见[外壳记录](devlog/2026-10-22-shell-layout.md)与 [Tall 记录](devlog/2026-10-23-tall-caption.md)。多标签完整交互、中文 IME、多 DPI/跨屏和字体回退仍待整体验收 |
-| 工作区导航（右侧栏与标签树） | #156 的两层树、共享 `TabId` 与开关已合入 main；[`src/workspace/tree.rs`](../src/workspace/tree.rs)、[`src/ui/right_sidebar/`](../src/ui/right_sidebar/mod.rs) 与[`src/ui/tabs.rs`](../src/ui/tabs.rs) | 真实 Windows 窗口视觉与拖动待验收。#156 的“窄窗浮层”是历史实现；当前批次改为外置、永远推挤且在窗口右缘标记，见[当前批次](#当前批次搜索仓库历史与阅读打磨进行中) |
+| 工作区导航（右侧栏与标签树） | #156 接入共享标签树，#159 将右栏移到主面板外，并让顶部标签与正文一同缩放。[右侧栏](right-sidebar.md) | 在 Windows 实机验收宽窄窗口、键盘切换和拖动。 |
 | 真实账户、仓库侧栏与每账户工作区 | PR #38 已合并；[`app::accounts`](../src/app/accounts/mod.rs)、[`storage::accounts`](../src/storage/accounts.rs) 接入正式 Shell。真实 `/user/repos` 自动读取、独立账户标签、真实圆头像、空 mask 防护和头像有限总超时已实现；#116 已在正式 Shell 挂载 `SettingsView` 替代过渡 Accounts 表单 | 最终 Settings 分类与设置项仍待设计；真实 PAT 登录、Settings/footer 同屏交互、部分原生滚动手感与多 DPI 产品路径仍待验收，见[account-shell 记录](devlog/2026-10-28-account-shell.md)与[Settings 挂载记录](devlog/2026-11-27-settings-accounts-shell.md) |
 | Home / Feed | [`app::pages::home`](../src/app/pages/home.rs) 接入 open Issues/PRs、三类 Feed 和自动续页；[#107](https://github.com/nocpiun/githux/pull/107) 接通 Home 条目及 Feed 中有明确目标的标题和 Read more | 仓库和用户链接仍去各自页面；Events API 的覆盖范围不等于 GitHub 网页 Feed。见 [Home](home-view.md) |
 | Profile Overview | [`app::pages::profile`](../src/app/pages/profile.rs) 接入目标用户、公开同名根 README、最近一年贡献、pins/gist/Popular 与内部导航 | README 按自然高度显示、缺失时省略；Pinned 描述最多三行。图片/HTML 与 Flow 已组合；全局 IME/多 DPI 验收仍独立 |
@@ -40,23 +40,18 @@ Notifications 与全局 Issues/PRs 的现有功能保留；其余筛选、搜索
 | CI 与交付流程 | PR #1/#2 起已有检查；PR #7 起 Ubuntu code-check，四平台 Debug build 与最终 `CI` 汇总保留；PR #31 增加 PR Check 门槛 | 具体 required checks 和当前 head 结果必须到 GitHub 核验；编译通过不是 Windows 以外原生产品支持，也不是 GUI 验收 |
 | Agent 协作 | 独立任务、可见执行会话、PR 与审查循环已有实际使用 | 派发 skill 和完整并行调度未产品化；并行工作不能成为 main 的实现证据 |
 
-### 当前批次：搜索、仓库历史与阅读打磨（进行中）
+### 搜索、仓库历史与阅读更新
 
-下表是负责人 2026-12-01 明确确认的当前工作范围。**状态口径：已确认范围 + 实现进行中；最终集成证据（合入 main、最新 head 的 CI 与审查、真实窗口验收）仍待补。** 各任务独立 worktree/分支、独立 PR；本地改动与单测不能代表已交付，也不把未合入分支当作 main 证据。是否把整批宣布为“已交付”需与负责人对齐；负责人会在 PR lands 后统一对账。
+以下功能已合入 `main`。负责人将在同一版 Windows 程序上验收外观和操作手感。
 
-| 工作项 | 范围与已确认约束 | 完成判据（最终证据待补） |
+| 场景 | 正式应用中的行为 | 合并记录 |
 | --- | --- | --- |
-| 多资源搜索与打开任意仓库 | command palette 从本地导航扩展为分类搜索（仓库、用户/组织、Issue、PR、代码、提交），按来源选择原生路由，无原生路由时去已核实的外部目标；可直接输入 `owner/repo` 打开不在侧栏中的可访问仓库。不做每键全类别请求；保留本地命令/标签/离线路径 | 仓库外目标进入原生标签、其他类型到达正确目标、防抖与旧响应淘汰、账户隔离、空/权限/限流/错误、加载更多、键盘；离线不冒充实时搜索 |
-| 仓库提交历史与首张概览卡 | 选定/默认 ref 下的分页提交历史，真实提交详情与链接，刷新/缓存/离线/账户隔离；Commits 成为 Repository Overview 第一张卡，其他摘要卡保持 | 点击有提交的仓库首卡验证所选分支与历史、加载/空/错误/分页/返回、冷/热刷新与提交激活；不改 Code 分支选择器位置 |
-| License、Used by、Topics 与站点 | 概览增加 License（指向真实许可文件）与 Used by（真实入库依赖；无官方计数时去准确目标并区分未知与零，不用 star/fork/出向依赖推断）；标题下加 Topics 与网站。缺数据不占位 | 正常仓库、无元数据/私有/禁止/未知、缓存/刷新、窄宽、安全 href 与链接层级 |
-| Issue 状态（含已授权写操作） | 读取 Open/Active/Closed 及计数与真实筛选（Active = Todo/In progress/In review）；读写 Backlog、Todo、In progress、In review、Done、Not planned、Duplicate（含目标）。以官方能力与 `viewerCanClose`/`viewerCanReopen` 为权限依据，区分状态与 project 字段。契约见[Issue 状态与写操作](product.md#issue-状态与写操作) | 旧无状态 Issue、真实响应形状、授权/能力判断、不伪造成功、可操作错误反馈、pending/刷新/筛选状态、旧响应与缓存失效；读写用确定性 fixture 验证，不改真实第三方 Issue |
-| 侧栏 Pin 与所有者分组 | 行右侧 hover/键盘 Pin 切换不导航；Pinned 组在最前，其后是当前认证用户的仓库与各真实组织分组，其他个人所有者单独成组。无重复行，Pin 按账户持久化到重启。产品契约见[侧栏 Pin 与所有者分组](product.md#侧栏-pin-与所有者分组) | 选中仓库切换后已加载头像不退化、跨视口与账户切换保持、未知所有者类型/旧数据、Pin 持久化、键盘、收起图标栏、滚动与活动动效；说明头像丢失的真实原因 |
-| 外置右栏：永远推挤与右缘指示 | 面板移到 `island` 之外、紧贴窗口右缘；开合与 resize 同时改变标签条、页头与正文宽度，窗口外框尺寸不变；**所有支持的窗口宽度（含 880px 最小窗）都推挤，不再使用窄窗浮层**；活动标记在窗口右缘，左缘保留 sash；完全收起占零宽且无命中区 | 宽窗与最小宽度的生产几何、两侧栏、resize 与反向动画、焦点/选择与两层树；两种面板状态下 Code 分支选择按钮仍对齐页头尾端 |
-| Markdown 引用、头像、时间线与 diff 动效 | 仓库上下文 `#N` 与 `owner/repo#N` 引用导航到正确原生详情（不逐引用预取，保留 `@user`）；图标/作者头像与时间线细节打磨；Files changed 左侧树展开/折叠与面板开关动画复用共享 motion | 同库/跨库引用激活、失败与切账户；头像实际绘制与回退；提交占位在既有中性圆内的比例、合并事件不重复隐式 Closed；树展开/收起边界、可逆动画、reduced motion、隐藏命中区与焦点 |
-
-**范围边界：** 本批不新增通用提交 diff 页面（作为[后续候选](#后续候选路径)保留），不改 README Markdown 解析之外的渲染器，不扩大到 Packages/Environments/Actions，也不把 Issue 状态写操作延伸到评审、合并或发布。各 PR 的 milestone 按[首版 Milestone](agent-workflow.md#首版-milestone) 规则处理。
-
-**何时可称本批交付：** 每个工作项都有合入 main 的 PR、最新 head 的 CI 与 Codex 审查通过、文档同步，并且真实窗口证据记录在各自开发日志；负责人统一对账后才把整批标记完成。单个 PR 合入、本地测试通过或 worktree 改动都不算。
+| 在工作区切换页面 | 右栏在主面板外展开。宽屏和 880px 窄窗都由整个主面板让出空间，活动标记靠右，拖动条靠左。Code 分支按钮位于标签栏最右侧，与页头操作对齐，距内容区右缘 20px。 | [#159](https://github.com/nocpiun/githux/pull/159) |
+| 搜索并找到仓库 | `Ctrl+K` 可直接打开可访问的 `owner/repo`，也可分类搜索仓库、用户或组织、Issue、PR、代码与提交。侧栏支持按账户固定仓库，按本人、各组织和其他所有者分组。浏览贡献者时侧栏保留已加载头像。 | [#162](https://github.com/nocpiun/githux/pull/162)、[#163](https://github.com/nocpiun/githux/pull/163) |
+| 看仓库概览和历史 | 第一张 Commits 卡片复用 Releases、Contributors 的布局，显示当前分支的提交总数，点击卡片可分页阅读历史。License 打开仓库的许可证，Used By 显示公开下游使用者头像。Topics 和 Website 分行排在卡片上方。 | [#164](https://github.com/nocpiun/githux/pull/164)、[#168](https://github.com/nocpiun/githux/pull/168) |
+| 追踪 Issue | 仓库列表提供 Open、Active 和 Closed 筛选。详情显示 GitHub 的工作状态。有权限的账户可修改，选择 Duplicate 时指定目标 Issue。 | [#167](https://github.com/nocpiun/githux/pull/167) |
+| 阅读 Issue 和 PR | Markdown 的 `#N` 和 `owner/repo#N` 可进入对应详情。标签收紧横向留白，reaction 按钮增高。时间线使用自然词间距和更大的提交图标，合并只显示一次。Files changed 的目录和导航面板支持平滑展开与反向收起。 | [#160](https://github.com/nocpiun/githux/pull/160)、[#165](https://github.com/nocpiun/githux/pull/165)、[#166](https://github.com/nocpiun/githux/pull/166)、[#169](https://github.com/nocpiun/githux/pull/169) |
+| 阅读仓库 README | `<picture>` 跟随明暗主题选择图片，SVG 依据声明尺寸和可用宽度显示，支持 Rolldown 标志这类横幅。 | [#161](https://github.com/nocpiun/githux/pull/161) |
 
 ### 下一批：发布物与仓库发现
 
@@ -80,7 +75,7 @@ Issue/PR 阅读路径（仓库列表、详情、Conversation、Files changed、�
 
 ## Windows 日常试用：Issue/PR 阅读清单
 
-本清单以 `main@a1ea0d9` 为基线；#124–#157 的排版、时间线与右栏变化不改变下列用户路径，但右栏本身另见第 6 步。负责人只需最新 main，不用切任务分支或建预览 worktree。一次登录后按下面顺序走一遍；无法取得的真实数据单独标为“未覆盖”，不要用合成数据冒充。
+在最新 `main` 上登录一次，依次验证以下场景。缺少真实数据的步骤标记为「未覆盖」。
 
 ### 准备（干净最新 main）
 
@@ -91,7 +86,7 @@ Issue/PR 阅读路径（仓库列表、详情、Conversation、Files changed、�
 ### 1 · 仓库 Issues 列表 → 单条 Issue
 
 1. 侧栏点开一个确有多条 Issue 的仓库，切到页内 **Issues** Tab。
-2. 核对列表只含该仓库的 Issue（不混入 PR），单击切换 Open/Closed。用页尾 **Next** 读取下一页，再用 **Previous** 或已读页码返回。
+2. 核对列表只含该仓库的 Issue（不混入 PR），单击切换 Open、Active 和 Closed。用页尾 **Next** 读取下一页，再用 **Previous** 或已读页码返回。
 3. 点一条标题 → 打开新标签，看到 Issue 正文（Markdown）与普通评论，空正文显示 “No description provided.”，评论可 **Load more comments**。
 4. 关掉详情标签，回到仓库页：筛选与滚动位置保持，不重读列表。
 
@@ -133,15 +128,22 @@ Issue/PR 阅读路径（仓库列表、详情、Conversation、Files changed、�
 
 ### 8 · Issue 状态（含写操作）
 
-1. 在有状态的仓库确认列表显示 Open/Active/Closed 与计数，Active 展开为 Todo、In progress、In review；筛选与分页保持。
+1. 在有状态的仓库确认列表显示 Open/Active/Closed 与计数，Active 只包含 Todo、In progress 和 In review；筛选与分页保持。
 2. 在 Issue 详情修改状态（若当前身份有权限）：成功后页面与所属列表更新，失败给出可操作反馈，不伪造成功；无权限时控件不可用或明确说明。
 3. 用一条旧的、没有状态字段的 Issue 确认回退呈现正确；只在可自由修改的测试 Issue 上验证写操作。
+
+### 9 · 仓库概览与历史
+
+1. 打开有提交和发布记录的仓库。查看第一张 Commits 卡片的数量，对照同一分支的历史。当提交跨多页时切到第二页，再返回仓库。
+2. 在有 Topics、网站和许可证的仓库中，检查标签与网站各占一行。打开许可证文件，再从 Used By 的头像进入一个实际下游仓库。用宽窗和窄窗各看一次。
+3. 在 `rolldown/rolldown` 的 README 上切换明暗主题，检查标志颜色、长宽比和窄栏下的缩放。再从 Issue 或 PR 评论中的 `#编号` 打开对应详情。
+
 
 ### 哪些步骤需要真实 Windows / 真实账户数据
 
 - 全部点击、滚动、筛选与视觉观感都需要真实 Windows 窗口与真实 PAT（本清单全部如此）。
 - 合成/本地已验证的只是：路由与标签复用、列表筛选/续页/返回保持、Issue/PR 正文与评论渲染、Files changed 懒加载与分页、跨入口目标解析，以及右栏树投影与开合/拖动几何，证据在 `src/app/pages/tests.rs`、`home/shell_nav_tests.rs`、`pr_files_integration_tests.rs`、`src/workspace/tree.rs` 与 `src/ui/right_sidebar/tests.rs`；它们不能替代本清单的真实窗口验收。
-- 第 6–8 步涉及外置右栏、多资源搜索与 Issue 状态：这些在当前批次实现中，合入前没有可用的真实窗口证据；未合入时按“未覆盖”记录，不能用其他 worktree 的本地运行结果代替 main。
+- 第 6–9 步覆盖右栏、搜索、Issue 状态和仓库概览。记录程序版本、窗口宽度、缩放比例和使用的仓库，便于复现。
 - 需要真实数据的步骤：登录、通知收件箱（第 4 步）、Feed 关注动态、私有仓库可见性、限流/断网/授权失效提示。若账户没有相关通知或 Feed 事件，按回退执行并标注，不能把“无数据”当作验收通过。
 
 
@@ -153,16 +155,16 @@ N1–N3 已在上方排期：Releases 复用已合并的发布元数据读取，
 
 | 路径 | 可独立交付的一步 | 与已有功能的边界 |
 | --- | --- | --- |
-| 从代码追历史 | 分支与 Tags 列表 → 提交历史 → 单次提交的文件差异 | 先保留所选 ref 与路径，不把现有分支切换器当历史页；与 PR 的 Files changed 可复用差异展示。 |
+| 从代码追历史 | 独立 Tags 列表，单次提交的文件差异 | 已有按分支分页的提交历史。后续可复用 PR 差异阅读器，保留返回时选中的提交。 |
 | 从仓库找到维护者，再发现项目 | Contributors 完整列表 → Profile；后续是 Stars、Followers/Following | 先贯通已有贡献者摘要、用户主页和仓库入口；个人收藏、关注关系、贡献时间线分别排期。 |
 | 从变更看交付结果 | Actions 运行列表与只读结果；Environments / Deployments 的环境和部署记录 | PR Checks、工作流运行、部署记录分别呈现；无权限不报作“没有运行”。重跑、审批与部署另议。 |
-| 从提醒找到下一项工作 | 通知直达可识别资源、跨仓库搜索、Settings 和 New 的最小操作 | 复用上方已规划的详情路由。搜索类别和写操作逐项定稿，不引入网页全部菜单。 |
+| 从提醒找到下一项工作 | Settings、New 与其余通知动作 | 可识别通知和跨仓库搜索已有入口。后续按 N4 确认还需要哪些操作。 |
 
-**排期：** 先完成 N4 决定与 N5 试用门槛；N1/N2 按资源并行，N3 以研究结论为准。历史、贡献者、Actions 与搜索等候选在出现真实使用需求后再拆分，不因列在路线图而自动开工。
+N4 明确首次试用必须覆盖的操作，随后按 N5 在 Windows 上验收。Releases 和用户仓库列表可并行推进，Packages 先验证可见性与仓库归属。完整贡献者列表、单次提交差异和 Actions 等候独立排期。
 
 ## 工作区导航：右侧栏与标签树
 
-**已合入 `main@a1ea0d9`（#156，2026-12-01），待负责人在 main 上统一视觉验收。** 多个标签横向滚出视野时，可以从右栏按两层树切换：第一层为完整 `owner/repo` 或独立页面，第二层为仓库当前已打开的 Issue/PR 标签；没有所有者层或文件夹层，仓库页内选中文件不创建树节点。顶部标签与树共享同一工作区（[`src/workspace/tree.rs`](../src/workspace/tree.rs)）和 `TabId`；右栏默认收起且宽度为零，开关固定在应用标签栏刷新右侧（[`src/ui/tabs.rs`](../src/ui/tabs.rs)），宽屏推动内容、窄窗（含 880px 最小窗）自动浮层覆盖以保护正文宽度。详见[右侧栏说明](right-sidebar.md)。
+两层标签树与顶部标签共享 `TabId`。根节点是仓库或独立页面，仓库中已打开的 Issue/PR 位于第二层。右栏默认收起、宽度为零，开关固定在顶部刷新按钮右侧。展开或拖动时整个主面板让出空间，活动标记位于面板右缘。[标签树](../src/workspace/tree.rs) · [右侧栏说明](right-sidebar.md)
 
 1. 右栏展开/收起、左缘镜像圆头 resize sash、活动行阻尼弹簧背景与立即跳转的 2px 指示条均已接入并遵循 reduced-motion；宽度与左栏独立记忆，完全收起时不渲染分隔线、sash 或隐藏焦点目标。
 2. 已与现有顶部标签接通双向选择、关闭、排序同步、手动折叠保持与每账户工作区隔离。独立文件标签仍是后续路由，不将仓库文件树复制进标签树。
@@ -191,7 +193,7 @@ flowchart TD
     H --> RD
     I --> RD
     X --> RD
-    RD --> C[当前批次：搜索、仓库历史、状态、侧栏、外置右栏]
+    RD --> C[已合入的搜索、仓库历史、状态与侧栏]
     RD --> N1[N1 Releases 阅读]
     RD --> N2[N2 Profile Repositories]
     RD --> N4[N4 试用范围决定]
@@ -203,7 +205,7 @@ flowchart TD
     N3 -.go/no-go 后再排.-> N1
 ```
 
-R4 各页面可以独立交付；R5 不依赖所有 R4 页面完成。若具体动作涉及某页面或数据类型，只增加那一项依赖。缓存、输入、性能和诊断随各条链路交付，R6 是整体验证，不是第一次处理这些问题。当前批次与 N1–N5 分别见[当前批次](#当前批次搜索仓库历史与阅读打磨进行中)与[下一批](#下一批发布物与仓库发现)。
+R4 各页面可以独立交付；R5 不依赖所有 R4 页面完成。若具体动作涉及某页面或数据类型，只增加那一项依赖。缓存、输入、性能和诊断随各条链路交付，R6 是整体验证，不是第一次处理这些问题。本批交付与 N1–N5 分别见[交付记录](#搜索仓库历史与阅读更新)与[下一批](#下一批发布物与仓库发现)。
 
 ## R1：外壳与基础会话
 
@@ -266,11 +268,11 @@ R4 各页面可以独立交付；R5 不依赖所有 R4 页面完成。若具体�
 | Profile Overview | 资料、个人 README、Pinned/Popular、贡献热力图 | 本人/他人资料、无 README、无 Pinned、长内容均可读；不接入 D5 或 H5 |
 | 仓库摘要与 Languages | Releases、Contributors、Languages | Releases/Contributors 在资料后的紧凑摘要区，Languages 在页面底边；窄窗口、内容为空或单项请求失败时仍能阅读文件；不请求或展示 Packages/Environments，不扩张为管理控制台 |
 | 全局与仓库 Settings | 经确认的最小设置项目、统一行式风格 | 本地设置重启仍保留；区分本应用偏好与 GitHub 远端设置，不能把本地保存显示成远端成功 |
-| Command palette 数据 | 多资源搜索（仓库、用户/组织、Issue、PR、代码、提交）与打开任意可访问仓库，见[当前批次](#当前批次搜索仓库历史与阅读打磨进行中) | 查询变化取消/淘汰旧结果；结果打开正确会话或已核实外部目标；不做每键全类别请求；离线不冒充已完成实时搜索 |
+| Command palette 数据 | 多资源搜索（仓库、用户/组织、Issue、PR、代码、提交）与打开任意可访问仓库，见[本批交付](#搜索仓库历史与阅读更新) | 查询变化取消/淘汰旧结果；结果打开正确会话或已核实外部目标；不做每键全类别请求；离线不冒充已完成实时搜索 |
 
 Feed 已选择 Events API，负责人接受其延迟；负责人 2026-10-30 确认只保留合并 PR、星标仓库、创建仓库三类活动、保持服务顺序，且每条卡片主语必须是当前账户关注的人（合并贡献取 PR 作者，需读 PR 详情确认），初始手动刷新，不自动轮询，也不承诺复刻网站全部 Feed；Follow 两类事件卡片暂缓。Home 查询为 `involves:` + `is:open`、无时间窗口、按 updated 降序；Profile 的公开同名根 README、pins/gist 提示、仅无 pin 才 Popular 与最近一年范围已确认。具体边界统一见[产品约定](product.md#home-与-feed-的数据范围)。
 
-**当前状态：** Home/Profile/Repository 三个产品路由已统一接入真实数据入口，Notifications、全局 Issues/PR 与 `SettingsView`（#116）也已注册进正式路由；阅读批次与右侧栏已合入 main。多资源搜索与仓库历史/元数据、Issue 状态、侧栏分组、外置右栏正在[当前批次](#当前批次搜索仓库历史与阅读打磨进行中)实现，尚无合入证据。Releases 详情、Profile Repositories、Packages、最终 Settings 分类与整体原生验收仍未完成，见[下一批](#下一批发布物与仓库发现)。
+Home、Profile、Repository、Notifications、全局 Issues/PRs 和账户设置均已接入正式 Shell。多资源搜索、仓库历史、Issue 状态、侧栏分组及外置右栏已合入。[本批交付](#搜索仓库历史与阅读更新) · [后续页面及 Windows 试用](#下一批发布物与仓库发现)
 
 **验收：** 保留页面全部使用真实数据入口，不保留假数据冒充已接入；加载、部分失败、权限不足、旧值与离线行为遵循统一约定。远端设置若包含写入，依赖 R5 选定的写操作契约，不绕开权限与失败处理。
 
@@ -281,7 +283,7 @@ Feed 已选择 Events API，负责人接受其延迟；负责人 2026-10-30 确�
 | 项目 | 需要决定的最小范围 |
 | --- | --- |
 | H1 Notifications | 已接入收件箱、已确认的通知操作及可可靠识别的 Issue/PR 详情跳转（#105）。其他类型保留原行为，不猜测跳转目标。 |
-| H2/H3 全局 Issues/PRs | 已有个人列表、筛选与分页；全局 Issue 与 PR 标题均已可打开对应详情（#106、#110）。仓库列表独立查询；Open/Active/Closed 与状态筛选按[当前批次](#当前批次搜索仓库历史与阅读打磨进行中)交付。 |
+| H2/H3 全局 Issues/PRs | 已有个人列表、筛选与分页；全局 Issue 与 PR 标题均已可打开对应详情（#106、#110）。仓库列表独立查询；Open/Active/Closed 与状态筛选见[交付记录](#搜索仓库历史与阅读更新)。 |
 | H4 New | 实际可创建的资源清单、所需输入、权限与提交结果；入口存在不代表已承诺创建组织等所有动作 |
 | H7 远程写操作 | 仓库 Star/Unstar 与 Issue 状态（Backlog/Todo/In progress/In review/Done/Not planned/Duplicate）已在 2026-12-01 确认范围；其他动作（评论、评审提交、合并、标记已读等）仍是候选，不是已批准清单 |
 
@@ -319,7 +321,7 @@ Issue/PR 阅读按上方新顺序规划。阅读已有评论与发布评论是�
 具体当前优先级与依赖见[下一批：发布物与仓库发现](#下一批发布物与仓库发现)，这里只保留进入条件，避免旧建议覆盖已交付事实：
 
 - shell-pages、账户控制器、Home/Feed 与 Profile Overview 的正式路由已经接通，不再作为待办进入条件；未批准的 local-only 方案不自动成为依赖。
-- 当前批次（搜索、仓库历史、仓库元数据、Issue 状态、侧栏分组、外置右栏与阅读打磨）已经负责人确认，各任务在独立 worktree 实现；本文件只记录范围与完成判据，不代表其中任一项已交付。
+- 首次试用从已集成的搜索、仓库发现、Issue/PR 阅读与侧栏导航开始，按[Windows 清单](#windows-日常试用issuepr-阅读清单)记录结果。
 - N1 进入实现前确认 Release 详情、附件与正文图片边界和缓存键；复用现有 `fetch_releases`，不新增发布写操作。
 - N2 进入实现前确认本人/他人的仓库端点、owner 过滤与缓存范围；不把协作者或组织成员仓库算作拥有。
 - N3 必须先完成 API 归属与权限核验；失败即记录阻塞，不先做占位页面。
