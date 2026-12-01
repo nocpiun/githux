@@ -85,7 +85,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | --- | --- |
 | Home | 启动进入首页；左栏标题严格为 **Home**，展示最近参与且有更新的 Issues/PRs；右栏标题严格为 **Feed**，展示关注动态 |
 | Repository | 顶部仓库资料与横向内容 Tabs；下方左文件树、右文件查看器，默认 README，处理没有 README 的仓库 |
-| 仓库附加资料 | Releases、Contributors 统一放在资料后的紧凑摘要区；Languages 以页面底边比例色条展示，不另开右侧纵栏，也不恢复旧的顶部 Languages 组。负责人 2026-12-01 确认新增：Commits 作为摘要区第一张卡（点击进入原生提交历史），License 与 Used by 进入摘要，Topics 与仓库网站显示在标题下；Used by 只表示真实入库依赖，无官方计数时去准确目标并区分未知与零，不用 star/fork/出向依赖推断。Releases 详情与 Packages 包列表/版本浏览仍见[下一批](roadmap.md#下一批发布物与仓库发现)，不把摘要当成完整页面 |
+| 仓库附加资料 | 标题和描述下方分行显示 Topics 与 Website。概览首张 Commits 卡显示选定分支的提交总数，整卡进入历史。同区展示 Releases、Contributors、仓库许可证和可获取的公开下游头像。Languages 位于页面底边。后续版本与包浏览见[路线图](roadmap.md#下一批发布物与仓库发现)。 |
 | Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和除 Overview 外的内容 Tabs。用户仓库列表（Repositories）作为单独规划的下一批按目标用户与登录身份读取，不以 Pinned/Popular 或账户侧栏替代；具体入口位置与范围在任务规格中确认，Stars、Followers 等仍分别定范围 |
 | Global Settings | 借鉴 Magpie 的分类与行式设置组织，具体分类布局与首批选项待定 |
 | Repository Settings | 首轮提供简单设置，风格与全局 Settings 一致，具体选项待定 |
@@ -94,7 +94,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 
 留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页；用户仓库列表（Repositories）是已单列的后续路线，具体呈现位置另定，不恢复其他 Tabs。
 
-**截至 main `a1ea0d9`（2026-12-01），正式 [`app::pages`](../src/app/pages/mod.rs) 已把 Home/Feed、Profile Overview、统一 RepositoryPage、Notifications、全局 Issues/PR 与 `SettingsView`（#116）挂到正式 Shell 路由；[`ui::home`](../src/ui/home/mod.rs)、[`ui::profile`](../src/ui/profile/mod.rs) 与 [`ui::repository`](../src/ui/repository/mod.rs) 既是可复用组件也是正式页面实现。** 仓库 Star/Unstar 已接入正式写路径（见 [仓库 Star](repository-star.md)），Fork 仍只有禁用入口。右侧栏已合入 main（#156），待负责人视觉验收。仓库 Releases Tab 与 Settings 内容区仍留空，Settings 公开分类仍只有 Accounts；Releases 详情、Profile Repositories 与 Packages 按[下一批](roadmap.md#下一批发布物与仓库发现)推进。组件验收不自动代表整条产品路径已验收。
+正式 Shell 已挂载 Home/Feed、Profile、Repository、Notifications、全局 Issues/PR 与账户设置。仓库 Star 和符合权限的 Issue 状态可写。右栏与仓库发现更新已合入，原生外观由负责人在集成版验收。Fork 按钮处于禁用状态。全局 Settings 提供 Accounts 分类。仓库 Releases 与 Settings 页内内容仍待实现。后续页面包括 Releases 详情、Profile Repositories 和 Packages。[页面接入](shell-page-integration.md) · [路线图](roadmap.md#下一批发布物与仓库发现)
 
 ### 搜索与打开任意仓库
 
@@ -155,9 +155,9 @@ account-shell 在正式 Shell 中加入的 **Settings › Accounts** 只承担�
 
 ## 仍待决定
 
-- 侧边栏仓库排序/局部筛选，Notifications/全局 Issues/PRs/New 的具体内容；H1–H4 与剩余 H7 动作的最小功能清单。搜索类别、打开任意仓库、侧栏 Pin/分组与 Issue 状态已由负责人 2026-12-01 确认，不再列为待定（实现状态见[路线图](roadmap.md#当前批次搜索仓库历史与阅读打磨进行中)）。
+- 侧边栏仓库排序/局部筛选，Notifications/全局 Issues/PRs/New 的具体内容；H1–H4 与剩余 H7 动作的最小功能清单。搜索类别、打开任意仓库、侧栏 Pin/分组与 Issue 状态已由负责人 2026-12-01 确认，不再列为待定（实现状态见[路线图](roadmap.md#搜索仓库历史与阅读更新)）。
 - 最终全局/仓库 Settings 的分类、布局、首批项目及仓库设置范围；现有 Accounts 分区不预决这些选择。
-- 顶部摘要新增 Commits/License/Used by/Topics/网站后的窄窗口呈现与 Used by 无官方计数时的具体目标；Feed 后续自动刷新/过滤（若提出）。Home 无时间窗口、Feed 服务顺序与手动刷新、Profile 的 README/pins/Popular/最近一年规则已经确认，不再列为待定。
+- Feed 的自动刷新和过滤仍可讨论。仓库摘要的排布与数据来源见[仓库概览](repository-overview.md)。
 - H6 其余进阶交互本轮不设计实现，基础边界不能借机恢复它们。标签数量不设上限、溢出用水平滚动承载、每账户独立标签切回恢复（仅内存）已经确认；启动仍进入 Home，不恢复上次活动页或重启前标签。
 - 左侧栏宽度与右栏 180–420px 范围外的响应式细节、产品语言、本人/他人操作。右栏“永远推挤”和右缘活动标记已确认，窄窗浮层不再作为目标。
 - PAT 创建引导的最小权限清单；若 H7 选定需要编辑内容的操作，再明确相应草稿规则。私有内容授权失效/账户移除后的保留与清理边界已由 C1–C5 决定，见[缓存策略](cache-strategy.md#离线授权与清理)，不再列为待决。
