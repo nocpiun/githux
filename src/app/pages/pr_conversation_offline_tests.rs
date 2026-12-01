@@ -311,6 +311,20 @@ fn assert_pr_timeline_order(cx: &mut VisualTestContext) {
         cx.debug_bounds("pr-event-reviewed-node:hidden-555-reactions")
             .is_none()
     );
+    // Same capsule contract as Issue detail, on the PR body's `u64::MAX`
+    // count and an ordinary comment count.
+    assert_reaction_pill_layout(
+        cx,
+        "pr-conversation-body-reaction-thumbs-up",
+        "pr-conversation-body-reaction-thumbs-up-emoji",
+        "pr-conversation-body-reaction-thumbs-up-count",
+    );
+    assert_reaction_pill_layout(
+        cx,
+        "pr-comment-501-reaction-laugh",
+        "pr-comment-501-reaction-laugh-emoji",
+        "pr-comment-501-reaction-laugh-count",
+    );
 }
 
 #[gpui::test]

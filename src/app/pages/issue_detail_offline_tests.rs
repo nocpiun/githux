@@ -163,6 +163,21 @@ fn assert_page_order(view: &mut VisualTestContext) {
         view.debug_bounds("issue-comment-301-login").is_some(),
         "the original user remains on a repeated comment ID"
     );
+    // The shared capsule geometry is verified where readers see it: a small
+    // comment count and the body's `u64::MAX` count both keep the emoji and
+    // number inside one centred pill.
+    assert_reaction_pill_layout(
+        view,
+        "issue-comment-301-reaction-heart",
+        "issue-comment-301-reaction-heart-emoji",
+        "issue-comment-301-reaction-heart-count",
+    );
+    assert_reaction_pill_layout(
+        view,
+        "issue-detail-body-reaction-thumbs-up",
+        "issue-detail-body-reaction-thumbs-up-emoji",
+        "issue-detail-body-reaction-thumbs-up-count",
+    );
 }
 
 #[gpui::test]

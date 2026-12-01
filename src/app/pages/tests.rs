@@ -1733,6 +1733,55 @@ fn assert_reaction_order(cx: &mut VisualTestContext, selectors: &[&'static str])
     );
 }
 
+/// The shared reaction capsule must keep its emoji and count inside one
+/// centred pill on the real Issue and PR pages, not only in its own probe.
+fn assert_reaction_pill_layout(
+    cx: &mut VisualTestContext,
+    pill: &'static str,
+    emoji: &'static str,
+    count: &'static str,
+) {
+    let pill_bounds = cx
+        .debug_bounds(pill)
+        .unwrap_or_else(|| panic!("missing {pill}"));
+    let emoji_bounds = cx
+        .debug_bounds(emoji)
+        .unwrap_or_else(|| panic!("missing {emoji}"));
+    let count_bounds = cx
+        .debug_bounds(count)
+        .unwrap_or_else(|| panic!("missing {count}"));
+    assert!(
+        emoji_bounds.size.width > gpui::px(0.0) && count_bounds.size.width > gpui::px(0.0),
+        "{pill}: emoji and count both take space"
+    );
+    for (label, child) in [("emoji", emoji_bounds), ("count", count_bounds)] {
+        assert!(
+            child.top() - pill_bounds.top() >= gpui::px(2.0),
+            "{pill}: {label} needs breathing room above: pill={pill_bounds:?}, {label}={child:?}"
+        );
+        assert!(
+            pill_bounds.bottom() - child.bottom() >= gpui::px(2.0),
+            "{pill}: {label} needs breathing room below: pill={pill_bounds:?}, {label}={child:?}"
+        );
+        assert!(
+            (child.center().y - pill_bounds.center().y).abs() <= gpui::px(1.0),
+            "{pill}: {label} stays centred in the capsule: pill={pill_bounds:?}, {label}={child:?}"
+        );
+    }
+    assert!(
+        emoji_bounds.left() - pill_bounds.left() >= gpui::px(8.0),
+        "{pill}: emoji stays inside the left border: pill={pill_bounds:?}, emoji={emoji_bounds:?}"
+    );
+    assert!(
+        pill_bounds.right() - count_bounds.right() >= gpui::px(8.0),
+        "{pill}: count stays inside the right border: pill={pill_bounds:?}, count={count_bounds:?}"
+    );
+    assert!(
+        count_bounds.left() >= emoji_bounds.right(),
+        "{pill}: emoji and count do not overlap: emoji={emoji_bounds:?}, count={count_bounds:?}"
+    );
+}
+
 fn wait_for_bounds(cx: &mut VisualTestContext, selector: &'static str) {
     for _ in 0..400 {
         cx.update(|window, _| window.refresh());
