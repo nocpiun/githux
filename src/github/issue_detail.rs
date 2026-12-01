@@ -11,6 +11,7 @@
 pub(crate) mod commit_authors;
 mod cross_reference;
 pub(crate) mod reactions;
+pub(crate) mod status;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -78,6 +79,8 @@ struct RawIssue {
     state: String,
     #[serde(default)]
     state_reason: Option<String>,
+    #[serde(default)]
+    status: Option<status::RawRestPlanningStatus>,
     #[serde(default)]
     user: Option<RawUser>,
     #[serde(default)]
@@ -352,6 +355,10 @@ pub async fn fetch_issue(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(IssueStateReason::parse),
+        status: raw
+            .status
+            .and_then(status::RawRestPlanningStatus::into_domain),
+        duplicate_of: None,
         author: map_author(raw.user),
         body: normalize_body(raw.body),
         reactions: reactions::rest(&raw.reactions),

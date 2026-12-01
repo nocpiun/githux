@@ -623,6 +623,7 @@ impl crate::ui::Shell {
                 Icon::new(visual.icon)
                     .size(IconSize::Xs)
                     .color(if active { fg } else { muted })
+                    .into_any_element()
             },
             |status| status.glyph(IconSize::Xs, &colors),
         );

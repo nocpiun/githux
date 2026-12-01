@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use ely_core::forms::{InputEvent, TextInput};
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Render, ScrollHandle,
     Subscription, Task, Window,
@@ -27,7 +28,10 @@ use crate::data::RepoService;
 use crate::data::RepositoryReadContext;
 use crate::data::issue_detail::{CachedReading, LiveComments, LiveIssue, Refresh};
 use crate::domain::error::GitHubError;
-use crate::domain::issue_detail::{IssueDetailError, IssueLocator, TimelineReferenceTarget};
+use crate::domain::issue_detail::{
+    IssueDetailError, IssueLocator, IssueStatusMetadata, IssueStatusUpdate, PlanningStatus,
+    TimelineReferenceTarget, parse_duplicate_target,
+};
 use crate::domain::repository::RepositoryLocator;
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::network::executor::BackgroundExecutor;
@@ -37,7 +41,10 @@ use crate::ui::reader::{
 };
 use crate::ui::scroll::{self, Bars, Motion};
 
-use controller::{CommentsRequest, CommentsRequestMode, Controller, IssueRequest};
+use controller::{
+    CommentsRequest, CommentsRequestMode, Controller, IssueRequest, StatusMetadataRequest,
+    StatusMutationRequest,
+};
 
 /// Typed navigation emitted by [`IssueDetailView`]; the formal host routes these through Shell.
 #[derive(Clone, Debug)]
@@ -68,6 +75,13 @@ struct CachedReader {
     view: Entity<ReaderView>,
 }
 
+struct DuplicatePrompt {
+    status: PlanningStatus,
+    input: Entity<TextInput>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
 enum Reply {
     Cached {
         request: IssueRequest,
@@ -80,6 +94,14 @@ enum Reply {
     Comments {
         request: CommentsRequest,
         refresh: Refresh<LiveComments>,
+    },
+    StatusMetadata {
+        request: StatusMetadataRequest,
+        result: Result<IssueStatusMetadata, IssueDetailError>,
+    },
+    StatusMutation {
+        request: StatusMutationRequest,
+        result: Result<IssueStatusUpdate, IssueDetailError>,
     },
 }
 
@@ -97,6 +119,9 @@ pub struct IssueDetailView {
 
     body_reader: Option<CachedReader>,
     comment_readers: HashMap<crate::domain::issue_detail::TimelineKey, CachedReader>,
+
+    status_menu_open: bool,
+    duplicate_prompt: Option<DuplicatePrompt>,
 
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -146,6 +171,8 @@ impl IssueDetailView {
             drain_task: None,
             body_reader: None,
             comment_readers: HashMap::new(),
+            status_menu_open: false,
+            duplicate_prompt: None,
             focus: cx.focus_handle().tab_stop(true),
             motion: Motion::new(scroll.clone()),
             scroll,
@@ -232,12 +259,20 @@ impl IssueDetailView {
             }
             if !self.controller.issue_loaded && !self.controller.issue_busy {
                 self.request_issue(self.controller.issue.is_none(), cx);
-            } else if self.controller.comments_busy.is_none()
-                && (!self.controller.comments_loaded
-                    || (self.controller.cached_comments_partial.is_some()
-                        && self.controller.comments_error.is_none()))
-            {
-                self.request_comments(CommentsRequestMode::Replace, cx);
+            } else {
+                if self.controller.comments_busy.is_none()
+                    && (!self.controller.comments_loaded
+                        || (self.controller.cached_comments_partial.is_some()
+                            && self.controller.comments_error.is_none()))
+                {
+                    self.request_comments(CommentsRequestMode::Replace, cx);
+                }
+                if !self.controller.status_metadata_loaded
+                    && !self.controller.status_metadata_busy
+                    && !self.controller.status_mutation_busy
+                {
+                    self.request_status_metadata(cx);
+                }
             }
         }
         cx.notify();
@@ -246,6 +281,8 @@ impl IssueDetailView {
     fn shutdown_activity(&mut self, cx: &mut Context<Self>) {
         self.controller.cancel_all();
         self.drain_task = None;
+        self.status_menu_open = false;
+        self.duplicate_prompt = None;
         self.inbox.lock().expect("issue detail inbox").clear();
         self.cancel_activity(cx);
     }
@@ -341,6 +378,7 @@ impl IssueDetailView {
                     .update(cx, |view, cx| {
                         view.drain_inbox(cx);
                         let has_pending = view.controller.is_busy()
+                            || view.controller.has_status_work()
                             || view.controller.has_commit_author_reads()
                             || !view.inbox.lock().expect("issue detail inbox").is_empty();
                         if !has_pending {
@@ -382,6 +420,7 @@ impl IssueDetailView {
                         cx.defer(move |cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 view.request_comments(CommentsRequestMode::Replace, cx);
+                                view.request_status_metadata(cx);
                             });
                         });
                     }
@@ -398,6 +437,38 @@ impl IssueDetailView {
                         );
                     }
                     self.controller.finish_issue_comments(&request, refresh)
+                }
+                Reply::StatusMetadata { request, result } => {
+                    self.controller.finish_status_metadata(&request, result)
+                }
+                Reply::StatusMutation { request, result } => {
+                    let (changed, succeeded) =
+                        self.controller.finish_status_mutation(&request, result);
+                    if succeeded {
+                        self.status_menu_open = false;
+                        self.duplicate_prompt = None;
+                        let weak = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.request_comments(CommentsRequestMode::Replace, cx);
+                            });
+                        });
+                    } else if changed
+                        && self.controller.issue.is_some()
+                        && !self.controller.comments_loaded
+                        && self.controller.comments_busy.is_none()
+                        && self.controller.comments_error.is_none()
+                    {
+                        // If a failed/canceled mutation interrupted the initial activity read,
+                        // resume loading activity instead of leaving it permanently unloaded.
+                        let weak = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.request_comments(CommentsRequestMode::Replace, cx);
+                            });
+                        });
+                    }
+                    changed
                 }
             };
         }
@@ -458,6 +529,194 @@ impl IssueDetailView {
                 .finish_issue_comments(&request, executor_unavailable());
         } else {
             self.ensure_drain_task(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn request_status_metadata(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.active || self.controller.issue.is_none() || self.controller.status_mutation_busy {
+            return false;
+        }
+        let Some(request) = self.controller.begin_status_metadata() else {
+            return false;
+        };
+        let online = request.clone();
+        let inbox = self.inbox.clone();
+        let spawned = self.executor.handle().spawn(async move {
+            let result = online.execute().await;
+            inbox
+                .lock()
+                .expect("issue detail inbox")
+                .push_back(Reply::StatusMetadata {
+                    request: online,
+                    result,
+                });
+        });
+        if spawned.is_err() {
+            self.controller.finish_status_metadata(
+                &request,
+                Err(GitHubError::Network {
+                    message: "request executor unavailable".into(),
+                }
+                .into()),
+            );
+        } else {
+            self.ensure_drain_task(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn toggle_status_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.active
+            || self.controller.status_mutation_busy
+            || !self
+                .controller
+                .status_capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.can_edit())
+        {
+            return;
+        }
+        self.status_menu_open = !self.status_menu_open;
+        if !self.status_menu_open {
+            self.duplicate_prompt = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_status_menu(&mut self, cx: &mut Context<Self>) {
+        if self.status_menu_open || self.duplicate_prompt.is_some() {
+            self.status_menu_open = false;
+            self.duplicate_prompt = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_duplicate_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.duplicate_prompt.is_some() {
+            self.duplicate_prompt = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_status_error(&mut self, cx: &mut Context<Self>) {
+        if self.controller.status_mutation_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_status_option(
+        &mut self,
+        status: PlanningStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active || self.controller.status_mutation_busy {
+            return;
+        }
+        let Some(issue) = self.controller.issue.as_ref() else {
+            return;
+        };
+        if status.matches_current(issue.status.as_ref()) {
+            self.close_status_menu(cx);
+            return;
+        }
+        if !self
+            .controller
+            .status_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.can_select(&issue.state, issue.status.as_ref(), &status))
+        {
+            return;
+        }
+        if status.requires_duplicate_target() {
+            let input =
+                cx.new(|cx| TextInput::new(window, cx).placeholder("#123 or owner/repo#123"));
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Changed => {
+                    if let Some(prompt) = &mut this.duplicate_prompt {
+                        prompt.error = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_duplicate_prompt(cx);
+                }
+                _ => {}
+            });
+            self.duplicate_prompt = Some(DuplicatePrompt {
+                status,
+                input,
+                error: None,
+                _sub: sub,
+            });
+            self.status_menu_open = true;
+            cx.notify();
+            return;
+        }
+        self.submit_status_mutation(status, None, cx);
+    }
+
+    pub(super) fn submit_duplicate_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.duplicate_prompt.as_mut() else {
+            return;
+        };
+        let raw = prompt.input.read(cx).text().to_string();
+        match parse_duplicate_target(&raw, &self.controller.locator) {
+            Ok(target) => {
+                let status = prompt.status.clone();
+                self.submit_status_mutation(status, Some(target), cx);
+            }
+            Err(error) => {
+                prompt.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_status_mutation(
+        &mut self,
+        status: PlanningStatus,
+        duplicate_target: Option<IssueLocator>,
+        cx: &mut Context<Self>,
+    ) {
+        match self
+            .controller
+            .begin_status_mutation(&status, duplicate_target)
+        {
+            Ok(request) => {
+                self.status_menu_open = false;
+                self.duplicate_prompt = None;
+                let online = request.clone();
+                let inbox = self.inbox.clone();
+                let spawned = self.executor.handle().spawn(async move {
+                    let result = online.execute().await;
+                    inbox
+                        .lock()
+                        .expect("issue detail inbox")
+                        .push_back(Reply::StatusMutation {
+                            request: online,
+                            result,
+                        });
+                });
+                if spawned.is_err() {
+                    self.controller.finish_status_mutation(
+                        &request,
+                        Err(GitHubError::Network {
+                            message: "request executor unavailable".into(),
+                        }
+                        .into()),
+                    );
+                } else {
+                    self.ensure_drain_task(cx);
+                }
+            }
+            Err(message) => {
+                self.controller.status_mutation_error = Some(message);
+            }
         }
         cx.notify();
     }
