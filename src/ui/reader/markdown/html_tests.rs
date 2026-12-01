@@ -346,7 +346,8 @@ fn scripts_handlers_and_frames_are_not_visible_or_active() {
     assert!(visible.contains("go"), "{visible}");
     assert!(!visible.contains("onclick"), "{visible}");
     assert!(!visible.contains("steal"), "{visible}");
-    assert!(!visible.contains("fallback"), "{visible}");
+    let text = copied(&doc.blocks);
+    assert!(!text.contains("fallback"), "{text}");
     assert!(
         doc.blocks
             .iter()

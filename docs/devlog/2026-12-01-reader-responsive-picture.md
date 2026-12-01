@@ -30,4 +30,8 @@ Chromium 用相同 markup 和公开 SVG 字节复测。800px 栏内两种主题�
 - `node scripts/verify.mjs -- cargo fmt --all -- --check` 通过，记录 `850ff443-1bf8-408d-9cbb-3669bf989d36`。
 - `node scripts/verify.mjs -- cargo test --locked --bin githux responsive_picture` 两项通过，记录 `17b60153-733d-4fd7-8f0a-c103e68b00a3`。构建槽等待 26 分 18 秒，命令执行 1 分 30 秒。测试使用实际解码器、缓存 provider 和 GPUI 测试平台。
 
+首轮 Linux CI 的两项新回归通过。旧的 HTML 安全测试在调试输出中搜索 `fallback`，新模型字段名触发了该断言。测试现在从 `DocText` 验证 iframe 的回退内容没有进入正文，保留对处理器属性的断言。[首轮 CI](https://github.com/nocpiun/githux/actions/runs/46608248791)
+
+同步 `d5a285f` 后，格式检查通过，记录 `36d5ec8c-0602-4719-bb7f-edd9b87b2dcf`。`node scripts/verify.mjs -- cargo test --locked --bin githux -- responsive_picture scripts_handlers_and_frames` 三项全通过，记录 `48a360df-d706-40b4-a827-8560b3097ea1`。构建槽等待约 12 分 30 秒，命令执行约 1 分 23 秒。
+
 阅读器当前行为见 [README 图片](../reader-images.md)。
