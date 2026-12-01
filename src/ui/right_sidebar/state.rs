@@ -1,5 +1,5 @@
-//! Window-local right workspace sidebar state: open/close animation, remembered width, narrow
-//! overlay breakpoint, mirrored left-edge sash fade/drag, and per-account manual collapse state.
+//! Window-local right workspace sidebar state: open/close animation, remembered width,
+//! mirrored left-edge sash fade/drag, and per-account manual collapse state.
 
 use std::{
     cell::Cell,
@@ -24,7 +24,6 @@ pub(crate) struct RightSidebarDrag {
 
 struct Transition {
     from: f32,
-    to: f32,
     since: Instant,
     duration: Duration,
 }
@@ -75,31 +74,20 @@ impl Default for RightSidebarState {
 }
 
 impl RightSidebarState {
-    /// Whether the right sidebar must overlay the page content instead of pushing it, in order to
-    /// protect readable Home/Feed/reader width at narrow windows (including the 880px minimum).
-    pub fn is_overlay(island_inner_width: f32) -> bool {
-        island_inner_width < RIGHT_SIDEBAR_CONTENT_MIN_WIDTH + RIGHT_SIDEBAR_MIN_WIDTH
+    /// Width budget before partitioning the row between the island and the right sidebar.
+    /// At the minimum window size the island yields below its preferred width to keep both visible.
+    fn max_width(available: f32) -> f32 {
+        (available - RIGHT_SIDEBAR_CONTENT_MIN_WIDTH)
+            .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH)
+            .min(available)
     }
 
-    /// Maximum width the right sidebar may take for the current island interior width.
-    pub fn max_width(island_inner_width: f32) -> f32 {
-        if Self::is_overlay(island_inner_width) {
-            let overlay_cap = (island_inner_width - 48.0).max(RIGHT_SIDEBAR_MIN_WIDTH);
-            overlay_cap
-                .min(RIGHT_SIDEBAR_MAX_WIDTH)
-                .min(island_inner_width.max(0.0))
-        } else {
-            (island_inner_width - RIGHT_SIDEBAR_CONTENT_MIN_WIDTH)
-                .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH)
-        }
-    }
-
-    /// Target width for the current open/closed state and island interior width.
-    pub fn target_width(&self, island_inner_width: f32) -> f32 {
+    /// Target width for the current open/closed state and shell width budget.
+    fn target_width(&self, available: f32) -> f32 {
         if !self.open {
             return 0.0;
         }
-        let max = Self::max_width(island_inner_width);
+        let max = Self::max_width(available);
         let min = RIGHT_SIDEBAR_MIN_WIDTH.min(max);
         self.expanded_width.clamp(min, max)
     }
@@ -107,20 +95,14 @@ impl RightSidebarState {
     /// True while the panel should exist in the element tree. When closed and settled at 0 width,
     /// returns false so no strip, divider, sash, or hidden hit/focus target is rendered.
     pub fn is_rendered(&self) -> bool {
-        self.open || self.transition.is_some() || self.frame_width > 0.0
+        self.frame_width > 0.0
     }
 
     /// Advances the open/close width animation. Returns true while another animation frame is
     /// needed.
-    pub fn sample(&mut self, now: Instant, island_inner_width: f32, reduced: bool) -> bool {
-        let target = self.target_width(island_inner_width);
-        if reduced
-            || (!self.dragging
-                && self
-                    .transition
-                    .as_ref()
-                    .is_some_and(|t| (t.to - target).abs() > 0.01))
-        {
+    pub fn sample(&mut self, now: Instant, available: f32, reduced: bool) -> bool {
+        let target = self.target_width(available);
+        if reduced {
             self.transition = None;
         }
         let Some(t) = &self.transition else {
@@ -137,14 +119,17 @@ impl RightSidebarState {
             return false;
         }
         let ease = ely_core::motion::ease_out_cubic(progress.clamp(0.0, 1.0));
-        self.frame_width = t.from + (t.to - t.from) * ease;
+        // Use the current budget throughout the transition so a simultaneous left-rail resize
+        // changes the destination without ending the animation.
+        let from = t.from.min(Self::max_width(available));
+        self.frame_width = from + (target - from) * ease;
         true
     }
 
     /// Toggles open/closed, reversing smoothly from the current presented width when interrupted
     /// mid-transition.
-    pub fn toggle(&mut self, now: Instant, island_inner_width: f32, reduced: bool) {
-        self.sample(now, island_inner_width, reduced);
+    pub fn toggle(&mut self, now: Instant, available: f32, reduced: bool) {
+        self.sample(now, available, reduced);
         self.open = !self.open;
         self.dragging = false;
         if !self.open {
@@ -152,15 +137,13 @@ impl RightSidebarState {
             self.sash_target = 0.0;
             self.sash_opacity = 0.0;
         }
-        let to = self.target_width(island_inner_width);
         self.transition = Some(Transition {
             from: self.frame_width,
-            to,
             since: now,
             duration: Duration::from_millis(SIDEBAR_ANIMATION_MS),
         });
         if reduced {
-            self.sample(now, island_inner_width, true);
+            self.sample(now, available, true);
         }
     }
 
@@ -223,7 +206,7 @@ impl RightSidebarState {
         &mut self,
         pointer_x: f32,
         panel_right: f32,
-        island_inner_width: f32,
+        available: f32,
         hovered: bool,
         now: Instant,
         reduced: bool,
@@ -233,7 +216,7 @@ impl RightSidebarState {
         }
         let desired_left = pointer_x - self.drag_grab_offset;
         let requested = panel_right - desired_left;
-        let max = Self::max_width(island_inner_width);
+        let max = Self::max_width(available);
         let min = RIGHT_SIDEBAR_MIN_WIDTH.min(max);
         let clamped = requested.clamp(min, max);
         self.expanded_width = clamped;
@@ -342,7 +325,7 @@ mod tests {
         let island_w = 1000.0;
         state.toggle(t0, island_w, false);
         assert!(state.open);
-        assert!(state.is_rendered());
+        assert!(!state.is_rendered());
 
         // Mid-way through 200ms open animation.
         let t_mid = t0 + Duration::from_millis(100);
@@ -363,17 +346,13 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_snaps_immediately_and_narrow_uses_overlay() {
+    fn reduced_motion_snaps_immediately_at_the_narrow_width_floor() {
         let mut state = RightSidebarState::default();
         let t0 = Instant::now();
-        // 880px window with expanded left sidebar leaves ~631px island interior -> overlay.
-        assert!(RightSidebarState::is_overlay(631.0));
-        // Wide window leaves 1000px -> push.
-        assert!(!RightSidebarState::is_overlay(1000.0));
 
         state.toggle(t0, 631.0, true);
         assert!(state.open);
-        assert_eq!(state.frame_width, RIGHT_SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(state.frame_width, RIGHT_SIDEBAR_MIN_WIDTH);
         assert!(!state.is_animating());
 
         state.toggle(t0, 631.0, true);

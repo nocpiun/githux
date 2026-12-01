@@ -1,6 +1,6 @@
 # 产品约定
 
-更新：2026-11-26。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
+更新：2026-12-01。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
 
 “已确认”表示产品决定；“已合并”表示组件存在于 main；“正式接线”表示产品 binary 的实际路由使用它；“原生已验证”必须另有真实窗口证据。四者不能互相替代。当前合并基线、源码证据和剩余缺口见[开发路线图](roadmap.md#当前证据与下一步)。
 
@@ -42,7 +42,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | H8 | 安装包、应用签名、自动更新与正式分发渠道建设 |
 | G3、G4 | macOS/Linux 原生运行、交互适配及产品支持验收；不删除既有编译任务 |
 
-**H1 Notifications、H2 全局 Issues、H3 全局 PRs、H4 New、H7 远程写操作未被本轮排除，但内容与动作清单仍待确定。** 现有入口不等于完整功能设计，未排除也不等于批准所有可能的操作；相关任务先补最小规格，不擅自延后整项或扩张范围。H7 目前只实现了仓库 Star/Unstar，其余远程写动作仍未批准。
+**H1 Notifications、H2 全局 Issues、H3 全局 PRs、H4 New、H7 远程写操作未被本轮排除，但内容与动作清单仍待确定。** 现有入口不等于完整功能设计，未排除也不等于批准所有可能的操作；相关任务先补最小规格，不擅自延后整项或扩张范围。H7 已确认的动作是仓库 Star/Unstar 与 Issue 状态（Backlog/Todo/In progress/In review/Done/Not planned/Duplicate，按 `viewerCanClose`/`viewerCanReopen` 判断权限）；评论、评审提交、合并、标记已读等其他写动作仍未批准。
 
 首版仍可通过已有构建方式运行可执行文件；H8 延后不取消设置保存、内部数据迁移、凭据管理和运行诊断等应用基本职责。
 
@@ -50,12 +50,12 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 
 - 自定义标题栏：首版 Windows 左上 Githux 字样、右侧三个窗口按钮，验证拖动、缩放、贴靠等系统交互。顶栏下方不画分隔边框。macOS 左侧按钮后接 Githux 的既有设计留待后续平台支持。
 - Windows 三个窗口按钮使用 Windows App SDK 的系统绘制 Tall 模式：品牌/搜索区保留 32px 内容行，上下各留 8px，典型顶栏高 48px；Githux 使用 Ely 的 Md 字号（默认 14px），搜索框自身高 28px、在内容行内垂直居中；实际行高读取系统 Height 并按窗口 DPI 换算，island 从该行下缘开始。按钮区域不加 padding。SDK 初始化失败回退到原有标准高度 DWM 适配；DWM 也不可用或无原生 HWND 的测试平台保留自绘回退（直角单框/重叠框）。macOS/Linux 不安装此适配。Tall 按钮的背景、交互、高度与对齐，以及最终品牌字号/搜索框高度均已获负责人真实预览验收，证据见 [Tall 标题栏记录](devlog/2026-10-23-tall-caption.md)，原有 DWM 验收见 [原生按钮记录](devlog/2026-10-23-native-caption.md)。
-- 侧边栏直接从顶部导航开始，没有额外 Logo/品牌块。上方 Home、Settings，中间仓库列表，底部账户信息与快捷入口。
+- 侧边栏直接从顶部导航开始，没有额外 Logo/品牌块。上方 Home、Settings，中间仓库列表，底部账户信息与快捷入口。仓库列表按账户持久化 Pin，并把 Pinned 组放在最前，其后是当前认证用户的仓库与各真实组织分组，其他个人所有者单独成组；详见[侧栏仓库分组](#侧栏-pin-与所有者分组)。
 - 仓库显示 namespace 头像和 `namespace/repo`。全部仓库通过分页加载到有界区域，只有仓库 group 独立滚动，上方与底部保持固定；不能让侧栏无限增长。范围确定为 `GET /user/repos` 在当前活动账户、token 与组织授权下返回的集合（owner、collaborator、organization_member），不限定单个组织；排序与局部筛选待定。
 - 仓库 namespace 与账户使用 GitHub 返回的**真实头像**（`RepoOwner.avatar_url`、`AccountIdentity.avatar_url`），图片不可用（无 URL、加载中、404/超时、损坏或解码失败）时以同尺寸 initials fallback 稳定占位，不显示破图图标也不推动布局。头像以 host + 稳定 owner/账户 ID + URL 为身份，重复 owner 与重绘不重复下载，账户切换或 URL 变化不串图；请求不带 PAT，并有覆盖连接、响应头和完整正文的有限总超时。真实图与 fallback 均为圆形；完全离屏时跳过头像绘制，避免空内容 mask 经设备像素取整后露出细条。收起侧栏同样显示正确图像。实现见 [`app::avatar`](../src/app/avatar.rs) 与 [`ui::avatar`](../src/ui/avatar.rs)；验证边界见 [account-shell 记录](devlog/2026-10-28-account-shell.md)。
 - 仓库列表**自动加载**：正常启动时若已有活动保存账户，先用现有凭据走真实 `/user/repos` 读取（保存身份不等于已验证，必须实际验证）；登录新增、切换账户、替换 PAT、重新验证成功 settle 后也自动读取完整分页。侧栏不再有常驻“Refresh”或“Complete set of N repositories”文案；成功非空只保留 `Repositories (N)` 与列表，成功零仓库给简短空态。加载中显示轻量指示，真实失败（SSO/权限/限流/网络/失效）保留可区分提示并只在失败时提供一次性重试；失败不会被显示成空列表，也不会自动无限重试。重绘、resize、展开/收起侧栏、打开 Settings 不重复读取。标签条固定工具栏的 Refresh 刷新活动页面，不承载侧栏仓库列表的刷新。
 - 底部点击头像/名称进入 Profile；展开时下方横向四等分图标入口为 Theme（明暗切换）、Issues、PRs、New。侧栏支持受限 resize 和 56px 图标栏收起，收起后四入口合为“...”菜单；New 在创建范围未批准前继续禁用。仓库列表与固定 footer 之间有细分割线；账号区只有头像/名字/@ID 打开 Profile，展开时右侧另有 Notifications 铃铛（沿用原快捷入口的收件箱导航，点击不导航 Profile），收起时隐藏；收起态下 Notifications 与主题切换都保留在 More 菜单里。仓库/页面/palette 的滚轮使用共享平滑适配，触控板像素滚动直接响应。账号区独立间隔、客户区外留白、行外活动线与交互契约见 [侧栏布局](sidebar-layout.md)，最终视觉与滚动手感等待负责人真实窗口验收。
-- 右上角固定搜索入口，点击打开 command palette；具体搜索范围与快捷键待定。首版只提供本地导航命令：各页、当前账户已打开的 Issue/PR 标签（按编号、`owner/repo` 与已读到的标题匹配，选中只聚焦原标签，不新建也不访问其他账户的 workspace）与当前仓库列表；不调用 GitHub，也不据此确定未来全局搜索范围。面板底部只保留快捷键提示，不画额外装饰分隔符。
+- 右上角固定搜索入口，点击打开 command palette（负责人 2026-12-01 确认扩展为多资源搜索，见[搜索](#搜索与打开任意仓库)）。本地命令继续可用：各页、当前账户已打开的 Issue/PR 标签（按编号、`owner/repo` 与已读到的标题匹配，选中只聚焦原标签，不新建也不访问其他账户的 workspace）与当前仓库列表。远端分类搜索按仓库、用户/组织、Issue、PR、代码、提交读取，结果走对应原生路由，无原生路由时去已核实的 GitHub 目标；可直接输入 `owner/repo` 打开不在侧栏中的可访问仓库。面板底部只保留快捷键提示，不画额外装饰分隔符。
 - 侧栏以外的页面主区域采用 island，与窗口边缘留微小距离，内外圆角协调。不是所有子面板都变成浮动卡片；精确间距、圆角和最大化行为待真实窗口确认。
 - island 顶部为应用级会话标签（tab strip），可同时保留多个仓库、Issue/PR、个人主页等；它和页面内的横向内容 Tabs 是两层不同导航，不共用状态。页面内容内的大标题保留，不再显示重复页面名称的占位标题条，也不保留其高度。Profile 首版只实现 Overview。
 - 基础标签规则（负责人 2026-10-23 确认）：点击侧边栏仓库、底部入口或通过 command palette 选择页面时，统一执行“打开或激活”——同一资源已打开则切换到该标签，否则新建。Home、Settings 及全局页面（Notifications、Issues、Pull requests）按路由单例，仓库按 `owner/repo` 单例；单条 Issue/PR 按类型、`owner/repo` 与编号打开或复用，分别显示 Issue 正文与评论或 PR Conversation。GitHub 名称大小写不敏感，同一资源的别名不生成重复会话。不支持同资源重复标签。启动仍只有 Home，不恢复上次会话。
@@ -77,7 +77,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 - 标签只用中性色表达状态：不显示彩色（含 focus 蓝色）描边，hover/active/按下也不出现；键盘焦点用中性文字色变化表达，不把非活动但聚焦的标签画成活动状态。
 - H6 其余进阶交互（专门的溢出菜单、固定标签、拖出新窗口、前进/后退历史、重启恢复、重复资源标签扩展）仍不在本轮范围。
 
-**右侧栏（已接入正式 Shell，待集成 `main` 视觉验收）。** 作为顶部应用标签的另一种切换方式，仅展示当前账户工作区已打开的页面，不发起额外网络请求。标签树最多两层：第一层是 `owner/repo` 仓库行或独立页面，仓库已打开的 Issue/PR 标签只缩进一级（仓库页内选中文件不生成标签）。顶部为仅图标视图栏，当前仅包含标签树。默认收起且宽度为零，不保留图标列、分隔缝或隐藏热区，开关固定在应用标签栏刷新右侧；宽屏推动内容，窄窗（含 880px 最小窗）浮层覆盖以保护正文可读宽度。详细契约与验证边界见[右侧栏说明](right-sidebar.md)。
+**右侧栏（已接入正式 Shell，待负责人视觉验收）。** 作为顶部应用标签的另一种切换方式，仅展示当前账户工作区已打开的页面，不发起额外网络请求。标签树最多两层：第一层是 `owner/repo` 仓库行或独立页面，仓库已打开的 Issue/PR 标签只缩进一级（仓库页内选中文件不生成标签）。顶部为仅图标视图栏，当前仅包含标签树。默认收起且宽度为零，不保留图标列、分隔缝或隐藏热区，开关固定在应用标签栏刷新右侧。面板紧贴窗口右缘，在所有支持的窗口宽度下（含 880px 最小窗）与整个 island 并排。开合和拖动左缘时一并调整标签条、页头和正文的宽度，活动标记在窗口右缘。详见[右侧栏说明](right-sidebar.md)。
 
 ## 页面
 
@@ -85,16 +85,42 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | --- | --- |
 | Home | 启动进入首页；左栏标题严格为 **Home**，展示最近参与且有更新的 Issues/PRs；右栏标题严格为 **Feed**，展示关注动态 |
 | Repository | 顶部仓库资料与横向内容 Tabs；下方左文件树、右文件查看器，默认 README，处理没有 README 的仓库 |
-| 仓库附加资料 | Releases、Contributors 统一放在资料后的紧凑摘要区；Languages 以页面底边比例色条展示，不另开右侧纵栏，也不恢复旧的顶部 Languages 组。首版摘要范围仅这三项。版本历史/详情与 Packages 包列表、版本浏览见[后续路线](roadmap.md#仓库与用户主页的后续功能)，不把摘要当成完整页面 |
-| Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和其他内容 Tabs。后续用户仓库列表按目标用户与登录身份单独读取，不以 Pinned/Popular 或账户侧栏替代 |
+| 仓库附加资料 | Releases、Contributors 统一放在资料后的紧凑摘要区；Languages 以页面底边比例色条展示，不另开右侧纵栏，也不恢复旧的顶部 Languages 组。负责人 2026-12-01 确认新增：Commits 作为摘要区第一张卡（点击进入原生提交历史），License 与 Used by 进入摘要，Topics 与仓库网站显示在标题下；Used by 只表示真实入库依赖，无官方计数时去准确目标并区分未知与零，不用 star/fork/出向依赖推断。Releases 详情与 Packages 包列表/版本浏览仍见[下一批](roadmap.md#下一批发布物与仓库发现)，不把摘要当成完整页面 |
+| Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和除 Overview 外的内容 Tabs。用户仓库列表（Repositories）作为单独规划的下一批按目标用户与登录身份读取，不以 Pinned/Popular 或账户侧栏替代；具体入口位置与范围在任务规格中确认，Stars、Followers 等仍分别定范围 |
 | Global Settings | 借鉴 Magpie 的分类与行式设置组织，具体分类布局与首批选项待定 |
 | Repository Settings | 首轮提供简单设置，风格与全局 Settings 一致，具体选项待定 |
-| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112）。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发布评论、提交评审与合并等写操作另定。 |
+| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112），并由 #124–#157 完成分页、标签身份、时间线、排版与右侧栏导航。Issue 的 Open/Active/Closed 读取、状态筛选与已授权状态写操作见[Issue 状态](#issue-状态与写操作)。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发布评论、提交评审与合并等写操作另定。 |
 | 仓库其他未设计 Tabs | 除单独规划的 Issues、PR 与 Settings 外，未设计的内容区仍留空，不添加“未实现”卡片 |
 
-留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页。
+留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页；用户仓库列表（Repositories）是已单列的后续路线，具体呈现位置另定，不恢复其他 Tabs。
 
-**截至 main `d217116`（2026-11-03），正式 [`app::pages`](../src/app/pages/mod.rs) 已把 Home/Feed、Profile Overview 与统一 RepositoryPage 挂到正式 Shell 路由；[`ui::home`](../src/ui/home/mod.rs)、[`ui::profile`](../src/ui/profile/mod.rs) 与 [`ui::repository`](../src/ui/repository/mod.rs) 既是可复用组件也是正式页面实现。** 仓库 Star/Unstar 已接入正式写路径（见 [仓库 Star](repository-star.md)），Fork 仍只有禁用入口。后续 Notifications 与全局 Issues/PR 已挂载，Settings 仍走过渡 Accounts 入口，见[共享文档索引](README.md#当前状态)。组件验收不自动代表整条产品路径已验收。
+**截至 main `a1ea0d9`（2026-12-01），正式 [`app::pages`](../src/app/pages/mod.rs) 已把 Home/Feed、Profile Overview、统一 RepositoryPage、Notifications、全局 Issues/PR 与 `SettingsView`（#116）挂到正式 Shell 路由；[`ui::home`](../src/ui/home/mod.rs)、[`ui::profile`](../src/ui/profile/mod.rs) 与 [`ui::repository`](../src/ui/repository/mod.rs) 既是可复用组件也是正式页面实现。** 仓库 Star/Unstar 已接入正式写路径（见 [仓库 Star](repository-star.md)），Fork 仍只有禁用入口。右侧栏已合入 main（#156），待负责人视觉验收。仓库 Releases Tab 与 Settings 内容区仍留空，Settings 公开分类仍只有 Accounts；Releases 详情、Profile Repositories 与 Packages 按[下一批](roadmap.md#下一批发布物与仓库发现)推进。组件验收不自动代表整条产品路径已验收。
+
+### 搜索与打开任意仓库
+
+负责人 2026-12-01 确认 command palette 从本地导航扩展为分类远端搜索：仓库、用户/组织、Issue、PR、代码、提交六类，结果按来源进入对应原生页面，没有原生路由的进入已核实的 GitHub 目标。可直接输入 `owner/repo` 打开不在侧栏中的可访问仓库，这是“发现并进入仓库”的第三条入口（另两条是侧栏与 Profile Repositories）。
+
+- 不做每个按键上的全类别请求：查询变化取消或淘汰旧结果，较旧响应不能覆盖新结果；类别按需读取，加载更多显式触发。
+- 账户与授权沿用既有上下文：不可访问的目标给出可区分错误，不伪装成空结果；离线时本地命令与已缓存内容仍可用，但不宣称实时搜索已完成。
+- 代码搜索的权限、限流和索引延迟按 GitHub Search API 实际约定处理，不把索引缺失说成“没有匹配”。
+
+### 侧栏 Pin 与所有者分组
+
+负责人 2026-12-01 确认左栏仓库列表的归属呈现：
+
+- 行右侧提供 hover/键盘可用的 Pin 切换，不触发导航；Pin 按账户保存并跨重启恢复，取消 Pin 立即回落原分组。
+- 分组顺序固定为 Pinned，随后是当前认证用户自己的仓库，再按真实组织分组，其他个人所有者各成一组。分组按稳定 owner ID 判断，登录名只用于展示与排序；未知或旧快照所有者保持中性分组，不猜成组织或个人。
+- 同一仓库不重复出现；组内保持服务顺序，滚动、活动行动效、收起图标栏与选中仓库切换后的头像连续性都保持。
+
+### Issue 状态与写操作
+
+负责人 2026-12-01 确认 Issue 状态读取与已授权写操作：
+
+- 读取 Open/Active/Closed 及计数，Active 展开为 Todo、In progress、In review；筛选使用真实服务端查询，不把客户端过滤冒充完整结果。
+- 可写状态为 Backlog、Todo、In progress、In review、Done、Not planned 与 Duplicate（含目标 Issue）。这是 GitHub 当前的 Issue 状态能力，不等同于 Projects 自定义字段或类型，不混用两套模型。
+- 权限以服务端能力字段（`viewerCanClose`/`viewerCanReopen` 等）为准；不可写时控件不可用并说明原因，不发出注定失败的请求，也不在失败时显示成功。
+- 写操作在线执行、由服务端结果驱动页面与缓存，旧读取不能盖掉成功写入后的状态；超时后核对是否已生效，不无条件重发。离线草稿与自动重放不在本轮。
+- 旧的、没有状态字段的 Issue 回退到 Open/Closed 与 `state_reason`，不伪造新的状态桶。
 
 ### 设置过渡边界
 
@@ -128,11 +154,11 @@ account-shell 在正式 Shell 中加入的 **Settings › Accounts** 只承担�
 
 ## 仍待决定
 
-- 侧边栏仓库排序/局部筛选，command palette 搜索范围，Notifications/全局 Issues/PRs/New 的具体内容；H1–H4/H7 的最小功能与动作清单。
+- 侧边栏仓库排序/局部筛选，Notifications/全局 Issues/PRs/New 的具体内容；H1–H4 与剩余 H7 动作的最小功能清单。搜索类别、打开任意仓库、侧栏 Pin/分组与 Issue 状态已由负责人 2026-12-01 确认，不再列为待定（实现状态见[路线图](roadmap.md#当前批次搜索仓库历史与阅读打磨进行中)）。
 - 最终全局/仓库 Settings 的分类、布局、首批项目及仓库设置范围；现有 Accounts 分区不预决这些选择。
-- 顶部摘要的窄窗口呈现、Feed 后续自动刷新/过滤（若提出）；Home 无时间窗口、Feed 服务顺序与手动刷新、Profile 的 README/pins/Popular/最近一年规则已经确认，不再列为待定。
+- 顶部摘要新增 Commits/License/Used by/Topics/网站后的窄窗口呈现与 Used by 无官方计数时的具体目标；Feed 后续自动刷新/过滤（若提出）。Home 无时间窗口、Feed 服务顺序与手动刷新、Profile 的 README/pins/Popular/最近一年规则已经确认，不再列为待定。
 - H6 其余进阶交互本轮不设计实现，基础边界不能借机恢复它们。标签数量不设上限、溢出用水平滚动承载、每账户独立标签切回恢复（仅内存）已经确认；启动仍进入 Home，不恢复上次活动页或重启前标签。
-- 最小窗口、面板宽度与响应布局、产品语言、本人/他人操作。
+- 左侧栏宽度与右栏 180–420px 范围外的响应式细节、产品语言、本人/他人操作。右栏“永远推挤”和右缘活动标记已确认，窄窗浮层不再作为目标。
 - PAT 创建引导的最小权限清单；若 H7 选定需要编辑内容的操作，再明确相应草稿规则。私有内容授权失效/账户移除后的保留与清理边界已由 C1–C5 决定，见[缓存策略](cache-strategy.md#离线授权与清理)，不再列为待决。
 - 各类业务内容缓存的验证间隔、容量、淘汰与调度参数；账户 SQLite 目录已经实现，不等于这些缓存参数已经决定。
 
