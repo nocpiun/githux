@@ -79,6 +79,7 @@ pub(crate) mod tooltip;
 // own data model and typed navigation.
 pub(crate) mod detail_timeline;
 mod reaction_chips;
+mod right_sidebar;
 pub(crate) mod work_item_chips;
 pub(crate) mod work_item_row;
 pub(crate) mod work_item_visuals;
@@ -197,6 +198,20 @@ pub struct Shell {
     sidebar_menu: bool,
     /// Keyboard highlight inside the collapsed More menu.
     sidebar_menu_cursor: usize,
+    /// Right workspace sidebar state (default closed at zero width, window-local width/animation).
+    right_sidebar: right_sidebar::RightSidebarState,
+    right_sidebar_active: right_sidebar::RightSidebarActive,
+    right_sidebar_toggle_focus: FocusHandle,
+    right_sidebar_panel_focus: FocusHandle,
+    right_sidebar_row_focus: HashMap<right_sidebar::RowFocusKey, FocusHandle>,
+    /// The tree row that last took keyboard focus, so Tab/Shift+Tab onto an offscreen row reveals
+    /// it once without fighting manual scrolling on subsequent frames.
+    right_sidebar_focused_row: Option<right_sidebar::RowFocusKey>,
+    right_sidebar_scroll: ScrollHandle,
+    right_sidebar_smooth: scroll::Motion<gpui::ScrollHandle>,
+    right_sidebar_bars: scroll::Bars,
+    right_sidebar_resize_band: Option<gpui::Bounds<gpui::Pixels>>,
+    right_sidebar_panel_right: Option<gpui::Pixels>,
     /// Ends tab drags and scrollbar visibility when the window loses activation.
     _window_activation: Option<gpui::Subscription>,
 }
@@ -294,10 +309,15 @@ impl Shell {
         // A changed window is not a new drag. The remembered expanded width is kept and
         // clamped only when used, so widening the window again restores the user's choice.
         let sidebar_bounds = cx.observe_window_bounds(window, |shell, window, cx| {
-            if shell.sidebar_state.dragging || shell.repo_bars.dragging().is_some() {
+            if shell.sidebar_state.dragging
+                || shell.right_sidebar.dragging
+                || shell.repo_bars.dragging().is_some()
+                || shell.right_sidebar_bars.dragging().is_some()
+            {
                 cx.stop_active_drag(window);
             }
             scroll::cancel_region(&mut shell.repo_bars, &shell.repo_smooth);
+            scroll::cancel_region(&mut shell.right_sidebar_bars, &shell.right_sidebar_smooth);
             scroll::cancel_region(&mut shell.tab_bars, &shell.tab_motion);
             for session in shell.workspace.sessions() {
                 session.state().smooth.cancel();
@@ -305,11 +325,10 @@ impl Shell {
             if let Some(palette) = &shell.palette {
                 palette.smooth.cancel();
             }
-            shell.sidebar_state.end_resize(
-                cx.background_executor().now(),
-                false,
-                cx.theme().reduced_motion || cx.reduce_motion(),
-            );
+            let now = cx.background_executor().now();
+            let reduced = cx.theme().reduced_motion || cx.reduce_motion();
+            shell.sidebar_state.end_resize(now, false, reduced);
+            shell.right_sidebar.end_resize(now, false, reduced);
             // Ely closes its menu when focus leaves. Keep it anchored safely when the
             // viewport changes, including maximize/restore, without retaining a stale panel.
             shell.close_sidebar_menu(window, cx);
@@ -319,6 +338,7 @@ impl Shell {
             cx.notify();
         });
         let tab_scroll = ScrollHandle::new();
+        let right_sidebar_scroll = ScrollHandle::new();
         let this = cx.weak_entity();
         let sidebar_keys = cx.intercept_keystrokes(move |event, window, cx| {
             let _ = this.update(cx, |shell, cx| {
@@ -342,6 +362,25 @@ impl Shell {
                     cx.stop_active_drag(window);
                     cx.stop_propagation();
                     cx.notify();
+                } else if event.keystroke.key == "escape" && shell.right_sidebar.dragging {
+                    shell.right_sidebar.end_resize(
+                        cx.background_executor().now(),
+                        false,
+                        cx.theme().reduced_motion || cx.reduce_motion(),
+                    );
+                    cx.stop_active_drag(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if event.keystroke.key == "escape"
+                    && shell.right_sidebar_bars.dragging().is_some()
+                {
+                    scroll::cancel_region(
+                        &mut shell.right_sidebar_bars,
+                        &shell.right_sidebar_smooth,
+                    );
+                    cx.stop_active_drag(window);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             });
         });
@@ -358,6 +397,17 @@ impl Shell {
             sidebar_state: sidebar_state::SidebarState::default(),
             sidebar_active: sidebar_active::SidebarActive::default(),
             sidebar_activation,
+            right_sidebar: right_sidebar::RightSidebarState::default(),
+            right_sidebar_active: right_sidebar::RightSidebarActive::default(),
+            right_sidebar_toggle_focus: cx.focus_handle().tab_stop(true),
+            right_sidebar_panel_focus: cx.focus_handle(),
+            right_sidebar_row_focus: HashMap::new(),
+            right_sidebar_focused_row: None,
+            right_sidebar_smooth: scroll::Motion::new(right_sidebar_scroll.clone()),
+            right_sidebar_bars: scroll::Bars::new(),
+            right_sidebar_scroll,
+            right_sidebar_resize_band: None,
+            right_sidebar_panel_right: None,
             workspace: Sessions::new(cx),
             pages: HashMap::new(),
             page_observers: HashMap::new(),
@@ -766,6 +816,12 @@ impl Shell {
         self.sidebar_state.menu_open.set(false);
         self.sidebar_active.reset();
         self.sidebar_menu = false;
+        scroll::cancel_region(&mut self.right_sidebar_bars, &self.right_sidebar_smooth);
+        self.right_sidebar_scroll
+            .set_offset(gpui::Point::new(gpui::Pixels::ZERO, gpui::Pixels::ZERO));
+        self.right_sidebar_active.reset();
+        self.right_sidebar.on_account_switched();
+        self.right_sidebar_focused_row = None;
     }
 
     /// The active account's identity, for the sidebar row and the Profile page.
@@ -782,6 +838,13 @@ impl Shell {
     fn end_drags_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_tab_drag(window, cx);
         scroll::cancel_region(&mut self.tab_bars, &self.tab_motion);
+        scroll::cancel_region(&mut self.right_sidebar_bars, &self.right_sidebar_smooth);
+        self.right_sidebar.end_resize(
+            cx.background_executor().now(),
+            false,
+            cx.theme().reduced_motion || cx.reduce_motion(),
+        );
+        self.right_sidebar_active.cancel_press();
         // A lost activation also clears every page region's fade and thumb drag (the Settings
         // region is one of these), matching the repository and tab bars.
         for id in self
@@ -1394,7 +1457,13 @@ impl Shell {
                 || state.strip_focus.contains_focused(window, cx);
             let page =
                 focused.as_ref() == Some(&state.focus) || state.focus.contains_focused(window, cx);
-            (strip, page)
+            let right_tree = self
+                .right_sidebar_row_focus
+                .get(&right_sidebar::RowFocusKey::Tab(id))
+                .is_some_and(|handle| {
+                    focused.as_ref() == Some(handle) || handle.contains_focused(window, cx)
+                });
+            (strip, page, right_tree)
         });
         if let Some(session) = self.workspace.session(id) {
             session.state().smooth.cancel();
@@ -1407,6 +1476,8 @@ impl Shell {
         self.pages.remove(&id);
         self.page_observers.remove(&id);
         self.page_intents.remove(&id);
+        self.right_sidebar_row_focus
+            .remove(&right_sidebar::RowFocusKey::Tab(id));
         if self.active_page == Some(id) {
             self.active_page = None;
             self.pages_dirty = true;
@@ -1430,9 +1501,48 @@ impl Shell {
         self.revealed_tab = None;
         self.clamp_tab_scroll();
         match focus_in_closed {
-            Some((true, _)) => self.focus_strip(result.active, window, cx),
-            Some((false, true)) => self.focus_page(result.active, window, cx),
+            Some((true, _, _)) => self.focus_strip(result.active, window, cx),
+            Some((false, true, _)) => self.focus_page(result.active, window, cx),
+            Some((false, false, true)) => {
+                if self.right_sidebar.open {
+                    let handle = self
+                        .right_sidebar_row_focus
+                        .entry(right_sidebar::RowFocusKey::Tab(result.active))
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                        .clone();
+                    window.focus(&handle, cx);
+                } else {
+                    window.focus(&self.right_sidebar_toggle_focus, cx);
+                }
+            }
             _ => {}
+        }
+        cx.notify();
+    }
+
+    fn island_inner_width(&self, window: &Window) -> f32 {
+        (f32::from(window.viewport_size().width)
+            - self.sidebar_state.frame.width
+            - geometry::ISLAND_GAP
+            - geometry::ISLAND_INSET
+            - 2.0 * geometry::ISLAND_BORDER_WIDTH)
+            .max(0.0)
+    }
+
+    pub fn toggle_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_inside = self.right_sidebar_panel_focus.contains_focused(window, cx)
+            || window.focused(cx).as_ref() == Some(&self.right_sidebar_panel_focus);
+        let now = cx.background_executor().now();
+        let reduced = cx.theme().reduced_motion || cx.reduce_motion();
+        let island_w = self.island_inner_width(window);
+        self.right_sidebar.toggle(now, island_w, reduced);
+        if !self.right_sidebar.open {
+            self.right_sidebar_active.reset();
+            self.right_sidebar_focused_row = None;
+            scroll::cancel_region(&mut self.right_sidebar_bars, &self.right_sidebar_smooth);
+            if focus_inside {
+                window.focus(&self.right_sidebar_toggle_focus, cx);
+            }
         }
         cx.notify();
     }
@@ -2536,6 +2646,65 @@ impl Shell {
             None
         };
 
+        let island_inner_width = self.island_inner_width(window);
+        let right_sidebar = self.right_sidebar_elements(island_inner_width, window, cx);
+
+        let page_region = div()
+            .debug_selector(|| "island-scroll-region".to_string())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(
+                // One element per session id, so element state never carries over
+                // between pages.
+                div()
+                    .id(("island-page", session_id_value))
+                    .debug_selector(|| "island-page".to_string())
+                    .size_full()
+                    .when(!pull_request_route, |page| page.overflow_y_scroll())
+                    // Content never paints past the island's right edge; wide text is
+                    // cut inside.
+                    .overflow_x_hidden()
+                    .when(!pull_request_route, |page| page.track_scroll(&scroll))
+                    .track_focus(&focus)
+                    .when(page_bar, |page| {
+                        // The account page region owns one `Bars`: its bar only shows while
+                        // the pointer is inside this region, exactly like the sidebar and
+                        // the tab strip.
+                        page.on_hover(cx.listener(|shell, hovered: &bool, _, cx| {
+                            let reduced = cx.theme().reduced_motion || cx.reduce_motion();
+                            let now = shell.tab_now_ms();
+                            let id = shell.workspace.active_id();
+                            if let Some(state) = shell.workspace.state_mut(id)
+                                && state.bars.hover(*hovered, now, reduced)
+                            {
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(body),
+            )
+            .when(outer_scroll, |region| {
+                region.child(scroll::wheel_overlay("page", gpui::Axis::Vertical, smooth))
+            })
+            .children(settings_bar);
+
+        let mut island_body = div()
+            .debug_selector(|| "island-body".to_string())
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .child(page_region);
+        if let Some((panel, resize_handle)) = right_sidebar {
+            island_body = island_body.child(panel).child(resize_handle);
+        }
+
         let frame = div()
             .debug_selector(|| "island".to_string())
             .flex()
@@ -2551,50 +2720,7 @@ impl Shell {
             .text_color(fg)
             .overflow_hidden()
             .child(strip)
-            .child(
-                // The wheel overlay covers only the page under the strip: the strip has its own
-                // horizontal scrolling and must keep receiving its own wheel deltas.
-                div()
-                    .debug_selector(|| "island-scroll-region".to_string())
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        // One element per session id, so element state never carries over
-                        // between pages.
-                        div()
-                            .id(("island-page", session_id_value))
-                            .debug_selector(|| "island-page".to_string())
-                            .size_full()
-                            .when(!pull_request_route, |page| page.overflow_y_scroll())
-                            // Content never paints past the island's right edge; wide text is
-                            // cut inside.
-                            .overflow_x_hidden()
-                            .when(!pull_request_route, |page| page.track_scroll(&scroll))
-                            .track_focus(&focus)
-                            .when(page_bar, |page| {
-                                // The account page region owns one `Bars`: its bar only shows while
-                                // the pointer is inside this region, exactly like the sidebar and
-                                // the tab strip.
-                                page.on_hover(cx.listener(|shell, hovered: &bool, _, cx| {
-                                    let reduced = cx.theme().reduced_motion || cx.reduce_motion();
-                                    let now = shell.tab_now_ms();
-                                    let id = shell.workspace.active_id();
-                                    if let Some(state) = shell.workspace.state_mut(id)
-                                        && state.bars.hover(*hovered, now, reduced)
-                                    {
-                                        cx.notify();
-                                    }
-                                }))
-                            })
-                            .child(body),
-                    )
-                    .when(outer_scroll, |region| {
-                        region.child(scroll::wheel_overlay("page", gpui::Axis::Vertical, smooth))
-                    })
-                    .children(settings_bar),
-            );
+            .child(island_body);
         // GPUI 0.3.10 only has rectangular `ContentMask` bounds: `rounded` + `overflow_hidden`
         // draws a rounded surface but clips children to a rectangle, so a child that fills the
         // bottom edge (the language bar) keeps painting square over the corner arcs. The wrapper
@@ -2716,12 +2842,27 @@ impl Shell {
                 });
             })
         };
+        let on_toggle_right_sidebar: tabs::Run = {
+            let entity = cx.entity().downgrade();
+            Rc::new(move |window, cx| {
+                let _ = entity.update(cx, |shell, cx| {
+                    shell.toggle_right_sidebar(window, cx);
+                });
+            })
+        };
         let view = tabs::View {
             entries,
             scroll: self.tab_scroll.clone(),
             dragging: self.tab_drag.as_ref().map(|drag| drag.id),
             drop_at: self.tab_drag.as_ref().map(|drag| drag.slot),
-            toolbar: tabs::toolbar(refresh, on_refresh, cx),
+            toolbar: tabs::toolbar(
+                refresh,
+                on_refresh,
+                self.right_sidebar.open,
+                self.right_sidebar_toggle_focus.clone(),
+                on_toggle_right_sidebar,
+                cx,
+            ),
             on_hover,
             on_drag_start,
             on_drag_move,
@@ -3088,6 +3229,27 @@ impl Render for Shell {
         if self.sidebar_state.sample_sash(now, reduced) {
             window.request_animation_frame();
         }
+        let island_inner_width = self.island_inner_width(window);
+        if self
+            .right_sidebar
+            .sample(cx.background_executor().now(), island_inner_width, reduced)
+        {
+            window.request_animation_frame();
+        }
+        if self.right_sidebar.sample_sash(now, reduced) {
+            window.request_animation_frame();
+        }
+        if self.right_sidebar_bars.dragging().is_some() && !cx.has_active_drag() {
+            self.right_sidebar_bars
+                .settle(&self.right_sidebar_smooth, self.tab_now_ms(), reduced);
+        }
+        self.right_sidebar_bars.opacity(self.tab_now_ms());
+        if self.right_sidebar_bars.is_animating() {
+            window.request_animation_frame();
+        }
+        if self.right_sidebar_smooth.tick(now, reduced) {
+            window.request_animation_frame();
+        }
         if self.repo_bars.dragging().is_some() && !cx.has_active_drag() {
             self.repo_bars
                 .settle(&self.repo_smooth, self.tab_now_ms(), reduced);
@@ -3288,30 +3450,62 @@ impl Render for Shell {
                                     cx.notify();
                                 },
                             ))
+                            .on_drag_move(cx.listener(
+                                |shell,
+                                 event: &gpui::DragMoveEvent<right_sidebar::RightSidebarDrag>,
+                                 window,
+                                 cx| {
+                                    let drag = event.drag(cx);
+                                    if drag.owner != cx.entity_id() || !shell.right_sidebar.dragging
+                                    {
+                                        return;
+                                    }
+                                    let panel_right = shell
+                                        .right_sidebar_panel_right
+                                        .map(f32::from)
+                                        .unwrap_or_else(|| {
+                                            f32::from(window.viewport_size().width)
+                                                - geometry::ISLAND_INSET
+                                                - geometry::ISLAND_BORDER_WIDTH
+                                        });
+                                    let hovered = shell
+                                        .right_sidebar_resize_band
+                                        .is_some_and(|band| band.contains(&event.event.position));
+                                    let island_w = shell.island_inner_width(window);
+                                    shell.right_sidebar.resize_pointer_at(
+                                        f32::from(event.event.position.x),
+                                        panel_right,
+                                        island_w,
+                                        hovered,
+                                        cx.background_executor().now(),
+                                        cx.theme().reduced_motion || cx.reduce_motion(),
+                                    );
+                                    cx.notify();
+                                },
+                            ))
                             .on_mouse_up(
                                 gpui::MouseButton::Left,
                                 cx.listener(|shell, event: &gpui::MouseUpEvent, _window, cx| {
+                                    let now = cx.background_executor().now();
+                                    let reduced = cx.theme().reduced_motion || cx.reduce_motion();
                                     let hovered = shell
                                         .sidebar_resize_band
                                         .is_some_and(|band| band.contains(&event.position));
-                                    let reduced = cx.theme().reduced_motion || cx.reduce_motion();
-                                    shell.sidebar_state.end_resize(
-                                        cx.background_executor().now(),
-                                        hovered,
-                                        reduced,
-                                    );
+                                    shell.sidebar_state.end_resize(now, hovered, reduced);
+                                    let right_hovered = shell
+                                        .right_sidebar_resize_band
+                                        .is_some_and(|band| band.contains(&event.position));
+                                    shell.right_sidebar.end_resize(now, right_hovered, reduced);
                                     cx.notify();
                                 }),
                             )
                             .on_mouse_up_out(
                                 gpui::MouseButton::Left,
                                 cx.listener(|shell, _, _, cx| {
+                                    let now = cx.background_executor().now();
                                     let reduced = cx.theme().reduced_motion || cx.reduce_motion();
-                                    shell.sidebar_state.end_resize(
-                                        cx.background_executor().now(),
-                                        false,
-                                        reduced,
-                                    );
+                                    shell.sidebar_state.end_resize(now, false, reduced);
+                                    shell.right_sidebar.end_resize(now, false, reduced);
                                     cx.notify();
                                 }),
                             )

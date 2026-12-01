@@ -24,6 +24,8 @@ use gpui::{App, FocusHandle, ScrollHandle};
 
 use crate::domain::{AccountKey, AccountSummary, RepoSummary};
 
+pub mod tree;
+
 /// Stable identity of one session. Ids increase monotonically and a closed id is never handed out
 /// again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
