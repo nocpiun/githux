@@ -209,8 +209,9 @@ impl RepositoryPage {
         );
         let view = cx.new(|cx| RepositoryOverview::new(binding.clone(), window, cx));
         let owner = cx.weak_entity();
-        view.update(cx, |view, _| {
-            view.enable_commit_history();
+        let commits = self.commit_summary();
+        view.update(cx, |view, cx| {
+            view.set_commit_summary(commits, cx);
             view.on_action(std::rc::Rc::new(move |action, window, cx| {
                 let owner = owner.clone();
                 window.defer(cx, move |window, cx| {

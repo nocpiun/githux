@@ -22,9 +22,10 @@
 
 ## 仓库提交历史
 
-正式 Shell 的仓库页从摘要条首项 **Commits** 打开页内提交历史。历史沿用 Code 中已选择的分支，未选择时使用仓库默认分支。条目展示提交标题、作者、日期和短 SHA，点按或键盘激活后可在应用内阅读完整提交消息、完整 SHA 与父提交，并打开该提交的 GitHub 页面。`Back to commits` 回到原来的一页，`Back to repository` 恢复原仓库 Tab 和 Code 的阅读位置。
+正式 Shell 的仓库页从摘要条首项 **Commits** 打开页内提交历史。Commits 与 Releases、Contributors 共用标题、数量胶囊、正文与自适应宽度的摘要结构。数量和最新提交属于 Code 已选分支或仓库默认分支，整张卡支持点按和 Enter 或 Space。条目展示提交标题、作者、日期和短 SHA，点按或键盘激活后可在应用内阅读完整提交消息、完整 SHA 与父提交，并打开该提交的 GitHub 页面。`Back to commits` 回到原来的一页，`Back to repository` 恢复原仓库 Tab 和 Code 的阅读位置。
 
-- 首次打开读取所选 ref，按 GitHub 返回的分页信息提供 Previous / Next。请求使用仓库数字 ID、每页最多 30 条，并从首屏提交 SHA 开始读取后续页，使一次浏览固定在同一个历史起点。分页失败保留原页，Retry 重试同一请求。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
+- 摘要只读同一个提交集合的首条记录（`per_page=1`）。当 `rel="next"` 和 `rel="last"` 分别确认紧邻的下一页及末页，且仓库、ref 和页大小匹配时，末页号即提交总数。单页或确认空仓库得到 1 或 0。未确认末页、读取失败和加载中不显示推算数字。首条标题与短 SHA 来自同一次读取。缓存与历史列表分页各用独立表示，沿用同一账户、仓库数字 ID、ref 与缓存授权。切 ref 清除旧数量，Shell 的 Refresh 重读当前 ref，历史快照标记 `Cached`。
+- 首次打开历史读取所选 ref，按 GitHub 返回的分页信息提供 Previous / Next。请求使用仓库数字 ID、每页最多 30 条，并从首屏提交 SHA 开始读取后续页，使一次浏览固定在同一个历史起点。分页失败保留原页，Retry 重试同一请求。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
 - Shell 的 Refresh 重读历史首屏。请求期间保留当前内容，成功后用新首屏替换。缓存按账户、仓库数字 ID 和首屏 ref 或后续页的起点 SHA 与页码保存，离线时可访问已保存的页。`Cached` 表示当前页来自保存的快照，未保存的页读取失败时仍可返回或 Retry。缓存采用现有仓库缓存的授权与淘汰策略。
 - 离开历史、切换 ref 或授权上下文变化会取消对应在途读取。结果发布、提交打开与 GitHub 链接激活复核当前仓库和授权。401 按账户凭据拒绝处理，明确的读取拒绝清空当前历史，读取失败的缓存失效限制在该请求表示。
 

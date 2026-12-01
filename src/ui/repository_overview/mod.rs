@@ -20,6 +20,31 @@ mod tests;
 
 pub use view::RepositoryOverview;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommitSummary {
+    Loading,
+    Empty {
+        cached: bool,
+    },
+    Unavailable,
+    Tip {
+        count: u32,
+        subject: String,
+        short_sha: String,
+        cached: bool,
+    },
+}
+
+impl CommitSummary {
+    fn count(&self) -> Option<u32> {
+        match self {
+            Self::Empty { .. } => Some(0),
+            Self::Tip { count, .. } => Some(*count),
+            _ => None,
+        }
+    }
+}
+
 use std::rc::Rc;
 
 use crate::domain::account::AccountKey;

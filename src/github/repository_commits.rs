@@ -1,17 +1,17 @@
-//! Bounded REST history requests. Pagination links only confirm that a next page exists.
+//! Bounded REST history and commit totals for a repository ref.
 
 use reqwest::Url;
 use serde::Deserialize;
 
 use super::GitHubClient;
 use super::error::classify_transport;
-use super::headers::{parse_link_next, parse_sso_header};
+use super::headers::{parse_link_relation, parse_sso_header};
 use super::repository::{
     RepositoryLimits, check_single, decode, invalid_response, response_metadata,
 };
 use crate::auth::token::Pat;
 use crate::domain::repository::{RepositoryError, RepositoryIdentity, RepositoryResponseMetadata};
-use crate::domain::repository_commits::{COMMITS_PER_PAGE, CommitEntry, CommitPage, CommitQuery};
+use crate::domain::repository_commits::{CommitEntry, CommitPage, CommitQuery};
 use crate::network::cancel::CancellationToken;
 
 #[derive(Deserialize)]
@@ -74,7 +74,7 @@ pub(crate) async fn fetch(
         if let Some(sha) = &sha {
             pairs.append_pair("sha", sha);
         }
-        pairs.append_pair("per_page", &COMMITS_PER_PAGE.to_string());
+        pairs.append_pair("per_page", &query.per_page().to_string());
         pairs.append_pair("page", &query.page().to_string());
     }
     if !client.url_is_trusted(url.as_str()) {
@@ -104,6 +104,7 @@ fn parse_page(
     query: &CommitQuery,
     limits: &RepositoryLimits,
 ) -> Result<CommitPage, RepositoryError> {
+    let summary = matches!(query, CommitQuery::Summary(_));
     if response.status == 409 && query.page() == 1 {
         #[derive(Deserialize)]
         struct Conflict {
@@ -116,17 +117,18 @@ fn parse_page(
             return Ok(CommitPage {
                 entries: Vec::new(),
                 has_next: false,
+                total_count: summary.then_some(0),
             });
         }
     }
     check_single(response)?;
     let link = response.header("link");
-    let has_next = match parse_link_next(link) {
-        Some(next) if valid_next(url, &next, sha, query.page()) => true,
+    let has_next = match parse_link_relation(link, "next") {
+        Some(next) if valid_next(url, &next, sha, query.page(), query.per_page()) => true,
         None if link.is_none_or(|header| !header.contains("next")) => false,
         _ => return Err(invalid_response("invalid commit history continuation")),
     };
-    let entries = decode::<Vec<RestEntry>>(response, limits)?
+    let entries: Vec<_> = decode::<Vec<RestEntry>>(response, limits)?
         .into_iter()
         .map(|entry| {
             let (author, date) = entry
@@ -148,22 +150,36 @@ fn parse_page(
             }
         })
         .collect();
-    let page = CommitPage { entries, has_next };
+    let total_count = match (summary, has_next) {
+        (false, _) => None,
+        (true, true) => parse_link_relation(link, "last")
+            .and_then(|last| linked_page(url, &last, sha, 1))
+            .filter(|last| *last >= 2),
+        (true, false) if link.is_none_or(str::is_empty) => Some(entries.len() as u32),
+        (true, false) => return Err(invalid_response("unconfirmed end of commit history")),
+    };
+    let page = CommitPage {
+        entries,
+        has_next,
+        total_count,
+    };
     page.validate(query)?;
     Ok(page)
 }
 
-fn valid_next(current: &Url, next: &str, sha: Option<&str>, page: u32) -> bool {
-    let Ok(next) = current.join(next) else {
-        return false;
-    };
+fn valid_next(current: &Url, target: &str, sha: Option<&str>, page: u32, size: usize) -> bool {
+    linked_page(current, target, sha, size).is_some_and(|next| Some(next) == page.checked_add(1))
+}
+
+fn linked_page(current: &Url, target: &str, sha: Option<&str>, size: usize) -> Option<u32> {
+    let next = current.join(target).ok()?;
     if next.origin() != current.origin()
         || !next.username().is_empty()
         || next.password().is_some()
         || next.fragment().is_some()
         || next.path() != current.path()
     {
-        return false;
+        return None;
     }
     let mut next_page = None;
     let mut next_sha = None;
@@ -173,41 +189,81 @@ fn valid_next(current: &Url, next: &str, sha: Option<&str>, page: u32) -> bool {
             "page" if next_page.is_none() => next_page = Some(value),
             "sha" if next_sha.is_none() => next_sha = Some(value),
             "per_page" if per_page.is_none() => per_page = Some(value),
-            _ => return false,
+            _ => return None,
         }
     }
-    next_sha.as_deref() == sha
-        && per_page.is_none_or(|size| size.parse::<usize>() == Ok(COMMITS_PER_PAGE))
-        && page.checked_add(1).is_some_and(|expected| {
-            next_page.is_some_and(|page| page.parse::<u32>() == Ok(expected))
-        })
+    let page_size = per_page
+        .as_deref()
+        .and_then(|value| value.parse::<usize>().ok());
+    if next_sha.as_deref() != sha || page_size != Some(size) {
+        return None;
+    }
+    next_page?.parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::transport::{HttpResponse, json_response};
+
+    #[test]
+    fn commit_history_count_uses_only_a_matching_last_page_or_confirmed_end() {
+        let url =
+            Url::parse("https://api.github.com/repositories/42/commits?per_page=1&page=1").unwrap();
+        let query = CommitQuery::Summary(None);
+        let limits = RepositoryLimits::default();
+        let mut response = json_response(
+            200,
+            r#"[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":{"message":"tip"},"parents":[]}]"#,
+        );
+        let count = |response: &HttpResponse| {
+            parse_page(response, &url, None, &query, &limits)
+                .unwrap()
+                .total_count
+        };
+        assert_eq!(count(&response), Some(1));
+        let last = "<?per_page=1&page=2381>; rel=\"last\"";
+        let next = "<?per_page=1&page=2>; rel=\"next\"";
+        response
+            .headers
+            .push(("link".into(), format!("{next}, {last}")));
+        assert_eq!(count(&response), Some(2381));
+        let header = response.headers.last_mut().unwrap();
+        header.1 = format!("{next}, </repositories/43/commits?per_page=1&page=2381>; rel=\"last\"");
+        assert_eq!(count(&response), None);
+        assert_eq!(
+            count(&json_response(
+                409,
+                r#"{"message":"Git Repository is empty."}"#
+            )),
+            Some(0)
+        );
+    }
 
     #[test]
     fn commit_history_continuation_preserves_repository_ref_and_page_size() {
         let url = Url::parse("https://api.github.com/repositories/42/commits").unwrap();
         let sha = Some("refs/heads/feature/a+b");
         let valid = "?sha=refs%2Fheads%2Ffeature%2Fa%2Bb&per_page=30&page=2";
-        assert!(valid_next(&url, valid, sha, 1));
-        assert!(!valid_next(&url, valid, sha, 2));
-        assert!(!valid_next(&url, valid, Some("refs/heads/main"), 1));
-        assert!(!valid_next(&url, &valid.replace("30", "100"), sha, 1));
-        assert!(!valid_next(
+        let valid_page =
+            |url: &Url, target: &str, sha, page| valid_next(url, target, sha, page, 30);
+        assert!(valid_page(&url, valid, sha, 1));
+        assert!(!valid_page(&url, valid, sha, 2));
+        assert!(!valid_page(&url, valid, Some("refs/heads/main"), 1));
+        assert!(!valid_page(&url, &valid.replace("30", "100"), sha, 1));
+        assert!(!valid_next(&url, valid, sha, 1, 1));
+        assert!(!valid_page(
             &url,
             &format!("/repositories/43/commits{valid}"),
             sha,
             1
         ));
-        assert!(!valid_next(
+        assert!(!valid_page(
             &url,
             &format!("https://example.com/repositories/42/commits{valid}"),
             sha,
             1
         ));
-        assert!(!valid_next(&url, &format!("{valid}&page=2"), sha, 1));
+        assert!(!valid_page(&url, &format!("{valid}&page=2"), sha, 1));
     }
 }

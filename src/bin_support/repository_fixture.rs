@@ -686,58 +686,83 @@ impl FixtureTransport {
     }
 
     fn commit_history(&self, url: &str, scene: Scene) -> HttpResponse {
-        let query: BTreeMap<_, _> = reqwest::Url::parse(url)
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect();
-        if query.get("per_page").map(String::as_str) != Some("30") {
+        let mut request = reqwest::Url::parse(url).unwrap();
+        let query: BTreeMap<_, _> = request.query_pairs().into_owned().collect();
+        let size = match query.get("per_page").map(String::as_str) {
+            Some("1") => 1,
+            Some("30") => 30,
+            _ => return self.mismatch(url),
+        };
+        let Some(page) = query
+            .get("page")
+            .and_then(|page| page.parse::<usize>().ok())
+            .filter(|page| *page > 0)
+        else {
             return self.mismatch(url);
-        }
+        };
         let sha = query.get("sha").map(String::as_str);
-        let page = query.get("page").map(String::as_str);
         if scene == Scene::EmptyRepository {
             return json_response(409, r#"{"message":"Git Repository is empty."}"#);
         }
-        let row = |sha, message: &str, parent: Option<&str>| {
-            serde_json::json!({
-                "sha": sha,
-                "commit": { "message": message, "author": { "name": "Octo", "date": "2026-11-23T23:00:00Z" } },
-                "parents": parent.into_iter().map(|sha| serde_json::json!({ "sha": sha })).collect::<Vec<_>>()
-            })
-        };
+        if size == 30
+            && page == 2
+            && sha == Some(MAIN_COMMIT)
+            && scene == Scene::CommitPageFailure
+            && self.take_armed(ArmedFailure::CommitPage)
+        {
+            return json_response(503, "{}");
+        }
         const ROOT: &str = "c0ffee0000000000000000000000000000000003";
-        let (entries, next) = match (page, sha) {
-            (Some("1"), Some("refs/heads/main") | None) => (
-                vec![row(
-                    MAIN_COMMIT,
-                    "Maintain ledger\n\nWrite up the balance rules.",
-                    Some(ROOT),
-                )],
-                true,
-            ),
-            (Some("1"), Some("refs/heads/feature/docs-polish")) => (
-                vec![row(
-                    FEATURE_COMMIT,
-                    "Polish the documentation",
-                    Some(MAIN_COMMIT),
-                )],
-                false,
-            ),
-            (Some("2"), Some(MAIN_COMMIT)) => {
-                if scene == Scene::CommitPageFailure && self.take_armed(ArmedFailure::CommitPage) {
-                    return json_response(503, "{}");
-                }
-                (vec![row(ROOT, "Initialize ledger", None)], false)
+        let shas: Vec<String> = match sha {
+            Some("refs/heads/main" | MAIN_COMMIT) | None => std::iter::once(MAIN_COMMIT.to_owned())
+                .chain((4..33).map(|number| format!("{number:040x}")))
+                .chain(std::iter::once(ROOT.to_owned()))
+                .collect(),
+            Some(
+                "refs/heads/feature/docs-polish"
+                | "refs/heads/feature/a-very-long-branch-name-for-narrow-window-and-tooltip-acceptance"
+                | FEATURE_COMMIT,
+            ) => {
+                vec![FEATURE_COMMIT.to_owned(), ROOT.to_owned()]
             }
             _ => return self.mismatch(url),
         };
+        let last = shas.len().div_ceil(size);
+        if page > last {
+            return self.mismatch(url);
+        }
+        let entries: Vec<_> = shas.iter().enumerate().skip((page - 1) * size).take(size)
+            .map(|(index, sha)| {
+                let message = match sha.as_str() {
+                    MAIN_COMMIT => "Maintain ledger\n\nWrite up the balance rules.".to_string(),
+                    FEATURE_COMMIT => "Polish the documentation".to_string(),
+                    ROOT => "Initialize ledger".to_string(),
+                    _ => format!("Ledger revision {}", shas.len() - index),
+                };
+                serde_json::json!({
+                    "sha": sha,
+                    "commit": { "message": message, "author": { "name": "Octo", "date": "2026-11-23T23:00:00Z" } },
+                    "parents": shas.get(index + 1).into_iter().map(|sha| serde_json::json!({ "sha": sha })).collect::<Vec<_>>()
+                })
+            }).collect();
         let mut response = json_response(200, &serde_json::to_string(&entries).unwrap());
-        if next {
-            let link = url.replace("page=1", "page=2");
-            response
-                .headers
-                .push(("link".into(), format!("<{link}>; rel=\"next\"")));
+        if page < last {
+            let mut link = |number| {
+                request
+                    .query_pairs_mut()
+                    .clear()
+                    .extend_pairs(query.iter().filter(|(key, _)| key.as_str() != "page"))
+                    .append_pair("page", &usize::to_string(&number));
+                request.to_string()
+            };
+            response.headers.push((
+                "link".into(),
+                format!(
+                    "<{}>; rel=\"next\", <{}>; rel=\"last\"",
+                    link(page + 1),
+                    link(last)
+                ),
+            ));
         }
         response
     }
@@ -1077,7 +1102,7 @@ impl FixtureTransport {
             &serde_json::json!({
                 "sha": sha,
                 "commit": {
-                    "message": format!("fixture commit on {name}"),
+                    "message": if name == "main" { "Maintain ledger\n\nWrite up the balance rules." } else { "Polish the documentation" },
                     "tree": { "sha": tree },
                     "author": { "name": OWNER, "email": null, "date": "2026-10-20T10:00:00Z" },
                     "committer": { "name": OWNER, "email": null, "date": "2026-10-20T10:00:00Z" },

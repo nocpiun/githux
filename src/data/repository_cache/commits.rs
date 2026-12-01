@@ -75,9 +75,13 @@ impl CachedRepositorySession {
         cancel: CancellationToken,
     ) -> Result<Scoped<CachedRepositoryRead<CommitPage>>, CommitHistoryFailure> {
         let id = repository.id();
+        let resource = match query {
+            CommitQuery::Summary(_) => "commit-history-summary",
+            _ => "commit-history",
+        };
         let key = mutable_key(
             id,
-            "commit-history",
+            resource,
             &format!(
                 "{};{};{}",
                 query.page(),

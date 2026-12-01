@@ -9,7 +9,7 @@ use crate::domain::repository_commits::CommitEntry;
 use crate::ui::compact_status;
 
 impl RepositoryPage {
-    pub(in crate::ui::repository) fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in super::super) fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.history.current.as_deref();
         let detail = self
             .history
@@ -24,7 +24,7 @@ impl RepositoryPage {
             .as_ref()
             .and_then(|(_, query)| match query {
                 CommitQuery::First(reference) => reference.as_ref().map(DynamicRef::as_str),
-                CommitQuery::Anchored { .. } => None,
+                CommitQuery::Summary(_) | CommitQuery::Anchored { .. } => None,
             });
         let title = if detail.is_some() {
             "Commit details"

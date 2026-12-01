@@ -1,9 +1,12 @@
 //! Commit history is an in-page section of the mounted repository. Leaving it keeps Code and
 //! the other tabs mounted, and cancels any unfinished history request.
 
+mod overview;
 #[cfg(test)]
 mod tests;
 mod view;
+
+pub(super) use overview::CommitOverview;
 
 use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -11,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use gpui::{ScrollHandle, point, px};
 
 use super::*;
-use crate::data::repository_cache::CommitHistoryFailure;
+use crate::data::repository_cache::commits::CommitHistoryFailure;
 use crate::domain::error::GitHubError;
 use crate::domain::repository_commits::{CommitPage, CommitQuery};
 
@@ -32,6 +35,30 @@ struct Pending {
     query: CommitQuery,
     receiver: Receiver<Update>,
     source: CancellationTokenSource,
+}
+
+impl Pending {
+    fn drain(self, mut apply: impl FnMut(Update)) -> Option<Self> {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(update @ Update::Cached(_)) => apply(update),
+                Ok(update @ Update::Finished(_)) => {
+                    apply(update);
+                    return None;
+                }
+                Err(TryRecvError::Empty) => return Some(self),
+                Err(TryRecvError::Disconnected) => {
+                    apply(Update::Finished(Err(RepositoryError::from(
+                        GitHubError::Network {
+                            message: "commit history worker closed".into(),
+                        },
+                    )
+                    .into())));
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Pending {
@@ -125,13 +152,10 @@ impl RepositoryPage {
         let Some(details) = self.details.as_ref() else {
             return;
         };
-        let reference = self
-            .intent
-            .branch
-            .as_ref()
-            .and_then(|name| DynamicRef::new(name.clone()).ok())
-            .or_else(|| details.default_branch.clone());
-        let scope = (details.identity.clone(), CommitQuery::First(reference));
+        let scope = (
+            details.identity.clone(),
+            CommitQuery::First(self.commit_history_reference()),
+        );
         if self.history.scope.as_ref() != Some(&scope) {
             self.history.clear();
             self.history.scope = Some(scope);
@@ -145,17 +169,24 @@ impl RepositoryPage {
         }
     }
 
+    fn commit_history_reference(&self) -> Option<DynamicRef> {
+        self.intent
+            .branch
+            .as_deref()
+            .and_then(|name| DynamicRef::new(name).ok())
+            .or_else(|| self.details.as_ref()?.default_branch.clone())
+    }
+
     fn request_history(&mut self, query: CommitQuery, cx: &mut Context<Self>) {
         if !self.history.open || self.history.busy() || !self.can_refresh() || !self.cache_allowed()
         {
             return;
         }
-        let (Some((repository, first)), Some(session)) =
-            (&self.history.scope, self.session.clone())
-        else {
+        let Some((repository, first)) = &self.history.scope else {
             return;
         };
         let matches_scope = match &query {
+            CommitQuery::Summary(_) => false,
             CommitQuery::First(_) => &query == first,
             CommitQuery::Anchored { page, .. } => {
                 *page > 1 && self.history.continuation(*page).as_ref() == Some(&query)
@@ -172,11 +203,21 @@ impl RepositoryPage {
             self.history.authorization = authorization;
         }
         self.history.error = None;
+        let display_cached = self.history.current.is_none() || query.page() > 1;
+        self.history.pending = self.spawn_commit_read(repository.clone(), query, display_cached);
+        cx.notify();
+    }
+
+    fn spawn_commit_read(
+        &self,
+        repository: RepositoryIdentity,
+        query: CommitQuery,
+        display_cached: bool,
+    ) -> Option<Pending> {
+        let session = self.session.clone()?;
         let (cancel, source) = CancellationToken::new();
         let cached = self.cached_session.clone();
         let limits = self.services.limits.repository.clone();
-        let repository = repository.clone();
-        let display_cached = self.history.current.is_none() || query.page() > 1;
         let job_query = query.clone();
         let (sender, receiver) = mpsc::channel();
         let _ = self.services.executor.handle().spawn(async move {
@@ -221,12 +262,11 @@ impl RepositoryPage {
                 let _ = sender.send(Update::Finished(result));
             }
         });
-        self.history.pending = Some(Pending {
+        Some(Pending {
             query,
             receiver,
             source,
-        });
-        cx.notify();
+        })
     }
 
     pub(super) fn drain_history(&mut self, cx: &mut Context<Self>) {
@@ -234,30 +274,15 @@ impl RepositoryPage {
         let Some(pending) = self.history.pending.take() else {
             return;
         };
-        loop {
-            match pending.receiver.try_recv() {
-                Ok(Update::Cached(read)) => self.apply_history(&pending.query, Ok(read), cx),
-                Ok(Update::Finished(result)) => {
-                    self.apply_history(&pending.query, result, cx);
-                    return;
-                }
-                Err(TryRecvError::Empty) => {
-                    self.history.pending = Some(pending);
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.apply_history(
-                        &pending.query,
-                        Err(RepositoryError::from(GitHubError::Network {
-                            message: "commit history worker closed".into(),
-                        })
-                        .into()),
-                        cx,
-                    );
-                    return;
-                }
-            }
-        }
+        let query = pending.query.clone();
+        let next = pending.drain(|update| {
+            let result = match update {
+                Update::Cached(read) => Ok(read),
+                Update::Finished(result) => result,
+            };
+            self.apply_history(&query, result, cx);
+        });
+        self.history.pending = next;
     }
 
     fn apply_history(&mut self, query: &CommitQuery, result: Reply, cx: &mut Context<Self>) {
