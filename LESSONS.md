@@ -244,3 +244,10 @@
 - **原因**：把整行 `w_full()` 行同时作为焦点节点并用 `is_focused` 上色时，鼠标点击后 `window.focus` 会让整行出现横贯阅读列的矩形；键盘焦点也缺乏局部性。`.focus_visible` 只在键盘模态下生效，把焦点节点收缩到控件内容后环才跟随内容而非整列。
 - **证据**：2026-12-01 `reading-control-polish` 的 Codex Review Summary summary 预览截图；修复前 pointer 测试能通过 `focus` 版本复现整行外框，改用 `focus_visible` 后指针无环、键盘环只包住三角与标题，长标题换行时仍不超出列宽。见 [开发日志](docs/devlog/2026-12-01-reading-control-polish.md)。
 - **范围**：GPUI/Ely 中所有“点击 + Tab”双路径的控件、可聚焦行内披露控件。独立聚焦但有意不画任何环的按钮（如侧栏折叠）保持既有约定，不据此条强加焦点环。
+
+## L033：任务临时文件归入当前工作树的 Git 忽略目录
+
+- **规则**　任务产生的临时文件只能写入当前项目或任务 worktree 内、由仓库 `.gitignore` 忽略的目录。默认使用 `.agents/task/tmp/`。[工作流与核验方法](docs/agent-workflow.md#任务临时文件)
+- **原因**　截图分析脚本把输出路径写成了 `D:/tmp-*.png`，PR 正文草稿也落在盘符根目录。这些文件脱离任务目录，清理 worktree 后仍需逐个辨认。
+- **证据**　2026-12-01 从 D 盘根目录核实并删除了 18 张截图、6 个分析脚本和 1 份 PR 正文草稿。[清理记录](docs/devlog/2026-12-01-task-scratch-files.md)
+- **范围**　主 Agent、基层 Agent 和审查者在开发、诊断、验收及 PR 交付时生成的临时文件。
