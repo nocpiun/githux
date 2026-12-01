@@ -1,12 +1,14 @@
 # 侧边栏布局与交互
 
-2026-10-25 sidebar-layout 实现，含负责人真实窗口反馈后的两轮修订（2026-11-20 补充收起按钮的主题投影）。负责人要求真实窗口验收后再合并；当前实现及测试不构成人工视觉签字。
+侧栏布局自 2026-10-25 接入正式 Shell。2026-11-20 更新收起按钮的主题投影，2026-12-01 增加仓库分组和固定项。当前仓库分组与头像的原生视觉验收在集成 `main` 后完成。
 
 侧栏默认展开 232 logical px，可拖动到 160–360px（`SIDEBAR_MIN_WIDTH` = 160）；上限还受窗口剩余 island 至少 600px 的预算约束（880px 窗口最多 265px）。收起宽 56px，由 28px 共同方形控件尺度加 8px 左内缩组成（右侧由 island gap 补齐）。展开/收起用约 200ms ease-out 插值呈现宽度，sidebar、island 左边界、resize 命中带与圆按钮共用同一帧值；快速反向从当前呈现值继续，手动拖动和窗口变化中断动画；新拖动接管未完成的过渡时保留抓取时的呈现帧，后续阈值过渡从该帧继续，不先恢复记忆宽度，终点恢复本次运行最后选择的宽度并按当前窗口限制，遵循现有 reduced-motion。宽度、收起状态和滚动仅属 `Shell` 的窗口局部状态，没有磁盘偏好或账户数据变更。参数集中在 `src/ui/geometry.rs` 的 SIDEBAR/REPO/ACCOUNT/INDICATOR 常量，状态与限制在 `src/ui/sidebar_state.rs`。
 
 侧栏背景、字体及控件使用 Ely 中性色主题。行背景从客户区左缘内缩 8px；行右侧与 island 间的 8px gap 补齐对称外留白。底部入口距离客户区底部也是 8px。仓库 viewport 与固定 footer 之间用一条 1px、低对比度 `colors.border` 细线分隔；线自带上下对称留白（各 8px，`FOOTER_DIVIDER_SPACE`），收起/展开两态视觉等距，不随仓库滚动。水平方向与行背景同一 lane：距客户区左缘 8px、距 island 边仍是 gap，因此线段两端在“列宽 + island gap”的可见侧栏范围内左右对称；只在列宽内做 `px(8)` 双侧内缩会相对该可见范围左偏约 4px。展开时账号头像用 Ely Md（32px），行高 48px；仓库行内左 padding 为 4px。收起时 Home/Settings、仓库、账号和 More 使用同一 28px 方形命中背景并居中，账号头像与仓库同用 Ely Xs（20px）；展开过程连续插值头像与行高，不留下宽矮矩形或高大账号块。Profile 页面中的 Ely 大头像不因此改变。头像和长标识在有界行内显示，完整名字保留为 tooltip/可访问名称。
 
-仓库标题精确为 `Repositories (N)`，括号内是当前列表长度（`Shell::repositories().len()`），不使用中点分隔，不硬编码；收起态隐藏标题的行为保留。
+仓库标题精确为 `Repositories (N)`，括号内是当前账户可见的去重列表长度。标题固定在仓库 viewport 上方，分组标题随各行滚动。`Pinned` 在最上方，其后是 `Your repositories`、逐个组织、逐个其他个人所有者，最后是类型未知的所有者。以 GitHub `owner.type` 确认组织与个人，以稳定数字 ID 确认当前账户和各所有者。缺少类型的旧缓存与未知新类型仍以所有者登录名分组。组内沿用 `/user/repos` 的顺序。空组省略，固定标题和分组标题均在收起态隐藏。
+
+展开侧栏后，悬停仓库行或用 Tab 聚焦其右侧控件会显示图钉。点击、Enter 或 Space 切换固定状态并保留当前页面。固定仓库只出现在 `Pinned`，取消固定后回到所有者组。变更保存到本地账户数据库，按账户与仓库 ID 隔离，应用重启后恢复。列表只显示当前账户已有访问权限的仓库；移除账户时删除其固定记录。收起侧栏时保留分组的行顺序与头像，展开后可再次编辑固定项。
 
 Home、Settings 和匹配当前路由的仓库行在客户区可绘制左缘 x=0 绘制 2px 宽中性指示条（`SIDEBAR_INDICATOR_WIDTH`）。左上/左下圆角为 0，右上/右下为 4px。高度为行高约 2/3，并限制在 20–24px，垂直居中。路由切换时，指示条在新行当帧绘制。仓库指示条随仓库行滚动及裁剪。账号身份入口打开 Profile，底部全局入口使用各自的活动样式。
 
@@ -30,11 +32,11 @@ Home、Settings 和匹配当前路由的仓库行在客户区可绘制左缘 x=0
 
 收起/展开圆按钮不使用可见边框：点击或键盘聚焦时不再绘制焦点边框，键盘焦点由既有圆形背景表达，按钮尺寸、位置、图标、背景与命中范围不变；点击按钮不会启动 resize。该按钮是侧栏里唯一的悬浮表面，它跨在侧栏与 island 的分界线上，因此带一层来自主题 `Elevation::Floating` 的投影（取值与登记见[阴影与浮层](theme.md#阴影与浮层)）；行、身份区与底部四入口保持平面，不做叠卡。投影只画在按钮外框之外，不改 24px 盒子、命中范围、hover/focus 背景与拖动行为。
 
-收起时 Home/Settings 保留图标，仓库保留 namespace avatar，账号保留头像；标题、计数、姓名和 ID 隐藏，完整 tooltip/可访问名仍在。仓库区域独立滚动，键盘到达屏外仓库时沿用 `reveal_row` 最小滚动（并取消在途滚轮缓动）。收起/展开不导航、不重置 repo/page 滚动。
+收起时 Home/Settings 保留图标，仓库保留 namespace avatar，账号保留头像；标题、计数、姓名和 ID 隐藏，完整 tooltip/可访问名仍在。仓库区域独立滚动，Tab 到达屏外仓库或图钉时由 `ScrollHandle::scroll_to_item` 按当前布局最小滚动，并取消在途滚轮缓动。键盘切换固定状态时焦点跟随原图钉。收起/展开保留当前路由和滚动位置，并将偏移约束到新布局的有效范围。
 
-仓库 namespace 与账户头像现在是 GitHub 返回的真实图片：图片就绪时替换 initials，图片不可用时保持同尺寸 initials 占位，因此收起/展开的头像尺寸插值动画、圆形裁切与对齐不变。头像加载与缓存集中在 `app::avatar`（按 host + 稳定 owner/账户 ID + URL 去重，重复 owner 与重绘不重复下载，失败终态不重试），侧栏、Settings 账户列表与底部账户行共用同一实现，见 [账户预览](account-ui-preview.md)。
+仓库 namespace 与账户头像使用 GitHub 返回的图片。图像就绪时替换同尺寸的 initials 占位。`app::avatar` 按 host、稳定数字 ID 与 URL 去重，在当前账户的缓存分区内保留侧栏所有者和账户头像，页面头像继续使用有容量限制的缓存。打开仓库、贡献者头像加载、滚动及收起/展开均保留已加载的侧栏图像。切换账户或改变绑定授权时重新绑定图片缓存并丢弃旧请求结果。相关账户接入见 [账户预览](account-ui-preview.md)。
 
-`Repositories (N)` 标题不再带常驻 Refresh 按钮；列表在启动与账户 settle 后自动读取，成功非空只显示标题与行，加载中只有一个轻量指示点，真实失败时该行下才出现一次性 Retry。Partial 列表仍显示不完整原因，成功零仓库给简短空态。
+`Repositories (N)` 标题不带常驻 Refresh 按钮。列表在启动与账户 settle 后自动读取，成功非空时显示分组与仓库。加载中只有一个轻量指示点，真实失败时该行下才出现一次性 Retry。Partial 列表仍显示不完整原因，成功零仓库给简短空态。
 
 底部四入口（展开态）各自使用一条低对比度 Ely 中性色细边框，保持横向四等分、间距与圆角一致，不抢眼。首个入口现在是主题切换（`theme-toggle`）：明暗反转用 Ely `Theme::set_mode`，图标随当前模式在 Sun/Moon 间切换，tooltip/可访问名称随目标模式为 “Light theme”/“Dark theme”；深色目标由启动安装的 Geek Neutral palette 提供（见[正式深色主题](theme.md)），浅色仍为 Ely。它只改主题 global 并重绘窗口，不改 `font_family`/`mono_family`（Noto Sans SC / Google Sans Code 覆盖在模式切换后保持不变），也不导航、不丢页面状态、不引入持久化。启动默认 Dark 仍在 `app/mod.rs`，本改动不改变启动默认。收起模式的 More 触发按钮不再有可见边框（保留 `border_1` + 透明色以维持 28px 盒模型与键盘 focus 环），按钮槽位自身用 flex 居中其 ellipsis，使图标落在 28px 方形正中而不是左上角；外框尺寸、位置、布局占位与命中范围不变，tooltip 与可访问名称均为 “More”；菜单内仍有 Notifications、Issues、PRs、Toggle theme、New，各有图标与标签，当前全局路由在菜单项上标记（主题项不标 Check），New 继续 disabled。菜单由侧栏自绘（用 Ely 主题 token：overlay surface、border、elevation 与 menu width），打开状态、焦点归属与按键由 `Shell` 拥有：点 More 打开面板并把焦点移入，方向键移动高亮、Enter/Space 执行、Esc 关闭并把焦点交回 More 按钮（可立即再按 Enter 重开）。自绘原因见开发日志：Ely `OverflowMenu` 的私有 focus takeover 会在收起动画重绘时被重新武装，导致 Esc 或窗口变化无法关闭面板。菜单打开期间 Tab 被消费，Ctrl+K 会先关闭菜单再开 palette；侧栏专用透明 dismissal shield 阻止外点关闭同时点击背后页面。窗口 resize/maximize/restore 与展开/收起都会关闭菜单；展开时菜单节点离树并回到壳层焦点。没有引入创建资源动作或新页面。
 

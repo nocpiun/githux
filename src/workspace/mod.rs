@@ -1109,6 +1109,7 @@ mod tests {
                 id: 1,
                 login: owner.to_string(),
                 avatar_url: None,
+                kind: Default::default(),
             },
             visibility: crate::domain::RepoVisibility::Public,
             fork: false,

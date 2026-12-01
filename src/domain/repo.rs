@@ -8,12 +8,22 @@ pub enum RepoVisibility {
     Private,
 }
 
+/// The owner classification supplied by GitHub. Older sidebar snapshots omit it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RepoOwnerKind {
+    Organization,
+    User,
+    #[default]
+    Unknown,
+}
+
 /// Minimal repository owner needed for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoOwner {
     pub id: u64,
     pub login: String,
     pub avatar_url: Option<String>,
+    pub kind: RepoOwnerKind,
 }
 
 /// Stable repository summary parsed from `/user/repos`. Only the fields needed

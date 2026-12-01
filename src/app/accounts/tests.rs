@@ -2311,14 +2311,17 @@ fn avatar_cache_binds_to_the_active_account_and_switching_accounts_drops_the_old
     let mock = Arc::new(AutoReposTransport::new());
     mock.script_user(user(1, "alice"));
     mock.script_user(user(2, "bob"));
-    mock.serve_repos("alice-token", repos(1, "alice", &["a"]));
+    let mut alice_repos = repos(1, "alice", &["a"]);
+    let mut body: serde_json::Value = serde_json::from_str(&alice_repos.body).unwrap();
+    body[0]["owner"]["avatar_url"] = "https://avatars.test/alice.png".into();
+    alice_repos.body = body.to_string();
+    mock.serve_repos("alice-token", alice_repos);
     mock.serve_repos("bob-token", repos(2, "bob", &["b"]));
 
     let store = Arc::new(InMemoryCredentialStore::new());
     let (runtime, _) = open_cached(&accounts_path, store, mock.clone(), cache.clone());
     let service = runtime.accounts.clone();
-    let (view, controller, cx) = product_shell(cx, Some(runtime));
-    let _ = &view;
+    let (_view, controller, cx) = product_shell(cx, Some(runtime));
 
     let avatars = Arc::new(CacheTestAvatarSource::new());
     avatars.serve("https://avatars.test/alice.png", 200, cache_test_png());
@@ -2333,16 +2336,13 @@ fn avatar_cache_binds_to_the_active_account_and_switching_accounts_drops_the_old
     wait_idle(&controller, cx);
 
     let alice_key = AvatarKey::new("github.com", 1, "https://avatars.test/alice.png");
-    assert!(matches!(
-        controller.update(cx, |accounts, _| accounts.avatar(alice_key.clone())),
-        AvatarState::Loading
-    ));
-    beat_until(&controller, cx, |controller, cx| {
+    let sidebar_is_ready = |controller: &Entity<Accounts>, cx: &mut VisualTestContext| {
         matches!(
             controller.read_with(cx, |accounts, _| accounts.avatar_state_for_test(&alice_key)),
             Some(AvatarState::Ready(_))
         )
-    });
+    };
+    beat_until(&controller, cx, sidebar_is_ready);
 
     // The image was fetched through the fetcher's disk cache and stored under alice's own scope.
     {
@@ -2380,6 +2380,17 @@ fn avatar_cache_binds_to_the_active_account_and_switching_accounts_drops_the_old
             "bob's scope does not contain alice's avatar"
         );
     }
+
+    avatars.serve("https://avatars.test/alice.png", 503, Vec::new());
+    controller.update(cx, |accounts, cx| {
+        accounts.select(AccountKey::new(1, HostId::github()), cx)
+    });
+    wait_for(&controller, cx, |state| {
+        state.active == Some(AccountKey::new(1, HostId::github()))
+    });
+    wait_idle(&controller, cx);
+    beat_until(&controller, cx, sidebar_is_ready);
+    assert_eq!(avatars.reads.load(Ordering::SeqCst), 2);
 }
 
 /// The single production assembly point: a cache-open failure falls back to the ordinary online-only

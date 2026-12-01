@@ -19,10 +19,10 @@
 //!   simply stored under its own key and is never published under another.
 //! * Failures are terminal for that key, so a 404 or a broken image does not retry forever; the
 //!   caller falls back to initials at a stable size.
-//! * There is no disk cache and no image platform: one small in-memory map, capped, is enough for
-//!   a sidebar and an account list.
+//! * Each account binding keeps the current sidebar identities and a bounded cache for other
+//!   surfaces. Fetches can also use the account's authorized disk cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use gpui::{Image, ImageFormat};
@@ -43,8 +43,7 @@ impl crate::data::avatar_cache::AvatarKeyLike for AvatarKey {
 /// a failure instead of being decoded or buffered without bound.
 pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
-/// How many decoded avatars stay cached. The sidebar shows at most a screenful of owners plus the
-/// saved accounts, so this is generous while still bounded.
+/// How many avatars for surfaces outside the current sidebar stay cached.
 const CACHE_CAPACITY: usize = 128;
 
 // `AvatarKey` lives in the shared avatar renderer so standalone page assemblies do not need the
@@ -66,15 +65,17 @@ pub enum AvatarState {
 
 /// The shared avatar store. One per application, owned by the account controller.
 #[derive(Default)]
-pub struct AvatarCache {
-    entries: Mutex<HashMap<AvatarKey, AvatarState>>,
-    /// The decoded images in insertion order, so the oldest can be evicted when full.
-    order: Mutex<Vec<AvatarKey>>,
-    /// Every key this session has already requested. It is what keeps a large list from looping:
-    /// once an avatar has been fetched (or failed), an evicted key stays "already requested" and is
-    /// not fetched again. Without this, a list larger than the cache would evict a still-visible
-    /// avatar on each completion and refetch forever while the window sat idle.
-    requested: std::sync::Mutex<std::collections::HashSet<AvatarKey>>,
+pub struct AvatarCache(Mutex<AvatarEntries>);
+
+#[derive(Default)]
+struct AvatarEntries {
+    states: HashMap<AvatarKey, AvatarState>,
+    // The sidebar's full owner set stays available as rows move through the viewport. The rest
+    // compete for a fixed number of slots in completion order.
+    sidebar: HashSet<AvatarKey>,
+    ordinary: VecDeque<AvatarKey>,
+    // Avoid repeated work on each render of a page whose subjects exceed the ordinary capacity.
+    requested: HashSet<AvatarKey>,
 }
 
 impl AvatarCache {
@@ -84,57 +85,64 @@ impl AvatarCache {
 
     /// The current state for `key`, without starting a fetch.
     pub fn state(&self, key: &AvatarKey) -> AvatarState {
-        self.entries
+        self.0
             .lock()
             .expect("avatar cache")
+            .states
             .get(key)
             .cloned()
             .unwrap_or(AvatarState::Unknown)
     }
 
-    /// Marks `key` as loading, returning `true` only for the caller that actually started it. This
-    /// is what de-duplicates a burst of paints for the same owner into a single request, and what
-    /// stops an evicted key from being fetched again on every frame.
+    /// Set the owner and account identities from the current authorized sidebar list.
+    pub fn retain_sidebar(&self, keys: HashSet<AvatarKey>) {
+        let mut entries = self.0.lock().expect("avatar cache");
+        let previous = std::mem::take(&mut entries.sidebar);
+        for key in previous.difference(&keys) {
+            if !matches!(entries.states.get(key), Some(AvatarState::Loading)) {
+                entries.states.remove(key);
+                entries.requested.remove(key);
+            }
+        }
+        for key in keys.difference(&previous) {
+            if !entries.states.contains_key(key) {
+                // An ordinary entry that was evicted can be requested once as a sidebar subject.
+                entries.requested.remove(key);
+            }
+        }
+        entries.ordinary.retain(|key| !keys.contains(key));
+        entries.sidebar = keys;
+    }
+
     fn begin(&self, key: AvatarKey) -> bool {
-        let mut requested = self.requested.lock().expect("avatar requested");
-        if requested.contains(&key) {
-            // Already fetched or in flight at least once this session; an evicted entry reports
-            // Unknown to the renderer (initials fallback) but must not start another download.
+        let mut entries = self.0.lock().expect("avatar cache");
+        if !entries.requested.insert(key.clone()) {
             return false;
         }
-        requested.insert(key.clone());
-        drop(requested);
-        self.entries
-            .lock()
-            .expect("avatar cache")
-            .insert(key, AvatarState::Loading);
+        entries.states.insert(key, AvatarState::Loading);
         true
     }
 
     fn finish_ready(&self, key: AvatarKey, image: Arc<Image>) {
-        let mut entries = self.entries.lock().expect("avatar cache");
-        entries.insert(key.clone(), AvatarState::Ready(image));
-        drop(entries);
-        let mut order = self.order.lock().expect("avatar cache order");
-        if !order.contains(&key) {
-            order.push(key);
-        }
-        // Evict the oldest decoded images past the cap. Loading/Failed keys are cheap bookkeeping;
-        // only `Ready` entries hold an image worth dropping.
-        while order.len() > CACHE_CAPACITY {
-            let oldest = order.remove(0);
-            if let Ok(mut entries) = self.entries.try_lock()
-                && matches!(entries.get(&oldest), Some(AvatarState::Ready(_)))
+        let mut entries = self.0.lock().expect("avatar cache");
+        entries
+            .states
+            .insert(key.clone(), AvatarState::Ready(image));
+        if !entries.sidebar.contains(&key) && !entries.ordinary.contains(&key) {
+            entries.ordinary.push_back(key);
+            if entries.ordinary.len() > CACHE_CAPACITY
+                && let Some(oldest) = entries.ordinary.pop_front()
             {
-                entries.remove(&oldest);
+                entries.states.remove(&oldest);
             }
         }
     }
 
     fn finish_failed(&self, key: AvatarKey) {
-        self.entries
+        self.0
             .lock()
             .expect("avatar cache")
+            .states
             .insert(key, AvatarState::Failed);
     }
 }
