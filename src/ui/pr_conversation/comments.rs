@@ -226,6 +226,9 @@ impl ConversationView {
                                             login: login.clone(),
                                         }
                                     }
+                                    TimelineNavigation::External(url) => {
+                                        ConversationAction::External(url.clone())
+                                    }
                                     TimelineNavigation::Reference(target) => {
                                         ConversationAction::Reference {
                                             context: context.clone(),

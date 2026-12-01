@@ -156,12 +156,14 @@ impl SavedTimeline {
     }
 
     pub fn into_entries(self) -> Vec<TimelineEntry> {
-        self.activity.unwrap_or_else(|| {
+        let mut entries = self.activity.unwrap_or_else(|| {
             self.comments
                 .into_iter()
                 .map(TimelineEntry::Comment)
                 .collect()
-        })
+        });
+        entries.retain(TimelineEntry::is_visible);
+        entries
     }
 }
 
