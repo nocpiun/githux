@@ -46,12 +46,14 @@ pub struct FilesView {
     receiver: Option<Task<()>>,
     failure: Option<(u32, RepositoryError)>,
     diff_scroll: UniformListScrollHandle,
-    file_scroll: UniformListScrollHandle,
+    file_scroll: ScrollHandle,
     diff_motion: Motion<ScrollHandle>,
     file_motion: Motion<ScrollHandle>,
     file_bars: scroll::Bars,
     diff_bars: scroll::Bars,
     clock_origin: Instant,
+    #[cfg(test)]
+    clock_pinned: std::cell::Cell<Option<u64>>,
     diff: Diff,
     navigator: Navigator,
     body_width: Pixels,
@@ -60,9 +62,9 @@ pub struct FilesView {
 impl FilesView {
     pub fn new(session: FilesSession, executor: Arc<BackgroundExecutor>) -> Self {
         let diff_scroll = UniformListScrollHandle::new();
-        let file_scroll = UniformListScrollHandle::new();
+        let file_scroll = ScrollHandle::new();
         let diff_motion = Motion::new(diff_scroll.0.borrow().base_handle.clone());
-        let file_motion = Motion::new(file_scroll.0.borrow().base_handle.clone());
+        let file_motion = Motion::new(file_scroll.clone());
         Self {
             session,
             executor,
@@ -81,6 +83,8 @@ impl FilesView {
             file_bars: scroll::Bars::new(),
             diff_bars: scroll::Bars::new(),
             clock_origin: Instant::now(),
+            #[cfg(test)]
+            clock_pinned: std::cell::Cell::new(None),
             diff: Diff::new(),
             navigator: Navigator::new(),
             body_width: px(560.),
@@ -88,7 +92,17 @@ impl FilesView {
     }
 
     pub(super) fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(pinned) = self.clock_pinned.get() {
+            return pinned;
+        }
         self.clock_origin.elapsed().as_millis() as u64
+    }
+
+    /// Pins this view's motion clock so tests can step an animation without sleeping.
+    #[cfg(test)]
+    pub(super) fn pin_clock(&self, milliseconds: Option<u64>) {
+        self.clock_pinned.set(milliseconds);
     }
 
     // The offline preview reuses one entity while the Shell mounts one per PR.
@@ -267,6 +281,13 @@ impl Render for FilesView {
         let now = cx.background_executor().now();
         let now_ms = self.now_ms();
         let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+        let navigation = self.navigator.sample(now_ms, reduced);
+        if navigation.structural {
+            // A collapse settled at zero height; its rows can leave the list without moving the
+            // rows that follow, and the keyboard cursor stays on the folder it left from.
+            self.navigator
+                .rebuild_preserving_cursor(self.page.as_ref(), cx);
+        }
         let files_moving = self.file_motion.tick(now, reduced);
         let diff_moving = self.diff_motion.tick(now, reduced);
         let wrapped_moving = self.diff.wrapped_motion.tick(now, reduced);
@@ -290,6 +311,8 @@ impl Render for FilesView {
         if files_moving
             || diff_moving
             || wrapped_moving
+            || navigation.moving
+            || navigation.structural
             || self.file_bars.is_animating()
             || self.diff_bars.is_animating()
         {
@@ -315,10 +338,8 @@ impl Render for FilesView {
                         .icon(IconName::PanelLeft)
                         .size(ControlSize::Sm)
                         .variant(ButtonVariant::Ghost)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.navigator.shown = !view.navigator.shown;
-                            scroll::cancel_region(&mut view.file_bars, &view.file_motion);
-                            cx.notify();
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_navigator(window, cx);
                         })),
                     ),
                 );
@@ -510,6 +531,13 @@ impl Render for FilesView {
         } else {
             self.navigator.width.min(maximum)
         };
+        let openness = self.navigator.pane_openness();
+        let pane_visible = self.navigator.shown || openness > 0.0;
+        let stacked_height = if stacked && pane_visible {
+            Some(self.navigator.stacked_height(page))
+        } else {
+            None
+        };
         let mut body = div()
             .w_full()
             .flex_1()
@@ -519,23 +547,47 @@ impl Render for FilesView {
             .relative()
             .overflow_hidden()
             .when(stacked, |el| el.flex_col());
-        if self.navigator.shown {
+        if pane_visible {
             let navigator = self.navigator(navigator_width, window, cx);
             if stacked {
-                body = body.child(
-                    navigator
-                        .h(self.navigator.stacked_height())
-                        .max_h(gpui::relative(0.38))
-                        .border_b_1()
-                        .border_color(colors.border),
-                );
+                let content_height = stacked_height.unwrap_or_default();
+                let frame_height = px(f32::from(content_height) * openness);
+                let pane = div()
+                    .debug_selector(|| "pr-files-navigator".into())
+                    .w_full()
+                    .h(frame_height)
+                    .max_h(gpui::relative(0.38))
+                    .flex_none()
+                    .overflow_hidden()
+                    .bg(colors.surface)
+                    .border_b_1()
+                    .border_color(colors.border)
+                    // The inner navigator fills the capped frame so its list scrolls within the
+                    // visible pane instead of an oversized viewport clipped below it.
+                    .child(navigator.w(navigator_width).h_full());
+                body = body.child(pane);
             } else {
-                body = body.child(navigator.h_full());
+                let frame_width = px(f32::from(navigator_width) * openness);
+                let pane = div()
+                    .debug_selector(|| "pr-files-navigator".into())
+                    .h_full()
+                    .w(frame_width)
+                    .flex_none()
+                    .overflow_hidden()
+                    .bg(colors.surface)
+                    // While the sash is gone during a closing move, the pane's own edge keeps
+                    // the same hairline between the tree and the diff.
+                    .when(!self.navigator.shown, |el| {
+                        el.border_r_1().border_color(colors.border)
+                    })
+                    .child(navigator.w(navigator_width).h_full());
+                body = body.child(pane);
             }
         }
         body = body.child(self.render_diff(window, cx));
         if self.navigator.shown && !stacked {
-            body = body.child(self.sash(navigator_width, cx));
+            let frame_width = px(f32::from(navigator_width) * openness);
+            body = body.child(self.sash(frame_width, cx));
         }
         let entity = cx.entity().downgrade();
         root.child(body)
