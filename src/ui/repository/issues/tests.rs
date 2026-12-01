@@ -282,6 +282,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
                 number: 42,
                 title: "Cached issue".into(),
                 state_reason: None,
+                status: None,
                 metadata: Default::default(),
                 updated_at: "2026-11-01T12:00:00Z".into(),
             }],
@@ -290,6 +291,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
             tail: None,
             total_count: None,
             partial: false,
+            counts: Default::default(),
         }],
         None,
     )))
@@ -384,4 +386,82 @@ fn repository_issue_filter_and_account_changes_retire_previous_delivery(cx: &mut
     page.update_in(cx, |page, window, cx| page.drain(window, cx));
     assert!(closed.send(Ok(None)).is_err());
     page.read_with(cx, |page, _| assert!(page.issues.rows.is_empty()));
+}
+
+#[gpui::test]
+fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::PlanningStatusKind;
+
+    let (fixture, page, cx) = normal(cx);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-filter-open").is_some());
+    assert!(cx.debug_bounds("repository-issue-filter-active").is_some());
+    assert!(cx.debug_bounds("repository-issue-filter-closed").is_some());
+    assert!(cx.debug_bounds("repository-issue-count-open").is_some());
+    assert!(cx.debug_bounds("repository-issue-count-active").is_some());
+    assert!(cx.debug_bounds("repository-issue-count-closed").is_some());
+
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.issues.counts.open, Some(31));
+        assert_eq!(page.issues.counts.active, Some(3));
+        assert_eq!(page.issues.counts.closed, Some(2));
+        // Open list includes Todo, In progress, In review, Backlog, and old no-status issues.
+        assert_eq!(
+            page.issues.rows[0].status.as_ref().map(|s| s.kind()),
+            Some(PlanningStatusKind::Todo)
+        );
+        assert_eq!(
+            page.issues.rows[3].status.as_ref().map(|s| s.kind()),
+            Some(PlanningStatusKind::Backlog)
+        );
+        assert_eq!(page.issues.rows[4].status, None);
+    });
+
+    click(cx, "repository-issue-filter-active");
+    settle(&page, cx, |page| {
+        page.issues.filter == IssueFilter::Active && page.issues.loaded && !page.issues.busy()
+    });
+    assert_eq!(fixture.transport.count("RepositoryActiveIssueList"), 1);
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.issues
+                .rows
+                .iter()
+                .map(|row| row.number)
+                .collect::<Vec<_>>(),
+            vec![100, 99, 98]
+        );
+        assert_eq!(
+            page.issues
+                .rows
+                .iter()
+                .map(|row| row.status.as_ref().map(|s| s.kind()))
+                .collect::<Vec<_>>(),
+            vec![
+                Some(PlanningStatusKind::Todo),
+                Some(PlanningStatusKind::InProgress),
+                Some(PlanningStatusKind::InReview),
+            ]
+        );
+    });
+
+    click(cx, "repository-issue-filter-closed");
+    settle(&page, cx, |page| {
+        page.issues.filter == IssueFilter::Closed && page.issues.loaded && !page.issues.busy()
+    });
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.issues
+                .rows
+                .iter()
+                .map(|row| row.number)
+                .collect::<Vec<_>>(),
+            vec![42, 41]
+        );
+    });
 }

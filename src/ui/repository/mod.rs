@@ -197,6 +197,10 @@ pub enum PageAction {
         context: RepositoryReadContext,
         login: String,
     },
+    OpenWorkReference {
+        context: RepositoryReadContext,
+        locator: crate::domain::issue_detail::IssueLocator,
+    },
     /// An absolute `http(s)` URL the user pressed. The page never opens it.
     OpenExternal(String),
     /// A repository link that this page generation did not follow.
@@ -2965,6 +2969,15 @@ impl RepositoryPage {
                 self.select_file(&link.path, cx);
             }
             LinkTarget::Anchor { .. } | LinkTarget::Refused { .. } => {}
+            LinkTarget::WorkReference(locator) => {
+                if let Some(context) = self.context.clone() {
+                    self.emit(
+                        PageAction::OpenWorkReference { context, locator },
+                        window,
+                        cx,
+                    );
+                }
+            }
             LinkTarget::User { login } => {
                 // A README mention navigates through the same validated profile
                 // route as a work-item author.

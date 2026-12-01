@@ -415,6 +415,34 @@ fn a_mention_opens_the_real_user_target_and_keeps_its_text(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_markdown_work_reference_activates_by_keyboard(cx: &mut TestAppContext) {
+    let body = "See #610说的。";
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: body.into(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    frames(cx);
+    assert!(cx.debug_bounds("markdown-work-reference-#610").is_some());
+    reader.update_in(cx, |reader, window, cx| {
+        reader
+            .markdown()
+            .unwrap()
+            .update(cx, |document, cx| document.focus(window, cx));
+    });
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        reader.read_with(cx, |reader, _| reader.last_action().cloned()),
+        Some(ReaderAction::Link(LinkTarget::WorkReference(locator))) if locator.number() == 610
+    ));
+}
+
+#[gpui::test]
 fn a_dangerous_link_is_refused_without_opening_anything(cx: &mut TestAppContext) {
     let (harness, cx) = open(cx, fixtures::dangerous_link_only(), DocumentKind::Markdown);
     let block = cx

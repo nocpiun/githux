@@ -21,7 +21,8 @@ use crate::domain::{issue_detail::IssueLabel, reactions::Reactions};
 use crate::ui::{badge::Badge, reaction_chips, reader::ReaderView};
 
 pub(crate) use super::work_item_visuals::{
-    issue_state_chip, pull_request_state_chip, render_label_chip, render_state_chip,
+    issue_planning_status_chip, issue_state_chip, planning_status_chip, pull_request_state_chip,
+    render_label_chip, render_state_chip, state_chip_palette,
 };
 
 /// Render a wrapping label row for Issue and PR headers.

@@ -253,6 +253,7 @@ pub async fn fetch_repository_with_metadata(
                 id: raw.owner.id,
                 login: raw.owner.login,
                 avatar_url: raw.owner.avatar_url,
+                kind: Default::default(),
             },
             description: raw.description,
             visibility,

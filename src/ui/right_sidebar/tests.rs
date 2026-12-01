@@ -15,8 +15,8 @@ use crate::{
     ui::{
         Shell,
         geometry::{
-            RIGHT_SIDEBAR_DEFAULT_WIDTH, RIGHT_SIDEBAR_MIN_WIDTH, SIDEBAR_INDICATOR_WIDTH,
-            TAB_TOOLBAR_WIDTH,
+            ISLAND_BORDER_WIDTH, ISLAND_INSET, RIGHT_SIDEBAR_DEFAULT_WIDTH,
+            RIGHT_SIDEBAR_MIN_WIDTH, SIDEBAR_INDICATOR_WIDTH, TAB_TOOLBAR_WIDTH,
         },
         right_sidebar::RowFocusKey,
     },
@@ -192,12 +192,12 @@ fn production_route_tree_two_repos_standalone_children_reorder_collapse_switch_a
     let toggle_before = bounds("right-sidebar-toggle", cx);
     click("right-sidebar-toggle", cx);
     let toggle_after = bounds("right-sidebar-toggle", cx);
-    assert_eq!(
-        toggle_before, toggle_after,
-        "toggle button must never move when opening the right sidebar"
-    );
-
     let panel = bounds("right-sidebar", cx);
+    assert_eq!(
+        toggle_before.right() - toggle_after.right(),
+        panel.size.width
+    );
+    assert_eq!(toggle_before.top(), toggle_after.top());
     assert_eq!(panel.size.width, px(RIGHT_SIDEBAR_DEFAULT_WIDTH));
     assert!(cx.debug_bounds("right-sidebar-view-tree").is_some());
 
@@ -277,6 +277,7 @@ fn production_route_tree_two_repos_standalone_children_reorder_collapse_switch_a
         cx,
     );
     assert_eq!(indicator.size.width, px(SIDEBAR_INDICATOR_WIDTH));
+    assert_eq!(indicator.right(), panel.right());
 
     // Reorder atlas_issue before atlas_pr in the top strip -> tree child order follows!
     click("right-tree-chevron-studio/atlas", cx); // expand studio/atlas again
@@ -528,21 +529,81 @@ fn tab_focusing_an_offscreen_tree_row_scrolls_it_into_view(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn wide_pushes_narrow_880px_overlays_and_resize_width_persists_independently_of_left_sidebar(
+fn open_panel_sits_beside_the_whole_island_at_wide_and_minimum_window_widths(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = shell(cx);
+    set_reduced_motion(cx, true);
+
+    for width in [1280.0, 880.0] {
+        cx.simulate_resize(size(px(width), px(560.0)));
+        cx.run_until_parked();
+        for left_collapsed in [false, true] {
+            let shell_body = bounds("shell-body", cx);
+            let closed_island = bounds("island", cx);
+            let closed_strip = bounds("tab-strip", cx);
+            let closed_toolbar = bounds("tab-toolbar", cx);
+            let closed_page = bounds("island-scroll-region", cx);
+            assert_eq!(shell_body.right() - closed_island.right(), px(ISLAND_INSET));
+
+            click("right-sidebar-toggle", cx);
+            let panel = bounds("right-sidebar", cx);
+            let island = bounds("island", cx);
+            let sash = bounds("right-sidebar-resize", cx);
+            let active = view.read_with(cx, |shell, _| shell.workspace.active_id());
+            let marker = bounds(
+                selector(format!("right-tree-indicator-{}", active.get())),
+                cx,
+            );
+            assert_eq!(bounds("shell-body", cx), shell_body);
+            assert_eq!(panel.right(), shell_body.right());
+            assert_eq!(panel.left() - island.right(), px(ISLAND_INSET));
+            assert_eq!(panel.top(), island.top());
+            assert_eq!(sash.center().x, panel.left());
+            assert_eq!(sash.bottom(), island.bottom());
+            assert_eq!(marker.right(), panel.right());
+            assert_eq!(island.left(), closed_island.left());
+            assert_eq!(island.size.height, closed_island.size.height);
+            assert_eq!(closed_island.right() - island.right(), panel.size.width);
+            assert_eq!(
+                closed_strip.right() - bounds("tab-strip", cx).right(),
+                panel.size.width
+            );
+            assert_eq!(
+                closed_toolbar.right() - bounds("tab-toolbar", cx).right(),
+                panel.size.width
+            );
+            let page = bounds("island-scroll-region", cx);
+            assert_eq!(closed_page.size.width - page.size.width, panel.size.width);
+            assert_eq!(island.right() - page.right(), px(ISLAND_BORDER_WIDTH));
+            let expected_width = if width == 880.0 && !left_collapsed {
+                px(RIGHT_SIDEBAR_MIN_WIDTH)
+            } else {
+                px(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+            };
+            assert_eq!(panel.size.width, expected_width);
+
+            click("right-sidebar-toggle", cx);
+            assert_eq!(bounds("island", cx), closed_island);
+            assert!(cx.debug_bounds("right-sidebar").is_none());
+            assert!(cx.debug_bounds("right-sidebar-resize").is_none());
+            let former_sash = sash.center();
+            cx.simulate_click(former_sash, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!view.read_with(cx, |shell, _| shell.right_sidebar.dragging));
+            click("sidebar-toggle", cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn right_sash_resizes_the_island_and_keeps_remembered_width_when_window_narrows(
     cx: &mut TestAppContext,
 ) {
     let (_view, cx) = shell(cx);
     set_reduced_motion(cx, true);
-
-    // Wide 1280px window: opening right sidebar pushes page content.
     click("right-sidebar-toggle", cx);
-    let page_wide = bounds("island-scroll-region", cx);
-    let panel_wide = bounds("right-sidebar", cx);
-    assert!(
-        page_wide.right() <= panel_wide.left() + px(1.0),
-        "wide window must push content beside the right sidebar"
-    );
-    assert_eq!(panel_wide.size.width, px(RIGHT_SIDEBAR_DEFAULT_WIDTH));
+    let open_island = bounds("island", cx);
 
     // Drag the mirrored left-edge sash left by 50px to widen to 330px.
     let resize = bounds("right-sidebar-resize", cx);
@@ -565,6 +626,9 @@ fn wide_pushes_narrow_880px_overlays_and_resize_width_persists_independently_of_
         resized.size.width
     );
 
+    assert_eq!(open_island.right() - bounds("island", cx).right(), px(50.0));
+    assert_eq!(bounds("right-sidebar-resize", cx).center().x, end.x);
+
     // Close and reopen restores last adjusted width (330px).
     click("right-sidebar-toggle", cx);
     assert!(cx.debug_bounds("right-sidebar").is_none());
@@ -575,63 +639,25 @@ fn wide_pushes_narrow_880px_overlays_and_resize_width_persists_independently_of_
         "reopening restores last adjusted width"
     );
 
-    // Left sidebar collapse/expand is completely independent of right sidebar.
-    click("sidebar-toggle", cx);
-    assert!(
-        cx.debug_bounds("right-sidebar").is_some(),
-        "collapsing left sidebar must keep right sidebar open"
-    );
-    click("sidebar-toggle", cx);
-    assert!(cx.debug_bounds("right-sidebar").is_some());
-
-    // Narrow 880x560 window with expanded left sidebar: right sidebar overlays so page content
-    // keeps its full readable width (>= 600px).
     cx.simulate_resize(size(px(880.0), px(560.0)));
     cx.run_until_parked();
-    let page_narrow = bounds("island-scroll-region", cx);
-    let panel_narrow = bounds("right-sidebar", cx);
-    assert!(
-        page_narrow.size.width >= px(600.0),
-        "880px window must protect readable content width via overlay: got {:?}",
-        page_narrow.size.width
+    assert_eq!(
+        bounds("right-sidebar", cx).size.width,
+        px(RIGHT_SIDEBAR_MIN_WIDTH)
     );
-    assert!(
-        panel_narrow.left() < page_narrow.right(),
-        "narrow right sidebar overlays the trailing edge of content"
-    );
-    assert!(panel_narrow.size.width >= px(RIGHT_SIDEBAR_MIN_WIDTH));
 
-    // Clicking blank panel area in overlay mode must be occluded and must not click through to
-    // underlying page controls, while clicking a populated tree row still activates its tab.
-    let home = _view.read_with(cx, |shell, _| shell.workspace.active_id());
-    let repo_tab = open_route(
-        &_view,
-        Route::Repository {
-            namespace: "org".into(),
-            name: "occlude-check".into(),
-        },
-        cx,
-    );
+    // Collapsing and expanding the left rail rebudgets the open panel without toggling it.
+    click("sidebar-toggle", cx);
+    assert!(bounds("right-sidebar", cx).size.width > px(RIGHT_SIDEBAR_MIN_WIDTH));
+    click("sidebar-toggle", cx);
     assert_eq!(
-        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
-        repo_tab
+        bounds("right-sidebar", cx).size.width,
+        px(RIGHT_SIDEBAR_MIN_WIDTH)
     );
-    let panel_narrow = bounds("right-sidebar", cx);
-    let blank_point = point(panel_narrow.center().x, panel_narrow.bottom() - px(24.0));
-    cx.simulate_click(blank_point, Modifiers::none());
+
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
     cx.run_until_parked();
-    assert_eq!(
-        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
-        repo_tab,
-        "clicking blank area of the overlay panel must not navigate underlying content"
-    );
-    // Clicking a populated row inside the overlay panel still switches tabs.
-    click(selector(format!("right-tree-tab-{}", home.get())), cx);
-    assert_eq!(
-        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
-        home,
-        "clicking a populated row inside the overlay panel still activates it"
-    );
+    assert_eq!(bounds("right-sidebar", cx), reopened);
 }
 
 #[gpui::test]
@@ -642,6 +668,7 @@ fn rapid_open_close_animation_reverses_and_switching_accounts_isolates_tree(
     // Keep normal motion enabled to verify animation mid-flight and reversal.
     set_reduced_motion(cx, false);
 
+    let closed = bounds("island", cx);
     click("right-sidebar-toggle", cx);
     cx.background_executor
         .advance_clock(Duration::from_millis(80));
@@ -653,10 +680,20 @@ fn rapid_open_close_animation_reverses_and_switching_accounts_isolates_tree(
         "mid-animation width should be between 0 and default: {mid_width}"
     );
 
+    let mid = bounds("island", cx);
+    assert!((closed.right() - mid.right() - px(mid_width)).abs() <= px(1.0));
+
     // Rapidly toggle closed mid-flight: reverses smoothly from current width to 0.
     click("right-sidebar-toggle", cx);
+    assert_eq!(bounds("island", cx), mid);
     cx.background_executor
-        .advance_clock(Duration::from_millis(250));
+        .advance_clock(Duration::from_millis(50));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let reversing = bounds("island", cx);
+    assert!(mid.right() < reversing.right() && reversing.right() < closed.right());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert_eq!(

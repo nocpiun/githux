@@ -4,18 +4,18 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use ely_core::{
-    buttons::Button,
+    buttons::{Button, ButtonVariant},
     motion::Spinner,
-    primitives::{Icon, IconName},
-    theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, TextSize},
+    primitives::{FocusRing, Icon, IconName},
+    theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
 use crate::domain::error::GitHubError;
-use crate::domain::issue_detail::{IssueDetail, IssueDetailError};
+use crate::domain::issue_detail::{IssueDetail, IssueDetailError, TimelineReferenceTarget};
 use crate::ui::avatar::{AvatarShape, AvatarSlot};
 use crate::ui::compact_status;
 use crate::ui::detail_timeline::{TimelineNavigation, render_timeline, separator};
@@ -24,8 +24,8 @@ use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
 use crate::ui::tooltip::ui_tooltip;
 use crate::ui::work_item_chips::{
-    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_description, render_label_row,
-    render_state_chip, render_text_link,
+    DETAIL_COLUMN_MAX_WIDTH, issue_planning_status_chip, planning_status_chip, render_description,
+    render_label_row, render_state_chip, render_text_link, state_chip_palette,
 };
 
 use super::controller::CommentsRequestMode;
@@ -228,8 +228,41 @@ impl IssueDetailView {
             .text_color(colors.fg_subtle)
             .child(format!("#{}", issue.number));
 
-        let state_spec = issue_state_chip(&issue.state, issue.state_reason.as_ref());
-        let state_badge = render_state_chip(&state_spec, "issue-detail-state", cx);
+        let state_badge = self.render_status_control(issue, cx);
+        let duplicate_badge = issue.duplicate_of.as_ref().map(|target| {
+            let slug = target.display_slug(&issue.repository);
+            let label = format!("Duplicate of {slug}");
+            let ref_target = TimelineReferenceTarget {
+                owner: target.owner.clone(),
+                repository: target.repository.clone(),
+                number: target.number,
+                pull_request: false,
+            };
+            let ref_context = context.clone();
+            let weak_dup = cx.entity().downgrade();
+            div().text_size(text_sm).child(render_text_link(
+                "issue-detail-duplicate-of",
+                "issue-detail-duplicate-of",
+                label.clone(),
+                format!("Open duplicate target {slug}"),
+                colors.fg_muted,
+                colors.fg,
+                FontWeight::NORMAL,
+                Rc::new(move |window, cx| {
+                    let _ = weak_dup.update(cx, |view, cx| {
+                        view.emit(
+                            IssueDetailAction::Reference {
+                                context: ref_context.clone(),
+                                target: ref_target.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            ))
+        });
 
         let busy = self.controller.is_busy();
 
@@ -246,6 +279,7 @@ impl IssueDetailView {
                     .flex_wrap()
                     .gap_2()
                     .child(state_badge)
+                    .children(duplicate_badge)
                     .child(repo_link)
                     .child(number_badge),
             );
@@ -303,6 +337,36 @@ impl IssueDetailView {
             cx,
         );
 
+        let status_error = self
+            .controller
+            .status_mutation_error
+            .as_ref()
+            .map(|message| {
+                let weak = cx.entity().downgrade();
+                div()
+                    .debug_selector(|| "issue-detail-status-error".into())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(cx.theme().radius(Radius::Md))
+                    .border_1()
+                    .border_color(colors.danger)
+                    .text_size(cx.theme().text_size(TextSize::Xs))
+                    .text_color(colors.danger)
+                    .child(div().min_w_0().flex_1().child(message.clone()))
+                    .child(
+                        Button::new("issue-detail-status-error-dismiss", "Dismiss")
+                            .size(ControlSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| view.dismiss_status_error(cx));
+                            }),
+                    )
+            });
+
         let labels_row = render_label_row("issue-detail", &issue.labels, cx);
 
         // Issue Body (Markdown Flow or explicit "No description provided.")
@@ -344,6 +408,7 @@ impl IssueDetailView {
                             .border_b_1()
                             .border_color(colors.border)
                             .child(meta_row)
+                            .children(status_error)
                             .child(title)
                             .child(author_line)
                             .children(labels_row),
@@ -755,6 +820,287 @@ impl IssueDetailView {
             })
             .into_any_element()
     }
+
+    fn render_status_control(&self, issue: &IssueDetail, cx: &mut Context<Self>) -> AnyElement {
+        let state_spec = issue_planning_status_chip(
+            &issue.state,
+            issue.state_reason.as_ref(),
+            issue.status.as_ref(),
+        );
+        let Some(capabilities) = self
+            .controller
+            .status_capabilities
+            .as_ref()
+            .filter(|caps| caps.can_edit())
+        else {
+            return render_state_chip(&state_spec, "issue-detail-state", cx);
+        };
+
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let palette = state_chip_palette(state_spec.visual, &colors);
+        let height = theme.control_height(ControlSize::Sm) * 0.85;
+        let busy = self.controller.status_mutation_busy;
+        let leading = if busy {
+            Spinner::new("issue-detail-status-spinner")
+                .size(IconSize::Xs)
+                .into_any_element()
+        } else {
+            state_spec.glyph_with_color(IconSize::Xs, palette.ink)
+        };
+        let weak_click = cx.entity().downgrade();
+        let weak_key = cx.entity().downgrade();
+        let trigger = div()
+            .id("issue-detail-state")
+            .debug_selector(|| "issue-detail-state".into())
+            .role(Role::Button)
+            .aria_label(format!("{}. Change issue status", state_spec.aria_label))
+            .tab_index(0)
+            .when(!busy, |el| el.cursor_pointer())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(height)
+            .px_2p5()
+            .rounded_full()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.fill)
+            .focus_ring(cx)
+            .text_size(theme.text_size(TextSize::Xs))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.ink)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = weak_click.update(cx, |view, cx| view.toggle_status_menu(cx));
+            })
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if !event.is_held
+                    && event.keystroke.modifiers == Modifiers::none()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    cx.stop_propagation();
+                    let _ = weak_key.update(cx, |view, cx| view.toggle_status_menu(cx));
+                }
+            })
+            .child(leading)
+            .child(state_spec.label.clone())
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::Xs)
+                    .color(palette.ink),
+            );
+
+        let mut wrapper = div().relative().flex().flex_none().child(trigger);
+        if self.status_menu_open {
+            wrapper = wrapper.child(self.render_status_menu(issue, capabilities, cx));
+        }
+        wrapper.into_any_element()
+    }
+
+    fn render_status_menu(
+        &self,
+        issue: &IssueDetail,
+        capabilities: &crate::domain::issue_detail::IssueStatusCapabilities,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let radius = theme.radius(Radius::Md);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let busy = self.controller.status_mutation_busy;
+        let weak_esc = cx.entity().downgrade();
+
+        let panel_body: AnyElement = if let Some(prompt) = &self.duplicate_prompt {
+            let has_text = !prompt.input.read(cx).text().trim().is_empty();
+            let weak_back = cx.entity().downgrade();
+            let weak_submit = cx.entity().downgrade();
+            div()
+                .debug_selector(|| "issue-detail-duplicate-form".into())
+                .w(px(280.0))
+                .p_2p5()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child("Mark as duplicate of"),
+                )
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child("Enter an issue number like #123 or owner/repo#123."),
+                )
+                .child(prompt.input.clone())
+                .children(prompt.error.as_ref().map(|message| {
+                    div()
+                        .debug_selector(|| "issue-detail-duplicate-error".into())
+                        .text_size(text_xs)
+                        .text_color(colors.danger)
+                        .child(message.clone())
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            Button::new("issue-detail-duplicate-back", "Back")
+                                .size(ControlSize::Sm)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_back
+                                        .update(cx, |view, cx| view.cancel_duplicate_prompt(cx));
+                                }),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "issue-detail-duplicate-submit".into())
+                                .child(
+                                    Button::new(
+                                        "issue-detail-duplicate-submit",
+                                        "Mark as duplicate",
+                                    )
+                                    .size(ControlSize::Sm)
+                                    .disabled(!has_text || busy)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = weak_submit.update(cx, |view, cx| {
+                                                view.submit_duplicate_prompt(cx)
+                                            });
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(220.0))
+                .py_1()
+                .flex()
+                .flex_col()
+                .children(capabilities.available_statuses.iter().map(|option| {
+                    let selected = option.matches_current(issue.status.as_ref());
+                    let selectable = !busy
+                        && capabilities.can_select(&issue.state, issue.status.as_ref(), option);
+                    let spec = planning_status_chip(option, None, None);
+                    let selector = format!(
+                        "issue-detail-status-option-{}",
+                        status_option_slug(&option.name)
+                    );
+                    let option_click = option.clone();
+                    let option_key = option.clone();
+                    let weak_click = cx.entity().downgrade();
+                    let weak_key = cx.entity().downgrade();
+                    let mut row = div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .role(Role::MenuItem)
+                        .aria_label(option.name.clone())
+                        .px_2()
+                        .py_1p5()
+                        .mx_1()
+                        .rounded(theme.radius(Radius::Sm))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(text_sm)
+                        .text_color(if selectable {
+                            colors.fg
+                        } else {
+                            colors.fg_subtle
+                        })
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(selected.then(|| {
+                                    Icon::new(IconName::Check)
+                                        .size(IconSize::Xs)
+                                        .color(colors.fg_muted)
+                                })),
+                        )
+                        .child(spec.glyph(IconSize::Sm, &colors))
+                        .child(div().min_w_0().truncate().child(option.name.clone()));
+                    if selectable {
+                        row = row
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .focus_ring(cx)
+                            .hover(|style| style.bg(colors.hover))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let option = option_click.clone();
+                                let _ = weak_click.update(cx, |view, cx| {
+                                    view.select_status_option(option, window, cx)
+                                });
+                            })
+                            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                if !event.is_held
+                                    && event.keystroke.modifiers == Modifiers::none()
+                                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                {
+                                    cx.stop_propagation();
+                                    let option = option_key.clone();
+                                    let _ = weak_key.update(cx, |view, cx| {
+                                        view.select_status_option(option, window, cx)
+                                    });
+                                }
+                            });
+                    } else {
+                        row = row.opacity(0.5).tooltip(ui_tooltip(
+                            "Requires permission to close or reopen this issue",
+                        ));
+                    }
+                    row
+                }))
+                .into_any_element()
+        };
+
+        gpui::deferred(
+            gpui::anchored().snap_to_window_with_margin(px(8.0)).child(
+                div()
+                    .id("issue-detail-status-menu")
+                    .debug_selector(|| "issue-detail-status-menu".into())
+                    .role(Role::Menu)
+                    .mt_1()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface)
+                    .shadow_md()
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        if !event.is_held
+                            && event.keystroke.modifiers == Modifiers::none()
+                            && event.keystroke.key == "escape"
+                        {
+                            cx.stop_propagation();
+                            let _ = weak_esc.update(cx, |view, cx| view.close_status_menu(cx));
+                        }
+                    })
+                    .child(panel_body),
+            ),
+        )
+        .into_any_element()
+    }
+}
+
+fn status_option_slug(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
 }
 
 pub(super) fn error_summary(error: &IssueDetailError) -> String {

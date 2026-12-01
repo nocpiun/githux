@@ -17,6 +17,7 @@ mod html;
 #[cfg(test)]
 mod html_tests;
 mod inline;
+mod picture;
 mod rhythm;
 
 pub use document::MarkdownView;

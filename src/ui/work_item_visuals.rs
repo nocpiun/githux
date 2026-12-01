@@ -5,12 +5,12 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, hsla, px, rgb,
+    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, hsla, point, px, rgb,
 };
 
 use crate::domain::{
-    issue_detail::{IssueState, IssueStateReason},
+    issue_detail::{IssueState, IssueStateReason, PlanningStatus, PlanningStatusKind},
     pr_conversation::State as PullRequestState,
 };
 use crate::ui::tooltip::ui_tooltip;
@@ -31,16 +31,182 @@ pub(crate) enum StateVisual {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StateChipSpec {
     pub icon: IconName,
+    /// Optional GitHub Issue planning status progress arc (`1` = Todo, `2` = In progress,
+    /// `3` = In review). When `Some`, the rendered glyph paints an outer circle with an inner
+    /// quarter/half/three-quarter arc instead of the fallback `IconName`.
+    pub progress_quarters: Option<u8>,
     pub label: SharedString,
     pub aria_label: SharedString,
     pub visual: StateVisual,
 }
 
 impl StateChipSpec {
-    pub(crate) fn glyph(&self, size: IconSize, colors: &ely_core::theme::Palette) -> Icon {
+    pub(crate) fn glyph(&self, size: IconSize, colors: &ely_core::theme::Palette) -> AnyElement {
+        self.glyph_with_color(size, state_ink(self.visual, colors))
+    }
+
+    pub(crate) fn glyph_with_color(&self, size: IconSize, color: Hsla) -> AnyElement {
+        if let Some(quarters) = self.progress_quarters {
+            return render_progress_ring(quarters, size, color);
+        }
         Icon::new(self.icon)
             .size(size)
-            .color(state_ink(self.visual, colors))
+            .color(color)
+            .into_any_element()
+    }
+}
+
+/// Paint GitHub's planning status ring icon: an outer circle plus an inner progress arc
+/// covering `quarters` quadrants clockwise from 12 o'clock (`1` = Todo, `2` = In progress,
+/// `3` = In review).
+pub(crate) fn render_progress_ring(quarters: u8, size: IconSize, color: Hsla) -> AnyElement {
+    let side = match size {
+        IconSize::Xs => px(12.0),
+        IconSize::Sm => px(16.0),
+        IconSize::Md => px(20.0),
+        IconSize::Lg => px(24.0),
+        IconSize::Xl => px(28.0),
+        IconSize::Xxl => px(32.0),
+    };
+    let quarters = quarters.clamp(1, 3);
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let diameter = bounds.size.width.min(bounds.size.height);
+            let center = bounds.center();
+            let stroke = (diameter * 0.115).max(px(1.2));
+            let outer_r = (diameter - stroke) * 0.44;
+            let inner_r = outer_r * 0.56;
+
+            let circle_steps = 28usize;
+            let mut outer = PathBuilder::stroke(stroke);
+            for step in 0..=circle_steps {
+                let angle = (step as f32 / circle_steps as f32) * std::f32::consts::TAU;
+                let pt = point(
+                    center.x + outer_r * angle.cos(),
+                    center.y + outer_r * angle.sin(),
+                );
+                if step == 0 {
+                    outer.move_to(pt);
+                } else {
+                    outer.line_to(pt);
+                }
+            }
+            outer.close();
+            if let Ok(path) = outer.build() {
+                window.paint_path(path, color);
+            }
+
+            let sweep = (quarters as f32) * std::f32::consts::FRAC_PI_2;
+            let start = -std::f32::consts::FRAC_PI_2;
+            let arc_steps = (quarters as usize) * 8;
+            let mut inner = PathBuilder::stroke((stroke * 1.15).max(px(1.35)));
+            for step in 0..=arc_steps {
+                let angle = start + (step as f32 / arc_steps as f32) * sweep;
+                let pt = point(
+                    center.x + inner_r * angle.cos(),
+                    center.y + inner_r * angle.sin(),
+                );
+                if step == 0 {
+                    inner.move_to(pt);
+                } else {
+                    inner.line_to(pt);
+                }
+            }
+            if let Ok(path) = inner.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .flex_none()
+    .w(side)
+    .h(side)
+    .into_any_element()
+}
+
+/// Map a GitHub Issue's planning status (when present) or its fallback state + state reason
+/// to an accessible state chip.
+pub(crate) fn issue_planning_status_chip(
+    state: &IssueState,
+    reason: Option<&IssueStateReason>,
+    status: Option<&PlanningStatus>,
+) -> StateChipSpec {
+    if let Some(status) = status {
+        return planning_status_chip(status, Some(state), reason);
+    }
+    issue_state_chip(state, reason)
+}
+
+/// Map one GitHub Issue planning status option to its visual chip specification.
+pub(crate) fn planning_status_chip(
+    status: &PlanningStatus,
+    fallback_state: Option<&IssueState>,
+    fallback_reason: Option<&IssueStateReason>,
+) -> StateChipSpec {
+    let trimmed = status.name.trim();
+    let label = if trimmed.is_empty() {
+        "Unknown".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let aria_label: SharedString = format!("Issue status: {label}").into();
+    match status.kind() {
+        PlanningStatusKind::Backlog => StateChipSpec {
+            icon: IconName::CircleDot,
+            progress_quarters: None,
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::Open,
+        },
+        PlanningStatusKind::Todo => StateChipSpec {
+            icon: IconName::CircleDot,
+            progress_quarters: Some(1),
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::Open,
+        },
+        PlanningStatusKind::InProgress => StateChipSpec {
+            icon: IconName::CircleDot,
+            progress_quarters: Some(2),
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::Open,
+        },
+        PlanningStatusKind::InReview => StateChipSpec {
+            icon: IconName::CircleDot,
+            progress_quarters: Some(3),
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::Open,
+        },
+        PlanningStatusKind::Done => StateChipSpec {
+            icon: IconName::CircleCheck,
+            progress_quarters: None,
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::Completed,
+        },
+        PlanningStatusKind::NotPlanned | PlanningStatusKind::Duplicate => StateChipSpec {
+            icon: IconName::Ban,
+            progress_quarters: None,
+            label: label.into(),
+            aria_label,
+            visual: StateVisual::NotPlanned,
+        },
+        PlanningStatusKind::Other => {
+            let fallback = fallback_state.map(|state| issue_state_chip(state, fallback_reason));
+            StateChipSpec {
+                icon: fallback
+                    .as_ref()
+                    .map_or(IconName::CircleHelp, |spec| spec.icon),
+                progress_quarters: None,
+                label: label.into(),
+                aria_label,
+                visual: fallback
+                    .as_ref()
+                    .map_or(StateVisual::Unknown, |spec| spec.visual),
+            }
+        }
     }
 }
 
@@ -54,30 +220,35 @@ pub(crate) fn issue_state_chip(
     match (state, reason) {
         (IssueState::Open, _) => StateChipSpec {
             icon: IconName::CircleDot,
+            progress_quarters: None,
             label: "Open".into(),
             aria_label: "Issue status: Open".into(),
             visual: StateVisual::Open,
         },
         (IssueState::Closed, Some(IssueStateReason::Completed)) => StateChipSpec {
             icon: IconName::CircleCheck,
+            progress_quarters: None,
             label: "Closed · Completed".into(),
             aria_label: "Issue status: Closed as completed".into(),
             visual: StateVisual::Completed,
         },
         (IssueState::Closed, Some(IssueStateReason::NotPlanned)) => StateChipSpec {
             icon: IconName::Ban,
+            progress_quarters: None,
             label: "Closed · Not planned".into(),
             aria_label: "Issue status: Closed as not planned".into(),
             visual: StateVisual::NotPlanned,
         },
         (IssueState::Closed, Some(IssueStateReason::Duplicate)) => StateChipSpec {
             icon: IconName::Ban,
+            progress_quarters: None,
             label: "Closed · Duplicate".into(),
             aria_label: "Issue status: Closed as duplicate".into(),
             visual: StateVisual::NotPlanned,
         },
         (IssueState::Closed, _) => StateChipSpec {
             icon: IconName::CircleX,
+            progress_quarters: None,
             label: "Closed".into(),
             aria_label: "Issue status: Closed".into(),
             visual: StateVisual::Unknown,
@@ -91,6 +262,7 @@ pub(crate) fn issue_state_chip(
             };
             StateChipSpec {
                 icon: IconName::CircleHelp,
+                progress_quarters: None,
                 aria_label: format!("Issue status: {label}").into(),
                 label: label.into(),
                 visual: StateVisual::Unknown,
@@ -106,30 +278,35 @@ pub(crate) fn pull_request_state_chip(state: PullRequestState, draft: bool) -> S
     match state {
         PullRequestState::Open if draft => StateChipSpec {
             icon: IconName::GitPullRequestDraft,
+            progress_quarters: None,
             label: "Draft".into(),
             aria_label: "Pull request status: Draft".into(),
             visual: StateVisual::Draft,
         },
         PullRequestState::Open => StateChipSpec {
             icon: IconName::GitPullRequest,
+            progress_quarters: None,
             label: "Open".into(),
             aria_label: "Pull request status: Open".into(),
             visual: StateVisual::Open,
         },
         PullRequestState::Merged => StateChipSpec {
             icon: IconName::GitMerge,
+            progress_quarters: None,
             label: "Merged".into(),
             aria_label: "Pull request status: Merged".into(),
             visual: StateVisual::Merged,
         },
         PullRequestState::Closed => StateChipSpec {
             icon: IconName::GitPullRequestClosed,
+            progress_quarters: None,
             label: "Closed".into(),
             aria_label: "Pull request status: Closed".into(),
             visual: StateVisual::Closed,
         },
         PullRequestState::Unknown => StateChipSpec {
             icon: IconName::CircleHelp,
+            progress_quarters: None,
             label: "Unknown".into(),
             aria_label: "Pull request status: Unknown".into(),
             visual: StateVisual::Unknown,
@@ -248,7 +425,7 @@ pub(crate) fn render_state_chip(
         .text_size(theme.text_size(TextSize::Xs))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.ink)
-        .child(Icon::new(spec.icon).size(IconSize::Xs).color(palette.ink))
+        .child(spec.glyph_with_color(IconSize::Xs, palette.ink))
         .child(spec.label.clone())
         .into_any_element()
 }
@@ -367,10 +544,11 @@ pub(crate) fn render_label_chip(
         .max_w(px(240.0))
         .overflow_hidden()
         .h(height)
-        // 0.5rem plus 2 logical px per side at the app's 16px rem: GitHub's badge text sits
-        // too close to the pill edge without the extra breathing room. Height, border and
-        // truncation are unchanged, so the larger inset only widens the pill.
-        .px_2p5()
+        // 6 logical px per side: the shared list/detail pill keeps its height, border and
+        // truncation, so this inset only decides how much room the label text gets. It is
+        // deliberately narrower than the earlier 10px, which left visible slack around
+        // short labels such as `dev` and `enhancement`.
+        .px(px(6.0))
         .rounded_full()
         .border_1()
         .border_color(palette.border)
@@ -429,11 +607,11 @@ mod tests {
     use super::*;
     use ely_core::theme::Palette;
 
-    /// Owner item 13: the shared detail pill gains 2 logical px of side padding without changing
-    /// its height. The chip is rendered through the production builder; the measurement compares
+    /// The shared detail pill keeps its 6 logical px side inset without changing its height.
+    /// The chip is rendered through the production builder; the measurement compares
     /// its real bounds with the shaped label width from the same text system.
     #[gpui::test]
-    fn detail_label_chip_keeps_its_height_and_gains_two_side_pixels(cx: &mut gpui::TestAppContext) {
+    fn detail_label_chip_keeps_its_height_and_uses_six_side_pixels(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             ely_core::init_for_tests(cx);
             // The chip text is measured with the bundled families, so they must be registered in
@@ -499,11 +677,11 @@ mod tests {
             "pill height must stay {expected_height:?}, got {:?}",
             chip.size.height
         );
-        // 1px border per side, then the widened 0.625rem (10px) padding: 8px + 2px.
+        // 1px border per side, then the 6 logical px padding: half the earlier 10px inset.
         let padding = (chip.size.width - shaped - gpui::px(2.0)) / 2.0;
         assert!(
-            (padding - gpui::px(10.0)).abs() <= gpui::px(0.5),
-            "detail pill side padding must be 10 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+            (padding - gpui::px(6.0)).abs() <= gpui::px(0.5),
+            "detail pill side padding must be 6 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
         );
     }
 
@@ -532,6 +710,81 @@ mod tests {
         assert_eq!(unknown.icon, IconName::CircleHelp);
         assert_eq!(unknown.label, "archived");
         assert_eq!(empty_unknown.label, "Unknown");
+    }
+
+    #[test]
+    fn issue_planning_status_chips_cover_all_seven_statuses_and_fallback_no_status() {
+        use crate::domain::issue_detail::{PlanningStatus, PlanningStatusCategory};
+
+        let make = |name: &str, category: &str| PlanningStatus {
+            id: Some(format!("IS_{name}")),
+            rest_id: None,
+            name: name.into(),
+            category: PlanningStatusCategory::parse(category),
+        };
+        let backlog =
+            issue_planning_status_chip(&IssueState::Open, None, Some(&make("Backlog", "backlog")));
+        assert_eq!(backlog.icon, IconName::CircleDot);
+        assert_eq!(backlog.progress_quarters, None);
+        assert_eq!(backlog.visual, StateVisual::Open);
+        assert_eq!(backlog.label, "Backlog");
+
+        let todo =
+            issue_planning_status_chip(&IssueState::Open, None, Some(&make("Todo", "planned")));
+        assert_eq!(todo.progress_quarters, Some(1));
+        assert_eq!(todo.visual, StateVisual::Open);
+        assert_eq!(todo.label, "Todo");
+
+        let in_progress = issue_planning_status_chip(
+            &IssueState::Open,
+            None,
+            Some(&make("In progress", "started")),
+        );
+        assert_eq!(in_progress.progress_quarters, Some(2));
+        assert_eq!(in_progress.visual, StateVisual::Open);
+        assert_eq!(in_progress.label, "In progress");
+
+        let in_review = issue_planning_status_chip(
+            &IssueState::Open,
+            None,
+            Some(&make("In review", "started")),
+        );
+        assert_eq!(in_review.progress_quarters, Some(3));
+        assert_eq!(in_review.visual, StateVisual::Open);
+        assert_eq!(in_review.label, "In review");
+
+        let done = issue_planning_status_chip(
+            &IssueState::Closed,
+            Some(&IssueStateReason::Completed),
+            Some(&make("Done", "completed")),
+        );
+        assert_eq!(done.icon, IconName::CircleCheck);
+        assert_eq!(done.progress_quarters, None);
+        assert_eq!(done.visual, StateVisual::Completed);
+        assert_eq!(done.label, "Done");
+
+        let not_planned = issue_planning_status_chip(
+            &IssueState::Closed,
+            Some(&IssueStateReason::NotPlanned),
+            Some(&make("Not planned", "not_planned")),
+        );
+        assert_eq!(not_planned.icon, IconName::Ban);
+        assert_eq!(not_planned.visual, StateVisual::NotPlanned);
+        assert_eq!(not_planned.label, "Not planned");
+
+        let duplicate = issue_planning_status_chip(
+            &IssueState::Closed,
+            Some(&IssueStateReason::Duplicate),
+            Some(&make("Duplicate", "duplicate")),
+        );
+        assert_eq!(duplicate.icon, IconName::Ban);
+        assert_eq!(duplicate.visual, StateVisual::NotPlanned);
+        assert_eq!(duplicate.label, "Duplicate");
+
+        // Old no-status issues fall back cleanly to Open / Closed.
+        let legacy_open = issue_planning_status_chip(&IssueState::Open, None, None);
+        assert_eq!(legacy_open.label, "Open");
+        assert_eq!(legacy_open.progress_quarters, None);
     }
 
     #[test]

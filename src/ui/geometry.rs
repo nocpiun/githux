@@ -137,10 +137,8 @@ pub const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// Widest user-resizable width of the right workspace sidebar.
 pub const RIGHT_SIDEBAR_MAX_WIDTH: f32 = 420.0;
 
-/// Minimum readable content width preserved inside the island when the right sidebar pushes
-/// content. Below `RIGHT_SIDEBAR_CONTENT_MIN_WIDTH + RIGHT_SIDEBAR_MIN_WIDTH` the right sidebar
-/// overlays the content's trailing edge so Home/Feed and Repository readers stay readable at the
-/// 880px minimum window width.
+/// Preferred island content width when budgeting the right sidebar. At narrow window widths
+/// the right sidebar can reach its minimum while the island yields the remaining space.
 pub const RIGHT_SIDEBAR_CONTENT_MIN_WIDTH: f32 = 540.0;
 
 /// Height of the right sidebar's icon-only view switcher header.

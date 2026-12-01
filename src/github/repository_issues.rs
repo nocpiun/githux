@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::auth::token::Pat;
 use crate::domain::{
     error::{GitHubError, RateLimitKind, RetryAfter},
+    issue_detail::{PlanningStatus, PlanningStatusCategory},
     profile::{GraphqlErrorKind, ProfileError},
     repository::{RepositoryError, RepositoryIdentity},
     work_item::{RowAuthor, RowLabel, RowMetadata},
@@ -22,6 +23,7 @@ use crate::github::{
 use crate::network::cancel::CancellationToken;
 
 const PER_PAGE: usize = 30;
+const SEARCH_RESULT_CAP: u64 = 1_000;
 const PREVIOUS_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
@@ -32,7 +34,7 @@ const PREVIOUS_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: 
     }
   }
 }";
-const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
+const PREVIOUS_METADATA_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, first: $first, after: $after) {
@@ -46,8 +48,7 @@ const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, 
     }
   }
 }";
-
-const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String) {
+const PREVIOUS_BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, last: $last, before: $before) {
@@ -61,11 +62,97 @@ const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: 
     }
   }
 }";
+const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String, $activeQuery: String!) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    openIssues: issues(states: [OPEN]) { totalCount }
+    closedIssues: issues(states: [CLOSED]) { totalCount }
+    issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, first: $first, after: $after) {
+      nodes {
+        number title state updatedAt stateReason
+        status { id name category { key } }
+        author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
+      pageInfo { hasNextPage endCursor }
+      totalCount
+    }
+  }
+  activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, first: 0) {
+    issueCount
+  }
+}";
+
+const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String, $activeQuery: String!) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    openIssues: issues(states: [OPEN]) { totalCount }
+    closedIssues: issues(states: [CLOSED]) { totalCount }
+    issues(states: $states, orderBy: {field: CREATED_AT, direction: DESC}, last: $last, before: $before) {
+      nodes {
+        number title state updatedAt stateReason
+        status { id name category { key } }
+        author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
+      pageInfo { hasPreviousPage startCursor }
+      totalCount
+    }
+  }
+  activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, first: 0) {
+    issueCount
+  }
+}";
+
+const ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    openIssues: issues(states: [OPEN]) { totalCount }
+    closedIssues: issues(states: [CLOSED]) { totalCount }
+  }
+  activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, first: $first, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on Issue {
+        number title state updatedAt stateReason
+        status { id name category { key } }
+        author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
+    }
+  }
+}";
+
+const BACKWARD_ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $last: Int!, $before: String) {
+  repository(owner: $owner, name: $name) {
+    fullDatabaseId
+    openIssues: issues(states: [OPEN]) { totalCount }
+    closedIssues: issues(states: [CLOSED]) { totalCount }
+  }
+  activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, last: $last, before: $before) {
+    issueCount
+    pageInfo { hasPreviousPage startCursor }
+    nodes {
+      ... on Issue {
+        number title state updatedAt stateReason
+        status { id name category { key } }
+        author { login }
+        labels(first: 3) { nodes { name color } totalCount }
+        comments { totalCount }
+      }
+    }
+  }
+}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IssueFilter {
     #[default]
     Open,
+    Active,
     Closed,
 }
 
@@ -73,16 +160,66 @@ impl IssueFilter {
     pub(crate) fn value(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Active => "active",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::Active => "Active",
+            Self::Closed => "Closed",
+        }
+    }
+
+    pub(crate) fn state_label(self) -> &'static str {
+        match self {
+            Self::Open | Self::Active => "open",
             Self::Closed => "closed",
         }
     }
 
     fn state(self) -> &'static str {
         match self {
-            Self::Open => "OPEN",
+            Self::Open | Self::Active => "OPEN",
             Self::Closed => "CLOSED",
         }
     }
+}
+
+/// Counts for the repository Issues filter tabs (`Open`, `Active`, `Closed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IssueFilterCounts {
+    pub open: Option<u64>,
+    pub active: Option<u64>,
+    pub closed: Option<u64>,
+}
+
+impl IssueFilterCounts {
+    pub(crate) fn for_filter(self, filter: IssueFilter) -> Option<u64> {
+        match filter {
+            IssueFilter::Open => self.open,
+            IssueFilter::Active => self.active,
+            IssueFilter::Closed => self.closed,
+        }
+    }
+
+    pub(crate) fn merge(self, newer: Self) -> Self {
+        Self {
+            open: newer.open.or(self.open),
+            active: newer.active.or(self.active),
+            closed: newer.closed.or(self.closed),
+        }
+    }
+}
+
+pub(crate) fn active_search_query(repository: &RepositoryIdentity) -> String {
+    format!(
+        "repo:{}/{} is:issue is:open (status:Todo OR status:\"In progress\" OR status:\"In review\") sort:created-desc",
+        repository.locator().owner(),
+        repository.locator().name(),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +268,8 @@ pub(crate) struct IssueRow {
     pub updated_at: String,
     #[serde(default)]
     pub state_reason: Option<String>,
+    #[serde(skip)]
+    pub status: Option<PlanningStatus>,
     #[serde(flatten)]
     pub metadata: RowMetadata,
 }
@@ -143,18 +282,23 @@ pub(crate) struct IssuePage {
     pub tail: Option<IssueCursor>,
     pub partial: bool,
     pub total_count: Option<u64>,
+    pub counts: IssueFilterCounts,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Response {
     repository: Option<Repository>,
+    active_issues: Option<SearchConnection>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Repository {
     full_database_id: String,
-    issues: Connection,
+    open_issues: Option<Count>,
+    closed_issues: Option<Count>,
+    issues: Option<Connection>,
 }
 
 #[derive(Deserialize)]
@@ -166,10 +310,48 @@ struct Connection {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchConnection {
+    issue_count: u64,
+    #[serde(default)]
+    nodes: Vec<Option<Node>>,
+    page_info: Option<PageInfo>,
+}
+
+#[derive(Deserialize)]
+struct RawPlanningStatusCategory {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct RawPlanningStatus {
+    id: Option<String>,
+    name: String,
+    category: RawPlanningStatusCategory,
+}
+
+impl RawPlanningStatus {
+    fn into_domain(self) -> Option<PlanningStatus> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        Some(PlanningStatus {
+            id: self.id.filter(|id| !id.trim().is_empty()),
+            rest_id: None,
+            name,
+            category: PlanningStatusCategory::parse(&self.category.key),
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct Node {
     state: String,
     #[serde(rename = "stateReason")]
     state_reason: Option<String>,
+    #[serde(default)]
+    status: Option<RawPlanningStatus>,
     author: Option<RowAuthor>,
     labels: Option<Labels>,
     comments: Option<Count>,
@@ -207,7 +389,21 @@ pub(crate) async fn fetch(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
-    fetch_projection(client, token, repository, filter, cursor, QUERY, cancel).await
+    if filter == IssueFilter::Active {
+        return fetch_active(client, token, repository, cursor, cancel).await;
+    }
+    fetch_projection(
+        client,
+        token,
+        repository,
+        filter,
+        cursor,
+        QUERY,
+        BACKWARD_QUERY,
+        true,
+        cancel,
+    )
+    .await
 }
 
 pub(crate) async fn replay_previous(
@@ -218,25 +414,127 @@ pub(crate) async fn replay_previous(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
-    fetch_projection(
+    if filter == IssueFilter::Active {
+        return Err(GitHubError::Network {
+            message: "no legacy projection for active issue filter".into(),
+        }
+        .into());
+    }
+    let result = fetch_projection(
         client,
         token,
         repository,
         filter,
         cursor,
-        PREVIOUS_QUERY,
-        cancel,
+        PREVIOUS_METADATA_QUERY,
+        PREVIOUS_BACKWARD_QUERY,
+        false,
+        cancel.clone(),
     )
-    .await
+    .await;
+    if matches!(
+        &result,
+        Err(RepositoryError::GitHub(GitHubError::Network { .. }))
+    ) {
+        return fetch_projection(
+            client,
+            token,
+            repository,
+            filter,
+            cursor,
+            PREVIOUS_QUERY,
+            PREVIOUS_BACKWARD_QUERY,
+            false,
+            cancel,
+        )
+        .await;
+    }
+    result
 }
 
+fn map_graphql_error(errors: &[crate::domain::profile::ProfileGraphqlError]) -> RepositoryError {
+    let first = &errors[0];
+    let error = errors
+        .iter()
+        .find(|error| {
+            matches!(
+                error.kind,
+                GraphqlErrorKind::Unauthorized
+                    | GraphqlErrorKind::Forbidden
+                    | GraphqlErrorKind::NotFound
+                    | GraphqlErrorKind::SsoRequired { .. }
+            )
+        })
+        .unwrap_or(first);
+    match &error.kind {
+        GraphqlErrorKind::Unauthorized => GitHubError::Unauthorized.into(),
+        GraphqlErrorKind::Forbidden => GitHubError::Forbidden.into(),
+        GraphqlErrorKind::NotFound => GitHubError::NotFound.into(),
+        GraphqlErrorKind::SsoRequired { authorization_url } => GitHubError::SsoRequired {
+            authorization_url: authorization_url.clone(),
+        }
+        .into(),
+        GraphqlErrorKind::RateLimitPrimary | GraphqlErrorKind::RateLimitSecondary => {
+            GitHubError::RateLimited {
+                retry: RetryAfter {
+                    kind: if error.kind == GraphqlErrorKind::RateLimitPrimary {
+                        RateLimitKind::Primary
+                    } else {
+                        RateLimitKind::Secondary
+                    },
+                    seconds: None,
+                },
+            }
+            .into()
+        }
+        GraphqlErrorKind::Unknown => invalid_response("incomplete issues connection response"),
+    }
+}
+
+fn decode_rows(
+    nodes: impl IntoIterator<Item = Node>,
+    filter: IssueFilter,
+) -> Result<Vec<IssueRow>, RepositoryError> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for node in nodes {
+        let status = node.status.and_then(RawPlanningStatus::into_domain);
+        if node.row.number == 0 || node.state != filter.state() {
+            return Err(invalid_response("invalid repository issue number or state"));
+        }
+        if filter == IssueFilter::Active && !status.as_ref().is_some_and(PlanningStatus::is_active)
+        {
+            return Err(invalid_response("non-active issue in active issue list"));
+        }
+        if seen.insert(node.row.number) {
+            let mut row = node.row;
+            row.state_reason = node.state_reason;
+            row.status = status;
+            row.metadata = RowMetadata {
+                author: node.author,
+                comments: node.comments.and_then(|count| count.total_count),
+                label_count: node.labels.as_ref().and_then(|labels| labels.total_count),
+                labels: node
+                    .labels
+                    .and_then(|labels| labels.nodes)
+                    .map(|labels| labels.into_iter().flatten().collect()),
+            };
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_projection(
     client: &GitHubClient,
     token: &Pat,
     repository: &RepositoryIdentity,
     filter: IssueFilter,
     cursor: Option<&IssueCursor>,
-    projection: &str,
+    forward_projection: &str,
+    backward_projection: &str,
+    include_active_query: bool,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
     let endpoint = &client.config().base_url;
@@ -264,14 +562,17 @@ async fn fetch_projection(
         "name": repository.locator().name(),
         "states": [filter.state()],
     });
+    if include_active_query {
+        variables["activeQuery"] = json!(active_search_query(repository));
+    }
     let projection = if backward {
         variables["last"] = json!(size);
         variables["before"] = json!(before);
-        BACKWARD_QUERY
+        backward_projection
     } else {
         variables["first"] = json!(size);
         variables["after"] = json!(after);
-        projection
+        forward_projection
     };
     let outcome = run_query(
         client,
@@ -293,89 +594,211 @@ async fn fetch_projection(
         }
         _ => invalid_response("invalid issues connection response"),
     })?;
-    if let Some(first) = outcome.errors.first() {
-        let error = outcome
-            .errors
-            .iter()
-            .find(|error| {
-                matches!(
-                    error.kind,
-                    GraphqlErrorKind::Unauthorized
-                        | GraphqlErrorKind::Forbidden
-                        | GraphqlErrorKind::NotFound
-                        | GraphqlErrorKind::SsoRequired { .. }
-                )
-            })
-            .unwrap_or(first);
-        return Err(match &error.kind {
-            GraphqlErrorKind::Unauthorized => GitHubError::Unauthorized.into(),
-            GraphqlErrorKind::Forbidden => GitHubError::Forbidden.into(),
-            GraphqlErrorKind::NotFound => GitHubError::NotFound.into(),
-            GraphqlErrorKind::SsoRequired { authorization_url } => GitHubError::SsoRequired {
-                authorization_url: authorization_url.clone(),
-            }
-            .into(),
-            GraphqlErrorKind::RateLimitPrimary | GraphqlErrorKind::RateLimitSecondary => {
-                GitHubError::RateLimited {
-                    retry: RetryAfter {
-                        kind: if error.kind == GraphqlErrorKind::RateLimitPrimary {
-                            RateLimitKind::Primary
-                        } else {
-                            RateLimitKind::Secondary
-                        },
-                        seconds: None,
-                    },
-                }
-                .into()
-            }
-            GraphqlErrorKind::Unknown => invalid_response("incomplete issues connection response"),
-        });
+    let active_count_errored = outcome
+        .errors
+        .iter()
+        .any(|error| error.path.first().map(String::as_str) == Some("activeIssues"));
+    let blocking_errors: Vec<_> = outcome
+        .errors
+        .iter()
+        .filter(|error| error.path.first().map(String::as_str) != Some("activeIssues"))
+        .cloned()
+        .collect();
+    if !blocking_errors.is_empty() {
+        return Err(map_graphql_error(&blocking_errors));
     }
-    let Response { repository: result } = serde_json::from_value(outcome.data.unwrap_or_default())
+    let Response {
+        repository: result,
+        active_issues,
+    } = serde_json::from_value(outcome.data.unwrap_or_default())
         .map_err(|_| invalid_response("invalid issues connection response"))?;
     let result = result.ok_or(GitHubError::NotFound)?;
-    if result.full_database_id.parse::<u64>() != Ok(repository.id())
-        || result.issues.nodes.len() > size
-    {
+    let issues = result
+        .issues
+        .ok_or_else(|| invalid_response("missing repository issues connection"))?;
+    if result.full_database_id.parse::<u64>() != Ok(repository.id()) || issues.nodes.len() > size {
         return Err(invalid_response(
             "invalid issues connection identity or size",
         ));
     }
-    if expected_count.is_some_and(|expected| expected != result.issues.total_count)
-        || (backward && result.issues.nodes.len() != size)
+    if expected_count.is_some_and(|expected| expected != issues.total_count)
+        || (backward && issues.nodes.len() != size)
     {
         return Err(RepositoryError::InvalidInput {
             field: "changed issue count",
         });
     }
-    let mut rows = Vec::new();
-    let mut seen = HashSet::new();
-    for node in result.issues.nodes {
-        if node.row.number == 0 || node.state != filter.state() {
-            return Err(invalid_response("invalid repository issue number or state"));
-        }
-        if seen.insert(node.row.number) {
-            let mut row = node.row;
-            row.state_reason = node.state_reason;
-            row.metadata = RowMetadata {
-                author: node.author,
-                comments: node.comments.and_then(|count| count.total_count),
-                label_count: node.labels.as_ref().and_then(|labels| labels.total_count),
-                labels: node
-                    .labels
-                    .and_then(|labels| labels.nodes)
-                    .map(|labels| labels.into_iter().flatten().collect()),
-            };
-            rows.push(row);
-        }
-    }
-    if result.issues.total_count < rows.len() as u64
-        || (cursor.is_none() && rows.is_empty() && result.issues.total_count != 0)
+    let rows = decode_rows(issues.nodes, filter)?;
+    if issues.total_count < rows.len() as u64
+        || (cursor.is_none() && rows.is_empty() && issues.total_count != 0)
     {
         return Err(invalid_response("inconsistent issues connection count"));
     }
-    let info = result.issues.page_info;
-    let total = result.issues.total_count;
+    let total = issues.total_count;
+    let counts = IssueFilterCounts {
+        open: result
+            .open_issues
+            .and_then(|count| count.total_count)
+            .or_else(|| (filter == IssueFilter::Open).then_some(total)),
+        active: (!active_count_errored)
+            .then(|| active_issues.map(|search| search.issue_count))
+            .flatten(),
+        closed: result
+            .closed_issues
+            .and_then(|count| count.total_count)
+            .or_else(|| (filter == IssueFilter::Closed).then_some(total)),
+    };
+    build_page(
+        repository,
+        filter,
+        endpoint,
+        cursor,
+        backward,
+        after,
+        before,
+        rows,
+        issues.page_info,
+        total,
+        counts,
+        true,
+    )
+}
+
+async fn fetch_active(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryIdentity,
+    cursor: Option<&IssueCursor>,
+    cancel: CancellationToken,
+) -> Result<IssuePage, RepositoryError> {
+    let endpoint = &client.config().base_url;
+    if cursor.is_some_and(|cursor| {
+        cursor.repository != *repository
+            || cursor.filter != IssueFilter::Active
+            || cursor.endpoint != *endpoint
+    }) {
+        return Err(RepositoryError::InvalidInput {
+            field: "issue cursor identity",
+        });
+    }
+    let (after, before, expected_count, size) = match cursor.map(IssueCursor::position) {
+        Some(IssuePosition::After(after)) => (Some(after.as_str()), None, None, PER_PAGE),
+        Some(IssuePosition::Before { cursor, count }) => {
+            (None, Some(cursor.as_str()), Some(*count), PER_PAGE)
+        }
+        Some(IssuePosition::Tail(count)) => {
+            let size = ((*count - 1) % PER_PAGE as u64 + 1) as usize;
+            (None, None, Some(*count), size)
+        }
+        None => (None, None, None, PER_PAGE),
+    };
+    let backward = cursor.is_some_and(IssueCursor::is_backward);
+    let mut variables = json!({
+        "owner": repository.locator().owner(),
+        "name": repository.locator().name(),
+        "activeQuery": active_search_query(repository),
+    });
+    let projection = if backward {
+        variables["last"] = json!(size);
+        variables["before"] = json!(before);
+        BACKWARD_ACTIVE_QUERY
+    } else {
+        variables["first"] = json!(size);
+        variables["after"] = json!(after);
+        ACTIVE_QUERY
+    };
+    let outcome = run_query(
+        client,
+        token,
+        projection,
+        &variables,
+        &ProfileLimits {
+            response_bytes: 256 * 1024,
+            ..Default::default()
+        },
+        cancel,
+    )
+    .await
+    .map_err(|error| match error {
+        ProfileError::GitHub(error) => error.into(),
+        ProfileError::LimitExceeded { limit, .. } => GitHubError::ResponseTooLarge { limit }.into(),
+        ProfileError::RedirectNotFollowed { status } => {
+            GitHubError::UnexpectedStatus { status }.into()
+        }
+        _ => invalid_response("invalid active issues response"),
+    })?;
+    if !outcome.errors.is_empty() {
+        return Err(map_graphql_error(&outcome.errors));
+    }
+    let Response {
+        repository: result,
+        active_issues,
+    } = serde_json::from_value(outcome.data.unwrap_or_default())
+        .map_err(|_| invalid_response("invalid active issues response"))?;
+    let result = result.ok_or(GitHubError::NotFound)?;
+    if result.full_database_id.parse::<u64>() != Ok(repository.id()) {
+        return Err(invalid_response(
+            "invalid active issues repository identity",
+        ));
+    }
+    let active = active_issues.ok_or_else(|| invalid_response("missing active issues search"))?;
+    let page_info = active
+        .page_info
+        .ok_or_else(|| invalid_response("missing active issues pageInfo"))?;
+    let nodes: Vec<Node> = active.nodes.into_iter().flatten().collect();
+    if nodes.len() > size {
+        return Err(invalid_response("invalid active issues page size"));
+    }
+    if expected_count.is_some_and(|expected| expected != active.issue_count)
+        || (backward && nodes.len() != size)
+    {
+        return Err(RepositoryError::InvalidInput {
+            field: "changed issue count",
+        });
+    }
+    let rows = decode_rows(nodes, IssueFilter::Active)?;
+    if active.issue_count < rows.len() as u64
+        || (cursor.is_none() && rows.is_empty() && active.issue_count != 0)
+    {
+        return Err(invalid_response("inconsistent active issues count"));
+    }
+    let total = active.issue_count;
+    let counts = IssueFilterCounts {
+        open: result.open_issues.and_then(|count| count.total_count),
+        active: Some(total),
+        closed: result.closed_issues.and_then(|count| count.total_count),
+    };
+    build_page(
+        repository,
+        IssueFilter::Active,
+        endpoint,
+        cursor,
+        backward,
+        after,
+        before,
+        rows,
+        page_info,
+        total,
+        counts,
+        total <= SEARCH_RESULT_CAP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_page(
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+    endpoint: &str,
+    cursor: Option<&IssueCursor>,
+    backward: bool,
+    after: Option<&str>,
+    before: Option<&str>,
+    rows: Vec<IssueRow>,
+    info: PageInfo,
+    total: u64,
+    counts: IssueFilterCounts,
+    allow_tail: bool,
+) -> Result<IssuePage, RepositoryError> {
     let page = cursor.map_or(1, IssueCursor::page);
     let has_next = if backward {
         false
@@ -391,7 +814,7 @@ async fn fetch_projection(
         Some(IssueCursor {
             repository: repository.clone(),
             filter,
-            endpoint: endpoint.clone(),
+            endpoint: endpoint.to_string(),
             position: IssuePosition::After(after),
             page: page
                 .checked_add(1)
@@ -426,7 +849,7 @@ async fn fetch_projection(
     };
     let tail = next
         .as_ref()
-        .filter(|_| cursor.is_none())
+        .filter(|_| cursor.is_none() && allow_tail)
         .and_then(|cursor| {
             let last = usize::try_from(total.div_ceil(PER_PAGE as u64)).ok()?;
             (last >= 2).then(|| cursor.at(last, IssuePosition::Tail(total)))
@@ -438,6 +861,7 @@ async fn fetch_projection(
         tail,
         partial: false,
         total_count: Some(total),
+        counts,
     })
 }
 

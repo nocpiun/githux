@@ -296,7 +296,11 @@ impl Transport for IssueDetailPreviewTransport {
                     {
                         return Ok(json_ok(json!([
                             {"event":"commented","id":9504,"user":{"login":"alice"},"body":"Thanks for checking both routes.","created_at":"2026-11-16T12:00:00Z","reactions":{"+1":2,"rocket":13}},
-                            {"event":"merged","id":9505,"actor":{"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"}
+                            {"event":"closed","id":9506,"actor":{"id":1,"login":"octocat"},"created_at":"2026-11-16T12:10:00Z"},
+                            {"event":"reopened","id":9507,"actor":{"id":1,"login":"octocat"},"created_at":"2026-11-16T12:15:00Z"},
+                            {"event":"merged","id":9505,"actor":{"id":1,"login":"octocat"},"created_at":"2026-11-16T13:00:00Z","commit_id":commit_fixture::SHA},
+                            {"event":"closed","id":9508,"actor":{"id":1,"login":"octocat"},"created_at":"2026-11-16T13:00:00Z"},
+                            {"event":"head_ref_deleted","id":9509,"actor":{"id":1,"login":"octocat"},"created_at":"2026-11-16T13:02:00Z"}
                         ])));
                     }
                     let mut response = json_ok(json!([

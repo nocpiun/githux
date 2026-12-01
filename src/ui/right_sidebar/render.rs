@@ -17,9 +17,9 @@ use gpui::{
 use crate::{
     ui::{
         geometry::{
-            RIGHT_SIDEBAR_CHILD_INDENT, RIGHT_SIDEBAR_HEADER_HEIGHT, RIGHT_SIDEBAR_PADDING,
-            RIGHT_SIDEBAR_RESIZE_HIT_WIDTH, RIGHT_SIDEBAR_ROW_HEIGHT, RIGHT_SIDEBAR_SASH_WIDTH,
-            SIDEBAR_INDICATOR_HEIGHT_RATIO, SIDEBAR_INDICATOR_MAX_HEIGHT,
+            ISLAND_INSET, RIGHT_SIDEBAR_CHILD_INDENT, RIGHT_SIDEBAR_HEADER_HEIGHT,
+            RIGHT_SIDEBAR_PADDING, RIGHT_SIDEBAR_RESIZE_HIT_WIDTH, RIGHT_SIDEBAR_ROW_HEIGHT,
+            RIGHT_SIDEBAR_SASH_WIDTH, SIDEBAR_INDICATOR_HEIGHT_RATIO, SIDEBAR_INDICATOR_MAX_HEIGHT,
             SIDEBAR_INDICATOR_MIN_HEIGHT, SIDEBAR_INDICATOR_RADIUS, SIDEBAR_INDICATOR_WIDTH,
             TAB_CLOSE_SIZE,
         },
@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    RightSidebarDrag, RightSidebarState,
+    RightSidebarDrag,
     active::{LayerStyle, RowSelection},
 };
 
@@ -102,13 +102,11 @@ impl crate::ui::Shell {
     /// hidden hit/focus targets).
     pub(crate) fn right_sidebar_elements(
         &mut self,
-        island_inner_width: f32,
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
-    ) -> Option<(AnyElement, AnyElement)> {
+    ) -> Option<(AnyElement, Option<AnyElement>)> {
         if !self.right_sidebar.is_rendered() {
             self.right_sidebar_resize_band = None;
-            self.right_sidebar_panel_right = None;
             return None;
         }
 
@@ -213,7 +211,6 @@ impl crate::ui::Shell {
             }
         }
 
-        let overlay = RightSidebarState::is_overlay(island_inner_width);
         let frame_width = self.right_sidebar.frame_width;
         let sash_opacity = self.right_sidebar.sash();
 
@@ -499,18 +496,8 @@ impl crate::ui::Shell {
             ))
             .child(scrollbar);
 
-        let panel_shell = if overlay {
-            crate::ui::elevation::attach(div(), cx)
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .occlude()
-        } else {
-            div().flex_none()
-        };
-
-        let panel = panel_shell
+        let panel = div()
+            .flex_none()
             .id("right-sidebar-panel")
             .debug_selector(|| "right-sidebar".to_string())
             .track_focus(&self.right_sidebar_panel_focus)
@@ -520,16 +507,17 @@ impl crate::ui::Shell {
             .h_full()
             .min_h_0()
             .overflow_hidden()
-            .bg(colors.surface)
-            .border_l_1()
-            .border_color(colors.border)
             .child(header)
             .child(section_label)
             .child(tree_viewport)
             .into_any_element();
 
-        // Mirrored left-edge round resize sash positioned at the panel's left border inside
-        // `island-body`.
+        // Keep the sash centered on the panel's left edge. During opening it needs enough
+        // panel width to fit inside the client area, and during closing it cannot start a drag.
+        if !self.right_sidebar.open || frame_width < RIGHT_SIDEBAR_RESIZE_HIT_WIDTH / 2.0 {
+            self.right_sidebar_resize_band = None;
+            return Some((panel, None));
+        }
         let band_bounds = cx.entity();
         let drag_entity = cx.entity();
         let resize_handle = div()
@@ -537,10 +525,8 @@ impl crate::ui::Shell {
             .debug_selector(|| "right-sidebar-resize".to_string())
             .absolute()
             .top_0()
-            .bottom_0()
-            .right(px(
-                (frame_width - RIGHT_SIDEBAR_RESIZE_HIT_WIDTH / 2.0).max(0.0)
-            ))
+            .bottom(px(ISLAND_INSET))
+            .right(px(frame_width - RIGHT_SIDEBAR_RESIZE_HIT_WIDTH / 2.0))
             .w(px(RIGHT_SIDEBAR_RESIZE_HIT_WIDTH))
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
@@ -561,8 +547,6 @@ impl crate::ui::Shell {
                     move |bounds, _, cx| {
                         band_bounds.update(cx, |shell, _| {
                             shell.right_sidebar_resize_band = Some(bounds);
-                            shell.right_sidebar_panel_right =
-                                Some(bounds.center().x + px(frame_width));
                         });
                     },
                     |_, _, _, _| {},
@@ -589,18 +573,15 @@ impl crate::ui::Shell {
                     let now = cx.background_executor().now();
                     let reduced = cx.theme().reduced_motion || cx.reduce_motion();
                     drag_entity.update(cx, |shell, cx| {
-                        let panel_right = shell
-                            .right_sidebar_panel_right
-                            .map(f32::from)
-                            .unwrap_or(press + shell.right_sidebar.frame_width);
-                        let island_w = shell.island_inner_width(window);
+                        let panel_right = f32::from(window.viewport_size().width);
+                        let available = shell.unpartitioned_island_inner_width(window);
                         shell
                             .right_sidebar
                             .begin_resize(press, panel_right, now, reduced);
                         shell.right_sidebar.resize_pointer_at(
                             pointer_now,
                             panel_right,
-                            island_w,
+                            available,
                             true,
                             now,
                             reduced,
@@ -614,7 +595,7 @@ impl crate::ui::Shell {
             )
             .into_any_element();
 
-        Some((panel, resize_handle))
+        Some((panel, Some(resize_handle)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +623,7 @@ impl crate::ui::Shell {
                 Icon::new(visual.icon)
                     .size(IconSize::Xs)
                     .color(if active { fg } else { muted })
+                    .into_any_element()
             },
             |status| status.glyph(IconSize::Xs, &colors),
         );
@@ -773,14 +755,14 @@ impl crate::ui::Shell {
                     div()
                         .debug_selector(move || format!("right-tree-indicator-{}", id.get()))
                         .absolute()
-                        .left_0()
+                        .right_0()
                         .top(px(
                             (RIGHT_SIDEBAR_ROW_HEIGHT - visual.indicator_height) / 2.0
                         ))
                         .w(px(SIDEBAR_INDICATOR_WIDTH))
                         .h(px(visual.indicator_height))
-                        .rounded_tr(px(SIDEBAR_INDICATOR_RADIUS))
-                        .rounded_br(px(SIDEBAR_INDICATOR_RADIUS))
+                        .rounded_tl(px(SIDEBAR_INDICATOR_RADIUS))
+                        .rounded_bl(px(SIDEBAR_INDICATOR_RADIUS))
                         .bg(fg),
                 )
             })
@@ -980,12 +962,12 @@ impl crate::ui::Shell {
                                 format!("right-tree-indicator-{}", repo_tab_id.get())
                             })
                             .absolute()
-                            .left_0()
+                            .right_0()
                             .top(px((RIGHT_SIDEBAR_ROW_HEIGHT - indicator_height) / 2.0))
                             .w(px(SIDEBAR_INDICATOR_WIDTH))
                             .h(px(indicator_height))
-                            .rounded_tr(px(SIDEBAR_INDICATOR_RADIUS))
-                            .rounded_br(px(SIDEBAR_INDICATOR_RADIUS))
+                            .rounded_tl(px(SIDEBAR_INDICATOR_RADIUS))
+                            .rounded_bl(px(SIDEBAR_INDICATOR_RADIUS))
                             .bg(fg),
                     )
                 })

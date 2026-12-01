@@ -1,13 +1,51 @@
 use super::{
-    CachedPageReadSession, CollectionGeneration, PageCacheError, PageReadMode, PageValue,
+    CachedPageReadSession, CollectionGeneration, PageCacheError, PageReadMode, PageValue, VERSION,
     metadata_feed_collection,
 };
 use crate::data::Scoped;
 use crate::domain::error::GitHubError;
 use crate::domain::repository::{RepositoryError, RepositoryIdentity};
+use crate::github::GitHubConfig;
 use crate::github::repository_issues::{IssueCursor, IssueFilter, IssuePage, IssuePosition};
 use crate::network::cancel::CancellationToken;
-use crate::storage::cache::{AccessEvent, CacheError};
+use crate::storage::cache::{AccessEvent, CacheError, CacheKey};
+
+/// Build all first-page `repository-issues` cache keys (`open`, `active`, `closed`, complete
+/// and partial) for one repository so a confirmed Issue status write invalidates stale lists.
+pub(crate) fn repository_issues_first_page_keys(
+    repository_id: u64,
+    owner: &str,
+    name: &str,
+    login: &str,
+    config: &GitHubConfig,
+) -> Vec<CacheKey> {
+    let mut keys = Vec::new();
+    for filter in [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed] {
+        let parameters = serde_json::json!([owner, name, filter.value()]);
+        for partial in [false, true] {
+            let request = serde_json::json!({
+                "login": login,
+                "parameters": parameters,
+                "base": config.base_url,
+                "accept": config.accept,
+                "api": config.api_version,
+                "partial": partial,
+            })
+            .to_string();
+            if let Ok(key) = CacheKey::mutable(
+                Some(repository_id),
+                true,
+                "repository-issues",
+                &request,
+                "page-response-set-v1",
+                VERSION,
+            ) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
 
 #[cfg(test)]
 mod tests;

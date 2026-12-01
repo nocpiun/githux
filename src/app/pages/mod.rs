@@ -12,6 +12,9 @@ mod profile;
 mod pull_request;
 mod work_items;
 
+use crate::data::RepositoryReadContext;
+use crate::domain::issue_detail::IssueLocator;
+
 pub use home::HomePage;
 pub use issue_detail::IssueDetailPage;
 pub use notifications::NotificationsPage;
@@ -48,13 +51,17 @@ impl MountedPage {
         &self,
         cx: &'a App,
     ) -> Option<(&'a str, crate::ui::work_item_visuals::StateChipSpec)> {
-        use crate::ui::work_item_visuals::{issue_state_chip, pull_request_state_chip};
+        use crate::ui::work_item_visuals::{issue_planning_status_chip, pull_request_state_chip};
         match self {
             Self::IssueDetail(page) => {
                 let issue = page.read(cx).summary(cx)?;
                 Some((
                     &issue.title,
-                    issue_state_chip(&issue.state, issue.state_reason.as_ref()),
+                    issue_planning_status_chip(
+                        &issue.state,
+                        issue.state_reason.as_ref(),
+                        issue.status.as_ref(),
+                    ),
                 ))
             }
             Self::PullRequest(page) => {
@@ -111,8 +118,15 @@ impl MountedPage {
 /// Navigation emitted by a page. Shell is the only writer of workspace routes.
 pub enum PageNavigation {
     Open(Route),
+    WorkReference {
+        context: RepositoryReadContext,
+        locator: IssueLocator,
+    },
     External(String),
-    CanonicalProfile { tab: TabId, login: String },
+    CanonicalProfile {
+        tab: TabId,
+        login: String,
+    },
 }
 
 impl PageNavigation {
@@ -258,6 +272,13 @@ pub fn repository_page(
                         cx,
                     );
                 }
+            }
+            PageAction::OpenWorkReference { context, locator } => {
+                navigation(
+                    PageNavigation::WorkReference { context, locator },
+                    window,
+                    cx,
+                );
             }
             PageAction::OpenIssue {
                 context,

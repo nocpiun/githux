@@ -356,6 +356,23 @@ impl RepositorySession {
         &self.service
     }
 
+    pub async fn work_item_kind(
+        &self,
+        locator: &crate::domain::issue_detail::IssueLocator,
+        cancel: CancellationToken,
+    ) -> Result<
+        crate::github::issue_detail::IssueResponse<crate::domain::work_item::WorkItemKind>,
+        crate::domain::issue_detail::IssueDetailError,
+    > {
+        let result = self
+            .read(cancel, async move |pat, cancel| {
+                github::issue_detail::fetch_work_item_kind(self.client(), &pat, locator, cancel)
+                    .await
+            })
+            .await?;
+        Ok(result.value)
+    }
+
     pub async fn repository(
         &self,
         locator: RepositoryLocator,
