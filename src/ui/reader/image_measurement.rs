@@ -5,23 +5,33 @@ use std::{cell::Cell, rc::Rc};
 pub(crate) type Visibility = Option<(Rc<std::cell::RefCell<ImageBoard>>, ImageKey)>;
 pub(crate) type PendingDemand = (ImageKey, ImageHints, usize);
 
-pub(crate) fn dimensions(width: u32, height: u32, hints: ImageHints) -> (f32, f32) {
+pub(crate) fn dimensions(width: u32, height: u32, hints: ImageHints, is_svg: bool) -> (f32, f32) {
     let width = width as f32;
     let height = (height as f32).max(1.0);
     let ratio = width / height;
-    let w = hints.width.map(|value| (value as f32).min(width).max(1.0));
-    let h = hints
-        .height
-        .map(|value| (value as f32).min(height).max(1.0));
+    let dimension = |value: u32, intrinsic: f32| {
+        if is_svg {
+            value as f32
+        } else {
+            (value as f32).min(intrinsic)
+        }
+        .max(1.0)
+    };
+    let w = hints.width.map(|value| dimension(value, width));
+    let h = hints.height.map(|value| dimension(value, height));
     match (w, h) {
         (Some(w), Some(h)) => (w, w / h),
         (Some(w), None) => (w, ratio),
         (None, Some(h)) => (h * ratio, ratio),
-        _ => (width, ratio),
+        _ => (width / hints.density.unwrap_or(1.0), ratio),
     }
 }
 
-pub(crate) fn measured(picture: AnyElement, visibility: Visibility, animate: bool) -> AnyElement {
+pub(crate) fn measured(
+    picture: AnyElement,
+    visibility: Visibility,
+    hints: ImageHints,
+) -> AnyElement {
     div()
         .max_w_full()
         .child(picture)
@@ -30,9 +40,9 @@ pub(crate) fn measured(picture: AnyElement, visibility: Visibility, animate: boo
                 for bounds in bounds {
                     board
                         .borrow_mut()
-                        .observe_bounds(key.clone(), bounds, ImageHints::default());
+                        .observe_bounds(key.clone(), bounds, hints);
                     let visible = window.content_mask().bounds.intersect(&bounds);
-                    if animate && visible.size.width > px(0.0) && visible.size.height > px(0.0) {
+                    if visible.size.width > px(0.0) && visible.size.height > px(0.0) {
                         board.borrow_mut().painted(key);
                     }
                 }
