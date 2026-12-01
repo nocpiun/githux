@@ -40,6 +40,19 @@ fn files_changed_shell_tabs_load_lazily_and_keep_diffs_scoped_to_the_pr(cx: &mut
     assert_eq!(transport.seen("/pulls/5/files?"), 1);
     assert!(cx.debug_bounds("pr-conversation-body").is_none());
 
+    // The mounted tree animates a folder disclosure: the child row is still painted right after
+    // the click, then leaves with its hit target once the disclosure settles. Expanding the same
+    // folder brings the row back without re-reading files.
+    let reads = transport.seen("/pulls/5/files?");
+    assert!(cx.debug_bounds("pr-file-3").is_some());
+    click(cx, "pr-dir-assets");
+    wait_for_gone(cx, "pr-file-3");
+    assert!(cx.debug_bounds("pr-dir-assets").is_some());
+    assert!(cx.debug_bounds("pr-file-0").is_some());
+    click(cx, "pr-dir-assets");
+    wait_for_bounds(cx, "pr-file-3");
+    assert_eq!(transport.seen("/pulls/5/files?"), reads);
+
     // The PNG fixture omits patch, as does the rename without text edits.
     for file in ["pr-file-3", "pr-file-5"] {
         click(cx, file);
