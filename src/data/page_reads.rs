@@ -74,6 +74,20 @@ impl AccountService {
 }
 
 impl PageReadSession {
+    pub(crate) async fn search(
+        &self,
+        category: github::search::Category,
+        query: &str,
+        page: u32,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<github::search::Page>, GitHubError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                github::search::fetch(&self.client, &pat, category, query, page, cancel).await
+            })
+            .await
+    }
+
     /// Independent OPEN connections at the current captured account context.
     pub async fn repository_counts(
         &self,

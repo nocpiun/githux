@@ -38,6 +38,7 @@ pub mod repository_extras;
 pub(crate) mod repository_issues;
 pub mod repository_pulls;
 pub mod revision;
+pub(crate) mod search;
 pub mod starring;
 pub mod tree;
 pub mod user;

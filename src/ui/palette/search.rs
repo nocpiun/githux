@@ -1,0 +1,250 @@
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Task};
+
+use crate::app::accounts::AccountServices;
+use crate::data::PageReadSession;
+use crate::domain::error::GitHubError;
+use crate::github::search::{Category, Hit, Page};
+use crate::network::cancel::{CancellationToken, CancellationTokenSource};
+
+const DEBOUNCE: Duration = Duration::from_millis(450);
+
+pub(in crate::ui) struct Search {
+    pub category: Option<Category>,
+    pub hits: Vec<Hit>,
+    pub next: Option<u32>,
+    pub incomplete: bool,
+    pub capped: bool,
+    pending: Option<Pending>,
+    failure: Option<(Option<u32>, String)>,
+    cooldowns: [Option<Instant>; 3],
+    services: Option<AccountServices>,
+    binding: Option<PageReadSession>,
+}
+
+struct Pending {
+    page: u32,
+    cancel: CancellationTokenSource,
+    _task: Task<()>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Search {
+    pub fn new(services: Option<AccountServices>) -> Self {
+        let binding = services.as_ref().and_then(|services| {
+            let binding = services.accounts().page_session().ok()?;
+            (services.account() == Some(&binding.context().auth().account)).then_some(binding)
+        });
+        Self {
+            category: None,
+            hits: Vec::new(),
+            next: None,
+            incomplete: false,
+            capped: false,
+            pending: None,
+            failure: None,
+            cooldowns: [None; 3],
+            services,
+            binding,
+        }
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.binding.as_ref().is_some_and(PageReadSession::verify)
+    }
+
+    pub fn retired(&self) -> bool {
+        self.binding.is_some() && !self.authorized()
+    }
+
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.hits.clear();
+        self.next = None;
+        self.incomplete = false;
+        self.capped = false;
+        self.failure = None;
+    }
+
+    pub fn page_action(&self) -> Option<(u32, &'static str)> {
+        if !self.authorized() {
+            return None;
+        }
+        if let Some(pending) = &self.pending {
+            return (pending.page > 1).then_some((pending.page, "Loading more results…"));
+        }
+        if let Some((page, _)) = self.failure {
+            return page.map(|page| (page, "Retry GitHub search"));
+        }
+        self.next.map(|page| (page, "Load more results"))
+    }
+
+    pub fn status(&self, query: &str) -> Option<&str> {
+        if self.category.is_none() {
+            return None;
+        }
+        if !self.authorized() {
+            return Some("Sign in with a valid GitHub account to search.");
+        }
+        if query.trim().is_empty() {
+            return Some("Enter a GitHub search query.");
+        }
+        if let Some(pending) = &self.pending {
+            return (pending.page == 1).then_some("Searching GitHub…");
+        }
+        if let Some((_, message)) = &self.failure {
+            return Some(message);
+        }
+        match (self.hits.is_empty(), self.incomplete, self.capped) {
+            (_, true, true) => Some("GitHub results are incomplete. Up to 1,000 can be loaded."),
+            (_, true, false) => Some("GitHub results are incomplete."),
+            (_, false, true) => Some("GitHub returns the first 1,000 results."),
+            (true, false, false) if self.category == Some(Category::Code) => {
+                Some("No results in GitHub’s code index.")
+            }
+            (true, false, false) => Some("No matching GitHub results."),
+            _ => None,
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        query: &str,
+        page: u32,
+        debounce: bool,
+        cx: &mut Context<super::super::Shell>,
+    ) {
+        let (Some(category), Some(services), Some(binding)) = (
+            self.category,
+            self.services.as_ref(),
+            self.binding.as_ref().filter(|binding| binding.verify()),
+        ) else {
+            return;
+        };
+        let query = query.trim();
+        if query.is_empty() || self.pending.is_some() {
+            return;
+        }
+        if let Some(remaining) = self.cooldowns[category.rate_bucket()]
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|remaining| !remaining.is_zero())
+        {
+            self.failure = Some((Some(page), rate_message(remaining.as_secs() + 1)));
+            return;
+        }
+
+        self.failure = None;
+        let query = query.to_owned();
+        let binding = binding.clone();
+        let executor = services.executor().handle();
+        let (token, cancel) = CancellationToken::new();
+        let task = cx.spawn(async move |weak, cx| {
+            if debounce {
+                cx.background_executor().timer(DEBOUNCE).await;
+            }
+            if token.is_cancelled() || !binding.verify() {
+                return;
+            }
+            let read = binding.clone();
+            let network_token = token.clone();
+            let submitted = executor.spawn(async move {
+                read.search(category, &query, page, network_token)
+                    .await
+                    .map(|reply| reply.value)
+            });
+            let result = match submitted {
+                Ok(job) => job.await.unwrap_or_else(|_| unavailable()),
+                Err(_) => unavailable(),
+            };
+            if token.is_cancelled() || !binding.verify() {
+                return;
+            }
+            let _ = weak.update(cx, |shell, cx| {
+                if let Some(session) = shell.palette.as_mut()
+                    && session.search.authorized()
+                {
+                    session.search.finish(category, page, result);
+                    cx.notify();
+                }
+            });
+        });
+        self.pending = Some(Pending {
+            page,
+            cancel,
+            _task: task,
+        });
+    }
+
+    fn finish(&mut self, category: Category, number: u32, result: Result<Page, GitHubError>) {
+        self.pending = None;
+        match result {
+            Ok(page) => {
+                for hit in page.hits {
+                    if !self.hits.iter().any(|seen| seen.target == hit.target) {
+                        self.hits.push(hit);
+                    }
+                }
+                self.next = page.next;
+                self.incomplete |= page.incomplete;
+                self.capped |= page.capped;
+            }
+            Err(error) => {
+                let access_denied = matches!(
+                    error,
+                    GitHubError::Unauthorized
+                        | GitHubError::Forbidden
+                        | GitHubError::SsoRequired { .. }
+                );
+                if access_denied {
+                    self.reset();
+                }
+                let retry_page = (!access_denied
+                    && !matches!(
+                        error,
+                        GitHubError::CredentialStore { .. }
+                            | GitHubError::ResponseTooLarge { .. }
+                            | GitHubError::UnexpectedStatus { status: 422 }
+                    ))
+                .then_some(number);
+                let message = match error {
+                    GitHubError::RateLimited { retry } => {
+                        let seconds = u64::from(retry.seconds.unwrap_or(60).max(1));
+                        self.cooldowns[category.rate_bucket()] =
+                            Some(Instant::now() + Duration::from_secs(seconds));
+                        rate_message(seconds)
+                    }
+                    GitHubError::Unauthorized | GitHubError::CredentialStore { .. } => {
+                        "GitHub sign-in needs attention.".into()
+                    }
+                    GitHubError::SsoRequired { .. } => {
+                        "Authorize this token for your organization’s GitHub SSO.".into()
+                    }
+                    GitHubError::Forbidden => "GitHub denied access to this search.".into(),
+                    GitHubError::Network { .. } | GitHubError::Timeout { .. } => {
+                        "Couldn’t reach GitHub. Check your connection and retry.".into()
+                    }
+                    GitHubError::UnexpectedStatus { status: 422 } => {
+                        "GitHub rejected this search. Check its terms, qualifiers, and repository access.".into()
+                    }
+                    GitHubError::ResponseTooLarge { .. } => "GitHub returned too much data. Narrow your search.".into(),
+                    _ => "Couldn’t load GitHub search results.".into(),
+                };
+                self.failure = Some((retry_page, message));
+            }
+        }
+    }
+}
+
+fn rate_message(seconds: u64) -> String {
+    format!("GitHub search rate limit reached. Retry in {seconds}s.")
+}
+
+fn unavailable() -> Result<Page, GitHubError> {
+    Err(GitHubError::UnexpectedStatus { status: 503 })
+}
