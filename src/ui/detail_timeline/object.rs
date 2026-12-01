@@ -105,19 +105,13 @@ pub(super) fn render(
             .child(div().child("to"))
             .child(emphasis(to, cx))
             .into_any_element(),
-        Some(Object::CommitReference { oid, url }) => div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children((event.kind != "referenced").then(|| div().child("via")))
-            .child(web_target(
-                &id,
-                oid.get(..7).unwrap_or(oid),
-                url.as_deref(),
-                navigate,
-                cx,
-            ))
-            .into_any_element(),
+        Some(Object::CommitReference { oid, url }) => web_target(
+            &id,
+            oid.get(..7).unwrap_or(oid),
+            url.as_deref(),
+            navigate,
+            cx,
+        ),
         None if matches!(event.kind.as_str(), "labeled" | "unlabeled") => {
             render_label_chip(id, event.detail.as_deref()?, None, None, cx)
         }

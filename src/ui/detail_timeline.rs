@@ -12,14 +12,14 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Rems,
+    SharedString, StatefulInteractiveElement, Styled, div, font, prelude::*, px, rems,
 };
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
 use crate::domain::issue_detail::{
     IssueAuthor, IssueStateReason, TimelineEntry, TimelineEvent, TimelineEventIdentity,
-    TimelineKey, TimelineReferenceTarget,
+    TimelineEventObject, TimelineKey, TimelineReferenceTarget,
 };
 
 use super::{
@@ -122,7 +122,46 @@ fn entry_state(entry: &TimelineEntry) -> StateVisual {
     }
 }
 
+fn word_space(text_size: Rems, cx: &App) -> Rems {
+    let text = cx.text_system();
+    let face = text.resolve_font(&font(cx.theme().font_family.clone()));
+    text.advance(face, text_size.to_pixels(px(16.)), ' ')
+        .map_or(rems(text_size.0 * 0.25), |advance| {
+            rems(advance.width / px(16.))
+        })
+}
+
+// GitHub puts the implicit close immediately after the merge, with the same
+// actor and timestamp. The close has no reason or commit reference of its own.
+fn is_implicit_merge_close(entry: &TimelineEntry, previous: &TimelineEntry) -> bool {
+    let (TimelineEntry::Event(close), TimelineEntry::Event(merge)) = (entry, previous) else {
+        return false;
+    };
+    if close.kind != "closed"
+        || merge.kind != "merged"
+        || close.state_reason.is_some()
+        || close.object.is_some()
+        || close.occurred_at.is_none()
+        || close.occurred_at != merge.occurred_at
+    {
+        return false;
+    }
+    match (close.actor.as_ref(), merge.actor.as_ref()) {
+        (Some(close), Some(merge)) => match (close.id, merge.id) {
+            (Some(close_id), Some(merge_id)) => close_id == merge_id,
+            (None, None) => close.login.eq_ignore_ascii_case(&merge.login),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn icon_node(selector: String, icon: IconName, palette: ChipPalette) -> AnyElement {
+    let glyph_size = if icon == IconName::GitCommitHorizontal {
+        IconSize::Md
+    } else {
+        IconSize::Xs
+    };
     div()
         .debug_selector(move || selector.clone())
         .size(px(EVENT_NODE_SIZE))
@@ -131,7 +170,7 @@ fn icon_node(selector: String, icon: IconName, palette: ChipPalette) -> AnyEleme
         .flex()
         .justify_center()
         .items_center()
-        .child(Icon::new(icon).size(IconSize::Xs).color(palette.ink))
+        .child(Icon::new(icon).size(glyph_size).color(palette.ink))
         .into_any_element()
 }
 
@@ -200,8 +239,21 @@ pub(super) fn render_timeline(
     let colors = cx.theme().colors.clone();
     let text_size = cx.theme().text_size(TextSize::Xs);
     let border = colors.border;
+    let word_space = word_space(text_size, cx);
+    // Work over the assembled pages so the same rule applies to continuations
+    // and to cached timelines. Rail geometry uses the resulting visible rows.
+    let entries = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let implicit_close =
+                prefix == "pr" && index > 0 && is_implicit_merge_close(entry, &entries[index - 1]);
+            (!implicit_close).then_some(entry)
+        })
+        .collect::<Vec<_>>();
     let rows = entries
         .iter()
+        .copied()
         .enumerate()
         .map(|(index, entry)| {
             let is_comment_card = entry_is_comment_card(entry);
@@ -268,7 +320,7 @@ pub(super) fn render_timeline(
                         event.kind,
                         identity_suffix(&event.identity)
                     );
-                    let (icon, action) = if cross_reference.is_some() {
+                    let (icon, mut action) = if cross_reference.is_some() {
                         let action = if prefix == "pr" {
                             "mentioned this pull request"
                         } else {
@@ -278,6 +330,14 @@ pub(super) fn render_timeline(
                     } else {
                         event_presentation(event)
                     };
+                    if event.kind != "referenced"
+                        && matches!(
+                            event.object.as_deref(),
+                            Some(TimelineEventObject::CommitReference { .. })
+                        )
+                    {
+                        action.push_str(" via");
+                    }
                     let node = icon_node(format!("{id}-circle"), icon, palette);
                     (
                         id,
@@ -293,8 +353,10 @@ pub(super) fn render_timeline(
             let timestamp = timestamp
                 .filter(|time| !time.trim().is_empty())
                 .map(|time| {
+                    let time_id = format!("{id}-time");
                     div()
-                        .id(SharedString::from(format!("{id}-time")))
+                        .id(SharedString::from(time_id.clone()))
+                        .debug_selector(move || time_id.clone())
                         .text_color(colors.fg_subtle)
                         .tooltip(ui_tooltip(time.to_owned()))
                         .child(relative_time::relative(Some(time), now))
@@ -328,7 +390,14 @@ pub(super) fn render_timeline(
             {
                 commit::render(&id, event, timestamp, avatars, cx)
             } else {
-                div()
+                let actor = author_link(&id, author, fallback, is_comment_card, &navigate, cx);
+                let action_id = format!("{id}-action");
+                let action = div()
+                    .debug_selector(move || action_id.clone())
+                    .max_w_full()
+                    .min_w_0()
+                    .child(action);
+                let line = div()
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -336,18 +405,24 @@ pub(super) fn render_timeline(
                     .gap_2()
                     .text_size(text_size)
                     .text_color(colors.fg_muted)
-                    .children(reference_avatar)
-                    .child(author_link(
-                        &id,
-                        author,
-                        fallback,
-                        is_comment_card,
-                        &navigate,
-                        cx,
-                    ))
-                    .child(div().max_w_full().min_w_0().child(action))
-                    .children(event_object)
-                    .children(timestamp)
+                    .children(reference_avatar);
+                let line = if is_comment_card {
+                    line.child(actor).child(action).children(event_object)
+                } else {
+                    line.child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .gap_x(word_space)
+                            .child(actor)
+                            .child(action)
+                            .children(event_object),
+                    )
+                };
+                line.children(timestamp)
             };
             let slot_id = format!("{id}-node");
             let line_id = format!("{id}-rail");
@@ -371,6 +446,7 @@ pub(super) fn render_timeline(
             // above them. Cards and the first row have their own segment above the circle.
             let next_compact_circle = entries
                 .get(index + 1)
+                .copied()
                 .filter(|next| entry_is_icon_circle(next) && !entry_is_comment_card(next));
             let next_gap = if next_compact_circle.is_some() {
                 EVENT_RAIL_GAP
