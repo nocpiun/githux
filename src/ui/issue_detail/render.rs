@@ -24,7 +24,7 @@ use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
 use crate::ui::tooltip::ui_tooltip;
 use crate::ui::work_item_chips::{
-    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_description, render_label_chip,
+    DETAIL_COLUMN_MAX_WIDTH, issue_state_chip, render_description, render_label_row,
     render_state_chip, render_text_link,
 };
 
@@ -303,25 +303,7 @@ impl IssueDetailView {
             cx,
         );
 
-        // Labels (when present)
-        let labels_row = (!issue.labels.is_empty()).then(|| {
-            let mut row = div()
-                .debug_selector(|| "issue-detail-labels".into())
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_1p5();
-            for (ix, label) in issue.labels.iter().enumerate() {
-                row = row.child(render_label_chip(
-                    SharedString::from(format!("issue-detail-label-{ix}")),
-                    &label.name,
-                    label.color.as_deref(),
-                    label.description.as_deref(),
-                    cx,
-                ));
-            }
-            row
-        });
+        let labels_row = render_label_row("issue-detail", &issue.labels, cx);
 
         // Issue Body (Markdown Flow or explicit "No description provided.")
         let body_section = render_description(

@@ -598,11 +598,11 @@ fn selected_home_row_has_no_edge_marker_and_label_pills_gain_two_side_pixels(
     assert_selection_fill_owns_left_edge(cx, row, active);
 
     let chip = bounds("home-item-row-0-label-0", cx);
-    assert_eq!(
-        chip.size.height,
-        px(17.0),
-        "the list pill keeps its existing height"
-    );
+    let height = cx.update(|window, cx| {
+        (cx.theme().control_height(ely_core::theme::ControlSize::Sm) * 0.78)
+            .to_pixels(window.rem_size())
+    });
+    assert!((chip.size.height - height).abs() <= px(0.5));
     let label = "enhancement";
     let shaped = cx.update(|window, cx| {
         let run = gpui::TextRun {
@@ -626,11 +626,11 @@ fn selected_home_row_has_no_edge_marker_and_label_pills_gain_two_side_pixels(
             )
             .width
     });
-    // 1px border on each side, then the 0.375rem (6px) side padding: 0.25rem before, plus 2px.
+    // 1px border on each side, then the shared 0.625rem (10px) side padding.
     let padding = (chip.size.width - shaped - px(2.0)) / 2.0;
     assert!(
-        (padding - px(6.0)).abs() <= px(0.5),
-        "label pill side padding must be 6 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+        (padding - px(10.0)).abs() <= px(0.5),
+        "label pill side padding must be 10 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
     );
     assert!(
         (chip.center().y - bounds("home-item-row-0", cx).center().y).abs() <= px(17.0),
