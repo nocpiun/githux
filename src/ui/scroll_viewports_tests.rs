@@ -335,6 +335,7 @@ fn production_scroll_viewports_keep_headers_first_rows_and_keyboard_reveal_insid
                         id: 1,
                         login: "owner".into(),
                         avatar_url: None,
+                        kind: Default::default(),
                     },
                     visibility: domain::RepoVisibility::Public,
                     fork: false,

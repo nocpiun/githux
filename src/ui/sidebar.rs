@@ -369,6 +369,13 @@ pub(super) struct RepoRowView<'a> {
     pub focus: &'a FocusHandle,
     pub frame: SidebarFrame,
     pub selection: RowSelection<'a>,
+    pub pin: Option<RepoPinView<'a>>,
+    pub run: Run,
+}
+
+pub(super) struct RepoPinView<'a> {
+    pub focus: &'a FocusHandle,
+    pub pinned: bool,
     pub run: Run,
 }
 
@@ -380,6 +387,7 @@ pub(super) fn repo_row(view: RepoRowView<'_>, cx: &App) -> AnyElement {
         focus,
         frame,
         selection,
+        pin,
         run,
     } = view;
     let theme = cx.theme();
@@ -391,8 +399,9 @@ pub(super) fn repo_row(view: RepoRowView<'_>, cx: &App) -> AnyElement {
     let height =
         SIDEBAR_RAIL_ITEM_SIZE + (REPO_ROW_HEIGHT - SIDEBAR_RAIL_ITEM_SIZE) * frame.expansion;
     let full_name = repo.full_name.clone();
+    let group = format!("repo-actions-{}", repo.id);
     let row = div()
-        .id(("repo-row", index))
+        .id(("repo-row", repo.id))
         .debug_selector(move || format!("repo-row-{index}"))
         .flex()
         .flex_none()
@@ -405,7 +414,12 @@ pub(super) fn repo_row(view: RepoRowView<'_>, cx: &App) -> AnyElement {
         .when(collapsed, |row| row.justify_center())
         .when(!collapsed, |row| {
             row.pl(px(3.0 + (REPO_LEFT_PADDING - 3.0) * frame.expansion))
-                .pr(px(8.0 * frame.expansion))
+                .pr(px(8.0 * frame.expansion
+                    + if pin.is_some() {
+                        STATUS_BUTTON_SIZE
+                    } else {
+                        0.0
+                    }))
         })
         .rounded(radius)
         .border_1()
@@ -435,9 +449,75 @@ pub(super) fn repo_row(view: RepoRowView<'_>, cx: &App) -> AnyElement {
                     .child(Ellipsis::new(full_name.clone())),
             )
         })
-        .tooltip(ui_tooltip(full_name))
+        .tooltip(ui_tooltip(full_name.clone()));
+    let row = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .group(group.clone())
+        .child(row)
+        .children(pin.map(|pin| {
+            let action = if pin.pinned { "Unpin" } else { "Pin" };
+            let icon = if pin.pinned {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            };
+            div()
+                .id(("repo-pin", repo.id))
+                .debug_selector(move || format!("repo-pin-{index}"))
+                .absolute()
+                .right(px(4.0))
+                .top(px((height - STATUS_BUTTON_SIZE) / 2.0))
+                .size(px(STATUS_BUTTON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius(Radius::Sm))
+                .border_1()
+                .border_color(transparent_black())
+                .cursor_pointer()
+                .role(Role::Button)
+                .aria_label(format!("{action} {full_name}"))
+                .track_focus(pin.focus)
+                .opacity(0.0)
+                .group_hover(group, |style| style.opacity(1.0))
+                .focus(|style| style.opacity(1.0))
+                .focus_visible(interaction::focus_ring(cx))
+                .hover(move |style| style.opacity(1.0).bg(hover))
+                .active(interaction::pressed_fill(cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    (pin.run)(window, cx);
+                })
+                .tooltip(ui_tooltip(action))
+                .child(Icon::new(icon).size(IconSize::Xs).color(muted))
+        }))
         .into_any_element();
     marked(row, active, height, selection.probe(), cx)
+}
+
+pub(super) fn repository_owner_heading(label: &str, expansion: f32, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let label = label.to_string();
+    let selector = format!("repo-owner-heading-{label}");
+    div()
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .flex_none()
+        .h(px(20.0 * expansion))
+        .min_w_0()
+        .overflow_hidden()
+        .pl(px(SIDEBAR_PADDING + REPO_LEFT_PADDING))
+        .pr_2()
+        .opacity(expansion)
+        .text_size(theme.text_size(TextSize::Xs))
+        .text_color(theme.colors.fg_subtle)
+        .font_weight(FontWeight::MEDIUM)
+        .child(Ellipsis::new(label))
+        .into_any_element()
 }
 
 /// The account row. Signed in, only the compact avatar/name/@id cluster opens the profile; the row
@@ -1229,29 +1309,6 @@ pub(super) fn overflow(view: OverflowMenuView<'_>, cx: &App) -> AnyElement {
             .with_priority(1),
         )
         .into_any_element()
-}
-
-/// Scrolls `row` into the list's viewport with the least movement, leaving a row that already fits
-/// alone. The row's painted bounds and the list's viewport are in the same space, so this needs no
-/// second layout pass.
-pub(super) fn reveal_row(scroll: &ScrollHandle, row: gpui::Bounds<gpui::Pixels>) {
-    let view = scroll.bounds();
-    if view.size.height <= gpui::Pixels::ZERO {
-        return;
-    }
-    let offset = scroll.offset();
-    let top = row.top() + offset.y;
-    let bottom = row.bottom() + offset.y;
-    let shift = if top < view.top() {
-        view.top() - top
-    } else if bottom > view.bottom() {
-        (view.bottom() - bottom).max(view.top() - top)
-    } else {
-        gpui::Pixels::ZERO
-    };
-    if shift != gpui::Pixels::ZERO {
-        scroll.set_offset(gpui::Point::new(offset.x, offset.y + shift));
-    }
 }
 
 /// The repository scroll group: the only part of the sidebar that scrolls. A transparent overlay
