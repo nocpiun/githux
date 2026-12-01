@@ -1614,4 +1614,23 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
             "failed status mutation must resume an interrupted initial activity read"
         );
     });
+
+    // 4) Deactivating a tab while a status mutation is in flight must mark the issue for
+    //    revalidation on reactivation instead of keeping pre-write state indefinitely.
+    view.update(cx, |view, cx| {
+        let todo = PlanningStatus {
+            id: Some("IS_kgAD".into()),
+            rest_id: Some(3),
+            name: "Todo".into(),
+            category: PlanningStatusCategory::Planned,
+        };
+        let _pending = view.controller.begin_status_mutation(&todo, None).unwrap();
+        assert!(view.controller.status_mutation_busy);
+        view.set_active(false, cx);
+        assert!(!view.controller.status_mutation_busy);
+        assert!(
+            !view.controller.issue_loaded && !view.controller.status_metadata_loaded,
+            "canceling an in-flight status mutation must schedule revalidation on reactivation"
+        );
+    });
 }

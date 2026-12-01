@@ -338,6 +338,12 @@ impl Controller {
         if let Some(cancel) = self.status_mutation_cancel.take() {
             cancel.cancel();
         }
+        if self.status_mutation_busy {
+            // A write may have already reached GitHub before the tab was deactivated; mark the
+            // issue for revalidation on reactivation so the displayed status reconciles cleanly.
+            self.issue_loaded = false;
+            self.status_metadata_loaded = false;
+        }
         self.status_mutation_busy = false;
     }
 
