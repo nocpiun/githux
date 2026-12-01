@@ -5,7 +5,7 @@
 //! resized. The island's top holds the application session tab strip, then the active page.
 //! Sessions, their routes and their page-local state live in [`crate::workspace`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ely_core::{
@@ -25,7 +25,7 @@ use crate::{
         AccountsHandle,
         accounts::{Accounts, RepositoryListOrigin, Snapshot},
     },
-    domain::{AccountKey, AccountSummary, RepoSummary},
+    domain::{AccountSummary, RepoSummary},
     platform::fonts,
     ui::accounts::RepositoryPreview,
     workspace::{OpenResult, Route, Sessions, TabId},
@@ -67,6 +67,7 @@ pub(crate) mod settings;
 pub(crate) mod shell_refresh;
 mod sidebar;
 mod sidebar_active;
+mod sidebar_repositories;
 mod sidebar_state;
 // One active-tab underline presentation shared by the repository content tabs, the narrow
 // Settings category tabs and the Profile Overview strip.
@@ -135,7 +136,8 @@ pub struct Shell {
     repositories: Vec<RepoSummary>,
     /// One tab stop per repository row, rebuilt when the row set changes.
     repo_focus: Vec<FocusHandle>,
-    repo_ident: (Option<AccountKey>, usize),
+    repo_pin_focus: Vec<FocusHandle>,
+    repo_pins: HashSet<u64>,
     root_focus: FocusHandle,
     repo_scroll: ScrollHandle,
     repo_smooth: scroll::Motion<gpui::ScrollHandle>,
@@ -287,7 +289,9 @@ impl Shell {
         let repo_focus = (0..repositories.len())
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect::<Vec<_>>();
-        let repo_ident = (account_state.active.clone(), repositories.len());
+        let repo_pin_focus = (0..repositories.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
         let sidebar_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
                 shell.sidebar_active.cancel_press();
@@ -423,7 +427,8 @@ impl Shell {
             repo_bars: scroll::Bars::new(),
             repo_scroll,
             repo_focus,
-            repo_ident,
+            repo_pin_focus,
+            repo_pins: HashSet::new(),
             revealed_row: None,
             palette: None,
             restore_focus: false,
@@ -489,12 +494,18 @@ impl Shell {
         let Some(accounts) = accounts.cloned() else {
             return;
         };
-        let snapshot = accounts.read(cx).snapshot().clone();
+        let state = accounts.read(cx);
+        let snapshot = state.snapshot().clone();
+        let pins = state.repository_pins();
         let visible = snapshot.active.clone();
-        let ident = (visible.clone(), snapshot.repositories.len());
+        if self.repo_pins != pins {
+            self.repo_pins = pins;
+            self.sidebar_active.reset();
+            self.revealed_row = None;
+            self.repo_smooth.cancel();
+        }
         if self.account_state.active != snapshot.active
-            || self.repo_ident != ident
-            || self.account_state.repositories != snapshot.repositories
+            || self.account_state.repositories.rows() != snapshot.repositories.rows()
         {
             if self.workspace.show(visible, cx) {
                 // A new visible workspace: nothing from the previous account may stay active.
@@ -505,7 +516,9 @@ impl Shell {
             self.repo_focus = (0..self.repositories.len())
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect();
-            self.repo_ident = ident;
+            self.repo_pin_focus = (0..self.repositories.len())
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect();
             self.revealed_row = None;
             // The row set changed under the pointer: an in-flight reveal or wheel target is stale.
             scroll::cancel_region(&mut self.repo_bars, &self.repo_smooth);
@@ -526,6 +539,13 @@ impl Shell {
             .and_then(|accounts| accounts.read(cx).services())
             .and_then(|services| services.accounts().active_context());
         if self.page_services != auth {
+            if self
+                .palette
+                .as_ref()
+                .is_some_and(|session| session.search.retired())
+            {
+                self.close_palette(cx);
+            }
             // Drop hosts first: this cancels their work and guarantees no old-authorized data can
             // survive into the next workspace incarnation, including a same-account PAT replace.
             // Settings binds to the single app-wide Accounts controller rather than an
@@ -880,6 +900,9 @@ impl Shell {
         self.reset_sidebar_motion_for_repository_order(&rows);
         self.repositories = rows;
         self.repo_focus = (0..self.repositories.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        self.repo_pin_focus = (0..self.repositories.len())
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
         self.revealed_row = None;
@@ -1744,6 +1767,19 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub(crate) fn palette_has_result_for_test(&self, label: &str, cx: &App) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|session| session.shown(cx).iter().any(|row| row.label == label))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_search_status_for_test(&self) -> Option<&str> {
+        let session = self.palette.as_ref()?;
+        session.search.status(&session.last_query)
+    }
+
+    #[cfg(test)]
     pub fn palette_input(&self) -> gpui::Entity<ely_core::forms::TextInput> {
         self.palette
             .as_ref()
@@ -1888,22 +1924,31 @@ impl Shell {
         // The palette returns focus to the entry, not to whatever transient node holds it.
         window.focus(&self.search_focus, cx);
         let open = self.open_palette_tabs(cx);
-        let mut session =
-            palette::Session::new(window, cx, palette::commands(&self.repositories, &open));
-        // The query field notifies only itself; the shell owns the filtered rows, so it must redraw
-        // whenever the query changes.
+        let services = self
+            .accounts
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .and_then(|accounts| accounts.read(cx).services());
+        let mut session = palette::Session::new(
+            window,
+            cx,
+            palette::commands(&self.repositories, &open),
+            services,
+        );
         let input = session.input.clone();
-        session.changed = Some(cx.subscribe(&input, |shell, _, _: &InputEvent, cx| {
-            if let Some(session) = shell.palette.as_mut() {
+        session.changed = Some(cx.subscribe(&input, |shell, _, event: &InputEvent, cx| {
+            if *event == InputEvent::Changed
+                && let Some(session) = shell.palette.as_mut()
+            {
                 session.sync(cx);
+                cx.notify();
             }
-            cx.notify();
         }));
         // Keys are intercepted before bindings so the query field's own Enter binding cannot run a
         // row, and so an input-method composition can keep Enter for its candidate list.
-        let this = cx.entity();
+        let this = cx.weak_entity();
         session.keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
-            this.update(cx, |shell, cx| shell.on_palette_key(event, window, cx));
+            let _ = this.update(cx, |shell, cx| shell.on_palette_key(event, window, cx));
         }));
         self.palette = Some(session);
         cx.notify();
@@ -1920,12 +1965,25 @@ impl Shell {
             return;
         };
         let cursor = session.cursor;
-        let composing = session.composing(window, cx);
-        match event.keystroke.key.as_str() {
-            // While an input method composes, Enter confirms its candidate, Up/Down walk the
-            // candidate list and Escape cancels the composition. Those keys belong to the input
-            // method then, so the palette lets them through instead of acting on its own list.
-            _ if composing => {}
+        let key = &event.keystroke.key;
+        if session.composing(window, cx) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.shift
+            && let Ok(number @ 1..=7) = key.parse::<usize>()
+        {
+            cx.stop_propagation();
+            let category = number
+                .checked_sub(2)
+                .map(|index| crate::github::search::Category::ALL[index]);
+            self.select_palette_category(category, cx);
+            return;
+        }
+        match key.as_str() {
             "escape" => {
                 cx.stop_propagation();
                 self.close_palette(cx);
@@ -1937,38 +1995,80 @@ impl Shell {
             }
             "enter" => {
                 cx.stop_propagation();
-                self.pick_palette(cursor, window, cx);
+                self.pick_palette(cursor, None, window, cx);
             }
             _ => {}
+        }
+    }
+
+    fn select_palette_category(
+        &mut self,
+        category: Option<crate::github::search::Category>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.palette.as_mut()
+            && session.search.category != category
+        {
+            let query = session.query(cx);
+            session.last_query = query.clone();
+            session.search.category = category;
+            session.search.reset();
+            session.reset_cursor();
+            session.search.start(&query, 1, true, cx);
+            cx.notify();
         }
     }
 
     /// Wraps the highlight by `by` and keeps it in view.
     fn move_palette_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
         if let Some(session) = self.palette.as_mut() {
-            let query = session.query(cx);
-            let entries = palette::layout(&session.commands, &query);
-            let count = entries
-                .iter()
-                .filter(|entry| matches!(entry, palette::Entry::Command(_)))
-                .count();
-            session.move_cursor(by, count, &entries);
+            let rows = session.shown(cx);
+            let entries = palette::ordered_layout(&rows, 0..rows.len());
+            session.move_cursor(by, rows.len(), &entries);
         }
         cx.notify();
     }
 
-    /// Runs the result at `position` in the current query's order, then closes the palette.
-    fn pick_palette(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.palette.as_ref().and_then(|session| {
-            session
-                .shown(cx)
-                .get(position)
-                .and_then(|index| session.commands.get(*index))
-                .map(|command| command.value.clone())
-        });
-        match value {
-            Some(value) => self.run_command(&value, window, cx),
-            None => self.close_palette(cx),
+    fn pick_palette(
+        &mut self,
+        position: usize,
+        expected: Option<&palette::Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.palette.as_mut() else {
+            return;
+        };
+        let rows = session.shown(cx);
+        let position = if expected.is_none() {
+            position.min(rows.len().saturating_sub(1))
+        } else {
+            position
+        };
+        let action = rows.get(position).map(|row| &row.action);
+        if expected.is_some() && expected != action {
+            return;
+        }
+        match action {
+            Some(palette::Action::Local(value)) => self.run_command(value, window, cx),
+            Some(palette::Action::Open(target)) => {
+                match palette::destination(target.clone(), self.active_account()) {
+                    palette::Destination::Native(route) => {
+                        self.navigate(route, window, cx);
+                    }
+                    palette::Destination::Browser(url) => {
+                        self.close_palette(cx);
+                        cx.open_url(url.as_str());
+                    }
+                }
+            }
+            Some(palette::Action::Page(page)) => {
+                let query = session.query(cx);
+                session.search.start(&query, *page, false, cx);
+                cx.notify();
+            }
+            None if session.search.category.is_none() => self.close_palette(cx),
+            None => {}
         }
     }
 
@@ -1983,9 +2083,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Runs one palette destination through the same open-or-activate path as every other entry.
-    /// Only local navigation is reachable: no network call is made and the future search scope is
-    /// not decided here.
+    /// Runs a local palette command through the shell's open-or-activate path.
     pub fn run_command(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         // An open-tab command focuses the session it names and nothing else. It is resolved against
         // the current workspace, so a value from another account or one whose tab has gone can
@@ -2063,7 +2161,7 @@ impl Shell {
     /// controller, so persistent repaints do not refetch. The size is passed by the caller so the
     /// sidebar's expansion animation keeps working with a real picture.
     fn avatar_element(
-        &mut self,
+        &self,
         id: &str,
         selector: &str,
         name: &str,
@@ -2262,6 +2360,23 @@ impl Shell {
             cx,
         );
         let empty_notice = self.repository_empty_notice(cx);
+        let pin_error = self
+            .accounts
+            .as_ref()
+            .and_then(|accounts| accounts.upgrade())
+            .is_some_and(|accounts| accounts.read(cx).repository_pin_save_failed())
+            .then(|| {
+                sidebar::repository_status(
+                    &sidebar::RepositoryStatus {
+                        message: Some("Could not save the repository pin. Try again.".into()),
+                        warning: true,
+                        loading: false,
+                        retry: None,
+                    },
+                    cx,
+                )
+            })
+            .flatten();
         let heading = div()
             .flex()
             .flex_col()
@@ -2269,74 +2384,72 @@ impl Shell {
             .child(heading)
             .children(empty_notice)
             .children(status_line)
+            .children(pin_error)
             .into_any_element();
-        // A row reached with Tab must be visible: otherwise its focus ring and Enter's target sit
-        // outside the viewport. Done in render, before this frame's prepaint, so the scroll and the
-        // focused row land in the same frame; the stored index keeps a still focus from re-scrolling.
-        let focused_row = self
-            .repo_focus
-            .iter()
-            .position(|handle| handle.is_focused(window));
-        match focused_row {
-            Some(index) if self.revealed_row != Some(index) => {
-                // A keyboard reveal wins over any in-flight wheel easing.
-                self.repo_smooth.cancel();
-                if let Some(row) = self.repo_scroll.bounds_for_item(index) {
-                    sidebar::reveal_row(&self.repo_scroll, row);
-                }
-                self.revealed_row = Some(index);
-            }
-            None => self.revealed_row = None,
-            Some(_) => {}
-        }
 
-        // Resolve every row's namespace avatar up front, so the row builder does not need a mutable
-        // controller borrow while it already holds a repository borrow. `AnyElement` is not
-        // `Clone`, so the elements are moved out in row order.
-        let row_subjects = self
+        let account = self
+            .account_state
             .repositories
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
-                let host = crate::domain::HostId::github();
-                (
-                    format!("repo-{index}"),
-                    repo.owner.login.clone(),
-                    avatar::owner_key(&repo.owner, host.as_str()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut avatars = std::collections::VecDeque::new();
-        for (row_index, (id, name, key)) in row_subjects.into_iter().enumerate() {
-            // The outer row already carries `sidebar-repo-avatar-{index}`; the avatar itself gets a
-            // distinct per-owner selector so the two do not collide.
-            let selector = format!("repo-avatar-image-{row_index}");
-            let element = self.avatar_element(
-                &id,
-                &selector,
-                &name,
-                key,
-                avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
-                cx,
-            );
-            avatars.push_back(element);
-        }
-        let rows = self
-            .repositories
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
+            .account
+            .as_ref()
+            .filter(|account| Some(*account) == self.account_state.active.as_ref());
+        let host = account.map_or("github.com", |account| account.host.as_str());
+        let groups = sidebar_repositories::groups(
+            &self.repositories,
+            account.map(|account| account.id),
+            &self.repo_pins,
+        );
+        let pin_scope = account
+            .zip(self.accounts.as_ref())
+            .filter(|_| frame.expansion == 1.0);
+        let mut focused_row = None;
+        let mut rows = Vec::with_capacity(self.repositories.len() + groups.len());
+        for group in groups {
+            if frame.expansion > 0.0 && !group.label.is_empty() {
+                rows.push(sidebar::repository_owner_heading(
+                    group.label,
+                    frame.expansion,
+                    cx,
+                ));
+            }
+            for index in group.rows {
+                let repo = &self.repositories[index];
                 let this = this.clone();
                 let target = Route::repository(repo);
-                let focus = self.repo_focus[index].clone();
-                sidebar::repo_row(
+                let focus = &self.repo_focus[index];
+                let pin = pin_scope.map(|(account, accounts)| {
+                    let (account, accounts, repo_id) = (account.clone(), accounts.clone(), repo.id);
+                    sidebar::RepoPinView {
+                        focus: &self.repo_pin_focus[index],
+                        pinned: self.repo_pins.contains(&repo_id),
+                        run: Box::new(move |_, cx| {
+                            let _ = accounts.update(cx, |accounts, cx| {
+                                accounts.toggle_repository_pin(account.clone(), repo_id, cx)
+                            });
+                        }),
+                    }
+                });
+                if focus.is_focused(window)
+                    || pin.as_ref().is_some_and(|pin| pin.focus.is_focused(window))
+                {
+                    focused_row = Some(rows.len());
+                }
+                rows.push(sidebar::repo_row(
                     sidebar::RepoRowView {
                         index,
                         repo,
-                        avatar: avatars.pop_front().expect("one avatar per row"),
-                        focus: &focus,
+                        avatar: self.avatar_element(
+                            &format!("repo-{}", repo.id),
+                            &format!("repo-avatar-image-{index}"),
+                            &repo.owner.login,
+                            avatar::owner_key(&repo.owner, host),
+                            avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
+                            cx,
+                        ),
+                        focus,
                         frame,
                         selection: selection(sidebar_active::Item::Repo(repo.id)),
+                        pin,
                         run: Box::new(move |window, cx| {
                             let target = target.clone();
                             this.update(cx, |shell, cx| {
@@ -2345,9 +2458,18 @@ impl Shell {
                         }),
                     },
                     cx,
-                )
-            })
-            .collect::<Vec<_>>();
+                ));
+            }
+        }
+        // The scroll handle resolves the focused row against the new layout in prepaint, including
+        // any owner headings and rows that moved after pinning or opening the rail.
+        if focused_row != self.revealed_row {
+            if let Some(index) = focused_row {
+                self.repo_smooth.cancel();
+                self.repo_scroll.scroll_to_item(index);
+            }
+            self.revealed_row = focused_row;
+        }
         let repo_bar = scroll::Bar {
             target: &self.repo_smooth,
             id: scroll::BarId {
@@ -3141,8 +3263,7 @@ impl Shell {
     }
 
     fn palette(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let mut session = self.palette.take()?;
-        session.sync(cx);
+        let session = self.palette.take()?;
         let this = cx.entity();
         let close = {
             let this = this.clone();
@@ -3158,8 +3279,21 @@ impl Shell {
         };
         let picked = {
             let this = this.clone();
-            Rc::new(move |position: usize, window: &mut Window, cx: &mut App| {
-                this.update(cx, |shell, cx| shell.pick_palette(position, window, cx));
+            Rc::new(
+                move |position: usize,
+                      action: &palette::Action,
+                      window: &mut Window,
+                      cx: &mut App| {
+                    this.update(cx, |shell, cx| {
+                        shell.pick_palette(position, Some(action), window, cx)
+                    });
+                },
+            )
+        };
+        let category = {
+            let this = this.clone();
+            Rc::new(move |category, cx: &mut App| {
+                this.update(cx, |shell, cx| shell.select_palette_category(category, cx));
             })
         };
         let view = palette::View {
@@ -3168,7 +3302,13 @@ impl Shell {
             scroll: session.scroll.clone(),
             smooth: session.smooth.clone(),
             cursor: session.cursor,
-            commands: session.commands.clone(),
+            commands: session.shown(cx),
+            category: session.search.category,
+            status: session
+                .search
+                .status(&session.last_query)
+                .map(str::to_owned),
+            on_category: category,
             open_states: self
                 .workspace
                 .sessions()

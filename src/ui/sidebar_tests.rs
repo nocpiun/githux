@@ -36,6 +36,7 @@ fn shell(cx: &mut TestAppContext) -> (gpui::Entity<Shell>, &mut VisualTestContex
                             id: 1,
                             login: owner.to_string(),
                             avatar_url: None,
+                            kind: Default::default(),
                         },
                         visibility: RepoVisibility::Public,
                         fork: false,

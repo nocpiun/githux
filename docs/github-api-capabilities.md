@@ -24,7 +24,7 @@
 | H1 Notifications | 受限 | `GET /notifications` | 只支持 classic PAT 与 OAuth token（`notifications`/`repo` scope）；细粒度 PAT 与 GitHub App token 明确不支持 |
 | H2/H3 全局 Issues/PRs | 可实现 | `GET /user/issues`、`/search/issues` | 只是候选数据源，默认查询范围仍需产品决定 |
 | H4 New / H7 写操作 | 需选择 | 按动作逐个列权限 | 本文不批准任何创建/编辑/管理动作 |
-| Command palette 搜索 | 受限 | `/search/*`、GraphQL `search` | 最多 1,000 条结果、搜索桶独立限流、类别未定 |
+| Command palette 搜索 | 受限 | `/search/*`、GraphQL `search` | 最多 1,000 条结果，搜索桶独立限流。产品使用范围见 [全局搜索](global-search.md) |
 
 ## 核验方法与证据边界
 
@@ -240,11 +240,12 @@ Classic PAT 的 scope 和组织授权仍限制实际能力。读取私有仓库�
 | --- | --- | --- | --- |
 | 仓库 | `GET /search/repositories`；GraphQL `search(type:REPOSITORY)` | 细粒度：无需权限（公共资源可匿名） | `per_page` ≤ 100，最多 1,000 条结果；`search` 桶 |
 | Issues/PRs | `GET /search/issues`；GraphQL `search(type:ISSUE)` | 同上 | 同上；`incomplete_results` 表示超时截断 |
-| 用户 | `GET /search/users`；GraphQL `search(type:USER)` | 同上 | 同上 |
-| 代码 | `GET /search/code` | **必须认证**；细粒度：无需权限 | 10 次/分钟（独立于 30 次/分）；需要能读到目标仓库 |
+| 用户与组织 | `GET /search/users`；GraphQL `search(type:USER)` | REST 索引仅公开身份，Githux 使用匿名请求 | 匿名 10 次/分钟，最高 1,000 条 |
+| 代码 | `GET /search/code` | **必须认证**，细粒度 token 无额外端点权限，仓库必须可读 | 10 次/分钟（独立于 30 次/分），只搜索默认分支中小于 384 KB 的文件 |
+| 提交 | `GET /search/commits` | 细粒度 token 无额外端点权限，仓库必须可读 | `search` 桶，只搜索默认分支 |
 | 语义/混合 issue 搜索 | `GET /search/issues` 带 `search_type=semantic` 或 `hybrid`；GraphQL `ISSUE_SEMANTIC`、`ISSUE_HYBRID` | **必须认证**；细粒度：无需权限 | 10 次/分钟（独立 `semantic_search` 桶，低于普通搜索的 30 次/分）；能力存在但产品未定类别，不因枚举存在而扩张范围 |
 
-搜索的通用限制：查询去操作符后 >256 字符、或 >5 个 AND/OR/NOT 会返回 422；单次查询最多扫描 4,000 个仓库；认证后仍需对目标资源有权限，否则 422 或静默省略。结果默认按 best match，`sort` 按端点各有白名单：仓库 `stars`、`forks`、`help-wanted-issues`、`updated`；issue/PR `comments`、`reactions`、`reactions-+1`、`reactions--1`、`reactions-smile`、`reactions-thinking_face`、`reactions-heart`、`reactions-tada`、`interactions`、`created`、`updated`（**没有 `reactions*` 通配值**）；用户 `followers`、`repositories`、`joined`；代码仅 `indexed`；commit `author-date`/`committer-date`。**跨类别或未知值的实际行为是静默忽略 sort 并退回 best match（实测 `sort=comments`、`sort=bogus` 对 `/search/repositories` 都返回 200 且顺序与无 sort 相同），不是 422**；因此不能用“请求没报错”证明排序生效，需要按类别验证返回值或干脆不交叉使用。首版类别未定，本文只说明“能搜什么、代价多大”，不预设 palette 内容。
+搜索的通用限制：查询去操作符后 >256 字符、或 >5 个 AND/OR/NOT 会返回 422；单次查询最多扫描 4,000 个仓库；认证后仍需对目标资源有权限，否则 422 或静默省略。结果默认按 best match，`sort` 按端点各有白名单：仓库 `stars`、`forks`、`help-wanted-issues`、`updated`；issue/PR `comments`、`reactions`、`reactions-+1`、`reactions--1`、`reactions-smile`、`reactions-thinking_face`、`reactions-heart`、`reactions-tada`、`interactions`、`created`、`updated`（**没有 `reactions*` 通配值**）；用户 `followers`、`repositories`、`joined`；代码仅 `indexed`；commit `author-date`/`committer-date`。**跨类别或未知值的实际行为是静默忽略 sort 并退回 best match（实测 `sort=comments`、`sort=bogus` 对 `/search/repositories` 都返回 200 且顺序与无 sort 相同），不是 422**；因此不能用“请求没报错”证明排序生效，需要按类别验证返回值或干脆不交叉使用。产品的类别和导航契约见 [全局搜索](global-search.md)。
 
 ## 错误、空数据与“看不见”的区分
 
