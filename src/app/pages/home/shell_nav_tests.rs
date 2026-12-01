@@ -33,6 +33,9 @@ use crate::storage::accounts::AccountDatabaseConfig;
 use crate::ui::Shell;
 use crate::workspace::Route;
 
+#[path = "shell_nav_tests/search.rs"]
+mod search;
+
 fn setup(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -63,6 +66,7 @@ fn json(status: u16, body: serde_json::Value) -> HttpResponse {
 #[derive(Default)]
 struct NavTransport {
     reads: Mutex<Vec<String>>,
+    release_search: tokio::sync::Notify,
 }
 
 impl NavTransport {
@@ -112,13 +116,19 @@ impl Transport for NavTransport {
                 let body = request.body.clone().unwrap_or_default();
                 let payload: serde_json::Value =
                     serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let query = payload["query"].as_str().unwrap_or_default();
+                let vars = &payload["variables"];
+                if ((query.starts_with("query ProfilePinned")
+                    || query.starts_with("query ProfileContributions"))
+                    && vars["login"] == "carol")
+                    || (query.starts_with("query RepositoryOpenCounts") && vars["name"] == "other")
+                {
+                    return Ok(json(403, serde_json::json!({})));
+                }
                 assert!(
-                    payload["query"]
-                        .as_str()
-                        .is_some_and(|query| query.starts_with("query PRConversation")),
+                    query.starts_with("query PRConversation"),
                     "unmodelled graphql query: {body}"
                 );
-                let vars = &payload["variables"];
                 let number = vars["number"].as_u64().unwrap();
                 return Ok(json(
                     200,
@@ -147,7 +157,66 @@ impl Transport for NavTransport {
             }
             assert_eq!(request.method, HttpMethod::Get, "{}", request.url);
             if url.ends_with("/user") {
-                return Ok(json(200, serde_json::json!({"id": 1, "login": "alice"})));
+                let other = request.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        && value.ends_with("palette-second-account")
+                });
+                let (id, login) = if other { (8, "carol") } else { (1, "alice") };
+                return Ok(json(200, serde_json::json!({"id": id, "login": login})));
+            }
+            if url.contains("/search/repositories?q=palette-status-") {
+                let status = if url.contains("palette-status-forbidden") {
+                    403
+                } else if url.contains("palette-status-error") {
+                    503
+                } else if url.contains("palette-status-rate") {
+                    429
+                } else {
+                    200
+                };
+                let mut response = json(
+                    status,
+                    serde_json::json!({
+                        "total_count": 0, "incomplete_results": false, "items": []
+                    }),
+                );
+                if status == 429 {
+                    response.headers.push(("retry-after".into(), "25".into()));
+                }
+                return Ok(response);
+            }
+            if url.contains("/search/repositories?q=palette-") {
+                let repo = if url.contains("palette-slow-new") {
+                    "alice/other"
+                } else if url.contains("palette-slow") {
+                    self.release_search.notified().await;
+                    "alice/stale"
+                } else if url.ends_with("&page=2") {
+                    "alice/other"
+                } else {
+                    "alice/demo"
+                };
+                let mut response = json(
+                    200,
+                    serde_json::json!({
+                        "total_count": 21, "incomplete_results": false, "items": [{"full_name": repo}]
+                    }),
+                );
+                if url.contains("palette-page") && url.ends_with("&page=1") {
+                    response.headers.push((
+                        "link".into(),
+                        "<https://api.github.com/search/repositories?page=2>; rel=\"next\"".into(),
+                    ));
+                }
+                return Ok(response);
+            }
+            if url.ends_with("/users/carol") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": 8, "login": "carol", "name": "Carol", "avatar_url": null
+                    }),
+                ));
             }
             if url.ends_with("/users/alice") {
                 return Ok(json(
@@ -167,6 +236,54 @@ impl Transport for NavTransport {
                         "visibility": "public", "default_branch": "main",
                         "fork": false, "archived": false
                     }]),
+                ));
+            }
+            if url.contains("/search/users?q=palette-target") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "total_count": 2, "incomplete_results": false, "items": [
+                            {"login":"carol", "type":"User"}, {"login":"rust-lang", "type":"Organization"}
+                        ]
+                    }),
+                ));
+            }
+            if url.contains("/search/code?q=palette-target") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "total_count": 1, "incomplete_results": false, "items": [{
+                            "path":"src/file.rs", "repository":{"full_name":"alice/other"},
+                            "html_url":"https://github.com/alice/other/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/src/file.rs"
+                        }]
+                    }),
+                ));
+            }
+            if url.contains("/search/commits?q=palette-target") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "total_count": 1, "incomplete_results": false, "items": [{
+                            "sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repository":{"full_name":"alice/other"},
+                            "commit":{"message":"Fix the test fixture"}
+                        }]
+                    }),
+                ));
+            }
+            if url.contains("/search/issues?q=palette-target") {
+                let (number, pull_request) = if url.contains("is%3Apull-request") {
+                    (7, serde_json::json!({}))
+                } else {
+                    (21, serde_json::Value::Null)
+                };
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "total_count": 1, "incomplete_results": false, "items": [{
+                            "number":number, "repository_url":"https://api.github.com/repos/alice/demo",
+                            "title":"Shared Home row", "pull_request":pull_request
+                        }]
+                    }),
                 ));
             }
             if url.contains("/search/issues") {
@@ -353,6 +470,22 @@ impl Transport for NavTransport {
                         "html_url": "https://github.com/alice/demo"
                     }),
                 ));
+            }
+            if url.ends_with("/repos/alice/other") {
+                return Ok(json(
+                    200,
+                    serde_json::json!({
+                        "id": 11, "name": "other", "owner": {"id": 1, "login": "alice"},
+                        "visibility": "public", "private": false, "default_branch": "main",
+                        "fork": false, "archived": false, "html_url": "https://github.com/alice/other"
+                    }),
+                ));
+            }
+            if url.contains("/repos/alice/other/")
+                || url.contains("/repos/carol/")
+                || url.contains("/users/carol/")
+            {
+                return Ok(json(404, serde_json::json!({})));
             }
             panic!("unmodelled Home navigation request: {}", request.url);
         })

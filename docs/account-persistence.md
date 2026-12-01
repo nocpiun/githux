@@ -60,7 +60,7 @@ open/migration、SQLite、凭据 save/load/delete、恢复清理都通过 `spawn
 
 `login_cancellable(pat, cancel)` 在等网络许可与 GET /user 时可取消；提交前观察取消则不写入。提交一旦投递到 blocking worker，就运行至完成，丢弃等待 future 不会截断跨存储步骤；取消并不是撤销已经提交的操作。结果丢失时重新读取目录和 recovery_pending，不宣称已回滚。`close().await` 立即拒绝未来提交，等待已进入提交区的操作完成并在后台关闭数据库；尚未取得锁的提交返回 Closed。网络结果在关闭后也被丢弃。调用方还须管理网络 executor 的任务并关闭它。未显式 close 的兜底 Drop 将数据库关闭移到独立线程，租约释放可能稍晚，需立即重开时必须 await close。
 
-v0 空库到 v1 采用事务建表并设置 `user_version=1`；非空未知 v0、损坏、非法记录、更高 schema 明确失败，保留文件，不删除重建。显式只读配置不能构建可写 AccountService；storage 只读打开可供诊断但写入报 ReadOnly。实际 SQLite 只读/锁冲突按类型返回。参考 [SQLite busy_timeout](https://www.sqlite.org/pragma.html#pragma_busy_timeout)、[user_version](https://www.sqlite.org/pragma.html#pragma_user_version) 与 [原子提交](https://www.sqlite.org/atomiccommit.html)。
+v0 空库到 v1 采用事务建表并设置 `user_version=1`。v2 增加缓存恢复记录，v3 增加按 host、账户 ID 和仓库 ID 保存的侧栏固定记录。迁移在可写打开时以事务执行；非空未知 v0、损坏、非法记录、更高 schema 明确失败，保留文件。显式只读配置不能构建可写 AccountService；storage 只读打开可供诊断但写入报 ReadOnly。实际 SQLite 只读/锁冲突按类型返回。参考 [SQLite busy_timeout](https://www.sqlite.org/pragma.html#pragma_busy_timeout)、[user_version](https://www.sqlite.org/pragma.html#pragma_user_version) 与 [原子提交](https://www.sqlite.org/atomiccommit.html)。
 
 ## 后续登录 UI 的调用示例
 
