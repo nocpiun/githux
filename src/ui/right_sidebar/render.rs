@@ -505,6 +505,7 @@ impl crate::ui::Shell {
                 .top_0()
                 .bottom_0()
                 .right_0()
+                .occlude()
         } else {
             div().flex_none()
         };

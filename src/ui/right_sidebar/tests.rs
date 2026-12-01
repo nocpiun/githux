@@ -600,6 +600,38 @@ fn wide_pushes_narrow_880px_overlays_and_resize_width_persists_independently_of_
         "narrow right sidebar overlays the trailing edge of content"
     );
     assert!(panel_narrow.size.width >= px(RIGHT_SIDEBAR_MIN_WIDTH));
+
+    // Clicking blank panel area in overlay mode must be occluded and must not click through to
+    // underlying page controls, while clicking a populated tree row still activates its tab.
+    let home = _view.read_with(cx, |shell, _| shell.workspace.active_id());
+    let repo_tab = open_route(
+        &_view,
+        Route::Repository {
+            namespace: "org".into(),
+            name: "occlude-check".into(),
+        },
+        cx,
+    );
+    assert_eq!(
+        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        repo_tab
+    );
+    let panel_narrow = bounds("right-sidebar", cx);
+    let blank_point = point(panel_narrow.center().x, panel_narrow.bottom() - px(24.0));
+    cx.simulate_click(blank_point, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        repo_tab,
+        "clicking blank area of the overlay panel must not navigate underlying content"
+    );
+    // Clicking a populated row inside the overlay panel still switches tabs.
+    click(selector(format!("right-tree-tab-{}", home.get())), cx);
+    assert_eq!(
+        _view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        home,
+        "clicking a populated row inside the overlay panel still activates it"
+    );
 }
 
 #[gpui::test]

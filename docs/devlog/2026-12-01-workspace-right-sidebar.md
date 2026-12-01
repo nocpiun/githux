@@ -36,6 +36,7 @@ All checks were executed via `node scripts/verify.mjs`:
 ## Review follow-up
 
 - **Tab-focus reveal** (Codex P2): tracked the last focused tree row (`right_sidebar_focused_row`) and revealed newly focused offscreen rows on Tab/Shift+Tab without fighting manual scrolling; cleared stale `pending_reveal` when keyboard focus reveal takes precedence. Added `tab_focusing_an_offscreen_tree_row_scrolls_it_into_view` regression test (`cargo test --locked --bin githux -- right_sidebar workspace::tree` PASS, run `a7f3a3cd-d267-41e5-bd98-ba4e5e0faa83`: running 81.0s, slot wait 0.2s).
+- **Overlay input occlusion** (Codex P2): added `.occlude()` to the narrow-window overlay panel in `src/ui/right_sidebar/render.rs` so clicks on blank areas cannot pass through to covered page controls underneath, and extended the narrow-window overlay regression test to cover clicks on both blank and populated panel areas.
 
 ## Verification boundaries
 
