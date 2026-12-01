@@ -251,3 +251,10 @@
 - **原因**　截图分析脚本把输出路径写成了 `D:/tmp-*.png`，PR 正文草稿也落在盘符根目录。这些文件脱离任务目录，清理 worktree 后仍需逐个辨认。
 - **证据**　2026-12-01 从 D 盘根目录核实并删除了 18 张截图、6 个分析脚本和 1 份 PR 正文草稿。[清理记录](docs/devlog/2026-12-01-task-scratch-files.md)
 - **范围**　主 Agent、基层 Agent 和审查者在开发、诊断、验收及 PR 交付时生成的临时文件。
+
+## L034：分支提交和 PR 标题都要遵循 Conventional Commits
+
+- **规则**　写提交和开 PR 时就按改动性质加类型前缀，合并前核对默认 squash 标题的来源。[提交流程](docs/agent-workflow.md#提交历史与合并方式)
+- **原因**　原约定要求 PR 标题用英文，也要求保留 GitHub 默认合并消息，但漏了类型前缀。提交与 PR 都使用普通英文句子时，`main` 上的 squash 提交也会缺少类型。
+- **证据**　#171 的唯一提交与 PR 都以 `Keep task temporary files` 开头，合入后 `cf6f4bf` 仍缺少 `docs:` 前缀。[PR #171](https://github.com/nocpiun/githux/pull/171) · [核对记录](docs/devlog/2026-12-02-conventional-commits.md)
+- **范围**　所有新写的任务提交及 PR 标题，包括文档、草稿 PR 和审查后的修复提交。
