@@ -66,7 +66,10 @@ impl ImageBoard {
                     .width
                     .map_or(available, |width| available.min(width as f32))
             },
-            |(width, height)| available.min(super::measurement::dimensions(width, height, hints).0),
+            |(width, height)| {
+                let is_svg = self.vector_images.contains(&key);
+                available.min(super::measurement::dimensions(width, height, hints, is_svg).0)
+            },
         );
         self.observe_demand(key, priority, width);
     }
@@ -137,11 +140,25 @@ impl ImageBoard {
             }
             self.use_clock = self.use_clock.wrapping_add(1);
             demand.last_used = self.use_clock;
-            let options = self.render_options.with_display_width(width);
-            let required_grid = self
-                .sizes
-                .get(&key)
-                .and_then(|(native, _)| options.raster_width().map(|width| width.min(*native)));
+            let is_svg = self.vector_images.contains(&key);
+            let enlarges_svg = is_svg
+                && self
+                    .sizes
+                    .get(&key)
+                    .is_some_and(|(native, _)| width > *native as f32);
+            let options = self
+                .render_options
+                .with_display_width(width)
+                .with_svg_upscale(enlarges_svg);
+            let required_grid = self.sizes.get(&key).and_then(|(native, _)| {
+                options.raster_width().map(|width| {
+                    if enlarges_svg {
+                        width
+                    } else {
+                        width.min(*native)
+                    }
+                })
+            });
             let scale_upgrade = self
                 .completed_options
                 .get(&key)
