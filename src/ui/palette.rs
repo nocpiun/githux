@@ -1,7 +1,4 @@
-//! The command palette opened from the title bar's fixed search entry.
-//!
-//! This round the palette is a navigation surface only: the shell's pages and the fixture
-//! repositories. It makes no GitHub request and does not decide the future global search scope.
+//! Local commands and category-scoped GitHub search from the title bar.
 //!
 //! Keys are handled by a keystroke interceptor the shell registers while the palette is open
 //! (`Shell::open_palette`). That runs before key bindings are matched, which matters for two
@@ -19,29 +16,98 @@ use ely_core::{
 };
 use gpui::{
     AnyElement, App, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::*, px,
+    ParentElement, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::*,
+    px,
 };
 
-use crate::domain::RepoSummary;
+use crate::app::accounts::AccountServices;
+use crate::domain::repository::RepositoryLocator;
+use crate::domain::{AccountSummary, RepoSummary};
+use crate::github::search::{Category, Target, repository_locator};
 use crate::workspace::Route;
+
+mod search;
 
 pub(super) type Run = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub(super) type Move = Rc<dyn Fn(isize, &mut Window, &mut App) + 'static>;
-pub(super) type Pick = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+pub(super) type Pick = Rc<dyn Fn(usize, &Action, &mut Window, &mut App) + 'static>;
+pub(super) type SelectCategory = Rc<dyn Fn(Option<Category>, &mut App) + 'static>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Local(String),
+    Open(Target),
+    Page(u32),
+}
+
+pub(super) enum Destination {
+    Native(Route),
+    Browser(reqwest::Url),
+}
+
+pub(super) fn destination(target: Target, account: Option<&AccountSummary>) -> Destination {
+    let repo_route = |repo: &RepositoryLocator| (repo.owner().to_owned(), repo.name().to_owned());
+    let route = match target {
+        Target::Repository(repo) => {
+            let (namespace, name) = repo_route(&repo);
+            Route::Repository { namespace, name }
+        }
+        Target::User(login) => Route::profile(login, account),
+        Target::Issue(repo, number) => {
+            let (namespace, name) = repo_route(&repo);
+            Route::Issue {
+                namespace,
+                name,
+                number,
+            }
+        }
+        Target::PullRequest(repo, number) => {
+            let (namespace, name) = repo_route(&repo);
+            Route::PullRequest {
+                namespace,
+                name,
+                number,
+            }
+        }
+        Target::Organization(url) | Target::Code(url) | Target::Commit(url) => {
+            return Destination::Browser(url);
+        }
+    };
+    Destination::Native(route)
+}
+
+fn category_label(category: Category) -> &'static str {
+    match category {
+        Category::Repositories => "Repositories",
+        Category::People => "Users & orgs",
+        Category::Issues => "Issues",
+        Category::PullRequests => "Pull requests",
+        Category::Code => "Code",
+        Category::Commits => "Commits",
+    }
+}
 
 /// One palette result.
 #[derive(Clone)]
 pub(super) struct Command {
-    pub value: String,
+    pub action: Action,
     pub label: String,
     pub group: &'static str,
     pub icon: IconName,
 }
 
+impl Command {
+    fn local_value(&self) -> &str {
+        match &self.action {
+            Action::Local(value) => value,
+            _ => "",
+        }
+    }
+}
+
 /// One Issue or pull-request session that is already open in the current account's workspace, as
 /// the palette offers it to switch back to. `known_title` is the title the page has already read;
-/// the palette never fetches, so it is only extra match text and display detail.
+/// the palette reuses it as match text and display detail.
 #[derive(Clone)]
 pub(super) struct OpenTab {
     pub route: Route,
@@ -134,9 +200,7 @@ fn open_label(
     Some((label, group, icon))
 }
 
-/// Every command this round offers: the shell's pages, the current account's already-open Issue
-/// and pull-request tabs, then the active account's repository rows. The palette never fetches on
-/// its own, so it can only offer what the sidebar or the workspace already holds.
+/// Local rows for the current shell, workspace and account repository list.
 pub(super) fn commands(repositories: &[RepoSummary], open: &[OpenTab]) -> Vec<Command> {
     let pages = [
         ("nav:home", "Go to Home", IconName::House),
@@ -153,7 +217,7 @@ pub(super) fn commands(repositories: &[RepoSummary], open: &[OpenTab]) -> Vec<Co
     let mut all: Vec<Command> = pages
         .into_iter()
         .map(|(value, label, icon)| Command {
-            value: value.to_string(),
+            action: Action::Local(value.to_string()),
             label: label.to_string(),
             group: "Pages",
             icon,
@@ -174,14 +238,14 @@ pub(super) fn commands(repositories: &[RepoSummary], open: &[OpenTab]) -> Vec<Co
         };
         seen.push(value.clone());
         all.push(Command {
-            value,
+            action: Action::Local(value),
             label,
             group,
             icon,
         });
     }
     all.extend(repositories.iter().map(|repo| Command {
-        value: format!("repo:{}", repo.full_name),
+        action: Action::Local(format!("repo:{}", repo.full_name)),
         label: repo.full_name.clone(),
         group: "Repositories",
         icon: IconName::Folder,
@@ -232,9 +296,12 @@ pub(super) fn results(commands: &[Command], query: &str) -> Vec<usize> {
     let query = query.trim();
     let mut groups: Vec<RankedGroup> = Vec::new();
     for (index, command) in commands.iter().enumerate() {
-        let Some(hit) = score(query, &command.label) else {
+        let Some(mut hit) = score(query, &command.label) else {
             continue;
         };
+        if command.group == "Repositories" && query.eq_ignore_ascii_case(&command.label) {
+            hit = i32::MAX;
+        }
         match groups
             .iter()
             .position(|(name, _, _)| *name == command.group)
@@ -282,14 +349,24 @@ pub(super) enum Entry {
 }
 
 /// Every child the card draws for `commands` under `query`, headings in place.
-pub(super) fn layout(commands: &[Command], query: &str) -> Vec<Entry> {
+#[cfg(test)]
+fn layout(commands: &[Command], query: &str) -> Vec<Entry> {
+    ordered_layout(commands, results(commands, query))
+}
+
+pub(super) fn ordered_layout(
+    commands: &[Command],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut group: Option<&'static str> = None;
-    for index in results(commands, query) {
+    for index in indices {
         let name = commands[index].group;
         if group != Some(name) {
             group = Some(name);
-            entries.push(Entry::Heading(name));
+            if !name.is_empty() {
+                entries.push(Entry::Heading(name));
+            }
         }
         entries.push(Entry::Command(index));
     }
@@ -314,6 +391,7 @@ pub(super) struct Session {
     pub smooth: super::scroll::Motion<ScrollHandle>,
     pub cursor: usize,
     pub commands: Vec<Command>,
+    pub search: search::Search,
     /// The query the highlight was last reset for.
     pub last_query: String,
     /// The query field's change subscription, which drives the shell's redraw.
@@ -323,12 +401,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(window: &mut Window, cx: &mut App, commands: Vec<Command>) -> Self {
-        let input = cx.new(|cx| {
-            TextInput::new(window, cx).placeholder(SharedString::from(
-                "Search pages, open issues and pull requests, and repositories",
-            ))
-        });
+    pub(super) fn new(
+        window: &mut Window,
+        cx: &mut App,
+        commands: Vec<Command>,
+        services: Option<AccountServices>,
+    ) -> Self {
+        let input =
+            cx.new(|cx| TextInput::new(window, cx).placeholder("Search commands or GitHub"));
         let focus = cx.focus_handle();
         let field = input.read(cx).focus_handle(cx);
         window.focus(&field, cx);
@@ -341,6 +421,7 @@ impl Session {
             smooth,
             cursor: 0,
             commands,
+            search: search::Search::new(services),
             last_query: String::new(),
             changed: None,
             keys: None,
@@ -348,7 +429,7 @@ impl Session {
     }
 
     pub(super) fn query(&self, cx: &App) -> String {
-        self.input.read(cx).text().to_string()
+        self.input.read(cx).committed().to_string()
     }
 
     /// True while an input method composes text: `Enter` then belongs to its candidate list.
@@ -358,20 +439,84 @@ impl Session {
         })
     }
 
-    /// The shown results for the current query.
-    pub(super) fn shown(&self, cx: &App) -> Vec<usize> {
-        results(&self.commands, &self.query(cx))
+    /// The rows in their displayed order. GitHub's best-match order is preserved.
+    pub(super) fn shown(&self, cx: &App) -> Vec<Command> {
+        let query = self.query(cx);
+        if self.search.category.is_some() {
+            if !self.search.authorized() || query.trim() != self.last_query.trim() {
+                return Vec::new();
+            }
+            let mut rows: Vec<_> = self
+                .search
+                .hits
+                .iter()
+                .map(|hit| {
+                    let icon = match &hit.target {
+                        Target::Repository(_) => IconName::Folder,
+                        Target::User(_) | Target::Organization(_) => IconName::User,
+                        Target::Issue(..) => IconName::CircleDot,
+                        Target::PullRequest(..) => IconName::GitPullRequest,
+                        Target::Code(_) => IconName::Code,
+                        Target::Commit(_) => IconName::GitCommitHorizontal,
+                    };
+                    Command {
+                        action: Action::Open(hit.target.clone()),
+                        label: hit.label.clone(),
+                        group: "",
+                        icon,
+                    }
+                })
+                .collect();
+            if let Some((page, label)) = self.search.page_action() {
+                rows.push(Command {
+                    action: Action::Page(page),
+                    label: label.into(),
+                    group: "",
+                    icon: IconName::ChevronDown,
+                });
+            }
+            return rows;
+        }
+        let mut rows: Vec<_> = results(&self.commands, &query)
+            .into_iter()
+            .map(|index| self.commands[index].clone())
+            .collect();
+        if self.search.authorized()
+            && let Some(repo) = repository_locator(&query)
+        {
+            let name = format!("{}/{}", repo.owner(), repo.name());
+            if !rows
+                .iter()
+                .any(|row| row.group == "Repositories" && row.label.eq_ignore_ascii_case(&name))
+            {
+                rows.insert(
+                    0,
+                    Command {
+                        action: Action::Open(Target::Repository(repo)),
+                        label: name,
+                        group: "Open repository",
+                        icon: IconName::Folder,
+                    },
+                );
+            }
+        }
+        rows
     }
 
-    /// Resets the highlight when the query changed, so a new query starts at its best match.
-    pub(super) fn sync(&mut self, cx: &App) {
+    pub(super) fn sync(&mut self, cx: &mut gpui::Context<super::Shell>) {
         let query = self.query(cx);
-        if query != self.last_query {
-            self.last_query = query;
-            self.cursor = 0;
-            self.scroll.set_offset(gpui::Point::default());
-            self.smooth.cancel();
+        if query.trim() != self.last_query.trim() {
+            self.reset_cursor();
+            self.search.reset();
+            self.search.start(&query, 1, true, cx);
         }
+        self.last_query = query;
+    }
+
+    pub(super) fn reset_cursor(&mut self) {
+        self.cursor = 0;
+        self.scroll.set_offset(gpui::Point::default());
+        self.smooth.cancel();
     }
 
     /// Wraps the highlight by `by` inside `count` and keeps it in view.
@@ -399,6 +544,9 @@ pub(super) struct View {
     pub smooth: super::scroll::Motion<ScrollHandle>,
     pub cursor: usize,
     pub commands: Vec<Command>,
+    pub category: Option<Category>,
+    pub status: Option<String>,
+    pub on_category: SelectCategory,
     pub open_states: std::collections::HashMap<String, super::work_item_visuals::StateChipSpec>,
     pub on_close: Run,
     pub on_move: Move,
@@ -423,8 +571,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
         theme.text_size(TextSize::Xs),
         theme.control_height(ControlSize::Lg),
     );
-    let query = view.input.read(cx).text().to_string();
-    let entries = layout(&view.commands, &query);
+    let entries = ordered_layout(&view.commands, 0..view.commands.len());
     let count = entries
         .iter()
         .filter(|entry| matches!(entry, Entry::Command(_)))
@@ -449,7 +596,12 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
             ),
             Entry::Command(index) => {
                 let command = &view.commands[*index];
-                let status = view.open_states.get(&command.value);
+                let status = view.open_states.get(command.local_value());
+                let action = command.action.clone();
+                let external = matches!(
+                    action,
+                    Action::Open(Target::Code(_) | Target::Commit(_) | Target::Organization(_))
+                );
                 let icon = status.map_or_else(
                     || {
                         Icon::new(command.icon)
@@ -471,6 +623,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                         .when_some(status, |row, status| {
                             row.aria_description(status.aria_label.clone())
                         })
+                        .when(external, |row| row.aria_description("Opens on GitHub"))
                         .flex()
                         .flex_none()
                         .items_center()
@@ -491,7 +644,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                         .on_mouse_down(MouseButton::Left, |_, window, _| {
                             window.prevent_default();
                         })
-                        .on_click(move |_, window, cx| on_pick(position, window, cx))
+                        .on_click(move |_, window, cx| on_pick(position, &action, window, cx))
                         .child(icon)
                         .child(
                             div()
@@ -501,19 +654,25 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                                 .text_color(fg)
                                 .child(command.label.clone()),
                         )
+                        .when(external, |row| row.child("GitHub ↗"))
                         .into_any_element(),
                 );
                 position += 1;
             }
         }
     }
-    if count == 0 {
+    if let Some(status) = view
+        .status
+        .or_else(|| (count == 0 && view.category.is_none()).then(|| "No matching commands".into()))
+    {
         rows.push(
             div()
+                .id("palette-status")
+                .role(Role::Status)
                 .px_2()
                 .py_3()
                 .text_color(subtle)
-                .child("No matching commands")
+                .child(status)
                 .into_any_element(),
         );
     }
@@ -559,6 +718,49 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
         )
         .child(
             div()
+                .id("palette-categories")
+                .role(Role::TabList)
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_1()
+                .px_4()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .children(
+                    std::iter::once(None)
+                        .chain(Category::ALL.map(Some))
+                        .enumerate()
+                        .map(|(index, category)| {
+                            let change = view.on_category.clone();
+                            let selected = view.category == category;
+                            let label = category.map_or("Local", category_label);
+                            div()
+                                .id(("palette-category", index))
+                                .role(Role::Tab)
+                                .aria_label(label)
+                                .aria_selected(selected)
+                                .px_2()
+                                .py_1()
+                                .text_size(tiny)
+                                .whitespace_nowrap()
+                                .rounded(theme.radius(Radius::Md))
+                                .cursor_pointer()
+                                .when(selected, |tab| tab.bg(active))
+                                .when(!selected, |tab| {
+                                    tab.text_color(subtle).hover(move |style| style.bg(hover))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .on_click(move |_, _, cx| change(category, cx))
+                                .child(label)
+                        }),
+                ),
+        )
+        .child(
+            div()
                 .debug_selector(|| "palette-list-region".to_string())
                 .relative()
                 .flex()
@@ -568,6 +770,8 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .id("palette-list")
+                        .role(Role::ListBox)
+                        .aria_label("Search results")
                         .debug_selector(|| "palette-list".to_string())
                         .flex()
                         .flex_col()
@@ -602,7 +806,7 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                     div()
                         .debug_selector(|| "palette-footer-hint".to_string())
                         .whitespace_nowrap()
-                        .child("↑ ↓ move · Enter opens · Esc closes"),
+                        .child("↑ ↓ move · Enter selects · Alt+1–7 changes category · Esc closes"),
                 ),
         );
 
@@ -642,6 +846,16 @@ mod tests {
                 default_branch: Some("main".to_string()),
             })
             .collect()
+    }
+
+    #[test]
+    fn exact_owner_repo_precedes_open_work_items_in_that_repo() {
+        let all = commands(
+            &fixture_repositories(),
+            &[open_tab("alpha", "alpha-tools", 21, Some("Known issue"))],
+        );
+        let first = results(&all, "ALPHA/ALPHA-TOOLS")[0];
+        assert_eq!(all[first].local_value(), "repo:alpha/alpha-tools");
     }
 
     fn fixture() -> Vec<Command> {
@@ -768,13 +982,13 @@ mod tests {
 
         let open_rows: Vec<&Command> = all
             .iter()
-            .filter(|command| command.value.starts_with("open:"))
+            .filter(|command| command.local_value().starts_with("open:"))
             .collect();
         assert_eq!(open_rows.len(), 3, "one row per distinct open target");
 
         let issue = open_rows
             .iter()
-            .find(|command| command.value == "open:issue:northstar/long-name-0000#41")
+            .find(|command| command.local_value() == "open:issue:northstar/long-name-0000#41")
             .expect("the titled issue is offered");
         assert_eq!(issue.group, "Open issues");
         assert_eq!(
@@ -785,22 +999,24 @@ mod tests {
         for query in ["41", "northstar", "flickering"] {
             let shown = results(&all, query);
             assert!(
-                shown.iter().any(|index| all[*index].value == issue.value),
+                shown.iter().any(|index| all[*index].action == issue.action),
                 "query {query:?} did not reach the open issue"
             );
         }
         // A PR with the same number and repository is a different target.
         let pull_request = open_rows
             .iter()
-            .find(|command| command.value == "open:pull-request:northstar/long-name-0000#41")
+            .find(|command| {
+                command.local_value() == "open:pull-request:northstar/long-name-0000#41"
+            })
             .expect("the pull request is offered");
         assert_eq!(pull_request.group, "Open pull requests");
-        assert_ne!(pull_request.value, issue.value);
+        assert_ne!(pull_request.action, issue.action);
         // The other repository keeps its own row rather than sharing the number-only identity.
         assert!(
             open_rows
                 .iter()
-                .any(|command| command.value == "open:issue:studio/long-name-0000#41")
+                .any(|command| command.local_value() == "open:issue:studio/long-name-0000#41")
         );
     }
 
