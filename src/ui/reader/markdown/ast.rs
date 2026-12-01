@@ -18,6 +18,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use super::super::images;
 use super::super::links;
 use super::html::{self, Element, Node};
+use super::picture::{PictureSource, Source, image_hints};
 
 /// How a stretch of inline text prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +94,7 @@ impl Inline {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellImage {
     pub alt: String,
-    pub url: String,
+    pub url: PictureSource,
     /// HTML `width`/`height` hints, if the author wrote them.
     pub hints: images::ImageHints,
     /// Bytes of the owning cell's `Inline::text` that hold the alt text.
@@ -225,14 +226,14 @@ pub enum Block {
     },
     /// A row of pictures that were written together in one paragraph, drawn
     /// side by side.
-    ImageRow(Vec<(String, String, images::ImageHints)>),
+    ImageRow(Vec<(String, PictureSource, images::ImageHints)>),
     /// A centred container from raw HTML; children keep their own blocks.
     Centered(Vec<Block>),
     /// A picture outside a table cell: it is drawn as its own block after the
     /// paragraph, which shows its alt text as a note until the picture lands.
     Image {
         alt: String,
-        url: String,
+        url: PictureSource,
         /// HTML `width`/`height` hints, if the author wrote an `<img>` tag
         /// with them. Markdown images leave this empty.
         hints: images::ImageHints,
@@ -433,74 +434,66 @@ struct HtmlOpen {
 enum HtmlKind {
     Style(Style),
     Link(String),
+    Picture(Option<Vec<Source>>),
 }
 
 impl Building {
     fn push_text(&mut self, text: &str) {
-        self.push_run(text, Some(&[]));
+        self.push_run(text, Some(&[]), false);
     }
 
     /// Appends text that can never hold a mention: a code span or maths.
     fn push_literal(&mut self, text: &str) {
-        self.push_run(text, None);
+        self.push_run(text, None, false);
     }
 
-    /// Appends one text run and, unless it is literal, records the `@login`
-    /// mentions inside it.
-    ///
-    /// `escaped` holds the run-local byte offsets whose character came from a
-    /// backslash escape or an entity, so `\@login` and `&commat;login` stay
-    /// plain text. `None` means the run cannot contain mentions at all.
-    fn push_run(&mut self, text: &str, escaped: Option<&[usize]>) {
+    /// Appends one text run, preserving escaped punctuation and recording
+    /// auto-links only in ordinary text.
+    fn push_run(&mut self, text: &str, escaped: Option<&[usize]>, repository_context: bool) {
         if self.suppressed.is_some() {
             return;
         }
-        if self.html_gap {
-            self.html_gap = false;
-            let trimmed = text.trim_start_matches(' ');
-            if trimmed.len() != text.len()
-                && (self.inline.text.is_empty() || self.inline.text.ends_with(' '))
-            {
-                // Trimmed bytes shift the run's offsets, so a run glued to
-                // preceding inline HTML is not scanned for mentions.
-                self.revalidate_mentions_at_end(trimmed);
-                self.inline.text.push_str(trimmed);
-                return;
-            }
-        }
-        // An inline HTML comment or dropped tag glues the surrounding text
-        // runs. A mention recognised at the end of the previous run must see
-        // this continuation before it stays a link: `@scope<!-- -->/pkg` is
-        // still one scoped-package token.
-        self.revalidate_mentions_at_end(text);
+        let text_start = if std::mem::take(&mut self.html_gap)
+            && (self.inline.text.is_empty() || self.inline.text.ends_with(' '))
+        {
+            text.len() - text.trim_start_matches(' ').len()
+        } else {
+            0
+        };
+        let text = &text[text_start..];
+        self.revalidate_links_at_end(text);
         let start = self.inline.text.len();
         self.inline.text.push_str(text);
         if let Some(escaped) = escaped {
-            self.note_mentions(start, text, escaped);
+            self.note_links(start, text, escaped, text_start, repository_context);
         }
     }
 
-    /// Drops a mention that ended at the current text end when `next` proves it
-    /// was not the whole token. A continuation byte cannot be re-scanned here,
-    /// so the conservative result is plain text rather than a wrong profile.
-    fn revalidate_mentions_at_end(&mut self, next: &str) {
-        let end = self.inline.text.len();
-        let after = next.chars().next();
-        if mention_ends_after(after) && !looks_like_domain(next) {
+    /// Reject an auto-link when the next text run continues its token.
+    fn revalidate_links_at_end(&mut self, next: &str) {
+        if mention_ends_after(next.chars().next()) && !looks_like_domain(next) {
             return;
         }
-        self.inline
-            .links
-            .retain(|(range, url)| !(url.starts_with(links::MENTION_SCHEME) && range.end == end));
+        let end = self.inline.text.len();
+        if self.inline.links.last().is_some_and(|(range, url)| {
+            range.end == end
+                && (url.starts_with(links::MENTION_SCHEME)
+                    || url.starts_with(links::WORK_REFERENCE_SCHEME))
+        }) {
+            self.inline.links.pop();
+        }
     }
 
-    /// Records a link for every GitHub user mention in the run just appended.
-    ///
-    /// The mention uses the same inline link ranges as an authored link, so
-    /// styling, hit testing, selection mapping and copy all keep working. A
-    /// mention inside an existing link or an image description is skipped: the
-    /// enclosing target wins, exactly as it does on GitHub.
-    fn note_mentions(&mut self, start: usize, text: &str, escaped: &[usize]) {
+    /// Auto-links use the same ranges as authored links, including for selection
+    /// and copying. Links, images and code own their text and skip recognition.
+    fn note_links(
+        &mut self,
+        start: usize,
+        text: &str,
+        escaped: &[usize],
+        text_start: usize,
+        repository_context: bool,
+    ) {
         if self
             .open
             .iter()
@@ -519,12 +512,33 @@ impl Building {
             return;
         }
         let mut from = 0;
-        while let Some(offset) = text[from..].find('@') {
+        while let Some(offset) = text[from..].find(['@', '#']) {
             let at = from + offset;
             from = at + 1;
-            if escaped.binary_search(&at).is_ok()
-                || !mention_starts_here(&self.inline.text, start + at)
-            {
+            if escaped.binary_search(&(text_start + at)).is_ok() {
+                continue;
+            }
+            if text.as_bytes()[at] == b'#' {
+                if let Some(range) =
+                    work_reference_range(&self.inline.text, start, start + at, repository_context)
+                {
+                    let local_start = text_start + range.start - start;
+                    let first_escape = escaped.partition_point(|&at| at < local_start);
+                    if escaped
+                        .get(first_escape)
+                        .is_some_and(|&at| at < text_start + range.end - start)
+                    {
+                        continue;
+                    }
+                    let reference = &self.inline.text[range.clone()];
+                    self.inline.links.push((
+                        range,
+                        format!("{}{reference}", links::WORK_REFERENCE_SCHEME),
+                    ));
+                }
+                continue;
+            }
+            if !mention_starts_here(&self.inline.text, start + at) {
                 continue;
             }
             let rest = &text[from..];
@@ -663,12 +677,12 @@ impl Building {
                         let link = self.enclosing_markdown_link().or_else(|| {
                             self.html.iter().rev().find_map(|open| match &open.kind {
                                 HtmlKind::Link(url) => Some(url.clone()),
-                                HtmlKind::Style(_) => None,
+                                _ => None,
                             })
                         });
                         self.inline.cell_images.push(CellImage {
                             alt,
-                            url,
+                            url: url.into(),
                             hints: images::ImageHints::default(),
                             alt_range: start..start.max(end),
                             link,
@@ -686,7 +700,7 @@ impl Building {
                     }
                     self.notes.push(Block::Image {
                         alt,
-                        url,
+                        url: url.into(),
                         hints: images::ImageHints::default(),
                     });
                     self.inline.text.truncate(start);
@@ -704,6 +718,45 @@ impl Building {
             }
         }
     }
+}
+
+fn work_reference_range(
+    text: &str,
+    run_start: usize,
+    hash: usize,
+    repository_context: bool,
+) -> Option<std::ops::Range<usize>> {
+    let digits_start = hash + 1;
+    let digits_len = text[digits_start..]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let end = digits_start + digits_len;
+    let number = text[digits_start..end].parse::<u64>().ok()?;
+    let after = &text[end..];
+    if number == 0
+        || !mention_ends_after(after.chars().next())
+        || looks_like_domain(after)
+        || after.starts_with('#')
+    {
+        return None;
+    }
+    let prefix = &text[run_start..hash];
+    let token_start = hash
+        - prefix
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'/' || links::is_repository_name_byte(byte))
+            .count();
+    let start = if links::repository_reference(&text[token_start..hash]).is_some() {
+        token_start
+    } else if repository_context {
+        hash
+    } else {
+        return None;
+    };
+    let previous = text[..start].chars().next_back();
+    (mention_starts_here(text, start) && !matches!(previous, Some('#' | ':'))).then_some(start..end)
 }
 
 /// Whether the `@` at byte `at` may begin a mention: not inside a word, an
@@ -823,7 +876,12 @@ enum Container {
 /// GitHub's tables, footnotes, strikethrough, task lists, maths and alerts are
 /// on; editing extensions are off. HTML is normalized to the existing blocks
 /// and inline styles, and pictures retain their URL for the reader pipeline.
+#[cfg(test)]
 pub fn parse(markdown: &str) -> Document {
+    parse_with_repository(markdown, false)
+}
+
+pub fn parse_with_repository(markdown: &str, repository_context: bool) -> Document {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
@@ -1133,16 +1191,18 @@ pub fn parse(markdown: &str) -> Document {
                     });
                 match (&mut code, &mut inline) {
                     (Some((_, raw)), _) => raw.push_str(&text),
-                    (None, Some((_, building))) => building.push_run(&text, escaped.as_deref()),
+                    (None, Some((_, building))) => {
+                        building.push_run(&text, escaped.as_deref(), repository_context)
+                    }
                     (None, None) => {
                         // Tight list items and table cells hold text with no
                         // paragraph of their own.
                         if let Some(Container::Cell(cell)) = stack.last_mut() {
-                            cell.push_run(&text, escaped.as_deref());
+                            cell.push_run(&text, escaped.as_deref(), repository_context);
                         } else {
                             inline = Some((None, Building::default()));
                             if let Some((_, building)) = inline.as_mut() {
-                                building.push_run(&text, escaped.as_deref());
+                                building.push_run(&text, escaped.as_deref(), repository_context);
                             }
                         }
                     }
@@ -1985,7 +2045,7 @@ fn block_from_element(element: &Element, out: &mut Vec<Block>) {
 
 fn push_html_image(element: &Element, out: &mut Vec<Block>) {
     let alt = element.attr("alt").unwrap_or_default();
-    let url = element.attr("src").unwrap_or_default().trim();
+    let url = PictureSource::from_html(element, Vec::new());
     if url.is_empty() {
         if !alt.trim().is_empty() {
             out.push(Block::Paragraph(Inline {
@@ -1997,25 +2057,9 @@ fn push_html_image(element: &Element, out: &mut Vec<Block>) {
     }
     out.push(Block::Image {
         alt: alt.to_string(),
-        url: url.to_string(),
-        hints: html_image_hints(element),
+        url,
+        hints: image_hints(element),
     });
-}
-
-/// The `width`/`height` an `<img>` tag asks for, as CSS pixel hints. A value
-/// that is not a positive integer is ignored, matching how a browser treats a
-/// malformed dimension; percentages and units are intentionally unsupported.
-fn html_image_hints(element: &Element) -> images::ImageHints {
-    let parse = |name: &str| {
-        element
-            .attr(name)
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|value| *value > 0)
-    };
-    images::ImageHints {
-        width: parse("width"),
-        height: parse("height"),
-    }
 }
 
 fn push_html_code(element: &Element, out: &mut Vec<Block>) {
@@ -2246,9 +2290,35 @@ fn append_html_element(
     match name {
         "br" => inline.text.push('\n'),
         "wbr" | "hr" => {}
+        "picture" => open_html(
+            element,
+            HtmlKind::Picture(Some(Vec::new())),
+            inline,
+            notes,
+            opens,
+            in_cell,
+        ),
+        "source" => {
+            if let Some(HtmlKind::Picture(Some(sources))) =
+                opens.last_mut().map(|open| &mut open.kind)
+                && let Some(source) = Source::parse(element)
+            {
+                sources.push(source);
+            }
+        }
         "img" => {
+            let sources = match opens.last_mut().map(|open| &mut open.kind) {
+                Some(HtmlKind::Picture(sources)) => {
+                    let Some(sources) = sources.take() else {
+                        return;
+                    };
+                    sources
+                }
+                _ => Vec::new(),
+            };
             let alt = element.attr("alt").unwrap_or_default();
-            let url = element.attr("src").unwrap_or_default().trim();
+            let url = PictureSource::from_html(element, sources);
+            let hints = image_hints(element);
             if url.is_empty() {
                 push_html_text(inline, alt);
             } else if in_cell {
@@ -2259,20 +2329,20 @@ fn append_html_element(
                 let alt = inline.text[start..].to_string();
                 let link = opens.iter().rev().find_map(|open| match &open.kind {
                     HtmlKind::Link(url) => Some(url.clone()),
-                    HtmlKind::Style(_) => None,
+                    _ => None,
                 });
                 inline.cell_images.push(CellImage {
                     alt,
-                    url: url.to_string(),
-                    hints: html_image_hints(element),
+                    url,
+                    hints,
                     alt_range: start..inline.text.len(),
                     link,
                 });
             } else {
                 notes.push(Block::Image {
                     alt: alt.to_string(),
-                    url: url.to_string(),
-                    hints: html_image_hints(element),
+                    url,
+                    hints,
                 });
             }
         }
@@ -2351,6 +2421,7 @@ fn close_html_to(opens: &mut Vec<HtmlOpen>, position: usize, inline: &mut Inline
         match open.kind {
             HtmlKind::Style(style) => inline.styles.push((start..end, style)),
             HtmlKind::Link(url) => inline.links.push((start..end, url)),
+            HtmlKind::Picture(_) => {}
         }
     }
 }
@@ -2434,6 +2505,10 @@ mod tests {
 
     /// Every link in the document, with its text and address, in reading order.
     fn links(markdown: &str) -> Vec<(String, String)> {
+        document_links(&parse(markdown))
+    }
+
+    fn document_links(document: &Document) -> Vec<(String, String)> {
         fn walk(blocks: &[Block], out: &mut Vec<(String, String)>) {
             for block in blocks {
                 match block {
@@ -2461,8 +2536,51 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        walk(&parse(markdown).blocks, &mut out);
+        walk(&document.blocks, &mut out);
         out
+    }
+
+    #[test]
+    fn work_references_keep_their_text_and_markdown_boundaries() {
+        let markdown = r#"# Heading [anchor](#610)
+
+#610说的，或看 (Other/tool.v2#26), @alice.
+
+\#611 &#35;612 Other/tool\#613 `#614` <code>#615</code> [#616](./guide.md)
+
+#abc #a1b2c3 #123abc ##617 #618suffix #619<!-- -->abc path/to/file#620
+
+```text
+#621
+```
+
+| Note |
+| --- |
+| **#622** |
+"#;
+        let document = parse_with_repository(markdown, true);
+        assert_eq!(document.headings[0].title, "Heading anchor");
+        assert_eq!(
+            document_links(&document),
+            [
+                ("anchor".into(), "#610".into()),
+                ("#610".into(), "work-reference:#610".into()),
+                (
+                    "Other/tool.v2#26".into(),
+                    "work-reference:Other/tool.v2#26".into()
+                ),
+                ("@alice".into(), "mention:alice".into()),
+                ("#616".into(), "./guide.md".into()),
+                ("#622".into(), "work-reference:#622".into()),
+            ]
+        );
+        assert_eq!(
+            links("#610 and Other/tool#26"),
+            [(
+                "Other/tool#26".into(),
+                "work-reference:Other/tool#26".into()
+            ),]
+        );
     }
 
     #[test]
@@ -2698,7 +2816,7 @@ mod tests {
     fn pictures_keep_only_alt_text_and_never_load() {
         let doc = parse("![alt 图](file://attacker/share/a.png)\n\ntext");
         assert!(
-            matches!(&doc.blocks[0], Block::Image { alt, url, .. } if alt == "alt 图" && url.contains("file:"))
+            matches!(&doc.blocks[0], Block::Image { alt, url, .. } if alt == "alt 图" && url.fallback.contains("file:"))
         );
         assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.text == "text"));
     }
@@ -2748,7 +2866,7 @@ mod tests {
         assert_eq!(cell.text, "Dashboard");
         assert_eq!(cell.cell_images.len(), 1, "{cell:?}");
         let image = &cell.cell_images[0];
-        assert_eq!(image.url, "./images/preview-dashboard.png");
+        assert_eq!(image.url.fallback, "./images/preview-dashboard.png");
         assert_eq!(image.alt, "Dashboard");
         assert_eq!(image.alt_range, 0..9);
     }
@@ -2765,7 +2883,7 @@ mod tests {
         let shapes: Vec<_> = parts
             .iter()
             .map(|part| match part.image {
-                Some(image) => format!("<{}>", image.url),
+                Some(image) => format!("<{}>", image.url.fallback),
                 None => part.text.to_string(),
             })
             .collect();
@@ -2786,7 +2904,7 @@ mod tests {
         assert_eq!(cell.text, "badge");
         assert_eq!(cell.cell_images.len(), 1, "{cell:?}");
         let image = &cell.cell_images[0];
-        assert_eq!(image.url, "images/badge.png");
+        assert_eq!(image.url.fallback, "images/badge.png");
         assert_eq!(image.hints.width, Some(64));
         assert_eq!(image.hints.height, Some(36));
     }
@@ -2801,7 +2919,7 @@ mod tests {
         // A header-less HTML table promotes its first row to the header row.
         assert_eq!(head[0].text, "A");
         assert_eq!(head[0].cell_images.len(), 1, "{:?}", head[0]);
-        assert_eq!(head[0].cell_images[0].url, "a.png");
+        assert_eq!(head[0].cell_images[0].url.fallback, "a.png");
         assert_eq!(head[1].text, "plain");
         assert!(head[1].cell_images.is_empty(), "{:?}", head[1]);
     }
@@ -3038,12 +3156,12 @@ mod profile_media_regressions {
             panic!("{:?}", read.blocks);
         };
         assert!(matches!(&body[0], Block::Heading(1, _)));
-        assert!(matches!(&body[1],Block::Image{url,..} if url == "card.svg"));
+        assert!(matches!(&body[1],Block::Image{url,..} if url.fallback == "card.svg"));
         assert!(
-            matches!(&body[2],Block::ImageRow(images) if images.len() == 2 && images[0].1 == "a.svg" && images[1].1 == "b.svg")
+            matches!(&body[2],Block::ImageRow(images) if images.len() == 2 && images[0].1.fallback == "a.svg" && images[1].1.fallback == "b.svg")
         );
         assert!(
-            matches!(&body[3],Block::ImageRow(images) if images.len() == 2 && images[0].1 == "c.svg")
+            matches!(&body[3],Block::ImageRow(images) if images.len() == 2 && images[0].1.fallback == "c.svg")
         );
         assert_eq!(body.len(), 4, "no comment/alt-only/whitespace paragraphs");
         assert!(

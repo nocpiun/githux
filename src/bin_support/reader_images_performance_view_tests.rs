@@ -273,6 +273,113 @@ fn run_case(cx: &mut TestAppContext, table: bool, flow: bool, large: bool) {
     drop(harness);
 }
 #[gpui::test]
+fn responsive_picture_switches_cached_variants_and_fits_the_reader_column(cx: &mut TestAppContext) {
+    use crate::data::reader_image_cache::ReaderImageCache;
+    use crate::network::reader_images::ExternalImageMetadata;
+    use ely_core::theme::{Mode, Theme};
+
+    const DARK: &str = "https://images.invalid/white.svg";
+    const LIGHT: &str = "https://images.invalid/ink.svg";
+    const BADGE: &str = "https://images.invalid/badge.svg";
+    const RASTER: &str = "https://images.invalid/raster.png";
+    const BROKEN: &str = "https://images.invalid/broken.svg";
+    let limits = ImageLimits::default();
+    let harness = PerformanceFixture::new(false, limits.clone());
+    let cache = ReaderImageCache::new(
+        harness.store.clone(),
+        harness.scope.clone(),
+        Some(42),
+        false,
+    );
+    let metadata = ExternalImageMetadata {
+        cache_control: Some("max-age=600".into()),
+        age_secs: Some(0),
+        ..Default::default()
+    };
+    for (url, fill) in [(DARK, "white"), (LIGHT, "#08060D")] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 177 15"><path fill="{fill}" d="M0 0H177V15H0Z M12 3V12H165V3Z" fill-rule="evenodd"/></svg>"#
+        );
+        cache
+            .put_external_image(url, svg.as_bytes(), &metadata)
+            .unwrap();
+    }
+    cache.put_external_image(BADGE, br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="green"/></svg>"#, &metadata).unwrap();
+    cache
+        .put_external_image(RASTER, &harness.source.bytes, &metadata)
+        .unwrap();
+    cache
+        .put_external_image(BROKEN, b"<svg>", &metadata)
+        .unwrap();
+    let body = format!(
+        r#"<p align="center">
+  <br>
+  <a href="https://example.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="{DARK}">
+      <source media="(prefers-color-scheme: light)" srcset="{LIGHT}">
+      <img alt="Wordmark" src="{LIGHT}" height="60">
+    </picture>
+  </a>
+  <br>
+</p>
+
+<img src="{RASTER}" width="600" alt="Raster">
+
+![Badge]({BADGE})
+
+![Missing]({BROKEN})
+"#
+    );
+    let (harness, host, cx) = open_prepared(cx, harness, body, false, false, limits);
+    let reader = host.read_with(cx, |host, _| host.reader.clone());
+    cx.simulate_resize(size(px(900.0), px(420.0)));
+    cx.update(|_, cx| Theme::set_mode(Mode::Dark, cx));
+    frames(cx);
+    settle_current(&reader, cx);
+    assert_eq!(state_of(&reader, cx, &external_key(DARK)), "ready");
+    let wide = cx.debug_bounds("markdown-picture-frame-0").unwrap();
+    assert_eq!(wide.size, size(px(708.0), px(60.0)));
+    assert!(
+        reader
+            .read_with(cx, |reader, _| reader.image_grid_debug(&external_key(DARK)))
+            .unwrap()
+            >= 708
+    );
+    assert_eq!(
+        cx.debug_bounds("markdown-picture-frame-1")
+            .unwrap()
+            .size
+            .width,
+        px(128.0)
+    );
+    assert_eq!(
+        cx.debug_bounds("markdown-picture-frame-2")
+            .unwrap()
+            .size
+            .width,
+        px(40.0)
+    );
+    assert!(cx.debug_bounds("markdown-picture-frame-3").is_none());
+
+    cx.simulate_resize(size(px(430.0), px(420.0)));
+    cx.update(|_, cx| Theme::set_mode(Mode::Light, cx));
+    frames(cx);
+    settle_current(&reader, cx);
+    assert_eq!(state_of(&reader, cx, &external_key(LIGHT)), "ready");
+    let narrow = cx.debug_bounds("markdown-picture-frame-0").unwrap();
+    let column = cx.debug_bounds("reader-markdown").unwrap();
+    assert!(narrow.left() >= column.left() && narrow.right() <= column.right());
+    assert!(narrow.size.width > px(300.0) && narrow.size.width < px(430.0));
+    assert!((f32::from(narrow.size.width) / f32::from(narrow.size.height) - 11.8).abs() < 0.1);
+
+    cx.update(|_, cx| Theme::set_mode(Mode::Dark, cx));
+    frames(cx);
+    assert_eq!(cx.debug_bounds("markdown-picture-frame-0").unwrap(), narrow);
+    assert!(harness.source.reads.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
 fn performance_viewport_table_repository_does_not_request_all_rendered_cells(
     cx: &mut TestAppContext,
 ) {

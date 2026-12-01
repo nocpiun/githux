@@ -250,6 +250,12 @@ impl Preview {
                         format!("overview action (not opened): {action:?}")
                     }
                     PageAction::OpenWorkItemAuthor { login, .. } => format!("Open profile {login}"),
+                    PageAction::OpenWorkReference { locator, .. } => format!(
+                        "Open work item {}/{}#{}",
+                        locator.owner(),
+                        locator.name(),
+                        locator.number()
+                    ),
                     PageAction::OpenIssue {
                         locator, number, ..
                     } => format!(

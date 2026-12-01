@@ -553,10 +553,10 @@ fn assert_selection_fill_owns_left_edge(
     );
 }
 
-/// Owner items 6 and 13: no selection marker at the Home row's left edge, and the label pill gains
-/// the same 2 logical px per side as the shared detail chip while keeping its 17px height.
+/// The shared label pill keeps its height and uses half the earlier side inset (6 logical px).
+/// The measurement is taken from the painted chip, not from the constant.
 #[gpui::test]
-fn selected_home_row_has_no_edge_marker_and_label_pills_gain_two_side_pixels(
+fn selected_home_row_has_no_edge_marker_and_label_pills_use_six_side_pixels(
     cx: &mut TestAppContext,
 ) {
     setup(cx);
@@ -626,11 +626,11 @@ fn selected_home_row_has_no_edge_marker_and_label_pills_gain_two_side_pixels(
             )
             .width
     });
-    // 1px border on each side, then the shared 0.625rem (10px) side padding.
+    // 1px border on each side, then the shared 6 logical px side padding.
     let padding = (chip.size.width - shaped - px(2.0)) / 2.0;
     assert!(
-        (padding - px(10.0)).abs() <= px(0.5),
-        "label pill side padding must be 10 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+        (padding - px(6.0)).abs() <= px(0.5),
+        "label pill side padding must be 6 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
     );
     assert!(
         (chip.center().y - bounds("home-item-row-0", cx).center().y).abs() <= px(17.0),

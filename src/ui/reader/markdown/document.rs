@@ -21,8 +21,9 @@ use gpui::{
     prelude::*, px, relative,
 };
 
+use super::picture::{ImageEnvironment, PictureSource};
 use super::{
-    ast::{self, AlertKind, Align, Block, CellImage, Inline},
+    ast::{self, AlertKind, Align, Block, Inline},
     doctext::DocText,
     inline::{LocalLayout, ParagraphView},
     rhythm::{self, Rhythm},
@@ -164,6 +165,7 @@ pub struct MarkdownView {
     visible_units: Rc<RefCell<std::collections::HashSet<usize>>>,
     /// The reader's shared picture state, when a host attached one.
     image_board: Option<Rc<RefCell<ImageBoard>>>,
+    image_environment: ImageEnvironment,
     /// The fixed repository context relative pictures resolve against.
     resource_context: Option<crate::ui::reader::ResourceContext>,
     /// Horizontal offsets of code fences, keyed by their document unit index.
@@ -231,6 +233,7 @@ impl MarkdownView {
             block_bounds: Default::default(),
             visible_units: Default::default(),
             image_board: None,
+            image_environment: ImageEnvironment::default(),
             resource_context: None,
             code_scrolls: Default::default(),
             code_bars: crate::ui::scroll::Bars::new(),
@@ -270,15 +273,13 @@ impl MarkdownView {
         cx.notify();
     }
 
-    /// Attaches the reader's shared picture state and the fixed context its
-    /// relative picture addresses resolve against.
-    pub(crate) fn set_images(
-        &mut self,
-        board: Rc<RefCell<ImageBoard>>,
-        context: crate::ui::reader::ResourceContext,
-    ) {
-        self.image_board = Some(board);
+    pub(crate) fn set_resource_context(&mut self, context: crate::ui::reader::ResourceContext) {
         self.resource_context = Some(context);
+    }
+
+    /// Attaches the reader's shared picture state.
+    pub(crate) fn set_images(&mut self, board: Rc<RefCell<ImageBoard>>) {
+        self.image_board = Some(board);
     }
 
     /// Re-measures one top-level block after a picture changed size. The list
@@ -310,6 +311,10 @@ impl MarkdownView {
         self.paragraphs.borrow_mut().clear();
         let generation = self.generation;
         let text = self.text.clone();
+        let repository_context = self
+            .resource_context
+            .as_ref()
+            .is_some_and(|context| !context.owner().is_empty() && !context.name().is_empty());
         if text.len() > LARGEST_READ {
             self.parsing = None;
             self.adopt(
@@ -324,7 +329,7 @@ impl MarkdownView {
         }
         if text.len() <= AT_ONCE {
             self.parsing = None;
-            let read = ast::parse(&text);
+            let read = ast::parse_with_repository(&text, repository_context);
             self.adopt(
                 Parsed {
                     text,
@@ -337,7 +342,11 @@ impl MarkdownView {
             return;
         }
         self.parsing = Some(cx.spawn(async move |view, cx| {
-            let read = cx.background_spawn(async move { ast::parse(&text) }).await;
+            let read = cx
+                .background_spawn(
+                    async move { ast::parse_with_repository(&text, repository_context) },
+                )
+                .await;
             let _ = view.update(cx, |view, cx| {
                 let text = view.text.clone();
                 view.adopt(
@@ -1288,9 +1297,7 @@ impl MarkdownView {
                     )
                 }))
                 .into_any_element(),
-            Block::Image { url, hints, .. } => self
-                .picture_unit(ix, url, *hints)
-                .unwrap_or_else(|| self.picture_probe(url, *hints)),
+            Block::Image { url, hints, .. } => self.picture_block(ix, url, *hints),
             Block::Html(text) => div()
                 .debug_selector(move || format!("markdown-html-{ix}"))
                 .font_family(mono)
@@ -1451,20 +1458,21 @@ impl MarkdownView {
                 let unit = self.next_unit(ix, units);
                 match part.image {
                     Some(image) => {
+                        let (url, hints) = image.url.select(self.image_environment, image.hints);
                         let Some(picture) = self.cell_picture(
                             ix,
-                            image,
+                            url,
+                            hints,
                             format!("disclosure-summary-{id}-picture-{at}"),
                         ) else {
-                            if let Some(demand) =
-                                self.pending_picture(&image.url, image.hints, visible_children)
+                            if let Some(demand) = self.pending_picture(url, hints, visible_children)
                             {
                                 pending.push(demand);
                             }
                             continue;
                         };
                         let drawable = self
-                            .picture_visibility(&image.url)
+                            .picture_visibility(url)
                             .is_some_and(|(board, key)| board.borrow().is_ready(&key));
                         let mut frame = div().flex_none().child(picture);
                         if drawable {
@@ -1871,9 +1879,7 @@ impl MarkdownView {
                     )
                 }))
                 .into_any_element(),
-            Block::Image { url, hints, .. } => self
-                .picture_unit(ix, url, *hints)
-                .unwrap_or_else(|| self.picture_probe(url, *hints)),
+            Block::Image { url, hints, .. } => self.picture_block(ix, url, *hints),
             Block::Math { tex, .. } => {
                 let _ = self.next_unit(ix, units);
                 div()
@@ -1961,21 +1967,21 @@ impl MarkdownView {
                         // keeps the description while the cell paints pixels.
                         let unit = self.next_unit(ix, units);
                         let link = image.link.clone();
+                        let (url, hints) = image.url.select(self.image_environment, image.hints);
                         let Some(picture) =
-                            self.cell_picture(ix, image, format!("{key}-picture-{at}"))
+                            self.cell_picture(ix, url, hints, format!("{key}-picture-{at}"))
                         else {
                             // Pending demand stays invisible and adds no cell
                             // row; the board still has the request and remeasures
                             // this block when the picture lands.
-                            if let Some(demand) =
-                                self.pending_picture(&image.url, image.hints, visible_children)
+                            if let Some(demand) = self.pending_picture(url, hints, visible_children)
                             {
                                 pending.push(demand);
                             }
                             continue;
                         };
                         let drawable = self
-                            .picture_visibility(&image.url)
+                            .picture_visibility(url)
                             .is_some_and(|(board, key)| board.borrow().is_ready(&key));
                         let mut frame = div()
                             .w_full()
@@ -2059,9 +2065,15 @@ impl MarkdownView {
     /// `None` means nothing is drawn: still loading, failed/refused,
     /// unavailable or released after eviction. Alt text stays in the copy
     /// model; ready sizing and measured geometry survive resource eviction.
-    fn cell_picture(&self, ix: usize, picture: &CellImage, key: String) -> Option<AnyElement> {
+    fn cell_picture(
+        &self,
+        ix: usize,
+        url: &str,
+        hints: ImageHints,
+        key: String,
+    ) -> Option<AnyElement> {
         let state = match (&self.image_board, &self.resource_context) {
-            (Some(board), Some(context)) => match images::resolve_target(&picture.url, context) {
+            (Some(board), Some(context)) => match images::resolve_target(url, context) {
                 Ok(target) => board.borrow_mut().want(ix, target),
                 Err(failure) => ImageState::Failed(failure),
             },
@@ -2074,12 +2086,13 @@ impl MarkdownView {
             gpui::ElementId::Name(format!("reader-{key}").into()),
             format!("markdown-{key}"),
             &state,
-            picture.hints,
+            hints,
             format!("markdown-{key}-frame"),
         );
         Some(images::painted_when_visible(
             element,
-            self.picture_visibility(&picture.url),
+            self.picture_visibility(url),
+            hints,
         ))
     }
 
@@ -2089,7 +2102,7 @@ impl MarkdownView {
         &self,
         ix: usize,
         units: &std::cell::Cell<usize>,
-        pictures: &[(String, String, ImageHints)],
+        pictures: &[(String, PictureSource, ImageHints)],
     ) -> AnyElement {
         let mut pending = Vec::new();
         let mut visible_children = 0usize;
@@ -2118,9 +2131,9 @@ impl MarkdownView {
                         // Every non-ready picture is dropped from the row, so it
                         // cannot claim its own gap or keep an empty box. The
                         // shared presenter already reports only pixels.
-                        let Some(picture) = self.picture_unit(ix, url, *hints) else {
-                            if let Some(demand) =
-                                self.pending_picture(url, *hints, visible_children)
+                        let (url, hints) = url.select(self.image_environment, *hints);
+                        let Some(picture) = self.picture_unit(ix, url, hints) else {
+                            if let Some(demand) = self.pending_picture(url, hints, visible_children)
                             {
                                 pending.push(demand);
                             }
@@ -2155,9 +2168,12 @@ impl MarkdownView {
         }
         Some((key, hints, position))
     }
-    fn picture_probe(&self, url: &str, hints: ImageHints) -> AnyElement {
-        let pending = self.pending_picture(url, hints, 0).into_iter().collect();
-        images::pending_container(div().w_full(), self.image_board.clone(), pending)
+    fn picture_block(&self, ix: usize, source: &PictureSource, hints: ImageHints) -> AnyElement {
+        let (url, hints) = source.select(self.image_environment, hints);
+        self.picture_unit(ix, url, hints).unwrap_or_else(|| {
+            let pending = self.pending_picture(url, hints, 0).into_iter().collect();
+            images::pending_container(div().w_full(), self.image_board.clone(), pending)
+        })
     }
 
     /// The board and source key a picture's animation visibility belongs to.
@@ -2194,11 +2210,14 @@ impl MarkdownView {
 
     /// A block whose pictures are all invisible contributes no image row.
     fn only_hidden_images(&self, block: &Block) -> bool {
-        let hidden = |url: &str| !self.picture_has_geometry(url);
+        let hidden = |url: &PictureSource, hints| {
+            let (url, _) = url.select(self.image_environment, hints);
+            !self.picture_has_geometry(url)
+        };
         match block {
-            Block::Image { url, .. } => hidden(url),
+            Block::Image { url, hints, .. } => hidden(url, *hints),
             Block::ImageRow(pictures) => {
-                !pictures.is_empty() && pictures.iter().all(|(_, url, _)| hidden(url))
+                !pictures.is_empty() && pictures.iter().all(|(_, url, hints)| hidden(url, *hints))
             }
             Block::Centered(body) => {
                 !body.is_empty() && body.iter().all(|block| self.only_hidden_images(block))
@@ -2235,6 +2254,7 @@ impl MarkdownView {
         Some(images::painted_when_visible(
             picture,
             self.picture_visibility(url),
+            hints,
         ))
     }
 
@@ -2280,6 +2300,7 @@ impl MarkdownView {
             .unwrap_or_default();
         ParagraphView::new(key, inline.clone(), doc, self.selection(), layout)
             .link_ranges(links, !self.dragging)
+            .on_work_reference(self.on_link.clone())
             .align(if centered {
                 TextAlign::Center
             } else {
@@ -2736,6 +2757,17 @@ impl MarkdownView {
 
 impl Render for MarkdownView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let environment = ImageEnvironment {
+            dark: cx.theme().is_dark(),
+            viewport: window.viewport_size().width.into(),
+            scale: window.scale_factor(),
+        };
+        if self.image_environment != environment {
+            self.image_environment = environment;
+            if !self.layout.is_flow() {
+                self.list.remeasure();
+            }
+        }
         if self.layout.is_flow() {
             return self.render_flow(window, cx);
         }

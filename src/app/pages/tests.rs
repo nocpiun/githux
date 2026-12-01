@@ -2004,13 +2004,14 @@ fn assert_reaction_pill_layout(
         "{pill}: emoji and count both take space"
     );
     for (label, child) in [("emoji", emoji_bounds), ("count", count_bounds)] {
+        // One 1px border plus the shared 4 logical px vertical inset.
         assert!(
-            child.top() - pill_bounds.top() >= gpui::px(2.0),
-            "{pill}: {label} needs breathing room above: pill={pill_bounds:?}, {label}={child:?}"
+            child.top() - pill_bounds.top() >= gpui::px(4.5),
+            "{pill}: {label} keeps the 4px vertical inset above: pill={pill_bounds:?}, {label}={child:?}"
         );
         assert!(
-            pill_bounds.bottom() - child.bottom() >= gpui::px(2.0),
-            "{pill}: {label} needs breathing room below: pill={pill_bounds:?}, {label}={child:?}"
+            pill_bounds.bottom() - child.bottom() >= gpui::px(4.5),
+            "{pill}: {label} keeps the 4px vertical inset below: pill={pill_bounds:?}, {label}={child:?}"
         );
         assert!(
             (child.center().y - pill_bounds.center().y).abs() <= gpui::px(1.0),

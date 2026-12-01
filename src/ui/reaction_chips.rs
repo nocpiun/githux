@@ -1,7 +1,7 @@
 use ely_core::theme::{ActiveTheme, TextSize};
 use gpui::{
     App, Div, InteractiveElement, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::*,
+    StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
 use crate::domain::reactions::{Reaction, Reactions};
@@ -49,7 +49,10 @@ pub(super) fn render(owner: &str, reactions: &Reactions, cx: &App) -> Option<Sta
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .py_0p5()
+                    // 4 logical px above and below on the shared line box. The earlier 2px
+                    // still let the capsule read as tight around the emoji; the extra 2px
+                    // per side only grows every capsule by the same height.
+                    .py(px(4.0))
                     .rounded_full()
                     .border_1()
                     .border_color(theme.colors.border)
@@ -200,15 +203,17 @@ mod tests {
             pill.right() - count.right() >= px(8.0),
             "{name}: count must sit inside the right border: pill={pill:?}, count={count:?}"
         );
-        // One 1px border plus 2px vertical padding on each side.
+        // One 1px border plus 4px vertical padding on each side.
         for (label, child) in [("emoji", emoji), ("count", count)] {
+            let above = child.top() - pill.top();
+            let below = pill.bottom() - child.bottom();
             assert!(
-                child.top() - pill.top() >= px(3.0),
-                "{name}: {label} needs breathing room above: pill={pill:?}, {label}={child:?}"
+                (above - px(5.0)).abs() <= px(0.5),
+                "{name}: {label} must keep the 1px border plus 4px vertical inset above: pill={pill:?}, {label}={child:?}"
             );
             assert!(
-                pill.bottom() - child.bottom() >= px(3.0),
-                "{name}: {label} needs breathing room below: pill={pill:?}, {label}={child:?}"
+                (below - px(5.0)).abs() <= px(0.5),
+                "{name}: {label} must keep the 1px border plus 4px vertical inset below: pill={pill:?}, {label}={child:?}"
             );
             assert!(
                 (child.center().y - pill.center().y).abs() <= px(0.5),

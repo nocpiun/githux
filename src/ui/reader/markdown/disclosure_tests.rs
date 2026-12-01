@@ -457,7 +457,7 @@ fn summary_images_stay_in_summary_in_single_block_and_cross_fragment_forms() {
         assert!(!default_open, "{label}");
         assert_eq!(summary.text, expected_text, "{label}");
         assert_eq!(summary.cell_images.len(), 1, "{label}: {summary:?}");
-        assert_eq!(summary.cell_images[0].url, "badge.png", "{label}");
+        assert_eq!(summary.cell_images[0].url.fallback, "badge.png", "{label}");
         assert!(
             !body.iter().any(|b| matches!(b, Block::Image { .. })),
             "{label}: summary image must not be moved into collapsible body: {body:#?}"
