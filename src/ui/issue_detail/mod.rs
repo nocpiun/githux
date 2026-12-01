@@ -449,6 +449,20 @@ impl IssueDetailView {
                                 view.request_comments(CommentsRequestMode::Replace, cx);
                             });
                         });
+                    } else if changed
+                        && self.controller.issue.is_some()
+                        && !self.controller.comments_loaded
+                        && self.controller.comments_busy.is_none()
+                        && self.controller.comments_error.is_none()
+                    {
+                        // If a failed/canceled mutation interrupted the initial activity read,
+                        // resume loading activity instead of leaving it permanently unloaded.
+                        let weak = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.request_comments(CommentsRequestMode::Replace, cx);
+                            });
+                        });
                     }
                     changed
                 }

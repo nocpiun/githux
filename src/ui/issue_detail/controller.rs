@@ -342,7 +342,7 @@ impl Controller {
     }
 
     pub fn begin_issue(&mut self) -> Option<IssueRequest> {
-        if !self.current() || self.issue_busy {
+        if !self.current() || self.issue_busy || self.status_mutation_busy {
             return None;
         }
         if self.comments_busy.is_some() {
@@ -526,8 +526,13 @@ impl Controller {
         match result {
             Ok(update) => {
                 self.status_write_generation = self.status_write_generation.wrapping_add(1);
-                // Cancel any timeline read that started before the mutation settled so the
-                // post-write replacement read always runs cleanly and includes the new event.
+                // Cancel any issue or timeline read that started before the mutation settled so
+                // neither `issue_busy` nor `comments_busy` can strand or block post-write refresh.
+                self.issue_generation = self.issue_generation.wrapping_add(1);
+                if let Some(cancel) = self.issue_cancel.take() {
+                    cancel.cancel();
+                }
+                self.issue_busy = false;
                 self.comments_generation = self.comments_generation.wrapping_add(1);
                 if let Some(cancel) = self.comments_cancel.take() {
                     cancel.cancel();

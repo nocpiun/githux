@@ -1515,6 +1515,10 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
             !view.controller.issue_busy,
             "begin_status_mutation must clear superseded issue_busy"
         );
+        assert!(
+            view.controller.begin_issue().is_none(),
+            "begin_issue must be blocked while a status mutation is pending"
+        );
         assert!(stale_issue_req.cancel.is_cancelled());
         assert!(stale_comments_req.cancel.is_cancelled());
         assert!(view.controller.comments_busy.is_none());
@@ -1578,6 +1582,36 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
                 .as_ref()
                 .is_some_and(|caps| caps.can_edit()),
             "reactivating tab must restart canceled status metadata read"
+        );
+    });
+
+    // 3) If a status mutation interrupts an unloaded initial activity read and then fails,
+    //    activity loading must resume automatically instead of staying unloaded.
+    harness.transport.set_graphql(
+        "SetIssueStatus",
+        vec![json_response(
+            500,
+            &json!({ "message": "upstream failure" }).to_string(),
+        )],
+    );
+    view.update(cx, |view, cx| {
+        view.controller.comments_loaded = false;
+        view.controller.comments_error = None;
+        view.controller.comments_busy = None;
+        let todo = PlanningStatus {
+            id: Some("IS_kgAD".into()),
+            rest_id: Some(3),
+            name: "Todo".into(),
+            category: PlanningStatusCategory::Planned,
+        };
+        view.submit_status_mutation(todo, None, cx);
+    });
+    harness.settle(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.controller.status_mutation_error.is_some());
+        assert!(
+            view.controller.comments_loaded,
+            "failed status mutation must resume an interrupted initial activity read"
         );
     });
 }
