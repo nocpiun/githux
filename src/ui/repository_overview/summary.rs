@@ -41,6 +41,17 @@ impl Render for RepositoryOverview {
             .text_size(cx.theme().text_size(TextSize::Base))
             .children(releases)
             .child(contributors)
+            .children(self.additional_groups.iter().flat_map(|render| render(cx)))
+    }
+}
+impl RepositoryOverview {
+    pub fn summary_group(
+        id: &'static str,
+        title: String,
+        content: AnyElement,
+        cx: &App,
+    ) -> AnyElement {
+        group(id, title, content, cx)
     }
 }
 fn group(id: &'static str, title: String, content: AnyElement, cx: &App) -> AnyElement {

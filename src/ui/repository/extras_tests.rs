@@ -38,6 +38,83 @@ fn ready(
     panic!("overview did not settle")
 }
 #[gpui::test]
+fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = ready(cx, Scene::OverviewLong);
+    settle(&page, cx, |page| !page.star_is_busy());
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let sink = opened.clone();
+    page.update(cx, |page, _| {
+        page.on_action(Rc::new(move |action, _, _| {
+            if let PageAction::OpenExternal(url) = action {
+                sink.lock().unwrap().push(url);
+            }
+        }));
+    });
+    cx.simulate_resize(gpui::size(px(560.), px(620.)));
+    frames(cx);
+    let bounds = |cx: &mut gpui::VisualTestContext, id: &'static str| cx.debug_bounds(id).unwrap();
+    let header = bounds(cx, "repository-header");
+    let links = bounds(cx, "repository-title-links");
+    let overview = bounds(cx, "repository-overview");
+    let tabs = bounds(cx, "repository-tabs");
+    assert!(header.bottom() <= links.top() && links.bottom() <= overview.top());
+    assert!(overview.bottom() <= tabs.top());
+    assert!(bounds(cx, "repository-branch").right() <= tabs.right());
+    let first = bounds(cx, "repository-topic-accounting");
+    let last = bounds(cx, "repository-topic-small-business-accounting");
+    assert!(first.top() < last.top());
+    assert!(last.right() <= links.right() && last.bottom() <= links.bottom());
+    for selector in [
+        "repository-website",
+        "repository-topic-accounting",
+        "overview-license-link",
+        "overview-used-by-link",
+    ] {
+        let target = bounds(cx, selector).center();
+        cx.simulate_click(target, Modifiers::none());
+    }
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        *opened.lock().unwrap(),
+        [
+            "https://example.invalid/projects/ledger",
+            "https://github.com/topics/accounting",
+            "https://github.com/octo/ledger/blob/main/legal/LICENSE.md",
+            "https://github.com/octo/ledger/network/dependents",
+            "https://github.com/octo/ledger/network/dependents",
+        ]
+    );
+    assert_eq!(fixture.transport.count("/license"), 1);
+    assert_eq!(fixture.transport.count("/network/dependents"), 0);
+    assert!(fixture.transport.mismatches().is_empty());
+
+    // The summary remains readable when only the license resource is forbidden.
+    // Unsafe metadata and Used by for a private repo all disappear on refresh.
+    fixture.switch_scene(Scene::OverviewError);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
+    assert!(page.read_with(cx, |page, _| page.details().is_some()));
+    assert_eq!(fixture.transport.count("/license"), 1);
+    for selector in [
+        "repository-title-links",
+        "overview-license",
+        "overview-used-by",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+
+    fixture.switch_scene(Scene::Normal);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.star_is_busy()
+    });
+    assert_eq!(fixture.transport.count("/license"), 0);
+    assert!(cx.debug_bounds("repository-title-links").is_none());
+}
+
+#[gpui::test]
 fn overview_reads_once_and_branch_changes_keep_the_embedded_entity(cx: &mut TestAppContext) {
     let (fixture, page, cx) = ready(cx, Scene::Normal);
     let overview = page.read_with(cx, |p, _| p.overview().unwrap().clone());

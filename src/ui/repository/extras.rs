@@ -210,6 +210,12 @@ impl RepositoryPage {
         let view = cx.new(|cx| RepositoryOverview::new(binding.clone(), window, cx));
         let owner = cx.weak_entity();
         view.update(cx, |view, _| {
+            let summary_owner = owner.clone();
+            view.set_additional_groups(std::rc::Rc::new(move |cx| {
+                summary_owner.upgrade().map_or_else(Vec::new, |page| {
+                    super::metadata::summary_groups(page.read(cx), &summary_owner, cx)
+                })
+            }));
             view.on_action(std::rc::Rc::new(move |action, window, cx| {
                 let owner = owner.clone();
                 window.defer(cx, move |window, cx| {

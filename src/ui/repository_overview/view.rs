@@ -1,6 +1,8 @@
 //! Compact, natural-height repository summary strip. No I/O, scrolling or popovers.
-use gpui::{Context, RenderImage, Window};
-use std::collections::HashMap;
+use gpui::{AnyElement, App, Context, RenderImage, Window};
+use std::{collections::HashMap, rc::Rc};
+
+type AdditionalGroups = Rc<dyn Fn(&App) -> Vec<AnyElement>>;
 
 use super::{
     ContributorsState, LanguagesState, LatestReleaseState, OnAction, OverviewAction,
@@ -17,6 +19,7 @@ pub struct RepositoryOverview {
     contributors: ContributorsState,
     languages: LanguagesState,
     on_action: Option<OnAction>,
+    pub(super) additional_groups: Option<AdditionalGroups>,
     last_action: Option<OverviewAction>,
     avatar_images: HashMap<u64, std::sync::Arc<RenderImage>>,
     date_label: Option<(u64, String)>,
@@ -32,6 +35,7 @@ impl RepositoryOverview {
             contributors: SectionState::Idle,
             languages: SectionState::Idle,
             on_action: None,
+            additional_groups: None,
             last_action: None,
             avatar_images: HashMap::new(),
             date_label: None,
@@ -54,6 +58,10 @@ impl RepositoryOverview {
     }
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
+    }
+    /// Supplies groups backed by the host's repository summary observation.
+    pub fn set_additional_groups(&mut self, render: AdditionalGroups) {
+        self.additional_groups = Some(render);
     }
     pub fn on_action(&mut self, handler: OnAction) {
         self.on_action = Some(handler);

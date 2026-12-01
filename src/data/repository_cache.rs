@@ -166,6 +166,7 @@ impl CachedRepositorySession {
         };
         let validator = prior
             .as_ref()
+            .filter(|value| value.value.metadata.is_some())
             .and_then(|value| validators(&value.payload.metadata));
         let permit = self
             .before_network(&key, repository.id(), cancel.clone())
@@ -1240,18 +1241,8 @@ async fn prove_locator_identity(
     limits: &RepositoryLimits,
     cancel: CancellationToken,
 ) -> Result<(), RepositoryError> {
-    let (details, _) = github::repository::fetch_repository_with_metadata(
-        client,
-        pat,
-        repository.locator(),
-        limits,
-        None,
-        cancel,
-    )
-    .await?;
-    let details = details.ok_or_else(|| RepositoryError::InvalidResponse {
-        message: "unexpected conditional repository response".into(),
-    })?;
+    let details =
+        github::fetch_repository(client, pat, repository.locator(), limits, cancel).await?;
     if details.identity.id() != repository.id() {
         return Err(RepositoryError::InvalidResponse {
             message: "repository identity differs from the authorized request".into(),
@@ -1305,6 +1296,7 @@ struct DetailsDto {
     owner_avatar: Option<String>,
     name: String,
     description: Option<String>,
+    metadata: Option<RepositoryMetadataDto>,
     visibility: String,
     default_branch: Option<String>,
     fork: bool,
@@ -1318,6 +1310,19 @@ struct DetailsDto {
     clone_url: Option<String>,
     pushed_at: Option<String>,
 }
+#[derive(Serialize, Deserialize)]
+struct RepositoryMetadataDto {
+    topics: Vec<String>,
+    homepage: Option<String>,
+    license: Option<RepositoryLicenseDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RepositoryLicenseDto {
+    name: String,
+    html_url: String,
+}
+
 fn encode_details(value: &RepositoryDetails) -> Result<Vec<u8>, RepositoryCacheError> {
     let repository_id = value.identity.id();
     let value = DetailsDto {
@@ -1326,6 +1331,20 @@ fn encode_details(value: &RepositoryDetails) -> Result<Vec<u8>, RepositoryCacheE
         owner_avatar: value.owner.avatar_url.clone(),
         name: value.identity.locator().name().to_owned(),
         description: value.description.clone(),
+        metadata: value
+            .metadata
+            .as_deref()
+            .map(|metadata| RepositoryMetadataDto {
+                topics: metadata.topics.clone(),
+                homepage: metadata.homepage.clone(),
+                license: metadata
+                    .license
+                    .as_ref()
+                    .map(|license| RepositoryLicenseDto {
+                        name: license.name.clone(),
+                        html_url: license.html_url.clone(),
+                    }),
+            }),
         visibility: match value.visibility {
             RepoVisibility::Public => "public",
             RepoVisibility::Internal => "internal",
@@ -1386,6 +1405,16 @@ fn decode_details(
             kind: Default::default(),
         },
         description: raw.description,
+        metadata: raw.metadata.map(|metadata| {
+            Box::new(RepositoryMetadata {
+                topics: metadata.topics,
+                homepage: metadata.homepage,
+                license: metadata.license.map(|license| RepositoryLicense {
+                    name: license.name,
+                    html_url: license.html_url,
+                }),
+            })
+        }),
         visibility,
         default_branch: raw.default_branch.map(DynamicRef::new).transpose()?,
         fork: raw.fork,

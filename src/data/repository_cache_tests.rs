@@ -480,6 +480,76 @@ async fn moving_main_switches_the_whole_snapshot_and_accounts_do_not_share_fixed
 }
 
 #[tokio::test]
+async fn repository_metadata_survives_offline_and_license_refresh_uses_its_own_response() {
+    let accounts = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let fixture = Arc::new(Fixture::default());
+    let svc = service(&accounts, fixture.clone()).await;
+    login(&svc, &fixture, 1).await;
+    let session = cached(&svc, cache(&storage), 1);
+    let mut summary = details();
+    summary["topics"] = json!(["rust"]);
+    summary["homepage"] = json!("https://example.invalid");
+    summary["license"] = json!({"name":"MIT License","url":"https://api.github.com/licenses/mit"});
+    fixture.headers(200, summary.clone(), &[("etag", "\"repo-v1\"")]);
+    fixture.push(
+        200,
+        json!({"html_url":"https://github.com/octo/repo/blob/main/legal/COPYING"}),
+    );
+    let repository = repository();
+    let limits = RepositoryLimits::default();
+    let read = |mode| session.repository(&repository, &limits, mode, Default::default());
+    let fresh = read(RepositoryCacheMode::OnlinePreferred)
+        .await
+        .unwrap()
+        .value
+        .value;
+    let metadata = fresh.metadata.as_ref().unwrap();
+    assert_eq!(metadata.topics, ["rust"]);
+    assert_eq!(
+        metadata.homepage.as_deref(),
+        Some("https://example.invalid")
+    );
+    assert_eq!(
+        metadata.license.as_ref().unwrap().html_url,
+        "https://github.com/octo/repo/blob/main/legal/COPYING"
+    );
+    assert_eq!(
+        read(RepositoryCacheMode::OfflineOnly)
+            .await
+            .unwrap()
+            .value
+            .value,
+        fresh
+    );
+    assert_eq!(fixture.count(), 3);
+
+    fixture.headers(200, summary, &[("etag", "\"repo-v1\"")]);
+    fixture.headers(403, json!({}), &[("cache-control", "no-store")]);
+    let refreshed = read(RepositoryCacheMode::OnlinePreferred)
+        .await
+        .unwrap()
+        .value
+        .value;
+    let refreshed = refreshed.metadata.unwrap();
+    assert_eq!(refreshed.topics, ["rust"]);
+    assert!(refreshed.license.is_none());
+    assert!(read(RepositoryCacheMode::OfflineOnly).await.is_err());
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(
+        requests[2].url,
+        "https://api.github.com/repos/octo/repo/license"
+    );
+    assert_eq!(requests[4].url, requests[2].url);
+    assert!(
+        !requests[3]
+            .headers
+            .iter()
+            .any(|(name, _)| name == "If-None-Match")
+    );
+}
+
+#[tokio::test]
 async fn matching_304_revalidates_and_missing_or_wrong_validator_retries_unconditionally() {
     let accounts = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();

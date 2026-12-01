@@ -6,8 +6,8 @@ use crate::auth::token::Pat;
 use crate::domain::error::GitHubError;
 use crate::domain::repo::{RepoOwner, RepoVisibility};
 use crate::domain::repository::{
-    DynamicRef, RepositoryDetails, RepositoryError, RepositoryIdentity, RepositoryLocator,
-    RepositoryResponseMetadata,
+    DynamicRef, RepositoryDetails, RepositoryError, RepositoryIdentity, RepositoryLicense,
+    RepositoryLocator, RepositoryMetadata, RepositoryResponseMetadata,
 };
 use crate::github::client::GitHubClient;
 use crate::github::error::{classify_status, classify_transport};
@@ -186,6 +186,9 @@ struct RepositoryResponse {
     name: String,
     owner: OwnerResponse,
     description: Option<String>,
+    topics: Option<Vec<String>>,
+    homepage: Option<String>,
+    license: Option<DetectedLicense>,
     visibility: Option<String>,
     private: bool,
     default_branch: Option<String>,
@@ -202,6 +205,16 @@ struct RepositoryResponse {
 }
 
 #[derive(Deserialize)]
+struct DetectedLicense {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct LicenseFile {
+    html_url: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct OwnerResponse {
     id: u64,
     login: String,
@@ -215,9 +228,11 @@ pub async fn fetch_repository(
     limits: &RepositoryLimits,
     cancel: CancellationToken,
 ) -> Result<RepositoryDetails, RepositoryError> {
-    fetch_repository_with_metadata(client, token, locator, limits, None, cancel)
+    fetch_details(client, token, locator, limits, None, false, cancel)
         .await
-        .map(|(details, _)| details.expect("unconditional read cannot be 304"))
+        .and_then(|(details, _)| {
+            details.ok_or_else(|| invalid_response("unexpected conditional repository response"))
+        })
 }
 
 pub async fn fetch_repository_with_metadata(
@@ -228,8 +243,21 @@ pub async fn fetch_repository_with_metadata(
     conditional: Option<&RepositoryResponseMetadata>,
     cancel: CancellationToken,
 ) -> Result<(Option<RepositoryDetails>, RepositoryResponseMetadata), RepositoryError> {
+    fetch_details(client, token, locator, limits, conditional, true, cancel).await
+}
+
+async fn fetch_details(
+    client: &GitHubClient,
+    token: &Pat,
+    locator: &RepositoryLocator,
+    limits: &RepositoryLimits,
+    conditional: Option<&RepositoryResponseMetadata>,
+    include_metadata: bool,
+    cancel: CancellationToken,
+) -> Result<(Option<RepositoryDetails>, RepositoryResponseMetadata), RepositoryError> {
     let url = endpoint(client, locator, &[])?;
-    let (response, metadata) = get_with_metadata(client, token, &url, conditional, cancel).await?;
+    let (response, mut metadata) =
+        get_with_metadata(client, token, &url, conditional, cancel.clone()).await?;
     if response.status == 304 {
         return Ok((None, metadata));
     }
@@ -243,12 +271,46 @@ pub async fn fetch_repository_with_metadata(
         None => RepoVisibility::Public,
         Some(_) => return Err(invalid_response("unknown repository visibility")),
     };
+    let identity = RepositoryIdentity {
+        id: raw.id,
+        locator: RepositoryLocator::new(&raw.owner.login, raw.name)?,
+    };
+    let license = if include_metadata && let Some(license) = raw.license {
+        // A repository validator covers only GET /repos/{owner}/{repo}.
+        // Even unchanged license metadata can point to a different file.
+        metadata.etag = None;
+        metadata.last_modified = None;
+        let url = endpoint(client, identity.locator(), &["license"])?;
+        match get_with_metadata(client, token, &url, None, cancel).await {
+            Ok((response, license_metadata)) => {
+                if let Some(control) = license_metadata.cache_control {
+                    metadata.cache_control = Some(match metadata.cache_control {
+                        Some(summary_control) => format!("{summary_control}, {control}"),
+                        None => control,
+                    });
+                }
+                let file = match check_single(&response) {
+                    Ok(()) => decode::<LicenseFile>(&response, limits).ok(),
+                    Err(error @ RepositoryError::GitHub(GitHubError::Unauthorized)) => {
+                        return Err(error);
+                    }
+                    Err(_) => None,
+                };
+                file.and_then(|file| file.html_url)
+                    .map(|html_url| RepositoryLicense {
+                        name: license.name,
+                        html_url,
+                    })
+            }
+            Err(error @ RepositoryError::GitHub(GitHubError::Cancelled)) => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     Ok((
         Some(RepositoryDetails {
-            identity: RepositoryIdentity {
-                id: raw.id,
-                locator: RepositoryLocator::new(&raw.owner.login, raw.name)?,
-            },
+            identity,
             owner: RepoOwner {
                 id: raw.owner.id,
                 login: raw.owner.login,
@@ -256,6 +318,13 @@ pub async fn fetch_repository_with_metadata(
                 kind: Default::default(),
             },
             description: raw.description,
+            metadata: include_metadata.then(|| {
+                Box::new(RepositoryMetadata {
+                    topics: raw.topics.unwrap_or_default(),
+                    homepage: raw.homepage,
+                    license,
+                })
+            }),
             visibility,
             default_branch: raw.default_branch.map(DynamicRef::new).transpose()?,
             fork: raw.fork,

@@ -123,6 +123,7 @@ pub(super) fn render(
         .text_size(text_size)
         .child(measure)
         .child(header)
+        .children(super::metadata::title_links(page, cx.weak_entity(), cx))
         .children(
             page.overview()
                 .cloned()

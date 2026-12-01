@@ -651,6 +651,11 @@ impl FixtureTransport {
                 Ok(json_response(503, "{}"))
             }
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
+            "/license" if scene == Scene::OverviewLong => Ok(json_response(
+                200,
+                r#"{"html_url":"https://github.com/octo/ledger/blob/main/legal/LICENSE.md"}"#,
+            )),
+            "/license" if scene == Scene::OverviewError => Ok(json_response(403, "{}")),
             "/branches" => Ok(self.branches(scene, url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
             "/releases" | "/releases/latest" | "/contributors" | "/languages" => {
@@ -1544,8 +1549,8 @@ fn long_tree_entries() -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn details_body(_scene: Scene) -> serde_json::Value {
-    serde_json::json!({
+fn details_body(scene: Scene) -> serde_json::Value {
+    let mut details = serde_json::json!({
         "id": 42,
         "name": NAME,
         "owner": { "id": 7, "login": OWNER },
@@ -1563,7 +1568,29 @@ fn details_body(_scene: Scene) -> serde_json::Value {
         "html_url": "https://example.invalid/octo/ledger",
         "clone_url": "https://example.invalid/octo/ledger.git",
         "pushed_at": "2026-10-20T10:00:00Z"
-    })
+    });
+    if scene == Scene::OverviewLong {
+        details["private"] = false.into();
+        details["visibility"] = "public".into();
+        details["homepage"] = "https://example.invalid/projects/ledger".into();
+        details["topics"] = serde_json::json!([
+            "accounting",
+            "double-entry-bookkeeping",
+            "journal-entries",
+            "ledgers",
+            "open-source-accounting",
+            "personal-finance",
+            "rust",
+            "small-business-accounting",
+        ]);
+        details["license"] = serde_json::json!({"name": "MIT License"});
+    }
+    if scene == Scene::OverviewError {
+        details["homepage"] = "javascript:alert(1)".into();
+        details["topics"] = serde_json::json!(["../ledger"]);
+        details["license"] = serde_json::json!({"name": "MIT License"});
+    }
+    details
 }
 
 fn huge_body() -> Vec<u8> {
