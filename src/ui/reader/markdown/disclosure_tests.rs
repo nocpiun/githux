@@ -717,3 +717,326 @@ fn a_mention_inside_a_disclosure_opens_after_expanding(cx: &mut TestAppContext) 
         }))
     );
 }
+
+/// A border quad painted in the theme's keyboard-focus colour. Pointer
+/// activation must paint none; keyboard focus must paint exactly one that hugs
+/// the summary content instead of spanning the reading column.
+fn focus_ring_quads(cx: &mut VisualTestContext) -> Vec<gpui::Quad> {
+    let focus = cx.update(|_, cx| {
+        use ely_core::theme::ActiveTheme as _;
+        cx.theme().colors.focus
+    });
+    cx.update(|window, _| {
+        let mut rings: Vec<gpui::Quad> = Vec::new();
+        for quad in window.painted_quads() {
+            let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+            let bordered = quad.border_widths.top.0 > 0.0
+                || quad.border_widths.right.0 > 0.0
+                || quad.border_widths.bottom.0 > 0.0
+                || quad.border_widths.left.0 > 0.0;
+            // GPUI paints one quad per border edge; collapse them back into
+            // the single ring they describe.
+            let known = rings
+                .iter()
+                .any(|ring: &gpui::Quad| ring.bounds == quad.bounds);
+            if bordered
+                && visible.size.width.0 > 0.0
+                && visible.size.height.0 > 0.0
+                && quad.border_color == focus
+                && !known
+            {
+                rings.push(quad);
+            }
+        }
+        rings
+    })
+}
+
+const NESTED_DISCLOSURES: &str = "<details>\n<summary>Outer summary target</summary>\n\nOuter body text.\n\n<details>\n<summary>In</summary>\n\nInner body text.\n\n</details>\n\n</details>\n";
+
+fn open_nested(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<super::document::MarkdownView>,
+    &mut VisualTestContext,
+) {
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: NESTED_DISCLOSURES.to_string(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(900.), px(500.)));
+    frames(cx);
+    let document = reader.read_with(cx, |r, _| r.markdown().unwrap().clone());
+    (document, cx)
+}
+
+#[gpui::test]
+fn pointer_activation_toggles_without_painting_a_focus_outline(cx: &mut TestAppContext) {
+    let (document, cx) = open_nested(cx);
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "an untouched reader paints no focus ring"
+    );
+
+    let outer = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("outer summary painted");
+    cx.simulate_click(outer.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![true, false],
+        "a click opens the disclosure"
+    );
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "pointer activation must not leave a focus outline across the reader"
+    );
+
+    cx.simulate_click(outer.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![false, false],
+        "a second click closes the disclosure"
+    );
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "closing by pointer keeps the outline absent"
+    );
+
+    // Reopen and toggle the nested disclosure from the pointer as well.
+    let outer = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("outer summary painted");
+    cx.simulate_click(outer.center(), Modifiers::none());
+    frames(cx);
+    let inner = cx
+        .debug_bounds("markdown-disclosure-summary-1")
+        .expect("nested summary painted once the outer is open");
+    cx.simulate_click(inner.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![true, true],
+        "nested disclosure toggles independently from the pointer"
+    );
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "nested pointer activation paints no focus outline"
+    );
+}
+
+#[gpui::test]
+fn keyboard_focus_rings_only_the_summary_and_clears_when_focus_moves(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    let (document, cx) = open_nested(cx);
+    let handle = document
+        .read_with(cx, |d, _| d.disclosure_focus(0))
+        .expect("outer disclosure focus handle");
+    cx.update(|window, cx| window.focus(&handle, cx));
+    frames(cx);
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "programmatic focus without keyboard input stays unpainted"
+    );
+
+    // Enter both focuses the summary in keyboard modality and toggles it.
+    cx.simulate_keystrokes("enter");
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![true, false],
+        "Enter opens the focused disclosure"
+    );
+
+    let scale = cx.update(|window, _| window.scale_factor());
+    let row = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("outer summary painted")
+        .scale(scale);
+    let marker = cx
+        .debug_bounds("markdown-disclosure-marker-0")
+        .expect("outer marker painted")
+        .scale(scale);
+    let rings = focus_ring_quads(cx);
+    assert_eq!(
+        rings.len(),
+        1,
+        "keyboard focus paints exactly one localized ring: {rings:?}"
+    );
+    let ring = rings[0];
+    assert!(
+        ring.bounds.size.width.0 < row.size.width.0 - 40.0,
+        "the focus ring hugs the summary content instead of the whole row: ring={:?}, row={:?}",
+        ring.bounds,
+        row
+    );
+    assert!(
+        ring.bounds.left().0 <= marker.left().0 + 1.0 && ring.bounds.right().0 >= marker.right().0,
+        "the ring encloses the disclosure marker: ring={:?}, marker={:?}",
+        ring.bounds,
+        marker
+    );
+    assert!(
+        ring.bounds.size.height.0 >= marker.size.height.0,
+        "the ring is tall enough for the summary line: ring={:?}",
+        ring.bounds
+    );
+    assert_eq!(
+        ring.corner_radii.top_left, ring.corner_radii.top_right,
+        "the focus ring keeps one radius on every corner"
+    );
+    assert_eq!(
+        ring.corner_radii.top_left, ring.corner_radii.bottom_left,
+        "the focus ring keeps one radius on every corner"
+    );
+
+    cx.simulate_keystrokes("space");
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![false, false],
+        "Space closes the focused disclosure"
+    );
+    assert_eq!(
+        focus_ring_quads(cx).len(),
+        1,
+        "the ring stays while keyboard focus remains"
+    );
+
+    let document_focus = document.read_with(cx, |d, cx| d.focus_handle(cx));
+    cx.update(|window, cx| window.focus(&document_focus, cx));
+    frames(cx);
+    assert!(
+        focus_ring_quads(cx).is_empty(),
+        "moving focus away removes the disclosure ring"
+    );
+}
+
+#[gpui::test]
+fn nested_disclosure_keyboard_focus_is_local_to_its_own_summary(cx: &mut TestAppContext) {
+    let (document, cx) = open_nested(cx);
+    let outer = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("outer summary painted");
+    cx.simulate_click(outer.center(), Modifiers::none());
+    frames(cx);
+    let inner_handle = document
+        .read_with(cx, |d, _| d.disclosure_focus(1))
+        .expect("nested disclosure focus handle");
+    cx.update(|window, cx| window.focus(&inner_handle, cx));
+    cx.simulate_keystrokes("enter");
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![true, true],
+        "the nested disclosure toggles while the outer stays open"
+    );
+
+    let scale = cx.update(|window, _| window.scale_factor());
+    let inner_row = cx
+        .debug_bounds("markdown-disclosure-summary-1")
+        .expect("nested summary painted")
+        .scale(scale);
+    let rings = focus_ring_quads(cx);
+    assert_eq!(rings.len(), 1, "one nested ring: {rings:?}");
+    assert!(
+        rings[0].bounds.size.width.0 < inner_row.size.width.0 - 40.0
+            && rings[0].bounds.size.width.0 < 240.0,
+        "the nested ring hugs its own short summary: ring={:?}, row={:?}",
+        rings[0].bounds,
+        inner_row
+    );
+
+    // A sibling-level focus change must not leave the nested ring behind.
+    let outer_handle = document
+        .read_with(cx, |d, _| d.disclosure_focus(0))
+        .expect("outer disclosure focus handle");
+    cx.update(|window, cx| window.focus(&outer_handle, cx));
+    frames(cx);
+    let rings = focus_ring_quads(cx);
+    assert_eq!(rings.len(), 1, "only the focused disclosure rings");
+    let outer_marker = cx
+        .debug_bounds("markdown-disclosure-marker-0")
+        .expect("outer marker")
+        .scale(scale);
+    assert!(
+        rings[0].bounds.left().0 <= outer_marker.left().0 + 1.0,
+        "the remaining ring belongs to the outer summary: ring={:?}, marker={:?}",
+        rings[0].bounds,
+        outer_marker
+    );
+}
+
+#[gpui::test]
+fn long_summary_wraps_inside_the_column_and_keeps_the_full_row_hit_target(cx: &mut TestAppContext) {
+    let source = "<details>
+<summary>This is a deliberately long disclosure summary that has to wrap instead of widening the reading column past its bounds</summary>
+
+Body text.
+
+</details>
+";
+    let (reader, cx) = open(
+        cx,
+        PreparedBody::Utf8 {
+            text: source.to_string(),
+            has_bom: false,
+        },
+        DocumentKind::Markdown,
+    );
+    cx.simulate_resize(gpui::size(px(360.), px(400.)));
+    frames(cx);
+    let document = reader.read_with(cx, |r, _| r.markdown().unwrap().clone());
+
+    let row = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("summary painted");
+    assert!(
+        row.size.width <= px(360.),
+        "the summary row stays inside the reading column: {row:?}"
+    );
+
+    // The right end of the row is still a pointer target even though the
+    // visible ring hugs the text.
+    let far = gpui::point(row.right() - px(4.0), row.center().y);
+    cx.simulate_click(far, Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        document.read_with(cx, |d, _| d.disclosure_states().to_vec()),
+        vec![true],
+        "the whole summary row toggles, not only the focused content"
+    );
+
+    let handle = document
+        .read_with(cx, |d, _| d.disclosure_focus(0))
+        .expect("disclosure focus handle");
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.simulate_keystrokes("enter");
+    frames(cx);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let row = cx
+        .debug_bounds("markdown-disclosure-summary-0")
+        .expect("summary painted")
+        .scale(scale);
+    let rings = focus_ring_quads(cx);
+    assert_eq!(rings.len(), 1, "one wrapped ring: {rings:?}");
+    assert!(
+        rings[0].bounds.size.width.0 <= row.size.width.0,
+        "a wrapped summary ring never exceeds the reading column: ring={:?}, row={:?}",
+        rings[0].bounds,
+        row
+    );
+    assert!(
+        rings[0].bounds.size.height.0 > row.size.height.0 * 0.5,
+        "the ring wraps the whole multi-line summary: ring={:?}, row={:?}",
+        rings[0].bounds,
+        row
+    );
+}

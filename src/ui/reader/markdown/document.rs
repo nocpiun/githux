@@ -1428,9 +1428,6 @@ impl MarkdownView {
             .copied()
             .unwrap_or(default_open);
         let focus = self.disclosure_focuses.get(id).cloned();
-        let focused = focus
-            .as_ref()
-            .is_some_and(|handle| handle.is_focused(window));
         let marker = if is_open { "\u{25be}" } else { "\u{25b8}" };
         let summary_content = if summary.cell_images.is_empty() {
             let summary_unit = self.next_unit(ix, units);
@@ -1505,7 +1502,53 @@ impl MarkdownView {
             }
             images::pending_container(row, self.image_board.clone(), pending)
         };
-        let mut summary_row = div()
+        // The row keeps the whole reading width as its pointer target, while the
+        // focus indication belongs to the summary content only: a ring hugging
+        // the marker and label reads as "this disclosure has keyboard focus"
+        // instead of striping the reading column. `focus_visible` adds it for
+        // keyboard navigation only, so clicking never leaves an outline behind.
+        let mut summary_content_row = div()
+            .flex()
+            .items_start()
+            .max_w_full()
+            .min_w_0()
+            .gap(px(body_size * 0.35))
+            .px_1()
+            .py_0p5()
+            .rounded(radius)
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .child(
+                div()
+                    .debug_selector(move || format!("markdown-disclosure-marker-{id}"))
+                    .flex_none()
+                    .w(px(body_size * 1.0))
+                    .h(rhythm.line())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(body_size * 0.9))
+                    .text_color(colors.fg_muted)
+                    .child(marker),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(body_size))
+                    .line_height(rhythm.line())
+                    .text_color(colors.fg)
+                    .child(summary_content),
+            );
+        if let Some(handle) = focus {
+            // Same 1px ring as `ui::interaction::focus_ring`, inlined so the
+            // standalone reader module trees do not have to pull in another
+            // shared module. `focus_visible` applies it for keyboard navigation
+            // only; pointer activation stays outline-free.
+            summary_content_row = summary_content_row
+                .track_focus(&handle)
+                .focus_visible(move |style| style.border_1().border_color(colors.focus));
+        }
+        let summary_row = div()
             .id(gpui::ElementId::Name(
                 format!("reader-disclosure-summary-{id}").into(),
             ))
@@ -1514,14 +1557,6 @@ impl MarkdownView {
             .min_w_0()
             .flex()
             .items_start()
-            .gap(px(body_size * 0.35))
-            .rounded(radius)
-            .border_1()
-            .border_color(if focused {
-                colors.accent
-            } else {
-                gpui::transparent_black()
-            })
             .cursor(CursorStyle::PointingHand)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1543,31 +1578,7 @@ impl MarkdownView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .debug_selector(move || format!("markdown-disclosure-marker-{id}"))
-                    .flex_none()
-                    .w(px(body_size * 1.0))
-                    .h(rhythm.line())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(body_size * 0.9))
-                    .text_color(colors.fg_muted)
-                    .child(marker),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(body_size))
-                    .line_height(rhythm.line())
-                    .text_color(colors.fg)
-                    .child(summary_content),
-            );
-        if let Some(handle) = focus {
-            summary_row = summary_row.track_focus(&handle);
-        }
+            .child(summary_content_row);
         let mut container = div()
             .debug_selector(move || format!("markdown-disclosure-{id}"))
             .w_full()
