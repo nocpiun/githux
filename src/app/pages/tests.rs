@@ -65,6 +65,7 @@ struct PageTransport {
     long_pr_body: bool,
     empty_home: std::sync::atomic::AtomicBool,
     pr_comments_status: std::sync::atomic::AtomicU16,
+    avatar_pressure: bool,
 }
 
 impl PageTransport {
@@ -144,7 +145,31 @@ impl Transport for PageTransport {
             if url.ends_with("/user") {
                 return Ok(json(200, serde_json::json!({"id": 1, "login": "alice"})));
             }
+            if self.avatar_pressure && url.contains("/repos/alice/demo/contributors?") {
+                return Ok(json(
+                    200,
+                    serde_json::json!(
+                        (100..200)
+                            .map(|id| serde_json::json!({
+                                "id": id, "login": format!("contributor-{id}"), "contributions": 1,
+                                "avatar_url": sidebar_test_avatar(id).url,
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                ));
+            }
             if url.contains("/user/repos") {
+                if self.avatar_pressure {
+                    return Ok(json(200, serde_json::json!((1..=30).map(|id| {
+                        let owner = if id == 1 { "alice".into() } else { format!("owner-{id}") };
+                        serde_json::json!({
+                            "id": id + 9, "name": "demo", "full_name": format!("{owner}/demo"),
+                            "owner": {"id": id, "login": owner, "avatar_url": sidebar_test_avatar(id).url,
+                                "type": match id { 1 | 2 => "User", 3 | 4 => "Organization", _ => "FutureOwner" }},
+                            "visibility": "public", "default_branch": "main"
+                        })
+                    }).collect::<Vec<_>>())));
+                }
                 return Ok(json(
                     200,
                     serde_json::json!([{
@@ -780,7 +805,7 @@ impl Transport for PageTransport {
 
 fn open_shell(
     cx: &mut TestAppContext,
-    transport: Arc<PageTransport>,
+    transport: Arc<dyn Transport>,
 ) -> (Entity<Shell>, Entity<Accounts>, &mut VisualTestContext) {
     setup(cx);
     let temp = tempfile::tempdir().unwrap();
@@ -794,10 +819,7 @@ fn open_shell(
             AccountService::open(
                 AccountDatabaseConfig::at(temp.path().join("accounts.sqlite3")),
                 Arc::new(InMemoryCredentialStore::new()),
-                Arc::new(GitHubClient::new(
-                    GitHubConfig::default(),
-                    transport as Arc<dyn Transport>,
-                )),
+                Arc::new(GitHubClient::new(GitHubConfig::default(), transport)),
                 executor.clone(),
             )
             .await
@@ -937,6 +959,176 @@ fn repository_contributor_navigation_is_deferred_and_opens_a_profile(cx: &mut Te
     );
 }
 
+fn sidebar_test_avatar(id: u64) -> crate::app::avatar::AvatarKey {
+    crate::app::avatar::AvatarKey::new("github.com", id, format!("https://avatars.test/{id}.png"))
+}
+
+struct SidebarAvatarBytes(Vec<u8>);
+
+impl crate::app::avatar::AvatarBytes for SidebarAvatarBytes {
+    fn load<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+        _: crate::network::cancel::CancellationToken,
+    ) -> crate::app::avatar::AvatarBytesFuture<'a> {
+        Box::pin(async { Ok((200, self.0.clone())) })
+    }
+}
+
+#[gpui::test]
+fn selected_repository_keeps_sidebar_avatars_under_contributor_pressure(cx: &mut TestAppContext) {
+    use ely_core::theme::ActiveTheme;
+
+    let transport = Arc::new(PageTransport {
+        avatar_pressure: true,
+        ..Default::default()
+    });
+    let (view, controller, cx) = open_shell(cx, transport);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    controller.update(cx, |accounts, _| {
+        accounts.install_avatar_source(Arc::new(SidebarAvatarBytes(png.into_inner())));
+    });
+    login(&controller, cx);
+    let ready = |accounts: &Accounts, id| {
+        matches!(
+            accounts.avatar_state_for_test(&sidebar_test_avatar(id)),
+            Some(crate::app::avatar::AvatarState::Ready(_))
+        )
+    };
+    wait_until(&controller, cx, |accounts| {
+        (1..=30).all(|id| ready(accounts, id))
+    });
+    wait_for_bounds(cx, "repo-row-0");
+    let top = |cx: &mut VisualTestContext, selector| cx.debug_bounds(selector).unwrap().top();
+    assert!(top(cx, "repo-owner-heading-Your repositories") < top(cx, "repo-row-0"));
+    assert!(top(cx, "repo-owner-heading-owner-3") < top(cx, "repo-owner-heading-owner-4"));
+    assert!(top(cx, "repo-owner-heading-owner-4") < top(cx, "repo-owner-heading-owner-2"));
+    assert!(top(cx, "repo-owner-heading-owner-2") < top(cx, "repo-owner-heading-owner-10"));
+    let row = cx.debug_bounds("repo-row-0").unwrap();
+    cx.simulate_click(row.center(), gpui::Modifiers::none());
+    assert!(matches!(
+        view.read_with(cx, |shell, _| shell.route()),
+        Route::Repository { .. }
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.update_window_entity(&view, |shell, window, cx| {
+            shell.drain_repository_star_for_test(window, cx)
+        });
+        cx.update(|window, _| window.refresh());
+        pump(&controller, cx);
+        if controller.read_with(cx, |accounts, _| (100..200).all(|id| ready(accounts, id))) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "contributor avatars did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        controller.read_with(cx, |accounts, _| (1..=30).all(|id| ready(accounts, id))),
+        "the selected repository replaced loaded sidebar avatars with initials"
+    );
+    let assert_portrait = |cx: &mut VisualTestContext, selector| {
+        let avatar = cx.debug_bounds(selector).unwrap();
+        let viewport = cx.debug_bounds("repo-scroll").unwrap();
+        assert!(avatar.top() >= viewport.top() && avatar.bottom() <= viewport.bottom());
+        cx.update(|window, cx| {
+            let backing = crate::ui::avatar::image_backing(&cx.theme().colors);
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == avatar.scale(window.scale_factor())
+                        && quad.background == backing.into()
+                }),
+                "{selector} should paint the loaded avatar backing"
+            );
+        });
+    };
+    assert_portrait(cx, "repo-avatar-image-0");
+    for (delta, selector) in [
+        (-450.0, "repo-avatar-image-18"),
+        (-20_000.0, "repo-avatar-image-8"),
+        (20_000.0, "repo-avatar-image-0"),
+    ] {
+        view.update(cx, |shell, cx| {
+            shell.scroll_repositories_for_test(gpui::px(delta), cx)
+        });
+        cx.run_until_parked();
+        assert_portrait(cx, selector);
+    }
+}
+
+#[gpui::test]
+fn repository_pin_button_moves_rows_without_navigating_and_keeps_keyboard_focus(
+    cx: &mut TestAppContext,
+) {
+    let (view, controller, cx) = open_shell(cx, Arc::new(PageTransport::default()));
+    login(&controller, cx);
+    wait_until(&controller, cx, |accounts| {
+        accounts.snapshot().repositories.rows().len() == 2
+    });
+    wait_for_bounds(cx, "repo-pin-1");
+    let wait_for_pin_group = |cx: &mut VisualTestContext, pinned| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            pump(&controller, cx);
+            if cx.debug_bounds("repo-owner-heading-Pinned").is_some() == pinned {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pin group did not update"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let row = cx.debug_bounds("repo-row-1").unwrap();
+    let pin = cx.debug_bounds("repo-pin-1").unwrap();
+    assert!(pin.center().x > row.center().x);
+    cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_click(pin.center(), gpui::Modifiers::none());
+    wait_for_pin_group(cx, true);
+    let pinned = cx.debug_bounds("repo-row-1").unwrap();
+    let first_owner = cx.debug_bounds("repo-row-0").unwrap();
+    assert!(pinned.bottom() < first_owner.top());
+    assert_eq!(view.read_with(cx, |shell, _| shell.route()), Route::Home);
+
+    let row_focus = view.read_with(cx, |shell, _| shell.repo_focus()[1].clone());
+    cx.update(|window, cx| window.focus(&row_focus, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let activate = |cx: &mut VisualTestContext, key| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    };
+    activate(cx, "enter");
+    wait_for_pin_group(cx, false);
+    assert_eq!(view.read_with(cx, |shell, _| shell.route()), Route::Home);
+    activate(cx, "space");
+    wait_for_pin_group(cx, true);
+    assert_eq!(view.read_with(cx, |shell, _| shell.route()), Route::Home);
+
+    cx.update(|_, cx| ely_core::theme::Theme::update(cx, |theme| theme.reduced_motion = true));
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.toggle_sidebar_for_test(window, cx)
+    });
+    wait_for_gone(cx, "repo-pin-1");
+    assert!(cx.debug_bounds("repo-owner-heading-Pinned").is_none());
+    assert!(
+        cx.debug_bounds("repo-row-1").unwrap().bottom()
+            < cx.debug_bounds("repo-row-0").unwrap().top()
+    );
+}
+
 #[gpui::test]
 fn production_shell_composes_real_star_and_keeps_fork_disabled(cx: &mut TestAppContext) {
     let transport = Arc::new(PageTransport::default());
@@ -1011,6 +1203,63 @@ fn production_shell_composes_real_star_and_keeps_fork_disabled(cx: &mut TestAppC
     cx.simulate_click(fork.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(transport.seen("/forks"), 0, "Fork remains disabled");
+}
+
+#[gpui::test]
+fn production_shell_right_sidebar_keeps_the_code_selector_at_the_header_inset(
+    cx: &mut TestAppContext,
+) {
+    use crate::repository_modules::fixture::{FixtureTransport, NAME, OWNER, Scene};
+    use gpui::{Modifiers, UpdateGlobal, px, size};
+
+    let (view, controller, cx) = open_shell(cx, Arc::new(FixtureTransport::new(Scene::Normal)));
+    login(&controller, cx);
+    cx.update(|_, cx| {
+        ely_core::theme::Theme::update_global(cx, |theme, _| theme.reduced_motion = true);
+    });
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.navigate(
+            Route::Repository {
+                namespace: OWNER.into(),
+                name: NAME.into(),
+            },
+            window,
+            cx,
+        );
+    });
+    for _ in 0..400 {
+        cx.update_window_entity(&view, |shell, window, cx| {
+            shell.drain_repository_star_for_test(window, cx);
+        });
+        cx.run_until_parked();
+        if cx.debug_bounds("field-root").is_some() && cx.debug_bounds("repository-fork").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    for width in [1280.0, 880.0] {
+        cx.simulate_resize(size(px(width), px(560.0)));
+        cx.run_until_parked();
+        for panel_open in [false, true] {
+            assert_eq!(cx.debug_bounds("right-sidebar").is_some(), panel_open);
+            let trigger = cx
+                .debug_bounds("field-root")
+                .expect("painted branch trigger");
+            let fork = cx
+                .debug_bounds("repository-fork")
+                .expect("trailing header action");
+            let header = cx.debug_bounds("repository-header").expect("page header");
+            assert!((trigger.right() - fork.right()).abs() <= px(0.5));
+            assert!((header.right() - trigger.right() - px(20.0)).abs() <= px(0.5));
+
+            let toggle = cx
+                .debug_bounds("right-sidebar-toggle")
+                .expect("sidebar toggle");
+            cx.simulate_click(toggle.center(), Modifiers::none());
+            cx.run_until_parked();
+        }
+    }
 }
 
 #[gpui::test]

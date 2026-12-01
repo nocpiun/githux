@@ -4,6 +4,7 @@ use super::*;
 use crate::domain::account::AuthorizationState;
 use crate::domain::{AccountIdentity, AccountKey};
 use crate::storage::accounts::{AccountDatabase, AccountDatabaseConfig, StorageError};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub enum AccountError {
 }
 
 pub(super) type Database = Arc<Mutex<Option<AccountDatabase>>>;
+pub(super) type RepositoryPins = Arc<Mutex<HashMap<AccountKey, HashSet<u64>>>>;
 
 impl AccountService {
     /// Open/migrate/restore before publishing the service to callers. No network
@@ -30,8 +32,9 @@ impl AccountService {
             return Err(StorageError::ReadOnly);
         }
         let store_worker = store.clone();
-        let (db, registry) = tokio::task::spawn_blocking(move || {
+        let (db, registry, repository_pins) = tokio::task::spawn_blocking(move || {
             let db = AccountDatabase::open(config)?;
+            let repository_pins = db.repository_pins()?;
             let mut registry = AccountRegistry::restore(db.load()?);
             // Recovery deletes only references that no live account uses.
             // Failure retains the durable route and is observable via recover().
@@ -45,7 +48,7 @@ impl AccountService {
                 };
                 registry.set_authorization(&saved.identity.key, state);
             }
-            Ok::<_, StorageError>((db, registry))
+            Ok::<_, StorageError>((db, registry, repository_pins))
         })
         .await
         .map_err(|_| StorageError::Closed)??;
@@ -56,10 +59,58 @@ impl AccountService {
             executor,
             credential_commit: Arc::new(Mutex::new(())),
             database: Arc::new(Mutex::new(Some(db))),
+            repository_pins: Arc::new(Mutex::new(repository_pins)),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent: true,
             cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn repository_pins(&self, account: &AccountKey) -> HashSet<u64> {
+        self.repository_pins
+            .lock()
+            .expect("repository pins lock")
+            .get(account)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn set_repository_pin(
+        &self,
+        context: AuthContext,
+        repo_id: u64,
+        pinned: bool,
+    ) -> Result<(), AccountError> {
+        let gate = self.credential_commit.clone();
+        let registry = self.registry.clone();
+        let database = self.database.clone();
+        let pins = self.repository_pins.clone();
+        let closed = self.closed.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate.lock().expect("account commit lock");
+            if closed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(AccountError::Storage(StorageError::Closed));
+            }
+            let current = registry.lock().expect("registry lock").summaries();
+            if !current.iter().any(|summary| {
+                summary.identity.key == context.account && summary.epoch == context.epoch
+            }) {
+                return Err(AccountError::NotFound);
+            }
+            if let Some(db) = database.lock().expect("database lock").as_ref() {
+                db.set_repository_pin(&context.account, repo_id, pinned)
+                    .map_err(AccountError::Storage)?;
+            }
+            let mut pins = pins.lock().expect("repository pins lock");
+            if pinned {
+                pins.entry(context.account).or_default().insert(repo_id);
+            } else if let Some(ids) = pins.get_mut(&context.account) {
+                ids.remove(&repo_id);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| AccountError::Storage(StorageError::Closed))?
     }
 
     pub(super) async fn commit_login(
@@ -199,6 +250,7 @@ impl AccountService {
         let gate = self.credential_commit.clone();
         let registry = self.registry.clone();
         let database = self.database.clone();
+        let pins = self.repository_pins.clone();
         let store = self.store.clone();
         let closed = self.closed.clone();
         let cache = self.cache.clone();
@@ -237,6 +289,7 @@ impl AccountService {
             }
             *registry.lock().expect("registry lock") = next;
             if let Some(account) = removed.as_ref() {
+                pins.lock().expect("repository pins lock").remove(account);
                 // The removal transaction superseded the durable recovery row;
                 // discard its in-memory counterpart only after that commit.
                 super::account_cache::published(&cache, account);

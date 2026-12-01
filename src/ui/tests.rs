@@ -52,6 +52,7 @@ fn test_repositories() -> Vec<RepoSummary> {
                     id: 1,
                     login: owner.to_string(),
                     avatar_url: None,
+                    kind: Default::default(),
                 },
                 visibility: RepoVisibility::Public,
                 fork: false,

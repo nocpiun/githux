@@ -5,7 +5,7 @@
 //! resized. The island's top holds the application session tab strip, then the active page.
 //! Sessions, their routes and their page-local state live in [`crate::workspace`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ely_core::{
@@ -25,7 +25,7 @@ use crate::{
         AccountsHandle,
         accounts::{Accounts, RepositoryListOrigin, Snapshot},
     },
-    domain::{AccountKey, AccountSummary, RepoSummary},
+    domain::{AccountSummary, RepoSummary},
     platform::fonts,
     ui::accounts::RepositoryPreview,
     workspace::{OpenResult, Route, Sessions, TabId},
@@ -67,6 +67,7 @@ pub(crate) mod settings;
 pub(crate) mod shell_refresh;
 mod sidebar;
 mod sidebar_active;
+mod sidebar_repositories;
 mod sidebar_state;
 // One active-tab underline presentation shared by the repository content tabs, the narrow
 // Settings category tabs and the Profile Overview strip.
@@ -135,7 +136,8 @@ pub struct Shell {
     repositories: Vec<RepoSummary>,
     /// One tab stop per repository row, rebuilt when the row set changes.
     repo_focus: Vec<FocusHandle>,
-    repo_ident: (Option<AccountKey>, usize),
+    repo_pin_focus: Vec<FocusHandle>,
+    repo_pins: HashSet<u64>,
     root_focus: FocusHandle,
     repo_scroll: ScrollHandle,
     repo_smooth: scroll::Motion<gpui::ScrollHandle>,
@@ -211,7 +213,6 @@ pub struct Shell {
     right_sidebar_smooth: scroll::Motion<gpui::ScrollHandle>,
     right_sidebar_bars: scroll::Bars,
     right_sidebar_resize_band: Option<gpui::Bounds<gpui::Pixels>>,
-    right_sidebar_panel_right: Option<gpui::Pixels>,
     /// Ends tab drags and scrollbar visibility when the window loses activation.
     _window_activation: Option<gpui::Subscription>,
 }
@@ -288,7 +289,9 @@ impl Shell {
         let repo_focus = (0..repositories.len())
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect::<Vec<_>>();
-        let repo_ident = (account_state.active.clone(), repositories.len());
+        let repo_pin_focus = (0..repositories.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
         let sidebar_activation = cx.observe_window_activation(window, |shell, window, cx| {
             if !window.is_window_active() {
                 shell.sidebar_active.cancel_press();
@@ -407,7 +410,6 @@ impl Shell {
             right_sidebar_bars: scroll::Bars::new(),
             right_sidebar_scroll,
             right_sidebar_resize_band: None,
-            right_sidebar_panel_right: None,
             workspace: Sessions::new(cx),
             pages: HashMap::new(),
             page_observers: HashMap::new(),
@@ -425,7 +427,8 @@ impl Shell {
             repo_bars: scroll::Bars::new(),
             repo_scroll,
             repo_focus,
-            repo_ident,
+            repo_pin_focus,
+            repo_pins: HashSet::new(),
             revealed_row: None,
             palette: None,
             restore_focus: false,
@@ -491,12 +494,18 @@ impl Shell {
         let Some(accounts) = accounts.cloned() else {
             return;
         };
-        let snapshot = accounts.read(cx).snapshot().clone();
+        let state = accounts.read(cx);
+        let snapshot = state.snapshot().clone();
+        let pins = state.repository_pins();
         let visible = snapshot.active.clone();
-        let ident = (visible.clone(), snapshot.repositories.len());
+        if self.repo_pins != pins {
+            self.repo_pins = pins;
+            self.sidebar_active.reset();
+            self.revealed_row = None;
+            self.repo_smooth.cancel();
+        }
         if self.account_state.active != snapshot.active
-            || self.repo_ident != ident
-            || self.account_state.repositories != snapshot.repositories
+            || self.account_state.repositories.rows() != snapshot.repositories.rows()
         {
             if self.workspace.show(visible, cx) {
                 // A new visible workspace: nothing from the previous account may stay active.
@@ -507,7 +516,9 @@ impl Shell {
             self.repo_focus = (0..self.repositories.len())
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect();
-            self.repo_ident = ident;
+            self.repo_pin_focus = (0..self.repositories.len())
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect();
             self.revealed_row = None;
             // The row set changed under the pointer: an in-flight reveal or wheel target is stale.
             scroll::cancel_region(&mut self.repo_bars, &self.repo_smooth);
@@ -889,6 +900,9 @@ impl Shell {
         self.reset_sidebar_motion_for_repository_order(&rows);
         self.repositories = rows;
         self.repo_focus = (0..self.repositories.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        self.repo_pin_focus = (0..self.repositories.len())
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
         self.revealed_row = None;
@@ -1527,7 +1541,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn island_inner_width(&self, window: &Window) -> f32 {
+    fn unpartitioned_island_inner_width(&self, window: &Window) -> f32 {
         (f32::from(window.viewport_size().width)
             - self.sidebar_state.frame.width
             - geometry::ISLAND_GAP
@@ -1541,8 +1555,8 @@ impl Shell {
             || window.focused(cx).as_ref() == Some(&self.right_sidebar_panel_focus);
         let now = cx.background_executor().now();
         let reduced = cx.theme().reduced_motion || cx.reduce_motion();
-        let island_w = self.island_inner_width(window);
-        self.right_sidebar.toggle(now, island_w, reduced);
+        let available = self.unpartitioned_island_inner_width(window);
+        self.right_sidebar.toggle(now, available, reduced);
         if !self.right_sidebar.open {
             self.right_sidebar_active.reset();
             self.right_sidebar_focused_row = None;
@@ -2147,7 +2161,7 @@ impl Shell {
     /// controller, so persistent repaints do not refetch. The size is passed by the caller so the
     /// sidebar's expansion animation keeps working with a real picture.
     fn avatar_element(
-        &mut self,
+        &self,
         id: &str,
         selector: &str,
         name: &str,
@@ -2346,6 +2360,23 @@ impl Shell {
             cx,
         );
         let empty_notice = self.repository_empty_notice(cx);
+        let pin_error = self
+            .accounts
+            .as_ref()
+            .and_then(|accounts| accounts.upgrade())
+            .is_some_and(|accounts| accounts.read(cx).repository_pin_save_failed())
+            .then(|| {
+                sidebar::repository_status(
+                    &sidebar::RepositoryStatus {
+                        message: Some("Could not save the repository pin. Try again.".into()),
+                        warning: true,
+                        loading: false,
+                        retry: None,
+                    },
+                    cx,
+                )
+            })
+            .flatten();
         let heading = div()
             .flex()
             .flex_col()
@@ -2353,74 +2384,72 @@ impl Shell {
             .child(heading)
             .children(empty_notice)
             .children(status_line)
+            .children(pin_error)
             .into_any_element();
-        // A row reached with Tab must be visible: otherwise its focus ring and Enter's target sit
-        // outside the viewport. Done in render, before this frame's prepaint, so the scroll and the
-        // focused row land in the same frame; the stored index keeps a still focus from re-scrolling.
-        let focused_row = self
-            .repo_focus
-            .iter()
-            .position(|handle| handle.is_focused(window));
-        match focused_row {
-            Some(index) if self.revealed_row != Some(index) => {
-                // A keyboard reveal wins over any in-flight wheel easing.
-                self.repo_smooth.cancel();
-                if let Some(row) = self.repo_scroll.bounds_for_item(index) {
-                    sidebar::reveal_row(&self.repo_scroll, row);
-                }
-                self.revealed_row = Some(index);
-            }
-            None => self.revealed_row = None,
-            Some(_) => {}
-        }
 
-        // Resolve every row's namespace avatar up front, so the row builder does not need a mutable
-        // controller borrow while it already holds a repository borrow. `AnyElement` is not
-        // `Clone`, so the elements are moved out in row order.
-        let row_subjects = self
+        let account = self
+            .account_state
             .repositories
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
-                let host = crate::domain::HostId::github();
-                (
-                    format!("repo-{index}"),
-                    repo.owner.login.clone(),
-                    avatar::owner_key(&repo.owner, host.as_str()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut avatars = std::collections::VecDeque::new();
-        for (row_index, (id, name, key)) in row_subjects.into_iter().enumerate() {
-            // The outer row already carries `sidebar-repo-avatar-{index}`; the avatar itself gets a
-            // distinct per-owner selector so the two do not collide.
-            let selector = format!("repo-avatar-image-{row_index}");
-            let element = self.avatar_element(
-                &id,
-                &selector,
-                &name,
-                key,
-                avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
-                cx,
-            );
-            avatars.push_back(element);
-        }
-        let rows = self
-            .repositories
-            .iter()
-            .enumerate()
-            .map(|(index, repo)| {
+            .account
+            .as_ref()
+            .filter(|account| Some(*account) == self.account_state.active.as_ref());
+        let host = account.map_or("github.com", |account| account.host.as_str());
+        let groups = sidebar_repositories::groups(
+            &self.repositories,
+            account.map(|account| account.id),
+            &self.repo_pins,
+        );
+        let pin_scope = account
+            .zip(self.accounts.as_ref())
+            .filter(|_| frame.expansion == 1.0);
+        let mut focused_row = None;
+        let mut rows = Vec::with_capacity(self.repositories.len() + groups.len());
+        for group in groups {
+            if frame.expansion > 0.0 && !group.label.is_empty() {
+                rows.push(sidebar::repository_owner_heading(
+                    group.label,
+                    frame.expansion,
+                    cx,
+                ));
+            }
+            for index in group.rows {
+                let repo = &self.repositories[index];
                 let this = this.clone();
                 let target = Route::repository(repo);
-                let focus = self.repo_focus[index].clone();
-                sidebar::repo_row(
+                let focus = &self.repo_focus[index];
+                let pin = pin_scope.map(|(account, accounts)| {
+                    let (account, accounts, repo_id) = (account.clone(), accounts.clone(), repo.id);
+                    sidebar::RepoPinView {
+                        focus: &self.repo_pin_focus[index],
+                        pinned: self.repo_pins.contains(&repo_id),
+                        run: Box::new(move |_, cx| {
+                            let _ = accounts.update(cx, |accounts, cx| {
+                                accounts.toggle_repository_pin(account.clone(), repo_id, cx)
+                            });
+                        }),
+                    }
+                });
+                if focus.is_focused(window)
+                    || pin.as_ref().is_some_and(|pin| pin.focus.is_focused(window))
+                {
+                    focused_row = Some(rows.len());
+                }
+                rows.push(sidebar::repo_row(
                     sidebar::RepoRowView {
                         index,
                         repo,
-                        avatar: avatars.pop_front().expect("one avatar per row"),
-                        focus: &focus,
+                        avatar: self.avatar_element(
+                            &format!("repo-{}", repo.id),
+                            &format!("repo-avatar-image-{index}"),
+                            &repo.owner.login,
+                            avatar::owner_key(&repo.owner, host),
+                            avatar::AvatarSlot::Size(ely_core::theme::AvatarSize::Xs),
+                            cx,
+                        ),
+                        focus,
                         frame,
                         selection: selection(sidebar_active::Item::Repo(repo.id)),
+                        pin,
                         run: Box::new(move |window, cx| {
                             let target = target.clone();
                             this.update(cx, |shell, cx| {
@@ -2429,9 +2458,18 @@ impl Shell {
                         }),
                     },
                     cx,
-                )
-            })
-            .collect::<Vec<_>>();
+                ));
+            }
+        }
+        // The scroll handle resolves the focused row against the new layout in prepaint, including
+        // any owner headings and rows that moved after pinning or opening the rail.
+        if focused_row != self.revealed_row {
+            if let Some(index) = focused_row {
+                self.repo_smooth.cancel();
+                self.repo_scroll.scroll_to_item(index);
+            }
+            self.revealed_row = focused_row;
+        }
         let repo_bar = scroll::Bar {
             target: &self.repo_smooth,
             id: scroll::BarId {
@@ -2728,9 +2766,6 @@ impl Shell {
             None
         };
 
-        let island_inner_width = self.island_inner_width(window);
-        let right_sidebar = self.right_sidebar_elements(island_inner_width, window, cx);
-
         let page_region = div()
             .debug_selector(|| "island-scroll-region".to_string())
             .relative()
@@ -2773,19 +2808,15 @@ impl Shell {
             })
             .children(settings_bar);
 
-        let mut island_body = div()
+        let island_body = div()
             .debug_selector(|| "island-body".to_string())
             .relative()
             .flex()
-            .flex_row()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .w_full()
             .child(page_region);
-        if let Some((panel, resize_handle)) = right_sidebar {
-            island_body = island_body.child(panel).child(resize_handle);
-        }
 
         let frame = div()
             .debug_selector(|| "island".to_string())
@@ -3329,10 +3360,10 @@ impl Render for Shell {
         if self.sidebar_state.sample_sash(now, reduced) {
             window.request_animation_frame();
         }
-        let island_inner_width = self.island_inner_width(window);
+        let available = self.unpartitioned_island_inner_width(window);
         if self
             .right_sidebar
-            .sample(cx.background_executor().now(), island_inner_width, reduced)
+            .sample(cx.background_executor().now(), available, reduced)
         {
             window.request_animation_frame();
         }
@@ -3462,6 +3493,9 @@ impl Render for Shell {
         let sidebar = self.sidebar(window, cx);
         let divider = self.sidebar_divider(window, cx);
         let island = self.island(window, cx);
+        let (right_sidebar, right_sash) = self
+            .right_sidebar_elements(window, cx)
+            .map_or((None, None), |(panel, sash)| (Some(panel), sash));
         let palette = self.palette(cx);
 
         // Closing the palette puts focus back on the search entry, never on a card that left the
@@ -3560,22 +3594,15 @@ impl Render for Shell {
                                     {
                                         return;
                                     }
-                                    let panel_right = shell
-                                        .right_sidebar_panel_right
-                                        .map(f32::from)
-                                        .unwrap_or_else(|| {
-                                            f32::from(window.viewport_size().width)
-                                                - geometry::ISLAND_INSET
-                                                - geometry::ISLAND_BORDER_WIDTH
-                                        });
+                                    let panel_right = f32::from(window.viewport_size().width);
                                     let hovered = shell
                                         .right_sidebar_resize_band
                                         .is_some_and(|band| band.contains(&event.event.position));
-                                    let island_w = shell.island_inner_width(window);
+                                    let available = shell.unpartitioned_island_inner_width(window);
                                     shell.right_sidebar.resize_pointer_at(
                                         f32::from(event.event.position.x),
                                         panel_right,
-                                        island_w,
+                                        available,
                                         hovered,
                                         cx.background_executor().now(),
                                         cx.theme().reduced_motion || cx.reduce_motion(),
@@ -3629,7 +3656,9 @@ impl Render for Shell {
                                     .pl(px(geometry::ISLAND_GAP))
                                     .child(island),
                             )
-                            .child(divider),
+                            .children(right_sidebar)
+                            .child(divider)
+                            .children(right_sash),
                     )
                     .children(palette),
             )

@@ -1383,6 +1383,7 @@ fn decode_details(
             id: raw.owner_id,
             login: raw.owner_login,
             avatar_url: raw.owner_avatar,
+            kind: Default::default(),
         },
         description: raw.description,
         visibility,

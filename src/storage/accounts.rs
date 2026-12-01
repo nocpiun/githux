@@ -2,7 +2,12 @@
 use crate::auth::CredentialRef;
 use crate::domain::{AccountIdentity, AccountKey, HostId};
 use rusqlite::{Connection, OpenFlags, params};
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    path::PathBuf,
+    time::Duration,
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -124,7 +129,7 @@ impl AccountDatabase {
         let mut connection = Connection::open_with_flags(&config.path, flags)?;
         connection.busy_timeout(config.busy_timeout.min(Duration::from_secs(5)))?;
         let mut version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 2 {
+        if version > 3 {
             return Err(StorageError::FutureSchema(version));
         }
         if !config.read_only {
@@ -163,6 +168,13 @@ impl AccountDatabase {
             tx.execute_batch("CREATE TABLE cache_recovery(host TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('rejected','replaced','retire','retire_rejected')), PRIMARY KEY(host,id));
                 PRAGMA user_version=2;")?;
             tx.commit()?;
+            version = 2;
+        }
+        if version == 2 && !config.read_only {
+            let tx = connection.transaction()?;
+            tx.execute_batch("CREATE TABLE sidebar_repository_pins(host TEXT NOT NULL, account_id TEXT NOT NULL, repo_id TEXT NOT NULL, PRIMARY KEY(host,account_id,repo_id));
+                PRAGMA user_version=3;")?;
+            tx.commit()?;
         }
         if !config.read_only {
             connection.pragma_update(None, "synchronous", "FULL")?;
@@ -180,6 +192,50 @@ impl AccountDatabase {
         db.cache_recovery()?;
         Ok(db)
     }
+    pub fn repository_pins(&self) -> Result<HashMap<AccountKey, HashSet<u64>>, StorageError> {
+        let mut statement = self
+            .connection()
+            .prepare("SELECT host, account_id, repo_id FROM sidebar_repository_pins")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut pins = HashMap::<_, HashSet<_>>::new();
+        for row in rows {
+            let (host, account_id, repo_id) = row?;
+            pins.entry(key(host, account_id)?)
+                .or_default()
+                .insert(repo_id.parse().map_err(|_| StorageError::Corrupt)?);
+        }
+        Ok(pins)
+    }
+
+    pub fn set_repository_pin(
+        &self,
+        account: &AccountKey,
+        repo_id: u64,
+        pinned: bool,
+    ) -> Result<(), StorageError> {
+        self.writable()?;
+        let sql = if pinned {
+            "INSERT OR IGNORE INTO sidebar_repository_pins VALUES(?1,?2,?3)"
+        } else {
+            "DELETE FROM sidebar_repository_pins WHERE host=?1 AND account_id=?2 AND repo_id=?3"
+        };
+        self.connection().execute(
+            sql,
+            params![
+                account.host.as_str(),
+                account.id.to_string(),
+                repo_id.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn load(&self) -> Result<Directory, StorageError> {
         let mut stmt = self.connection().prepare(
             "SELECT host,id,login,name,avatar,url,revision FROM accounts ORDER BY position",
@@ -288,6 +344,12 @@ impl AccountDatabase {
             ],
         )?;
         if let Some(r) = retired {
+            if published.is_none() {
+                tx.execute(
+                    "DELETE FROM sidebar_repository_pins WHERE host=?1 AND account_id=?2",
+                    params![r.host().as_str(), r.account_id().to_string()],
+                )?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO cleanup VALUES(?1,?2,?3)",
                 params![
