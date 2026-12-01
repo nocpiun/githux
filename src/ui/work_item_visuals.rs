@@ -367,10 +367,11 @@ pub(crate) fn render_label_chip(
         .max_w(px(240.0))
         .overflow_hidden()
         .h(height)
-        // 0.5rem plus 2 logical px per side at the app's 16px rem: GitHub's badge text sits
-        // too close to the pill edge without the extra breathing room. Height, border and
-        // truncation are unchanged, so the larger inset only widens the pill.
-        .px_2p5()
+        // 6 logical px per side: the shared list/detail pill keeps its height, border and
+        // truncation, so this inset only decides how much room the label text gets. It is
+        // deliberately narrower than the earlier 10px, which left visible slack around
+        // short labels such as `dev` and `enhancement`.
+        .px(px(6.0))
         .rounded_full()
         .border_1()
         .border_color(palette.border)
@@ -429,11 +430,11 @@ mod tests {
     use super::*;
     use ely_core::theme::Palette;
 
-    /// Owner item 13: the shared detail pill gains 2 logical px of side padding without changing
-    /// its height. The chip is rendered through the production builder; the measurement compares
+    /// The shared detail pill keeps its 6 logical px side inset without changing its height.
+    /// The chip is rendered through the production builder; the measurement compares
     /// its real bounds with the shaped label width from the same text system.
     #[gpui::test]
-    fn detail_label_chip_keeps_its_height_and_gains_two_side_pixels(cx: &mut gpui::TestAppContext) {
+    fn detail_label_chip_keeps_its_height_and_uses_six_side_pixels(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             ely_core::init_for_tests(cx);
             // The chip text is measured with the bundled families, so they must be registered in
@@ -499,11 +500,11 @@ mod tests {
             "pill height must stay {expected_height:?}, got {:?}",
             chip.size.height
         );
-        // 1px border per side, then the widened 0.625rem (10px) padding: 8px + 2px.
+        // 1px border per side, then the 6 logical px padding: half the earlier 10px inset.
         let padding = (chip.size.width - shaped - gpui::px(2.0)) / 2.0;
         assert!(
-            (padding - gpui::px(10.0)).abs() <= gpui::px(0.5),
-            "detail pill side padding must be 10 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
+            (padding - gpui::px(6.0)).abs() <= gpui::px(0.5),
+            "detail pill side padding must be 6 logical px, got {padding:?} (chip {chip:?}, text {shaped:?})"
         );
     }
 
