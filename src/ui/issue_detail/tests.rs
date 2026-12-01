@@ -1433,3 +1433,151 @@ fn issue_detail_status_write_rejects_stale_prewrite_metadata_and_account_switch(
         );
     });
 }
+
+#[gpui::test]
+fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_restarts_metadata(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::{
+        IssueStatusUpdate, PlanningStatus, PlanningStatusCategory, PlanningStatusKind,
+    };
+
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42",
+        vec![json_response(
+            200,
+            &json!({
+                "id": 9001,
+                "number": 42,
+                "title": "Concurrency regression test",
+                "state": "open",
+                "state_reason": null,
+                "status": { "id": 3, "name": "Todo", "category": "planned" },
+                "user": { "id": 10, "login": "octocat", "avatar_url": null },
+                "body": "Body",
+                "comments": 0,
+                "labels": [],
+                "created_at": "2026-11-01T10:00:00Z",
+                "updated_at": "2026-11-01T12:00:00Z",
+                "closed_at": null,
+                "html_url": "https://github.com/acme/widgets/issues/42"
+            })
+            .to_string(),
+        )],
+    );
+    harness.transport.set(
+        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        vec![json_response(200, "[]")],
+    );
+    harness.transport.set_graphql(
+        "IssueStatusMetadata",
+        vec![status_metadata_response(
+            42,
+            json!({ "id": "IS_kgAD", "name": "Todo", "category": { "key": "planned" } }),
+            true,
+            true,
+            true,
+        )],
+    );
+
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle(cx);
+
+    let in_progress = PlanningStatus {
+        id: Some("IS_kgAE".into()),
+        rest_id: Some(4),
+        name: "In progress".into(),
+        category: PlanningStatusCategory::Started,
+    };
+
+    // 1) In-flight IssueRequest and CommentsRequestMode::Replace are canceled and cleared when
+    //    starting/completing a status mutation so neither `issue_busy` nor `comments_busy` blocks
+    //    the post-write timeline refresh.
+    view.update(cx, |view, _| {
+        let stale_issue_req = view.controller.begin_issue().unwrap();
+        assert!(view.controller.issue_busy);
+        let stale_comments_req = view
+            .controller
+            .begin_comments(CommentsRequestMode::Replace)
+            .unwrap();
+        assert_eq!(
+            view.controller.comments_busy,
+            Some(CommentsRequestMode::Replace)
+        );
+
+        let write_req = view
+            .controller
+            .begin_status_mutation(&in_progress, None)
+            .unwrap();
+        assert!(
+            !view.controller.issue_busy,
+            "begin_status_mutation must clear superseded issue_busy"
+        );
+        assert!(stale_issue_req.cancel.is_cancelled());
+        assert!(stale_comments_req.cancel.is_cancelled());
+        assert!(view.controller.comments_busy.is_none());
+
+        // Even if another timeline read started mid-mutation, completing the write cancels it so
+        // the post-write replacement read is never rejected.
+        let mid_comments_req = view
+            .controller
+            .begin_comments(CommentsRequestMode::Replace)
+            .unwrap();
+        let (changed, succeeded) = view.controller.finish_status_mutation(
+            &write_req,
+            Ok(IssueStatusUpdate {
+                state: crate::domain::issue_detail::IssueState::Open,
+                state_reason: None,
+                status: Some(in_progress.clone()),
+                duplicate_of: None,
+                updated_at: Some("2026-11-01T16:00:00Z".into()),
+                closed_at: None,
+                viewer_can_set_status: Some(true),
+                viewer_can_close: Some(true),
+                viewer_can_reopen: Some(true),
+            }),
+        );
+        assert!(changed && succeeded);
+        assert!(mid_comments_req.cancel.is_cancelled());
+        assert!(view.controller.comments_busy.is_none());
+        assert!(!view.controller.matches_comments(&mid_comments_req));
+        assert!(
+            view.controller
+                .begin_comments(CommentsRequestMode::Replace)
+                .is_some(),
+            "post-write timeline replacement must succeed"
+        );
+        assert_eq!(
+            view.controller
+                .issue
+                .as_ref()
+                .unwrap()
+                .status
+                .as_ref()
+                .map(|s| s.kind()),
+            Some(PlanningStatusKind::InProgress)
+        );
+    });
+
+    // 2) Simulating a tab switch that canceled IssueStatusMetadata before it settled: returning
+    //    to the tab must restart status metadata and restore edit capabilities.
+    view.update(cx, |view, cx| {
+        view.controller.status_capabilities = None;
+        view.controller.status_metadata_loaded = false;
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+    });
+    harness.settle(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.controller.status_metadata_loaded);
+        assert!(
+            view.controller
+                .status_capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.can_edit()),
+            "reactivating tab must restart canceled status metadata read"
+        );
+    });
+}

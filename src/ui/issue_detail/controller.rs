@@ -139,6 +139,7 @@ impl StatusMutationRequest {
 #[derive(Clone)]
 pub struct CommentsRequest {
     pub generation: u64,
+    pub write_generation: u64,
     pub mode: CommentsRequestMode,
     pub locator: IssueLocator,
     pub cursor: Option<IssueCommentsCursor>,
@@ -189,6 +190,7 @@ pub struct Controller {
     issue_cancel: Option<CancellationTokenSource>,
 
     pub status_capabilities: Option<IssueStatusCapabilities>,
+    pub status_metadata_loaded: bool,
     status_metadata_generation: u64,
     status_metadata_cancel: Option<CancellationTokenSource>,
     pub status_metadata_busy: bool,
@@ -227,6 +229,7 @@ impl Controller {
             issue_generation: 0,
             issue_cancel: None,
             status_capabilities: None,
+            status_metadata_loaded: false,
             status_metadata_generation: 0,
             status_metadata_cancel: None,
             status_metadata_busy: false,
@@ -295,6 +298,7 @@ impl Controller {
         self.scope = None;
         self.authorization = None;
         self.status_capabilities = None;
+        self.status_metadata_loaded = false;
         self.status_mutation_error = None;
         self.clear_comments();
     }
@@ -353,6 +357,7 @@ impl Controller {
         self.issue_busy = true;
         self.issue_error = None;
         self.comments_error = None;
+        self.status_metadata_loaded = false;
         if let IssueOrigin::Cached {
             revalidation_failed,
             ..
@@ -421,11 +426,14 @@ impl Controller {
                     issue.duplicate_of = metadata.duplicate_of;
                 }
                 self.status_capabilities = Some(metadata.capabilities);
+                self.status_metadata_loaded = true;
             }
+            Err(error) if error.is_cancelled() => {}
             Err(_) => {
                 // Keep the issue readable with whatever REST returned; never expose fake write
                 // controls when live capabilities could not be verified.
                 self.status_capabilities = None;
+                self.status_metadata_loaded = true;
             }
         }
         true
@@ -465,14 +473,25 @@ impl Controller {
         } else {
             None
         };
-        // Advance write-intent generation so any older in-flight issue or metadata read cannot
-        // overwrite the post-write state (L019).
+        // Advance write-intent generation and cancel any superseded in-flight issue, metadata,
+        // or timeline reads so older pre-write payloads cannot overwrite post-write state or leave
+        // `issue_busy`/`comments_busy` stuck (L019).
         self.status_write_generation = self.status_write_generation.wrapping_add(1);
+        self.issue_generation = self.issue_generation.wrapping_add(1);
+        if let Some(cancel) = self.issue_cancel.take() {
+            cancel.cancel();
+        }
+        self.issue_busy = false;
         self.status_metadata_generation = self.status_metadata_generation.wrapping_add(1);
         if let Some(cancel) = self.status_metadata_cancel.take() {
             cancel.cancel();
         }
         self.status_metadata_busy = false;
+        self.comments_generation = self.comments_generation.wrapping_add(1);
+        if let Some(cancel) = self.comments_cancel.take() {
+            cancel.cancel();
+        }
+        self.comments_busy = None;
         let (token, source) = CancellationToken::new();
         self.status_mutation_cancel = Some(source);
         self.status_mutation_busy = true;
@@ -507,6 +526,13 @@ impl Controller {
         match result {
             Ok(update) => {
                 self.status_write_generation = self.status_write_generation.wrapping_add(1);
+                // Cancel any timeline read that started before the mutation settled so the
+                // post-write replacement read always runs cleanly and includes the new event.
+                self.comments_generation = self.comments_generation.wrapping_add(1);
+                if let Some(cancel) = self.comments_cancel.take() {
+                    cancel.cancel();
+                }
+                self.comments_busy = None;
                 if let Some(issue) = &mut self.issue {
                     issue.state = update.state;
                     issue.state_reason = update.state_reason;
@@ -568,6 +594,7 @@ impl Controller {
         self.comments_busy = Some(mode);
         Some(CommentsRequest {
             generation: self.comments_generation,
+            write_generation: self.status_write_generation,
             mode,
             locator: self.locator.clone(),
             cursor,
@@ -712,6 +739,7 @@ impl Controller {
 
     pub(crate) fn matches_comments(&self, request: &CommentsRequest) -> bool {
         request.generation == self.comments_generation
+            && request.write_generation == self.status_write_generation
             && self.current()
             && request.locator.same_resource(&self.locator)
     }

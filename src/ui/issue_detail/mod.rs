@@ -255,12 +255,20 @@ impl IssueDetailView {
             }
             if !self.controller.issue_loaded && !self.controller.issue_busy {
                 self.request_issue(self.controller.issue.is_none(), cx);
-            } else if self.controller.comments_busy.is_none()
-                && (!self.controller.comments_loaded
-                    || (self.controller.cached_comments_partial.is_some()
-                        && self.controller.comments_error.is_none()))
-            {
-                self.request_comments(CommentsRequestMode::Replace, cx);
+            } else {
+                if self.controller.comments_busy.is_none()
+                    && (!self.controller.comments_loaded
+                        || (self.controller.cached_comments_partial.is_some()
+                            && self.controller.comments_error.is_none()))
+                {
+                    self.request_comments(CommentsRequestMode::Replace, cx);
+                }
+                if !self.controller.status_metadata_loaded
+                    && !self.controller.status_metadata_busy
+                    && !self.controller.status_mutation_busy
+                {
+                    self.request_status_metadata(cx);
+                }
             }
         }
         cx.notify();
