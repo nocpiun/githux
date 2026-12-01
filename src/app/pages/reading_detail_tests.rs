@@ -13,6 +13,8 @@ struct ReadingDetailTransport {
     base: PageTransport,
     offline: AtomicBool,
     files_requests: AtomicUsize,
+    delayed_header_requests: AtomicUsize,
+    release_header: tokio::sync::Notify,
     commit_requests: AtomicUsize,
     commit_avatar_requests: AtomicUsize,
     hold_commit_authors: AtomicBool,
@@ -25,6 +27,8 @@ impl ReadingDetailTransport {
             base: PageTransport::default(),
             offline: AtomicBool::new(false),
             files_requests: AtomicUsize::new(0),
+            delayed_header_requests: AtomicUsize::new(0),
+            release_header: tokio::sync::Notify::new(),
             commit_requests: AtomicUsize::new(0),
             commit_avatar_requests: AtomicUsize::new(0),
             hold_commit_authors: AtomicBool::new(false),
@@ -88,6 +92,23 @@ impl Transport for ReadingDetailTransport {
                 self.files_requests.fetch_add(1, Ordering::AcqRel);
                 return self.base.execute(request, cancel).await;
             }
+            if request.url.contains("/pulls/22/files") {
+                return Ok(json(200, serde_json::json!([])));
+            }
+            if request.url.contains("/pulls/598/files") {
+                self.files_requests.fetch_add(1, Ordering::AcqRel);
+                let mut patch = "@@ -0,0 +1,200 @@\n".to_owned();
+                for n in 1..=200 {
+                    patch.push_str(&format!("+line {n}\n"));
+                }
+                return Ok(json(
+                    200,
+                    serde_json::json!([{
+                        "filename": "long-diff.txt", "status": "added", "additions": 200,
+                        "deletions": 0, "changes": 200, "patch": patch
+                    }]),
+                ));
+            }
             if let Ok(payload) =
                 serde_json::from_str::<serde_json::Value>(request.body.as_deref().unwrap_or(""))
                 && payload["query"]
@@ -95,6 +116,13 @@ impl Transport for ReadingDetailTransport {
                     .is_some_and(|q| q.starts_with("query PRConversation"))
             {
                 let number = payload["variables"]["number"].as_u64().unwrap_or(5);
+                if number == 598 && self.delayed_header_requests.fetch_add(1, Ordering::AcqRel) == 0
+                {
+                    tokio::select! {
+                        _ = self.release_header.notified() => {}
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    }
+                }
                 if number == 23 {
                     // Legacy GraphQL payload without `comments { totalCount }` (simulating a
                     // pre-upgrade cached summary that has no authoritative comment total).
@@ -186,6 +214,23 @@ impl Transport for ReadingDetailTransport {
                         default_pr_author(),
                     )
                 };
+                let labels = match number {
+                    21 => serde_json::json!([]),
+                    22 => serde_json::json!([{ "name": "dev", "color": "af67c7" }]),
+                    598 => serde_json::json!([
+                        { "name": "dev", "color": "af67c7" },
+                        { "name": "enhancement", "color": "a2eeef" },
+                        { "name": "Agent", "color": "7057ff" },
+                        { "name": "Long label for cross-platform reading and interaction" },
+                        { "name": "Long label for the narrow pull request header", "color": "invalid" },
+                        { "name": "Long label for repository maintenance and compatibility", "color": "0075ca" }
+                    ]),
+                    _ => serde_json::json!([
+                        { "name": "ux-reading-detail-long-label-name", "color": "0075ca", "description": "Reading ergonomics" },
+                        { "name": "high-contrast-yellow", "color": "fbca04", "description": "Yellow label contrast check" },
+                        { "name": "bug", "color": "d73a4a", "description": "Something is not working" }
+                    ]),
+                };
                 return Ok(graphql_ok(serde_json::json!({
                     "repository": {
                         "nameWithOwner": "alice/demo",
@@ -202,13 +247,7 @@ impl Transport for ReadingDetailTransport {
                             "headRefName": "feat/ux-reading-detail",
                             "headRef": { "name": "feat/ux-reading-detail" },
                             "headRepository": { "nameWithOwner": "bob/demo" },
-                            "labels": {
-                                "nodes": [
-                                    { "name": "ux-reading-detail-long-label-name", "color": "0075ca", "description": "Reading ergonomics" },
-                                    { "name": "high-contrast-yellow", "color": "fbca04", "description": "Yellow label contrast check" },
-                                    { "name": "bug", "color": "d73a4a", "description": "Something is not working" }
-                                ]
-                            },
+                            "labels": { "nodes": labels },
                             "comments": { "totalCount": comments_total },
                             "changedFiles": 12,
                             "additions": 340,
@@ -306,7 +345,11 @@ impl Transport for ReadingDetailTransport {
             {
                 return Ok(json(200, serde_json::json!([])));
             }
-            if request.url.contains("/repos/alice/demo/issues/22/timeline") {
+            if request.url.contains("/repos/alice/demo/issues/22/timeline")
+                || request
+                    .url
+                    .contains("/repos/alice/demo/issues/598/timeline")
+            {
                 return Ok(json(200, serde_json::json!([])));
             }
             if request.url.contains("/repos/alice/demo/issues/24/timeline") {
@@ -1619,6 +1662,9 @@ fn pr_subview_tabs_use_the_shared_strip_and_keep_their_state(cx: &mut TestAppCon
     click_selector(cx, "pr-tab-files-changed");
     wait_for_bounds(cx, "pr-file-0");
     assert_eq!(transport.files_requests(), 1);
+    assert_eq!(cx.debug_bounds("pr-pinned-header"), Some(header));
+    assert_eq!(cx.debug_bounds("pr-tabs"), Some(strip));
+    assert!(cx.debug_bounds("pr-conversation-labels").is_some());
     let files_selected = cx.debug_bounds("pr-tab-files-changed").unwrap();
     let band = settled_band(&shell, "pr-tab-files-changed", cx);
     assert_band_covers(band, files_selected, "selected Files changed tab");
@@ -1654,6 +1700,120 @@ fn pr_subview_tabs_use_the_shared_strip_and_keep_their_state(cx: &mut TestAppCon
         );
     }
     assert_eq!(transport.files_requests(), 1);
+}
+
+#[gpui::test]
+fn pr_subview_tabs_share_wrapped_labels_when_files_opens_before_the_summary(
+    cx: &mut TestAppContext,
+) {
+    let transport = Arc::new(ReadingDetailTransport::new());
+    let (shell, accounts, cx) = open_reading_shell(cx, transport.clone());
+    cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(900.)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(
+            &accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(_)
+        )
+    });
+    let open = |cx: &mut VisualTestContext, number| {
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(
+                Route::PullRequest {
+                    namespace: "alice".into(),
+                    name: "demo".into(),
+                    number,
+                },
+                window,
+                cx,
+            );
+        });
+    };
+    let geometry = |cx: &mut VisualTestContext| {
+        [
+            "pr-pinned-header",
+            "pr-tabs",
+            "pr-conversation-title",
+            "pr-conversation-labels",
+            "pr-conversation-label-0",
+            "pr-conversation-label-5",
+        ]
+        .map(|selector| cx.debug_bounds(selector))
+    };
+
+    open(cx, 598);
+    wait_for_bounds(cx, "pr-tab-files-changed");
+    assert_eq!(transport.files_requests(), 0);
+    click_selector(cx, "pr-tab-files-changed");
+    wait_for_bounds(cx, "pr-diff-row-1");
+    assert!(cx.debug_bounds("pr-conversation-title").is_none());
+    assert_eq!(transport.delayed_header_requests.load(Ordering::Acquire), 1);
+    transport.release_header.notify_one();
+    // A hidden Conversation publishes via its GPUI timer. Advance virtual time while
+    // the separate transport executor finishes the released request.
+    for _ in 0..400 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        if cx.debug_bounds("pr-conversation-label-5").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let files_header = geometry(cx);
+    let first = files_header[4].expect("dev rendered while Files is active");
+    let last = files_header[5].expect("all wrapped labels rendered while Files is active");
+    assert!(first.top() < last.top());
+    let view = shell
+        .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
+        .unwrap();
+    view.read_with(cx, |view, _| {
+        let labels = &view.summary().unwrap().labels;
+        assert_eq!(labels.len(), 6);
+        assert_eq!(labels[0].name, "dev");
+        assert_eq!(labels[0].color.as_deref(), Some("af67c7"));
+    });
+    assert!(cx.debug_bounds("pr-conversation-body").is_none());
+
+    // The bounded diff can move through the patch while the header stays pinned.
+    click_selector(cx, "pr-toggle-navigator");
+    let position = cx.debug_bounds("pr-diff-viewport").unwrap().center();
+    cx.simulate_mouse_move(position, None, gpui::Modifiers::none());
+    for (delta, row) in [(-1700., "pr-diff-row-100"), (-20_000., "pr-diff-row-200")] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(delta))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: Default::default(),
+            source: gpui::ScrollSource::Pointer,
+        });
+        wait_for_bounds(cx, row);
+        assert_eq!(geometry(cx), files_header);
+    }
+
+    click_selector(cx, "pr-tab-conversation");
+    wait_for_bounds(cx, "pr-conversation-body");
+    assert_eq!(geometry(cx), files_header);
+    click_selector(cx, "pr-tab-files-changed");
+    wait_for_bounds(cx, "pr-diff-row-200");
+    assert_eq!(transport.files_requests(), 1);
+    click_selector(cx, "tab-refresh");
+    assert_eq!(geometry(cx), files_header);
+    wait_until(&accounts, cx, |_| transport.files_requests() == 2);
+    wait_for_gone(cx, "tab-refresh-spinner");
+    assert_eq!(geometry(cx), files_header);
+    assert_eq!(transport.delayed_header_requests.load(Ordering::Acquire), 1);
+
+    for (number, has_label) in [(21, false), (22, true)] {
+        open(cx, number);
+        wait_for_bounds(cx, "pr-conversation-title");
+        let conversation_header = geometry(cx);
+        assert_eq!(conversation_header[3].is_some(), has_label);
+        assert_eq!(conversation_header[4].is_some(), has_label);
+        assert!(conversation_header[5].is_none());
+        click_selector(cx, "pr-tab-files-changed");
+        wait_for_bounds(cx, "pr-files-empty");
+        assert_eq!(geometry(cx), conversation_header);
+    }
 }
 
 #[gpui::test]

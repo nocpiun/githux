@@ -10,8 +10,8 @@ use ely_core::{
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 
 use crate::app::accounts::AccountServices;
@@ -37,7 +37,7 @@ use crate::ui::{
     shell_refresh::RefreshState,
     tooltip::ui_tooltip,
     work_item_chips::{
-        DETAIL_COLUMN_MAX_WIDTH, pull_request_state_chip, render_label_chip, render_state_chip,
+        DETAIL_COLUMN_MAX_WIDTH, pull_request_state_chip, render_label_row, render_state_chip,
         render_text_link,
     },
 };
@@ -399,7 +399,7 @@ impl PullRequestPage {
             .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
             .mx_auto()
             .px(px(PAGE_GUTTER + 8.0))
-            .pt(px(if self.files_selected { 12.0 } else { PAGE_TOP }))
+            .pt(px(PAGE_TOP))
             .pb_2()
             .flex()
             .flex_col()
@@ -407,7 +407,6 @@ impl PullRequestPage {
             .child(meta_row);
 
         if let Some(summary) = &summary {
-            // Title remains visible on both Conversation and Files changed.
             header_col = header_col.child(
                 div()
                     .debug_selector(|| "pr-conversation-title".into())
@@ -547,26 +546,11 @@ impl PullRequestPage {
                     })),
             );
 
-            header_col = header_col.child(summary_row);
-
-            if !self.files_selected && !summary.labels.is_empty() {
-                let mut labels_row = div()
-                    .debug_selector(|| "pr-conversation-labels".into())
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5();
-                for (ix, label) in summary.labels.iter().enumerate() {
-                    labels_row = labels_row.child(render_label_chip(
-                        SharedString::from(format!("pr-conversation-label-{ix}")),
-                        &label.name,
-                        label.color.as_deref(),
-                        label.description.as_deref(),
-                        cx,
-                    ));
-                }
-                header_col = header_col.child(labels_row);
-            }
+            header_col = header_col.child(summary_row).children(render_label_row(
+                "pr-conversation",
+                &summary.labels,
+                cx,
+            ));
         }
 
         // Shared PR tabs below context/header, pinned while scrolling either subview. They are the

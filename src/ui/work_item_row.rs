@@ -517,28 +517,13 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
             .flex_shrink_0()
             .overflow_hidden();
         for (index, label) in labels.iter().take(visible).enumerate() {
-            let id = format!("{}-label-{index}", selectors.row);
-            group = group.child(
-                work_item_visuals::label_chip(
-                    id,
-                    &label.name,
-                    label.color.as_deref(),
-                    Some(&label.name),
-                    cx,
-                )
-                .debug_selector({
-                    let id = format!("{}-label-{index}", selectors.row);
-                    move || id.clone()
-                })
-                .h(px(17.0))
-                .max_w(px(96.0))
-                .min_w_0()
-                .flex_shrink_1()
-                // The list row keeps a tighter pill than detail labels but still gains the
-                // same 2 logical px per side; the 17px height and 96px cap are unchanged.
-                .px_1p5()
-                .overflow_hidden(),
-            );
+            group = group.child(work_item_visuals::render_label_chip(
+                format!("{}-label-{index}", selectors.row),
+                &label.name,
+                label.color.as_deref(),
+                Some(&label.name),
+                cx,
+            ));
         }
         if hidden > 0 {
             let id = format!("{}-more-labels", selectors.row);
