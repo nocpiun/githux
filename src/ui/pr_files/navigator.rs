@@ -1,4 +1,5 @@
 use super::{FilesView, Page, Status, status, visible_text};
+use crate::ui::geometry::{SIDEBAR_RESIZE_HIT_WIDTH, SIDEBAR_SASH_FADE_MS, SIDEBAR_SASH_WIDTH};
 use crate::ui::scroll;
 use ely_core::motion::ease_out_cubic;
 use ely_core::{
@@ -39,6 +40,11 @@ pub(super) struct Navigator {
     pub(super) shown: bool,
     /// Presented pane openness, 0..1.
     pane: Ease,
+    /// Presented sash visibility, 0..1 (matches sidebar sash hover/drag fade).
+    sash: Ease,
+    sash_hovered: bool,
+    pub(super) sash_dragging: bool,
+    pub(super) sash_bounds: Option<gpui::Bounds<Pixels>>,
     collapsed: HashSet<String>,
     /// Directories whose disclosure is still moving, keyed by their full path. A directory
     /// with no entry here rests at its `collapsed` state.
@@ -126,6 +132,10 @@ impl Navigator {
             width: px(268.),
             shown: true,
             pane: Ease::settled(1.0),
+            sash: Ease::settled(0.0),
+            sash_hovered: false,
+            sash_dragging: false,
+            sash_bounds: None,
             collapsed: HashSet::new(),
             reveals: HashMap::new(),
             filtering: false,
@@ -142,9 +152,55 @@ impl Navigator {
         self.pane.value()
     }
 
+    /// Presented sash opacity (0 resting .. 1 hovered or dragging).
+    pub(super) fn sash_opacity(&self) -> f32 {
+        self.sash.value()
+    }
+
+    pub(super) fn set_sash_hover(&mut self, hovered: bool, now: u64, reduced: bool) {
+        if self.sash_hovered == hovered {
+            return;
+        }
+        self.sash_hovered = hovered;
+        self.retarget_sash(now, reduced);
+    }
+
+    pub(super) fn begin_sash_drag(&mut self, now: u64, reduced: bool) {
+        self.sash_dragging = true;
+        self.sash_hovered = true;
+        self.retarget_sash(now, reduced);
+    }
+
+    pub(super) fn end_sash_drag(&mut self, hovered: bool, now: u64, reduced: bool) {
+        if !self.sash_dragging && self.sash_hovered == hovered {
+            return;
+        }
+        self.sash_dragging = false;
+        self.sash_hovered = hovered;
+        self.retarget_sash(now, reduced);
+    }
+
+    fn retarget_sash(&mut self, now: u64, reduced: bool) {
+        let to = if self.sash_hovered || self.sash_dragging {
+            1.0
+        } else {
+            0.0
+        };
+        if self.sash.to != to {
+            self.sash.retarget(now, to);
+        }
+        let _ = self.sash.sample(now, SIDEBAR_SASH_FADE_MS, reduced);
+    }
+
     /// Toggles the pane target and returns true when it is now closing.
     fn toggle_pane(&mut self, now: u64, reduced: bool) -> bool {
         self.shown = !self.shown;
+        if !self.shown {
+            self.sash_dragging = false;
+            self.sash_hovered = false;
+            self.sash_bounds = None;
+            self.retarget_sash(now, reduced);
+        }
         let to = if self.shown { 1.0 } else { 0.0 };
         self.pane.retarget(now, to);
         // Reduced motion settles in the click's own frame; normal motion keeps the presented
@@ -153,10 +209,11 @@ impl Navigator {
         !self.shown
     }
 
-    /// Advances the pane move and every folder disclosure. Call once per frame before the rows
-    /// are drawn.
+    /// Advances the pane move, sash fade and every folder disclosure. Call once per frame before
+    /// the rows are drawn.
     pub(super) fn sample(&mut self, now: u64, reduced: bool) -> Sample {
         let mut moving = self.pane.sample(now, PANE_MS, reduced);
+        moving |= self.sash.sample(now, SIDEBAR_SASH_FADE_MS, reduced);
         let mut structural = false;
         self.reveals.retain(|_, ease| {
             let running = ease.sample(now, DISCLOSURE_MS, reduced);
@@ -774,27 +831,66 @@ impl FilesView {
     pub(super) fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let colors = cx.theme().colors.clone();
         let owner = cx.entity_id();
+        let sash_opacity = self.navigator.sash_opacity();
+        let band_bounds = cx.entity();
+        let drag_entity = cx.entity();
         div()
             .id("pr-files-sash")
             .debug_selector(|| "pr-files-sash".into())
-            // Overlay the start of the diff so the resize hit area does not consume layout width.
+            // Match the sidebar resize hit band width (8px), centered on the navigator/diff seam
+            // so the hit area does not consume layout width.
             .absolute()
             .top_0()
-            .left(width)
-            .w(px(5.))
-            .h_full()
+            .bottom_0()
+            .left((width - px(SIDEBAR_RESIZE_HIT_WIDTH / 2.0)).max(px(0.0)))
+            .w(px(SIDEBAR_RESIZE_HIT_WIDTH))
             .block_mouse_except_scroll()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .border_l_1()
-            .border_color(colors.border)
-            .hover(|el| el.bg(colors.border_strong.opacity(0.5)))
+            .child(
+                // Same rounded capsule width, radius, theme token and hover/drag fade as the
+                // left and right sidebar sashes.
+                div()
+                    .debug_selector(|| "pr-files-sash-indicator".into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px((SIDEBAR_RESIZE_HIT_WIDTH - SIDEBAR_SASH_WIDTH) / 2.0))
+                    .w(px(SIDEBAR_SASH_WIDTH))
+                    .rounded(px(SIDEBAR_SASH_WIDTH / 2.0))
+                    .bg(colors.fg_muted.opacity(sash_opacity)),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        band_bounds.update(cx, |view, _| {
+                            view.navigator.sash_bounds = Some(bounds);
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_hover(cx.listener(|view, hovered, _, cx| {
+                let now = view.now_ms();
+                let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                view.navigator.set_sash_hover(*hovered, now, reduced);
+                cx.notify();
+            }))
             .on_drag(
                 NavigatorDrag {
                     owner,
                     grab: Cell::new(Pixels::ZERO),
                 },
-                |drag, position, _, cx| {
+                move |drag, position, window, cx| {
                     drag.grab.set(position.x);
+                    drag_entity.update(cx, |view, cx| {
+                        let now = view.now_ms();
+                        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                        view.navigator.begin_sash_drag(now, reduced);
+                        cx.notify();
+                    });
+                    cx.set_active_drag_cursor_style(gpui::CursorStyle::ResizeLeftRight, window);
                     cx.new(|_| SashDragView)
                 },
             )
@@ -804,6 +900,13 @@ impl FilesView {
                     if drag.owner == cx.entity_id() {
                         let delta = event.event.position.x - event.bounds.left() - drag.grab.get();
                         view.navigator.width = (width + delta).clamp(px(168.), px(540.));
+                        let hovered = view
+                            .navigator
+                            .sash_bounds
+                            .is_some_and(|band| band.contains(&event.event.position));
+                        let now = view.now_ms();
+                        let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                        view.navigator.set_sash_hover(hovered, now, reduced);
                         cx.notify();
                     }
                 }),
