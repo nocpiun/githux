@@ -321,14 +321,12 @@ impl CachedPageReadSession {
             }
         }
         let stamp = now();
-        // A restricted Releases response cannot leave a more permissive list or
-        // detail eligible for offline replay under the same cache key.
+        // A restricted Releases response supersedes every saved representation
+        // that can expose the same notes or asset metadata.
         let release_access_limited = matches!(
             resource,
             "repository-releases" | "repository-release-page" | "repository-release-detail"
         ) && transport.release_access_limited();
-        let denied_release_list = release_access_limited
-            && matches!(resource, "repository-releases" | "repository-release-page");
         // no-store invalidates both the complete and partial slots even when a
         // later dependency fails. Tickets prevent an older response deleting new data.
         if (transport.no_store() || release_access_limited)
@@ -336,7 +334,7 @@ impl CachedPageReadSession {
         {
             let metadata = metadata(stamp, CacheCompleteness::Complete, true);
             self.blocking(move |store, _| {
-                if denied_release_list {
+                if release_access_limited {
                     // Old lists, latest snapshots and exact details would otherwise
                     // remain reachable offline through a different representation.
                     store.invalidate_repository_resources(

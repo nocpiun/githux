@@ -2103,6 +2103,90 @@ fn seed_legacy_release_snapshots(fixture: &CachedFixture) {
     });
 }
 
+#[test]
+fn a_denied_release_detail_invalidates_legacy_latest_and_list_snapshots() {
+    use crate::data::page_cache::{CachedPageReadSession, PageCacheError, PageReadMode, PageValue};
+    use crate::domain::error::GitHubError;
+    use crate::domain::repository::RepositoryIdentity;
+    use crate::domain::repository_extras::RepositoryExtrasError;
+    use crate::github::RepositoryExtrasLimits;
+
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    seed_legacy_release_snapshots(&fixture);
+    let repository = RepositoryIdentity {
+        id: 42,
+        locator: locator(),
+    };
+    let limits = RepositoryExtrasLimits::default();
+    fixture.runtime.block_on(async {
+        let store = fixture.store.clone().expect("open cache store");
+        let session = fixture.accounts().page_session().expect("page session");
+        let scope = store
+            .saved_account(session.context().auth().account.clone())
+            .expect("saved account scope");
+        let cached = CachedPageReadSession::new(session, store, scope).expect("cached session");
+        assert!(matches!(
+            cached
+                .latest_release(
+                    PageReadMode::Offline,
+                    &repository,
+                    &limits,
+                    CancellationToken::default()
+                )
+                .await
+                .unwrap()
+                .value,
+            PageValue::Value { .. }
+        ));
+        *fixture.transport.failed_path.lock().unwrap() = Some("/releases/501".into());
+        fixture
+            .transport
+            .failed_status
+            .store(403, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            cached
+                .release(
+                    PageReadMode::Online,
+                    &repository,
+                    501,
+                    &limits,
+                    CancellationToken::default()
+                )
+                .await,
+            Err(PageCacheError::Read(RepositoryExtrasError::GitHub(
+                GitHubError::Forbidden
+            )))
+        ));
+        assert!(matches!(
+            cached
+                .latest_release(
+                    PageReadMode::Offline,
+                    &repository,
+                    &limits,
+                    CancellationToken::default()
+                )
+                .await
+                .unwrap()
+                .value,
+            PageValue::Miss(_)
+        ));
+        assert!(matches!(
+            cached
+                .releases(
+                    PageReadMode::Offline,
+                    &repository,
+                    &limits,
+                    CancellationToken::default()
+                )
+                .await
+                .unwrap()
+                .value,
+            PageValue::Miss(_)
+        ));
+    });
+}
+
 #[gpui::test]
 fn legacy_rest_release_snapshot_stays_readable_offline(cx: &mut TestAppContext) {
     let mut fixture = CachedFixture::new(Scene::Normal);
