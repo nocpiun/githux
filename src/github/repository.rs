@@ -207,6 +207,7 @@ struct RepositoryResponse {
 #[derive(Deserialize)]
 struct DetectedLicense {
     name: String,
+    spdx_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +300,7 @@ async fn fetch_details(
                 file.and_then(|file| file.html_url)
                     .map(|html_url| RepositoryLicense {
                         name: license.name,
+                        spdx_id: license.spdx_id,
                         html_url,
                     })
             }

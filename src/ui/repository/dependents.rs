@@ -2,7 +2,7 @@
 
 use super::{RepositoryPage, Work};
 use crate::domain::repo::RepoVisibility;
-use crate::github::dependents::{Dependents, MAX_AVATAR_BYTES};
+use crate::github::dependents::{DependentOverflow, Dependents, MAX_AVATAR_BYTES};
 use gpui::{Context, Image, ImageFormat};
 use std::{io::Cursor, sync::Arc};
 use tokio::sync::oneshot::{self, error::TryRecvError};
@@ -10,9 +10,13 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 #[derive(Default)]
 pub(super) enum Observation {
     #[default]
+    Unobserved,
     Unavailable,
     Empty,
-    Owners(Vec<Owner>),
+    Owners {
+        visible: Vec<Owner>,
+        overflow: DependentOverflow,
+    },
 }
 
 pub(super) struct Owner {
@@ -63,7 +67,7 @@ impl RepositoryPage {
             return;
         };
         if details.visibility != RepoVisibility::Public {
-            self.extras.dependents.value = Observation::Unavailable;
+            self.extras.dependents.value = Observation::Unobserved;
             return;
         }
         if offline_only {
@@ -80,8 +84,8 @@ impl RepositoryPage {
             let value = match session.public_dependents(&locator, cancel).await {
                 Dependents::Unavailable => Observation::Unavailable,
                 Dependents::Empty => Observation::Empty,
-                Dependents::Owners(owners) => Observation::Owners(
-                    owners
+                Dependents::Owners { visible, overflow } => Observation::Owners {
+                    visible: visible
                         .into_iter()
                         .map(|(dependent, bytes)| Owner {
                             owner: dependent.owner,
@@ -89,12 +93,15 @@ impl RepositoryPage {
                             avatar: bytes.and_then(decode_avatar),
                         })
                         .collect(),
-                ),
+                    overflow,
+                },
             };
             let _ = sender.send(value);
         });
         if spawned.is_ok() {
             self.extras.dependents.pending = Some((work, receiver));
+        } else {
+            self.extras.dependents.value = Observation::Unavailable;
         }
     }
 

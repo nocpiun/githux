@@ -322,10 +322,14 @@ fn narrow_and_stress_leave_reader_space_without_local_scroll(cx: &mut TestAppCon
 fn empty_204_zero_and_partial_remain_independent(cx: &mut TestAppContext) {
     let (h, cx) = harness(cx);
     ready(&h, cx);
+    let mut partial_with_overflow = fixtures::large_contributors();
+    partial_with_overflow.contributors.truncate(7);
+    partial_with_overflow.completeness = fixtures::partial_contributors().completeness;
     for value in [
         fixtures::empty_repository_contributors(),
         fixtures::empty_content_contributors(),
         fixtures::partial_contributors(),
+        partial_with_overflow,
     ] {
         apply_contributors(
             &h,
@@ -336,6 +340,15 @@ fn empty_204_zero_and_partial_remain_independent(cx: &mut TestAppContext) {
         assert_eq!(
             overview(&h, cx).read_with(cx, |v, _| v.contributors().value().unwrap().state),
             value.state
+        );
+        assert_eq!(
+            cx.debug_bounds("overview-contributors").is_some(),
+            !value.contributors.is_empty()
+        );
+        assert_eq!(
+            cx.debug_bounds("overview-contributors-overflow-2")
+                .is_some(),
+            value.contributors.len() == 7
         );
         assert!(cx.debug_bounds("overview-release-version").is_some());
     }
@@ -579,6 +592,58 @@ fn confirmed_empty_repository_omits_the_whole_releases_block(cx: &mut TestAppCon
         view.apply_latest_release(&b, SectionState::Ready(latest), cx);
     });
     assert!(cx.debug_bounds("overview-releases").is_none());
+}
+
+#[gpui::test]
+fn empty_commit_observations_leave_no_strip_padding_but_unknown_and_failed_reads_stay_visible(
+    cx: &mut TestAppContext,
+) {
+    let (h, cx) = harness(cx);
+    let binding = fixtures::binding(1);
+    apply_releases(
+        &h,
+        &binding,
+        SectionState::Ready(fixtures::empty_releases()),
+        cx,
+    );
+    apply_contributors(
+        &h,
+        &binding,
+        SectionState::Ready(fixtures::empty_content_contributors()),
+        cx,
+    );
+    let view = overview(&h, cx);
+    for cached in [false, true] {
+        view.update(cx, |view, cx| {
+            view.set_commit_summary(CommitSummary::Empty { cached }, cx)
+        });
+        assert!(cx.debug_bounds("repository-overview").is_none());
+        assert!(cx.debug_bounds("overview-commits-cached").is_none());
+    }
+    view.update(cx, |view, cx| {
+        view.set_commit_summary(CommitSummary::Unknown, cx)
+    });
+    assert!(cx.debug_bounds("overview-commits").is_some());
+    assert!(cx.debug_bounds("overview-commits-count").is_none());
+    assert!(cx.debug_bounds("overview-commits-failed").is_none());
+    view.update(cx, |view, cx| {
+        view.set_commit_summary(CommitSummary::Failed, cx)
+    });
+    assert!(cx.debug_bounds("overview-commits-failed").is_some());
+    assert!(cx.debug_bounds("overview-commits-count").is_none());
+    view.update(cx, |view, cx| {
+        view.set_commit_summary(
+            CommitSummary::Tip {
+                count: None,
+                subject: "Retained subject".to_owned(),
+                cached: true,
+            },
+            cx,
+        )
+    });
+    assert!(cx.debug_bounds("overview-commits-tip").is_some());
+    assert!(cx.debug_bounds("overview-commits-cached").is_some());
+    assert!(cx.debug_bounds("overview-commits-count").is_none());
 }
 
 #[gpui::test]
