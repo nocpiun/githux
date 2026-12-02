@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::ui::tooltip::ui_tooltip;
 use ely_core::{
     primitives::{Icon, IconName},
@@ -401,74 +403,56 @@ impl Render for ProfileView {
 }
 
 impl ProfileView {
+    /// The Overview / Repositories strip is the same in-page control as the repository, pull-request
+    /// and narrow-Settings strips: icon + label, hover on the text, a keyboard-fill focus, and the
+    /// shared animated band on the selected tab's own bottom edge. It is not a second imitation
+    /// with fixed widths or a Profile-only hover wash.
     fn profile_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         let active = usize::from(self.showing_owned_repositories());
-        let hover = theme.colors.hover;
-        let band = self.overview_underline.layer(
-            active,
-            theme.colors.accent,
-            theme.reduced_motion || cx.reduce_motion(),
-            self.now_ms(),
-        );
-        let tabs = [
+        let items = [
             ("Overview", "profile-overview-tab", IconName::BookOpen),
             ("Repositories", "profile-owned-tab", IconName::BookOpen),
-        ];
-        div()
-            .id("profile-tabs")
-            .w_full()
-            .flex()
-            .role(Role::TabList)
-            .border_b_1()
-            .border_color(theme.colors.border)
-            .children(
-                tabs.into_iter()
-                    .enumerate()
-                    .map(|(index, (label, id, icon))| {
-                        let selected = index == active;
-                        div()
-                            .id(id)
-                            .debug_selector(move || id.to_string())
-                            .role(Role::Tab)
-                            .aria_selected(selected)
-                            .track_focus(&self.owned_repositories.tab_focus[index])
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .pt_2()
-                            .pb(px(10.0))
-                            .px_2()
-                            .w(px(if index == 0 { 112.0 } else { 130.0 }))
-                            .text_size(theme.text_size(TextSize::Sm))
-                            .when(selected, |tab| tab.font_weight(FontWeight::SEMIBOLD))
-                            .when(!selected, |tab| tab.text_color(theme.colors.fg_muted))
-                            .hover(move |tab| tab.bg(hover))
-                            .focus_visible(move |tab| tab.bg(hover))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select_profile_tab(index == 1, window, cx)
-                            }))
-                            .on_key_down(cx.listener(
-                                move |view, event: &KeyDownEvent, window, cx| {
-                                    let next = match event.keystroke.key.as_str() {
-                                        "left" | "right" => 1 - index,
-                                        "enter" | "space" => index,
-                                        _ => return,
-                                    };
-                                    window.focus(&view.owned_repositories.tab_focus[next], cx);
-                                    view.select_profile_tab(next == 1, window, cx);
-                                    cx.stop_propagation();
-                                },
-                            ))
-                            .child(Icon::new(icon).size(IconSize::Sm))
-                            .child(label)
-                            .child(self.overview_underline.probe(index))
-                    }),
-            )
-            .child(band)
-            .into_any_element()
+        ]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, (label, selector, icon))| crate::ui::content_tabs::Item {
+                selector: selector.to_string(),
+                label: label.into(),
+                icon: Some(icon),
+                trailing: None,
+                active: index == active,
+                aria: format!("{label} tab"),
+                focus: self.owned_repositories.tab_focus[index].clone(),
+                shrinkable: true,
+            },
+        )
+        .collect();
+        let on_select: crate::ui::content_tabs::OnSelect = {
+            let weak = cx.weak_entity();
+            Rc::new(move |index, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.select_profile_tab(index == 1, window, cx)
+                });
+            })
+        };
+        crate::ui::content_tabs::render(
+            crate::ui::content_tabs::Tabs {
+                items,
+                active,
+                underline: self.overview_underline.clone(),
+                strip: crate::ui::content_tabs::Strip {
+                    selector: "profile-tabs",
+                    inset: 0.0,
+                    divider: true,
+                    accessory: None,
+                },
+                now_ms: self.now_ms(),
+                reduced: cx.theme().reduced_motion || cx.reduce_motion(),
+            },
+            on_select,
+            cx,
+        )
     }
 
     fn render_readme(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

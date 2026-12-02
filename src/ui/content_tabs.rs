@@ -37,6 +37,11 @@ use super::tab_underline::TabUnderline;
 pub(crate) type OnSelect = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 
 /// One tab as the page has resolved it for this frame.
+///
+/// This is also the whole visual definition of a tab item: [`draw_tab`] is the only place that
+/// decides a tab's padding, icon size, label weight, hover, keyboard focus fill, role, hit target
+/// and key handling. Any strip that needs these tabs — including one that scrolls horizontally —
+/// draws its items with that function instead of restating the styles.
 pub(crate) struct Item {
     /// The element id and debug selector, for example `repository-tab-code`.
     pub selector: String,
@@ -49,6 +54,9 @@ pub(crate) struct Item {
     pub aria: String,
     /// The tab's own tab stop. The page keeps the handles so focus survives re-renders.
     pub focus: FocusHandle,
+    /// Whether the strip may shrink this tab. A strip that shrinks or truncates labels keeps
+    /// `true`; a horizontally scrolling strip sets `false` so the tab keeps its whole label.
+    pub shrinkable: bool,
 }
 
 /// The strip's own chrome, separate from the tabs it draws.
@@ -77,6 +85,112 @@ pub(crate) struct Tabs {
     pub reduced: bool,
 }
 
+/// Draws one tab item of any underline strip.
+///
+/// This is the single visual definition shared by the shrinking in-page strips and the
+/// horizontally scrolling narrow Settings strip: padding, icon size, label weight, text colour,
+/// hover (text only, never a background), keyboard focus fill, `Role::Tab`/`aria-selected`, the
+/// click/key targets, and the invisible band probe. A strip supplies its own container, scrolling
+/// and neighbours; only the item's own appearance and interaction live here.
+pub(crate) fn draw_tab(
+    index: usize,
+    last: usize,
+    item: Item,
+    focuses: &[FocusHandle],
+    underline: &TabUnderline,
+    on_select: OnSelect,
+    cx: &App,
+) -> AnyElement {
+    let Item {
+        selector,
+        label,
+        icon,
+        trailing,
+        active,
+        aria,
+        focus,
+        shrinkable,
+    } = item;
+    let theme = cx.theme();
+    let colors = &theme.colors;
+    let small = theme.text_size(TextSize::Sm);
+    let debug = selector.clone();
+    let fg = if active { colors.fg } else { colors.fg_muted };
+    let hover_fg = colors.fg;
+    let focus_bg = colors.hover;
+    let click_focus = focus.clone();
+    let click_select = on_select.clone();
+    let key_select = on_select;
+    let next_focus = focuses.to_vec();
+    div()
+        .id(selector)
+        .debug_selector(move || debug.clone())
+        .role(Role::Tab)
+        .aria_selected(active)
+        .aria_label(aria)
+        .track_focus(&focus)
+        .tab_index(0)
+        // The band is placed from this tab's painted bounds, so it must be the tab's own box: no
+        // extra wrapper between the tab and the strip's relative container.
+        .relative()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .when(shrinkable, |tab| tab.flex_shrink(1.0).min_w_0())
+        .when(!shrinkable, |tab| tab.flex_none().whitespace_nowrap())
+        .px_2()
+        .py_2()
+        .cursor_pointer()
+        .text_size(small)
+        .text_color(fg)
+        // Hover changes the label only. A background wash here would be a second, divergent
+        // hover treatment for the same control.
+        .hover(move |style| style.text_color(hover_fg))
+        // Keyboard focus is a fill, deliberately not a border: the shared band is measured from
+        // this tab's own box, and a border would inset that measurement by a pixel in every state
+        // instead of only when focused.
+        .focus_visible(move |style| style.bg(focus_bg))
+        .on_click(move |_, window, cx| {
+            window.focus(&click_focus, cx);
+            click_select(index, window, cx);
+        })
+        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            if event.is_held || event.keystroke.modifiers.modified() {
+                return;
+            }
+            let target = match event.keystroke.key.as_str() {
+                "enter" | "space" => Some(index),
+                "right" | "down" => Some(if index == last { 0 } else { index + 1 }),
+                "left" | "up" => Some(if index == 0 { last } else { index - 1 }),
+                "home" => Some(0),
+                "end" => Some(last),
+                _ => None,
+            };
+            let Some(target) = target else {
+                return;
+            };
+            cx.stop_propagation();
+            if let Some(next) = next_focus.get(target) {
+                window.focus(next, cx);
+            }
+            key_select(target, window, cx);
+        })
+        .children(icon.map(|icon| Icon::new(icon).size(IconSize::Xs).color(fg)))
+        // Width is the active-weight width in both states, so selecting a tab moves no neighbour
+        // and the shared band measures one stable box. A shrinking strip additionally ellipsizes
+        // the label instead of wrapping; a scrolling strip keeps the whole label.
+        .child(if shrinkable {
+            TabUnderline::fitted_label(label, active)
+        } else {
+            TabUnderline::label(label, active)
+        })
+        .children(trailing)
+        // Invisible measurement only: it registers no hitbox, so the tab's cursor, hover, focus
+        // ring and click target are unchanged.
+        .child(underline.probe(index))
+        .into_any_element()
+}
+
 /// Draws the strip and returns it as one element.
 pub(crate) fn render(tabs: Tabs, on_select: OnSelect, cx: &App) -> AnyElement {
     let Tabs {
@@ -89,91 +203,21 @@ pub(crate) fn render(tabs: Tabs, on_select: OnSelect, cx: &App) -> AnyElement {
     } = tabs;
     let theme = cx.theme();
     let colors = theme.colors.clone();
-    let small = theme.text_size(TextSize::Sm);
-    let last = items.len().saturating_sub(1);
     let focuses: Vec<FocusHandle> = items.iter().map(|item| item.focus.clone()).collect();
+    let last = items.len().saturating_sub(1);
     let tabs: Vec<AnyElement> = items
         .into_iter()
         .enumerate()
         .map(|(index, item)| {
-            let Item {
-                selector,
-                label,
-                icon,
-                trailing,
-                active,
-                aria,
-                focus,
-            } = item;
-            let debug = selector.clone();
-            let fg = if active { colors.fg } else { colors.fg_muted };
-            let hover_fg = colors.fg;
-            let focus_bg = colors.hover;
-            let click_focus = focus.clone();
-            let click_select = on_select.clone();
-            let key_select = on_select.clone();
-            let next_focus = focuses.clone();
-            div()
-                .id(selector)
-                .debug_selector(move || debug.clone())
-                .role(Role::Tab)
-                .aria_selected(active)
-                .aria_label(aria)
-                .track_focus(&focus)
-                .tab_index(0)
-                // The band is placed from this tab's painted bounds, so it must be the tab's own
-                // box: no extra wrapper between the tab and the strip's relative container.
-                .relative()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink(1.0)
-                .min_w_0()
-                .px_2()
-                .py_2()
-                .cursor_pointer()
-                .text_size(small)
-                .text_color(fg)
-                .hover(move |style| style.text_color(hover_fg))
-                // Keyboard focus is a fill, deliberately not a border: the shared band is measured
-                // from this tab's own box, and a border would inset that measurement by a pixel in
-                // every state instead of only when focused.
-                .focus_visible(move |style| style.bg(focus_bg))
-                .on_click(move |_, window, cx| {
-                    window.focus(&click_focus, cx);
-                    click_select(index, window, cx);
-                })
-                .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-                    if event.is_held || event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    let target = match event.keystroke.key.as_str() {
-                        "enter" | "space" => Some(index),
-                        "right" | "down" => Some(if index == last { 0 } else { index + 1 }),
-                        "left" | "up" => Some(if index == 0 { last } else { index - 1 }),
-                        "home" => Some(0),
-                        "end" => Some(last),
-                        _ => None,
-                    };
-                    let Some(target) = target else {
-                        return;
-                    };
-                    cx.stop_propagation();
-                    if let Some(next) = next_focus.get(target) {
-                        window.focus(next, cx);
-                    }
-                    key_select(target, window, cx);
-                })
-                .children(icon.map(|icon| Icon::new(icon).size(IconSize::Xs).color(fg)))
-                // Width is the active-weight width in both states, so selecting a tab moves no
-                // neighbour and the shared band measures one stable box. The label truncates
-                // instead of wrapping the strip when the window is too narrow for every tab.
-                .child(TabUnderline::fitted_label(label, active))
-                .children(trailing)
-                // Invisible measurement only: it registers no hitbox, so the tab's cursor, hover,
-                // focus ring and click target are unchanged.
-                .child(underline.probe(index))
-                .into_any_element()
+            draw_tab(
+                index,
+                last,
+                item,
+                &focuses,
+                &underline,
+                on_select.clone(),
+                cx,
+            )
         })
         .collect();
     let band = underline.layer(active, colors.accent, reduced, now_ms);
@@ -184,7 +228,9 @@ pub(crate) fn render(tabs: Tabs, on_select: OnSelect, cx: &App) -> AnyElement {
         accessory,
     } = strip;
     div()
+        .id(selector)
         .debug_selector(move || selector.to_string())
+        .role(Role::TabList)
         .flex()
         .items_center()
         .gap_2()
