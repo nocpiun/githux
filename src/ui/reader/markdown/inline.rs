@@ -574,6 +574,8 @@ impl Paragraph {
                     .w(bounds.size.width)
                     .h(bounds.size.height)
                     .rounded_sm()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .focus_visible(move |style| style.border_1().border_color(focus))
                     .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                         if !event.is_held
