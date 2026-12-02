@@ -13,7 +13,7 @@ use crate::domain::{
     issue_detail::{PlanningStatus, PlanningStatusCategory},
     profile::{GraphqlErrorKind, ProfileError},
     repository::{RepositoryError, RepositoryIdentity},
-    work_item::{RowAuthor, RowLabel, RowMetadata},
+    work_item::{IssueType, RowAuthor, RowLabel, RowMetadata},
 };
 use crate::github::{
     client::GitHubClient,
@@ -62,7 +62,32 @@ const PREVIOUS_BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!
     }
   }
 }";
-const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String, $activeQuery: String!) {
+struct IssueListProjection {
+    current: &'static str,
+    without_issue_type: &'static str,
+}
+
+impl IssueListProjection {
+    fn select(&self, include_issue_type: bool) -> &'static str {
+        if include_issue_type {
+            self.current
+        } else {
+            self.without_issue_type
+        }
+    }
+}
+
+// Offline replay needs the exact query bytes used before the type field was added.
+macro_rules! issue_list_projection {
+    ($before:literal, $after:literal) => {
+        IssueListProjection {
+            current: concat!($before, "        issueType { name color }\n", $after),
+            without_issue_type: concat!($before, $after),
+        }
+    };
+}
+
+const QUERY: IssueListProjection = issue_list_projection!("query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $first: Int!, $after: String, $activeQuery: String!) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     openIssues: issues(states: [OPEN]) { totalCount }
@@ -71,7 +96,7 @@ const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, 
       nodes {
         number title state updatedAt stateReason
         status { id name category { key } }
-        author { login }
+", "        author { login }
         labels(first: 3) { nodes { name color } totalCount }
         comments { totalCount }
       }
@@ -82,9 +107,9 @@ const QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, 
   activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, first: 0) {
     issueCount
   }
-}";
+}");
 
-const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String, $activeQuery: String!) {
+const BACKWARD_QUERY: IssueListProjection = issue_list_projection!("query RepositoryIssueList($owner: String!, $name: String!, $states: [IssueState!]!, $last: Int!, $before: String, $activeQuery: String!) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     openIssues: issues(states: [OPEN]) { totalCount }
@@ -93,7 +118,7 @@ const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: 
       nodes {
         number title state updatedAt stateReason
         status { id name category { key } }
-        author { login }
+", "        author { login }
         labels(first: 3) { nodes { name color } totalCount }
         comments { totalCount }
       }
@@ -104,9 +129,9 @@ const BACKWARD_QUERY: &str = "query RepositoryIssueList($owner: String!, $name: 
   activeIssues: search(type: ISSUE_ADVANCED, query: $activeQuery, first: 0) {
     issueCount
   }
-}";
+}");
 
-const ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $first: Int!, $after: String) {
+const ACTIVE_QUERY: IssueListProjection = issue_list_projection!("query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     openIssues: issues(states: [OPEN]) { totalCount }
@@ -119,15 +144,15 @@ const ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: String!, $na
       ... on Issue {
         number title state updatedAt stateReason
         status { id name category { key } }
-        author { login }
+", "        author { login }
         labels(first: 3) { nodes { name color } totalCount }
         comments { totalCount }
       }
     }
   }
-}";
+}");
 
-const BACKWARD_ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $last: Int!, $before: String) {
+const BACKWARD_ACTIVE_QUERY: IssueListProjection = issue_list_projection!("query RepositoryActiveIssueList($owner: String!, $name: String!, $activeQuery: String!, $last: Int!, $before: String) {
   repository(owner: $owner, name: $name) {
     fullDatabaseId
     openIssues: issues(states: [OPEN]) { totalCount }
@@ -140,13 +165,13 @@ const BACKWARD_ACTIVE_QUERY: &str = "query RepositoryActiveIssueList($owner: Str
       ... on Issue {
         number title state updatedAt stateReason
         status { id name category { key } }
-        author { login }
+", "        author { login }
         labels(first: 3) { nodes { name color } totalCount }
         comments { totalCount }
       }
     }
   }
-}";
+}");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IssueFilter {
@@ -197,14 +222,6 @@ pub(crate) struct IssueFilterCounts {
 }
 
 impl IssueFilterCounts {
-    pub(crate) fn for_filter(self, filter: IssueFilter) -> Option<u64> {
-        match filter {
-            IssueFilter::Open => self.open,
-            IssueFilter::Active => self.active,
-            IssueFilter::Closed => self.closed,
-        }
-    }
-
     pub(crate) fn merge(self, newer: Self) -> Self {
         Self {
             open: newer.open.or(self.open),
@@ -270,8 +287,47 @@ pub(crate) struct IssueRow {
     pub state_reason: Option<String>,
     #[serde(skip)]
     pub status: Option<PlanningStatus>,
+    #[serde(
+        default,
+        rename = "type",
+        alias = "issueType",
+        deserialize_with = "decode_issue_type"
+    )]
+    pub issue_type: Option<IssueType>,
     #[serde(flatten)]
     pub metadata: RowMetadata,
+}
+
+fn decode_issue_type<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<IssueType>, D::Error> {
+    #[derive(Deserialize)]
+    struct RawIssueType {
+        name: Option<String>,
+        color: Option<String>,
+    }
+
+    Ok(
+        Option::<RawIssueType>::deserialize(deserializer)?.and_then(|raw| {
+            let name = raw.name?.trim().to_owned();
+            if name.is_empty() {
+                return None;
+            }
+            // GraphQL returns uppercase enum values. REST returns the same names in lowercase.
+            let color = match raw.color.as_deref().map(str::to_ascii_uppercase).as_deref() {
+                Some("GRAY") => Some("6e7781"),
+                Some("BLUE") => Some("0969da"),
+                Some("GREEN") => Some("1a7f37"),
+                Some("YELLOW") => Some("9a6700"),
+                Some("ORANGE") => Some("bc4c00"),
+                Some("RED") => Some("cf222e"),
+                Some("PINK") => Some("bf3989"),
+                Some("PURPLE") => Some("8250df"),
+                _ => None,
+            };
+            Some(IssueType { name, color })
+        }),
+    )
 }
 
 #[derive(Debug)]
@@ -389,8 +445,28 @@ pub(crate) async fn fetch(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
+    fetch_with_issue_type(client, token, repository, filter, cursor, true, cancel).await
+}
+
+async fn fetch_with_issue_type(
+    client: &GitHubClient,
+    token: &Pat,
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+    cursor: Option<&IssueCursor>,
+    include_issue_type: bool,
+    cancel: CancellationToken,
+) -> Result<IssuePage, RepositoryError> {
     if filter == IssueFilter::Active {
-        return fetch_active(client, token, repository, cursor, cancel).await;
+        return fetch_active(
+            client,
+            token,
+            repository,
+            cursor,
+            include_issue_type,
+            cancel,
+        )
+        .await;
     }
     fetch_projection(
         client,
@@ -398,8 +474,8 @@ pub(crate) async fn fetch(
         repository,
         filter,
         cursor,
-        QUERY,
-        BACKWARD_QUERY,
+        QUERY.select(include_issue_type),
+        BACKWARD_QUERY.select(include_issue_type),
         true,
         cancel,
     )
@@ -414,11 +490,25 @@ pub(crate) async fn replay_previous(
     cursor: Option<&IssueCursor>,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
-    if filter == IssueFilter::Active {
-        return Err(GitHubError::Network {
-            message: "no legacy projection for active issue filter".into(),
-        }
-        .into());
+    // Cache replay keys GraphQL responses by the exact request body. Try the
+    // planning-status projection from before Issue Type was added first.
+    let result = fetch_with_issue_type(
+        client,
+        token,
+        repository,
+        filter,
+        cursor,
+        false,
+        cancel.clone(),
+    )
+    .await;
+    if filter == IssueFilter::Active
+        || !matches!(
+            &result,
+            Err(RepositoryError::GitHub(GitHubError::Network { .. }))
+        )
+    {
+        return result;
     }
     let result = fetch_projection(
         client,
@@ -669,6 +759,7 @@ async fn fetch_active(
     token: &Pat,
     repository: &RepositoryIdentity,
     cursor: Option<&IssueCursor>,
+    include_issue_type: bool,
     cancel: CancellationToken,
 ) -> Result<IssuePage, RepositoryError> {
     let endpoint = &client.config().base_url;
@@ -710,7 +801,7 @@ async fn fetch_active(
     let outcome = run_query(
         client,
         token,
-        projection,
+        projection.select(include_issue_type),
         &variables,
         &ProfileLimits {
             response_bytes: 256 * 1024,

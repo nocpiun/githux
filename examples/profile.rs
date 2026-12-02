@@ -1,4 +1,4 @@
-//! Standalone developer preview of the reusable Profile Overview.
+//! Standalone developer preview of the reusable Profile view.
 //!
 //! `cargo run --example profile` uses only synthetic data. The normal product
 //! binary has no scenario chooser, preview route or debug flag.
@@ -85,6 +85,7 @@ impl Preview {
             let basic_state = SectionState::Ready(basic(scenario));
             profile.update_basic(&request, basic_state, cx);
             profile.update_repositories(&request, repositories(scenario), cx);
+            *profile.owned_repositories_content() = fixtures::owned_repositories(scenario);
             profile.update_contributions(&request, &rolling_year(), contributions(scenario), cx);
             profile.update_readme_with_context(
                 &request,

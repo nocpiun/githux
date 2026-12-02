@@ -26,11 +26,11 @@ pub(crate) enum CommitSummary {
     Empty {
         cached: bool,
     },
-    Unavailable,
+    Unknown,
+    Failed,
     Tip {
-        count: u32,
+        count: Option<u32>,
         subject: String,
-        short_sha: String,
         cached: bool,
     },
 }
@@ -38,8 +38,7 @@ pub(crate) enum CommitSummary {
 impl CommitSummary {
     fn count(&self) -> Option<u32> {
         match self {
-            Self::Empty { .. } => Some(0),
-            Self::Tip { count, .. } => Some(*count),
+            Self::Tip { count, .. } => *count,
             _ => None,
         }
     }

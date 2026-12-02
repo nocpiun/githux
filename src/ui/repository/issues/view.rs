@@ -4,21 +4,19 @@ use std::{
 };
 
 use ely_core::{
-    primitives::{FocusRing, Icon, IconName},
-    theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
+    buttons::SegmentedControl,
+    theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, App, Axis, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, Axis, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::*, px, uniform_list,
 };
 
 use super::super::RepositoryPage;
 use crate::github::repository_issues::{IssueFilter, IssueRow};
 use crate::ui::{
     compact_status, page_layout, scroll,
-    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors},
-    work_item_visuals::{StateVisual, render_progress_ring, state_ink},
+    work_item_row::{self, Glyph, RepositoryLink, Row, Selectors, StateMetadata},
     work_list_pager::{self, PagerOptions},
 };
 
@@ -29,118 +27,22 @@ impl RepositoryPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filter = self.issues.filter;
-        let counts = self.issues.counts;
         let busy = self.issues.busy();
-        let colors = cx.theme().colors.clone();
-        let text_sm = cx.theme().text_size(TextSize::Sm);
-        let text_xs = cx.theme().text_size(TextSize::Xs);
-        let radius = cx.theme().radius(Radius::Md);
-        let tab_height = cx.theme().control_height(ControlSize::Sm);
-        let controls = div()
-            .id("repository-issue-state")
-            .debug_selector(|| "repository-issue-state".into())
-            .role(Role::TabList)
-            .flex()
-            .items_center()
-            .gap_1()
-            .children(
-                [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed]
-                    .into_iter()
-                    .map(|tab| {
-                        let selected = tab == filter;
-                        let count = counts.for_filter(tab);
-                        let icon_color = if selected {
-                            match tab {
-                                IssueFilter::Open | IssueFilter::Active => {
-                                    state_ink(StateVisual::Open, &colors)
-                                }
-                                IssueFilter::Closed => state_ink(StateVisual::Completed, &colors),
-                            }
-                        } else {
-                            colors.fg_muted
-                        };
-                        let icon: AnyElement = match tab {
-                            IssueFilter::Open => Icon::new(IconName::CircleDot)
-                                .size(IconSize::Xs)
-                                .color(icon_color)
-                                .into_any_element(),
-                            IssueFilter::Active => {
-                                render_progress_ring(2, IconSize::Xs, icon_color)
-                            }
-                            IssueFilter::Closed => Icon::new(IconName::CircleCheck)
-                                .size(IconSize::Xs)
-                                .color(icon_color)
-                                .into_any_element(),
-                        };
-                        let selector = format!("repository-issue-filter-{}", tab.value());
-                        let count_selector = format!("repository-issue-count-{}", tab.value());
-                        let aria = match count {
-                            Some(count) => format!("{} issues ({count})", tab.label()),
-                            None => format!("{} issues", tab.label()),
-                        };
-                        let page = cx.weak_entity();
-                        let page_key = cx.weak_entity();
-                        let mut item = div()
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .role(Role::Tab)
-                            .aria_label(aria)
-                            .aria_selected(selected)
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .h(tab_height)
-                            .px_2p5()
-                            .rounded(radius)
-                            .focus_ring(cx)
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(text_sm)
-                            .when(selected, |el| {
-                                el.bg(colors.active)
-                                    .text_color(colors.fg)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(!selected, |el| {
-                                el.text_color(colors.fg_muted)
-                                    .hover(|style| style.bg(colors.hover).text_color(colors.fg))
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = page.update(cx, |page, cx| page.filter_issues(tab, cx));
-                            })
-                            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                                if !event.is_held
-                                    && event.keystroke.modifiers == Modifiers::none()
-                                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                {
-                                    cx.stop_propagation();
-                                    let _ =
-                                        page_key.update(cx, |page, cx| page.filter_issues(tab, cx));
-                                }
-                            })
-                            .child(icon)
-                            .child(tab.label());
-                        if let Some(count) = count {
-                            item = item.child(
-                                div()
-                                    .debug_selector(move || count_selector.clone())
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(if selected {
-                                        colors.surface
-                                    } else {
-                                        colors.hover
-                                    })
-                                    .text_size(text_xs)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if selected { colors.fg } else { colors.fg_muted })
-                                    .child(count.to_string()),
-                            );
-                        }
-                        item
-                    }),
-            );
+        let filters = [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed];
+        let mut controls = SegmentedControl::new("repository-issue-state", filter.value())
+            .size(ControlSize::Sm)
+            .on_change({
+                let page = cx.weak_entity();
+                move |value, _, cx| {
+                    if let Some(filter) = filters.into_iter().find(|filter| value == filter.value())
+                    {
+                        let _ = page.update(cx, |page, cx| page.filter_issues(filter, cx));
+                    }
+                }
+            });
+        for filter in filters {
+            controls = controls.segment(filter.value(), filter.label(), None);
+        }
         let mut header = div()
             .flex_none()
             .flex()
@@ -148,7 +50,7 @@ impl RepositoryPage {
             .flex_wrap()
             .gap_2()
             .pb_2()
-            .child(controls);
+            .child(div().w(px(210.0)).child(controls));
         if !busy && let Some((target, error)) = &self.issues.failure {
             let target = *target;
             if self.issues.historical {
@@ -478,6 +380,7 @@ fn issue_row(
                 owner: None,
                 updated: None,
             },
+            state_metadata: StateMetadata::IssueType(item.issue_type.as_ref()),
             status: status.clone(),
             metadata: &item.metadata,
             on_author: page.work_item_author_action(&item.metadata, cx),

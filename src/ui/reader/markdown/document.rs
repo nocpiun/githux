@@ -1276,7 +1276,7 @@ impl MarkdownView {
                 .bg(colors.sunken)
                 .font_family(mono)
                 .text_size(gpui::px(sm))
-                .child(tex.clone())
+                .child(crate::ui::script_runs::styled_code(tex.clone(), []))
                 .into_any_element(),
             Block::ImageRow(pictures) => self.picture_row(ix, &unit_cursor, pictures),
             Block::Centered(blocks) => div()
@@ -1303,7 +1303,7 @@ impl MarkdownView {
                 .font_family(mono)
                 .text_size(gpui::px(sm))
                 .text_color(colors.fg_subtle)
-                .child(text.clone())
+                .child(crate::ui::script_runs::styled_code(text.clone(), []))
                 .into_any_element(),
             Block::Footnote { label, body: inner } => div()
                 .flex()
@@ -1886,7 +1886,7 @@ impl MarkdownView {
                     .font_family(style.mono.clone())
                     .text_size(style.sm)
                     .text_color(colors.fg_muted)
-                    .child(tex.clone())
+                    .child(crate::ui::script_runs::styled_code(tex.clone(), []))
                     .into_any_element()
             }
             Block::Html(text) => {
@@ -1897,7 +1897,7 @@ impl MarkdownView {
                     .font_family(style.mono.clone())
                     .text_size(style.sm)
                     .text_color(colors.fg_subtle)
-                    .child(text.clone())
+                    .child(crate::ui::script_runs::styled_code(text.clone(), []))
                     .into_any_element()
             }
         }
@@ -2462,7 +2462,7 @@ impl MarkdownView {
                         .top(gpui::px(-6.0))
                         .text_size(xs)
                         .text_color(colors.fg_subtle)
-                        .child(language),
+                        .child(crate::ui::script_runs::styled_code(language, [])),
                 )
             })
             .child(

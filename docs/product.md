@@ -1,6 +1,6 @@
 # 产品约定
 
-更新：2026-12-01。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
+更新：2026-12-02。以下是已确认基线的共享摘要，具体未定项在末尾。概念图用于讨论布局，不替代真实 Ely 窗口的视觉验收。
 
 “已确认”表示产品决定；“已合并”表示组件存在于 main；“正式接线”表示产品 binary 的实际路由使用它；“原生已验证”必须另有真实窗口证据。四者不能互相替代。当前合并基线、源码证据和剩余缺口见[开发路线图](roadmap.md#当前证据与下一步)。
 
@@ -17,6 +17,8 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 为覆盖保留的 Notifications 和跨组织仓库读取，首版接入 **Classic PAT**（细粒度 PAT 目前不支持 Notifications，依据见 [能力表](github-api-capabilities.md#认证方式矩阵)）。登录后验证账户身份、实际授权及受限功能，过期或撤销时引导替换 PAT；组织策略/SSO 仍可能限制访问，不能保证用户网页中可见的所有资源都对当前 token 可见。
 
 当前先实现阅读链路，架构须为未来远程写操作保留权限检查、提交结果及缓存失效边界，见 [架构约定](architecture.md#认证与外部边界)。`repo` scope 本身包含私有仓库的读写权限；不把当前阅读 UI 描述成只读 token，也不为了未来操作预先要求所有管理权限。H7 的具体动作仍待逐项确定；仓库 Star/Unstar 是首个已实现的写动作，Fork、Create Issue 等尚未实现，预留能力不等于现在实现全部写功能。
+
+2026-12-02，负责人确认 Windows 日常试用先完成阅读体验。试用前应能打开 Issue 和 PR、阅读已有普通评论并翻页、查看 PR 的文件变更。发表普通评论及创建 Issue 排在试用后。
 
 ## 首版范围
 
@@ -42,7 +44,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | H8 | 安装包、应用签名、自动更新与正式分发渠道建设 |
 | G3、G4 | macOS/Linux 原生运行、交互适配及产品支持验收；不删除既有编译任务 |
 
-**H1 Notifications、H2 全局 Issues、H3 全局 PRs、H4 New、H7 远程写操作未被本轮排除，但内容与动作清单仍待确定。** 现有入口不等于完整功能设计，未排除也不等于批准所有可能的操作；相关任务先补最小规格，不擅自延后整项或扩张范围。H7 已确认的动作是仓库 Star/Unstar 与 Issue 状态（Backlog/Todo/In progress/In review/Done/Not planned/Duplicate，按 `viewerCanClose`/`viewerCanReopen` 判断权限）；评论、评审提交、合并、标记已读等其他写动作仍未批准。
+**H1 Notifications、H2 全局 Issues、H3 全局 PRs、H4 New、H7 远程写操作未被本轮排除，但内容与动作清单仍待确定。** 现有入口不等于完整功能设计，未排除也不等于批准所有可能的操作；相关任务先补最小规格，不擅自延后整项或扩张范围。H7 已确认的动作是仓库 Star/Unstar 与 Issue 状态（Backlog/Todo/In progress/In review/Done/Not planned/Duplicate，按 `viewerCanClose`/`viewerCanReopen` 判断权限）；评审提交、合并等其余写操作仍待单独决定。
 
 首版仍可通过已有构建方式运行可执行文件；H8 延后不取消设置保存、内部数据迁移、凭据管理和运行诊断等应用基本职责。
 
@@ -89,7 +91,7 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | Profile | 顶部头像、名字、ID 等资料及 Overview；内容依次为个人 README、Pinned Repos（没有则 Popular）、贡献热力图；当前首版不实现 Contribution Activity 和除 Overview 外的内容 Tabs。用户仓库列表（Repositories）作为单独规划的下一批按目标用户与登录身份读取，不以 Pinned/Popular 或账户侧栏替代；具体入口位置与范围在任务规格中确认，Stars、Followers 等仍分别定范围 |
 | Global Settings | 借鉴 Magpie 的分类与行式设置组织，具体分类布局与首批选项待定 |
 | Repository Settings | 首轮提供简单设置，风格与全局 Settings 一致，具体选项待定 |
-| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112），并由 #124–#157 完成分页、标签身份、时间线、排版与右侧栏导航。Issue 的 Open/Active/Closed 读取、状态筛选与已授权状态写操作见[Issue 状态](#issue-状态与写操作)。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发布评论、提交评审与合并等写操作另定。 |
+| Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112），并由 #124–#157 完成分页、标签身份、时间线、排版与右侧栏导航。Issue 的 Open/Active/Closed 读取、状态筛选与已授权状态写操作见[Issue 状态](#issue-状态与写操作)。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发表普通评论排在试用后，提交评审与合并另定。 |
 | 仓库其他未设计 Tabs | 除单独规划的 Issues、PR 与 Settings 外，未设计的内容区仍留空，不添加“未实现”卡片 |
 
 留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页；用户仓库列表（Repositories）是已单列的后续路线，具体呈现位置另定，不恢复其他 Tabs。

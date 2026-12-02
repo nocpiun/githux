@@ -38,6 +38,18 @@
 
 模态用例实际覆盖：`add_account_opens_an_application_modal_without_reflowing_the_page`（页面 `settings-accounts-content`/两行账户包围盒在开关前后完全一致、无 `settings-form-rule`、帮助链接左对齐、scrim 点击关闭并回焦）、`dialog_traps_tab_and_closes_on_escape_or_cancel`（8 次 Tab 不逸出、Esc 与 Cancel 都回焦、草案清空）、`the_first_account_is_added_from_the_modal_on_an_empty_page`（`Scenario::Empty` 首次添加）、`an_expired_pat_keeps_the_dialog_open_and_dismissal_is_secure`（拒绝保留模态与状态、关闭后清空、晚到回复不重开）。`double_submit_and_cancellation_use_existing_controller` 追加了取消后晚到回复不重开且输入为空的断言。
 
+## 与当前 main 的组合（2026-12-02）
+
+PR #180 的首轮 CI 在旧基线上有一项失败：`app::pages::profile::tests::uncached_offline_and_online_recovery_work_without_masking_errors_as_absent_readme`（Profile 显示 `Error(NotCached)`，历史 provenance 已标记 `revalidation_failed`）。主分支随后合入 Profile 相关 #179/#181，因此在当前 `origin/main`（`7b6147d`）上合并后重验实际组合：
+
+| 检查 | run | 结果 |
+| --- | --- | --- |
+| 失败 Profile 单测（当前组合） | `2902f1d1` | 1 passed, 0 failed |
+| `cargo test --locked --example settings settings::` | `a309d781` | 25 passed, 0 failed |
+| `cargo test --locked --bins --tests` | `66c0d846` | 1883 passed, 0 failed, 9 ignored |
+
+旧 CI 的 Profile 失败在当前 main 组合上未复现，未修改任何 Profile 或生产代码。新的 head 仍需按工作流重新触发 current-head CI/review。
+
 ## 未覆盖与边界
 
 - GPUI 测试平台验证布局、焦点、点击、键盘和 quad 颜色；不替代 Windows 原生输入法、DPI、真实窗口观感和真实 PAT 验收。

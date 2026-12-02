@@ -31,6 +31,13 @@ pub struct RowAuthor {
     pub login: String,
 }
 
+/// Issue Type assigned by GitHub, independent of labels and planning status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueType {
+    pub name: String,
+    pub color: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct RowLabel {
     pub name: String,

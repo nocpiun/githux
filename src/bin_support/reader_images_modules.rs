@@ -17,5 +17,7 @@ pub mod fixture;
 pub mod geometry;
 #[path = "../ui/reader/mod.rs"]
 pub mod reader;
+#[path = "../ui/script_runs.rs"]
+pub(crate) mod script_runs;
 #[path = "../ui/scroll/mod.rs"]
 pub mod scroll;

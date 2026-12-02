@@ -121,6 +121,7 @@ pub(super) fn row(
                 owner: None,
                 updated: Some(format!("work-updated-{id}")),
             },
+            state_metadata: work_item_row::StateMetadata::Label,
             status: status.clone(),
             metadata: &item.metadata,
             on_author,

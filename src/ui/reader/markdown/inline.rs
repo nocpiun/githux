@@ -486,7 +486,8 @@ fn runs(
         }
         runs.push(run);
     }
-    runs
+    let ui = crate::ui::script_runs::ui_family();
+    crate::ui::script_runs::split_mono_runs(&inline.text, runs, mono, &ui)
 }
 
 /// How far a row of `width` shifts inside a `box_width` box.

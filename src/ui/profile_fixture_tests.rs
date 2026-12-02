@@ -12,6 +12,7 @@ fn design_fixture_renders_real_profile_content(cx: &mut gpui::TestAppContext) {
     for (scenario, _) in SCENARIOS {
         let _ = profile_fixtures::basic(*scenario);
         let _ = profile_fixtures::repositories(*scenario);
+        let _ = profile_fixtures::owned_repositories(*scenario);
         let _ = profile_fixtures::contributions(*scenario);
         let _ = profile_fixtures::readme(*scenario);
     }
