@@ -12,8 +12,9 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Rems,
-    SharedString, StatefulInteractiveElement, Styled, div, font, prelude::*, px, rems,
+    AnyElement, App, Axis, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    Modifiers, ParentElement, Pixels, Rems, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, font, prelude::*, px, rems,
 };
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
@@ -26,6 +27,7 @@ use super::{
     avatar::{AvatarShape, AvatarSlot, rounded_square_radius},
     reader::ReaderView,
     relative_time,
+    scroll::{self, Motion},
     tooltip::ui_tooltip,
     work_item_chips::{LinkCallback, render_comment_card, render_text_link},
     work_item_visuals::{ChipPalette, StateVisual, state_chip_palette},
@@ -44,6 +46,49 @@ const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
 const COMMENT_OUTER_PADDING: f32 = 16.;
 pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
+
+// Detail uses one flowing document inside the viewport. Its measured range includes the
+// bottom inset, so the end must be visible after scrolling that inset into view.
+pub(super) fn continue_at_end(
+    scroll: ScrollHandle,
+    request: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    scroll::on_viewport_end(
+        move |visible_bottom| {
+            let end = scroll.bounds().bottom() + scroll.max_offset().y + scroll.offset().y;
+            end <= visible_bottom + px(1.0)
+        },
+        request,
+    )
+}
+
+pub(super) fn handle_scroll_key(
+    event: &KeyDownEvent,
+    scroll: &ScrollHandle,
+    motion: &Motion<ScrollHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if event.keystroke.modifiers != Modifiers::none() {
+        return;
+    }
+    let offset = scroll.offset().y;
+    let end = -scroll.max_offset().y;
+    let page = scroll.bounds().size.height;
+    let line = window.line_height();
+    let next = match event.keystroke.key.as_str() {
+        "home" => Pixels::ZERO,
+        "end" => end,
+        "pageup" => offset + page,
+        "pagedown" => offset - page,
+        "up" => offset + line,
+        "down" => offset - line,
+        _ => return,
+    };
+    motion.set_axis_offset(Axis::Vertical, next.clamp(end, Pixels::ZERO));
+    cx.stop_propagation();
+    window.refresh();
+}
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
     div()

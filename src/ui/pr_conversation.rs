@@ -40,7 +40,7 @@ use crate::network::{
 use crate::storage::cache::CacheAuthorization;
 use crate::ui::{
     compact_status,
-    detail_timeline::separator,
+    detail_timeline::{continue_at_end, handle_scroll_key, separator},
     issue_detail::{
         controller::{CommentsRequest, CommentsRequestMode, Controller},
         resolve_relative_issue_link,
@@ -810,6 +810,8 @@ impl Render for ConversationView {
         .absolute()
         .size(px(0.0));
 
+        let weak = cx.weak_entity();
+        let can_continue = self.can_continue_activity();
         div()
             .id("pr-conversation-root")
             .debug_selector(|| "pr-conversation".into())
@@ -835,8 +837,20 @@ impl Render for ConversationView {
                 self.motion.clone(),
                 Instant::now,
             ))
+            .when(can_continue, |root| {
+                root.child(continue_at_end(self.scroll.clone(), move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.can_continue_activity() {
+                            view.request_comments(CommentsRequestMode::Append, window, cx);
+                        }
+                    });
+                }))
+            })
             .child(bar)
             .child(lease)
+            .on_key_down(cx.listener(|view, event, window, cx| {
+                handle_scroll_key(event, &view.scroll, &view.motion, window, cx);
+            }))
             .on_hover(cx.listener(|view, hovered, _, cx| {
                 if view.bars.hover(
                     *hovered,

@@ -26,6 +26,7 @@ struct FixtureTransport {
     routes: Mutex<HashMap<String, Vec<HttpResponse>>>,
     graphql: Mutex<HashMap<String, Vec<HttpResponse>>>,
     recorded_graphql: Mutex<Vec<serde_json::Value>>,
+    recorded_routes: Mutex<Vec<String>>,
 }
 
 impl FixtureTransport {
@@ -34,6 +35,7 @@ impl FixtureTransport {
             routes: Mutex::new(HashMap::new()),
             graphql: Mutex::new(HashMap::new()),
             recorded_graphql: Mutex::new(Vec::new()),
+            recorded_routes: Mutex::new(Vec::new()),
         })
     }
 
@@ -49,6 +51,15 @@ impl FixtureTransport {
             .lock()
             .unwrap()
             .insert(operation.to_string(), responses);
+    }
+
+    fn requests(&self, path: &str) -> usize {
+        self.recorded_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| *key == path)
+            .count()
     }
 
     fn graphql_requests(&self) -> Vec<serde_json::Value> {
@@ -106,6 +117,7 @@ impl Transport for FixtureTransport {
                 Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
                 _ => url.path().to_string(),
             };
+            self.recorded_routes.lock().unwrap().push(key.clone());
             let mut map = self.routes.lock().unwrap();
             if let Some(queue) = map.get_mut(&key) {
                 if queue.len() > 1 {
@@ -286,20 +298,23 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
             .to_string(),
         )],
     );
+    let mut first_page = vec![json!({
+        "event": "commented",
+        "id": 501,
+        "user": { "id": 8, "login": "alice" },
+        "body": "First comment body",
+        "created_at": "2026-11-01T12:00:00Z",
+        "updated_at": "2026-11-01T12:00:00Z",
+        "author_association": "MEMBER"
+    })];
+    first_page.extend((510..522).map(
+        |id| json!({"event":"labeled","id":id,"actor":{"login":"alice"},"label":{"name":"bug"}}),
+    ));
     harness.transport.set(
         "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
         vec![response(
             200,
-            &json!([{
-                "event": "commented",
-                "id": 501,
-                "user": { "id": 8, "login": "alice" },
-                "body": "First comment body",
-                "created_at": "2026-11-01T12:00:00Z",
-                "updated_at": "2026-11-01T12:00:00Z",
-                "author_association": "MEMBER"
-            }])
-            .to_string(),
+            &json!(first_page).to_string(),
             &[(
                 "link",
                 r#"<https://api.github.com/repos/acme/widgets/issues/42/timeline?per_page=30&page=2>; rel="next""#,
@@ -307,8 +322,9 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
         )],
     );
     // Page 2 fails once with 503, then succeeds on retry.
+    let page_two = "/repos/acme/widgets/issues/42/timeline?per_page=30&page=2";
     harness.transport.set(
-        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=2",
+        page_two,
         vec![
             json_response(503, "{}"),
             json_response(
@@ -328,18 +344,54 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
 
     let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
     let (view, cx) = harness.mount(locator, cx);
-    harness.settle(cx);
+    cx.simulate_resize(size(px(960.0), px(240.0)));
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-comment-501").is_some()
+    });
 
     assert!(cx.debug_bounds("issue-detail-title").is_some());
     assert!(cx.debug_bounds("issue-detail-body").is_some());
-    assert!(cx.debug_bounds("issue-comment-501").is_some());
-    assert!(cx.debug_bounds("issue-detail-comments-footer").is_some());
+    assert_eq!(harness.transport.requests(page_two), 0);
 
-    // Trigger Load more (page 2 fails with 503): issue body and comment 501 MUST remain visible.
-    view.update(cx, |view, cx| {
-        assert!(view.request_comments(CommentsRequestMode::Append, cx));
+    // Drag the shared scrollbar to the end to request the failing page.
+    let viewport = cx.debug_bounds("issue-detail-viewport").unwrap();
+    cx.simulate_mouse_move(viewport.center(), None, gpui::Modifiers::none());
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("issue-detail-scrollbar-thumb")
+            .zip(cx.debug_bounds("issue-detail-scrollbar"))
+            .is_some_and(|(thumb, track)| thumb.bottom() <= track.bottom())
     });
-    harness.settle(cx);
+    let thumb = cx.debug_bounds("issue-detail-scrollbar-thumb").unwrap();
+    let track = cx.debug_bounds("issue-detail-scrollbar").unwrap();
+    let start = thumb.center();
+    let end = gpui::point(start.x, track.bottom() - px(0.25));
+    let reach = view.read_with(cx, |view, _| view.scroll.max_offset().y);
+    cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+    for step in 1..=12 {
+        cx.simulate_mouse_move(
+            start + gpui::point(px(0.0), px(step as f32)),
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.scroll.offset().y),
+        -reach,
+        "drag to the physical track end: thumb={thumb:?}, track={track:?}"
+    );
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-comments-append-error")
+            .is_some()
+    });
 
     assert!(
         cx.debug_bounds("issue-detail-body").is_some(),
@@ -354,11 +406,21 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
             .is_some()
     );
 
-    // Retry page 2: succeeds and appends comment 502.
-    view.update(cx, |view, cx| {
-        assert!(view.request_comments(CommentsRequestMode::Append, cx));
+    cx.update(|window, cx| {
+        window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx), cx);
     });
+    cx.simulate_keystrokes("end end");
     harness.settle(cx);
+    assert_eq!(harness.transport.requests(page_two), 1);
+
+    // Retry at the end of the same viewport, retaining the loaded prefix.
+    let retry = cx
+        .debug_bounds("issue-detail-comments-append-retry")
+        .unwrap();
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-comment-502").is_some()
+    });
 
     assert!(cx.debug_bounds("issue-comment-501").is_some());
     assert!(cx.debug_bounds("issue-comment-502").is_some());
@@ -366,7 +428,7 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
         cx.debug_bounds("issue-detail-comments-append-error")
             .is_none()
     );
-    assert!(cx.debug_bounds("issue-detail-comments-footer").is_none());
+    assert_eq!(harness.transport.requests(page_two), 2);
 }
 
 #[gpui::test]
@@ -760,22 +822,23 @@ fn cached_comments_page_one_does_not_enable_live_append_before_revalidation(
         .unwrap();
     assert!(seeded.page.value.next.is_some());
 
-    // Open view when online page-1 revalidation fails with 503:
-    // cached comment 8801 is visible, but Load more (Append) MUST NOT be enabled.
+    // Open when online page-one revalidation fails and scroll the cached prefix to its end.
     let (view, cx) = harness.mount(locator, cx);
-    harness.settle(cx);
-
-    assert!(cx.debug_bounds("issue-comment-8801").is_some());
-    assert!(
-        cx.debug_bounds("issue-detail-comments-footer").is_none(),
-        "cached page 1 must not expose Load more before online page-1 revalidation succeeds"
-    );
-    view.update(cx, |view, cx| {
-        assert!(
-            !view.request_comments(CommentsRequestMode::Append, cx),
-            "append must be rejected while comments are from a cached snapshot"
-        );
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-comments-cached").is_some()
     });
+    cx.update(|window, cx| {
+        window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx), cx);
+    });
+    cx.simulate_keystrokes("end");
+    harness.settle(cx);
+    assert!(cx.debug_bounds("issue-comment-8801").is_some());
+    assert_eq!(
+        harness
+            .transport
+            .requests("/repos/acme/widgets/issues/88/timeline?per_page=30&page=2"),
+        0
+    );
 }
 
 fn all_seven_planning_statuses_json() -> serde_json::Value {
@@ -1026,7 +1089,7 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
                 "state": "open",
                 "state_reason": null,
                 "user": { "id": 10, "login": "octocat", "avatar_url": null },
-                "body": "Body",
+                "body": "Scrollable issue description.\n\n".repeat(32),
                 "comments": 0,
                 "labels": [],
                 "created_at": "2024-01-01T10:00:00Z",
@@ -1120,11 +1183,23 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
     cx.run_until_parked();
     assert!(cx.debug_bounds("issue-detail-duplicate-form").is_some());
 
-    // Self-duplicate must be rejected locally without sending any mutation.
-    view.update(cx, |view, cx| {
-        let input = view.duplicate_prompt.as_ref().unwrap().input.clone();
-        input.update(cx, |field, cx| field.set_text("#42", cx));
+    // Home and End move the caret in the duplicate target while a scroll range exists.
+    let input = view.read_with(cx, |view, _| {
+        assert!(view.scroll.max_offset().y > px(0.0));
+        view.duplicate_prompt.as_ref().unwrap().input.clone()
     });
+    input.update(cx, |field, cx| field.set_text("#4", cx));
+    cx.update(|window, cx| assert!(input.read(cx).focus_handle(cx).is_focused(window)));
+    let offset = view.read_with(cx, |view, _| view.scroll.offset());
+    cx.simulate_keystrokes("home end");
+    cx.simulate_input("2");
+    assert_eq!(
+        input.read_with(cx, |field, _| field.text().to_string()),
+        "#42"
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.scroll.offset()), offset);
+
+    // Self-duplicate must be rejected locally without sending any mutation.
     cx.run_until_parked();
     let submit = cx
         .debug_bounds("issue-detail-duplicate-submit")

@@ -3,7 +3,7 @@ use crate::app::accounts::runtime::open_accounts_with_cache;
 use crate::auth::token::Pat;
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{CacheConfig, CacheStore};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
 struct IssueTransport {
@@ -11,6 +11,7 @@ struct IssueTransport {
     offline: AtomicBool,
     refreshed: AtomicBool,
     hold_body: AtomicBool,
+    page_three_attempts: AtomicUsize,
     release: Semaphore,
 }
 
@@ -21,6 +22,7 @@ impl IssueTransport {
             offline: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
             hold_body: AtomicBool::new(false),
+            page_three_attempts: AtomicUsize::new(0),
             release: Semaphore::new(0),
         }
     }
@@ -51,7 +53,10 @@ impl Transport for IssueTransport {
     {
         Box::pin(async move {
             let url = request.url.clone();
-            assert!(!url.contains("/demo/issues/21/timeline?per_page=30&page=3"));
+            if url.contains("/demo/issues/21/timeline?per_page=30&page=3") {
+                self.page_three_attempts.fetch_add(1, Ordering::Relaxed);
+                return Ok(json(503, serde_json::json!({})));
+            }
             if self.hold_body.load(Ordering::Acquire) && url.ends_with("/demo/issues/21") {
                 tokio::select! {
                     permit = self.release.acquire() => permit.unwrap().forget(),
@@ -216,14 +221,12 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
         )
         .unwrap();
     let (shell, view) = mount(cx, online.clone());
+    view.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(420.)));
     wait_for_bounds(view, "issue-detail-body");
     wait_for_bounds(view, "issue-comment-301");
-    wait_for_bounds(view, "issue-detail-load-more");
-    let more = view.debug_bounds("issue-detail-load-more").unwrap();
-    view.simulate_click(more.center(), gpui::Modifiers::none());
+    scroll_detail(view, "issue-detail-viewport", -10_000.0);
     wait_for_bounds(view, "issue-comment-302");
     assert_page_order(view);
-    assert!(view.debug_bounds("issue-detail-load-more").is_some());
     view.update_window_entity(&shell, |_, window, _| window.remove_window());
     clock.block_on(online.accounts.close()).unwrap();
     drop(online);
@@ -236,7 +239,7 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     wait_for_bounds(view, "issue-comment-302");
     assert_page_order(view);
     assert!(view.debug_bounds("issue-comment-301").is_some());
-    assert!(view.debug_bounds("issue-detail-load-more").is_none());
+    scroll_detail(view, "issue-detail-viewport", -10_000.0);
     assert!(view.debug_bounds("issue-detail-comments-partial").is_some());
     assert!(view.debug_bounds("issue-detail-comments-cached").is_none());
     assert!(view.debug_bounds("issue-detail-cached-badge").is_none());
@@ -252,9 +255,9 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
         let comments_retry = view.debug_bounds("issue-detail-comments-retry").unwrap();
         assert!(summary_retry.right() <= gpui::px(width));
         assert!(comments_retry.right() <= gpui::px(width));
-        assert!(view.debug_bounds("issue-detail-load-more").is_none());
     }
 
+    assert_eq!(transport.page_three_attempts.load(Ordering::Relaxed), 0);
     transport.refreshed.store(true, Ordering::Release);
     transport.offline.store(false, Ordering::Release);
     let retry = view.debug_bounds("issue-detail-cache-retry").unwrap();
