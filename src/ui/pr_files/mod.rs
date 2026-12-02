@@ -241,6 +241,31 @@ impl FilesView {
     fn file(&self) -> Option<&File> {
         self.page.as_ref()?.files.get(self.selected)
     }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn load_test_files(&mut self, files: Vec<File>, cx: &mut Context<Self>) {
+        self.active = true;
+        self.page = Some(Page {
+            number: 1,
+            files,
+            end: crate::github::pr_files::PageEnd::Complete,
+        });
+        self.reset_selection(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn select_all_for_test(&mut self) {
+        self.select_all();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn selected_text_for_test(&self) -> Option<String> {
+        self.selected_text()
+    }
 }
 
 impl Drop for FilesView {

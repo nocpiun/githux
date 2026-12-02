@@ -27,8 +27,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, FocusHandle, Focusable, FontStyle, HighlightStyle,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, TextRun, UniformListScrollHandle, Window, div, font,
-    px, uniform_list,
+    StrikethroughStyle, Styled, UniformListScrollHandle, Window, div, font, px, uniform_list,
 };
 
 /// One end of a selection, in document byte offsets.
@@ -328,7 +327,7 @@ impl SourceView {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let styles = line_highlights(line, selection, colors.selection, cx);
-        let shown = StyledText::new(line.to_string()).with_highlights(styles);
+        let shown = crate::ui::script_runs::styled_code(line.to_string(), styles);
         let layout = shown.layout().clone();
         let dragged = layout.clone();
         let digits = self.line_starts.len().to_string().len();
@@ -644,19 +643,13 @@ fn widest_line(text: &str, starts: &[usize], window: &mut Window, cx: &App) -> (
     candidates.truncate(8);
     let mut widest = candidates.first().map_or(0, |(ix, _)| *ix);
     let mut width = Pixels::ZERO;
+    let ui = crate::ui::script_runs::ui_family();
     for (ix, _) in candidates {
         let line = &text[starts[ix]..starts.get(ix + 1).map_or(text.len(), |next| next - 1)];
-        let run = TextRun {
-            len: line.len(),
-            font: base.clone(),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let runs = crate::ui::script_runs::code_runs(line, base.clone(), Hsla::default(), &ui);
         let measured = window
             .text_system()
-            .layout_line(line, size, std::slice::from_ref(&run), None)
+            .layout_line(line, size, &runs, None)
             .width;
         if measured > width {
             width = measured;

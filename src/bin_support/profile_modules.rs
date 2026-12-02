@@ -17,6 +17,8 @@ pub mod profile;
 pub mod reader;
 #[path = "../ui/relative_time.rs"]
 pub mod relative_time;
+#[path = "../ui/script_runs.rs"]
+pub(crate) mod script_runs;
 #[path = "../ui/scroll/mod.rs"]
 pub mod scroll;
 #[path = "../ui/tab_underline.rs"]
