@@ -1775,8 +1775,42 @@ fn cached_extras_report_a_historical_snapshot(cx: &mut TestAppContext) {
 /// completed.
 #[gpui::test]
 fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut TestAppContext) {
+    use crate::data::page_cache::{CachedPageReadSession, PageReadMode, PageValue};
+    use crate::domain::repository::RepositoryIdentity;
+    use crate::github::RepositoryExtrasLimits;
+
     let fixture = CachedFixture::new(Scene::Normal);
     fixture.login(1);
+    seed_legacy_release_snapshots(&fixture);
+    let exact_release = |mode| {
+        fixture.runtime.block_on(async {
+            let repository = RepositoryIdentity {
+                id: 42,
+                locator: locator(),
+            };
+            let store = fixture.store.clone().expect("open cache store");
+            let session = fixture.accounts().page_session().expect("page session");
+            let scope = store
+                .saved_account(session.context().auth().account.clone())
+                .expect("saved account scope");
+            CachedPageReadSession::new(session, store, scope)
+                .expect("cached session")
+                .release(
+                    mode,
+                    &repository,
+                    501,
+                    &RepositoryExtrasLimits::default(),
+                    CancellationToken::default(),
+                )
+                .await
+                .expect("exact release read")
+                .value
+        })
+    };
+    assert!(matches!(
+        exact_release(PageReadMode::Online),
+        PageValue::Value { .. }
+    ));
     *fixture.transport.failed_path.lock().unwrap() = Some("/repositories/42/releases?".into());
     let (_, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     page.update(cx, |page, cx| {
@@ -1843,6 +1877,10 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     assert!(cx.debug_bounds("releases-access-denied").is_some());
     assert!(cx.debug_bounds("release-notes").is_none());
     assert!(cx.debug_bounds("releases-empty").is_none());
+    assert!(matches!(
+        exact_release(PageReadMode::Offline),
+        PageValue::Miss(_)
+    ));
 
     fixture.transport.set_offline(true);
     page.update(cx, |page, cx| page.activate(cx));
@@ -2027,14 +2065,11 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
 /// A cache written by an older build only holds the full REST release list and its separate latest
 /// response. Reopening that cache offline in this build must still show the saved observation as
 /// historical; the new summary is only written when the overview actually reads online.
-#[gpui::test]
-fn legacy_rest_release_snapshot_stays_readable_offline(cx: &mut TestAppContext) {
+fn seed_legacy_release_snapshots(fixture: &CachedFixture) {
     use crate::data::page_cache::{CachedPageReadSession, PageReadMode};
     use crate::domain::repository::{RepositoryIdentity, RepositoryLocator};
     use crate::github::RepositoryExtrasLimits;
 
-    let mut fixture = CachedFixture::new(Scene::Normal);
-    fixture.login(1);
     let repository = RepositoryIdentity {
         id: 42,
         locator: RepositoryLocator::new(OWNER, NAME).expect("fixture locator"),
@@ -2066,6 +2101,13 @@ fn legacy_rest_release_snapshot_stays_readable_offline(cx: &mut TestAppContext) 
             .await
             .expect("legacy latest read");
     });
+}
+
+#[gpui::test]
+fn legacy_rest_release_snapshot_stays_readable_offline(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    seed_legacy_release_snapshots(&fixture);
     // Warm the rest of the page (details, branch, revision, tree) online while the bounded
     // summary is scripted to fail, so the cache stays exactly in the older build's shape: a full
     // release list and latest snapshot, but no summary entry.

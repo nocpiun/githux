@@ -14,7 +14,7 @@ fn overview_ready(page: &RepositoryPage, cx: &gpui::App) -> bool {
             && !view.languages().is_loading()
     })
 }
-pub(in crate::ui::repository) fn ready(
+pub(in super::super) fn ready(
     cx: &mut TestAppContext,
     scene: Scene,
 ) -> (

@@ -140,7 +140,7 @@ impl RepositoryPage {
         }
     }
 
-    pub(in crate::ui::repository) fn render_releases(
+    pub(in super::super) fn render_releases(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

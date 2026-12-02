@@ -326,6 +326,8 @@ impl CachedPageReadSession {
             resource,
             "repository-releases" | "repository-release-page" | "repository-release-detail"
         ) && transport.release_access_limited();
+        let denied_release_list = release_access_limited
+            && matches!(resource, "repository-releases" | "repository-release-page");
         // no-store invalidates both the complete and partial slots even when a
         // later dependency fails. Tickets prevent an older response deleting new data.
         if (transport.no_store() || release_access_limited)
@@ -333,9 +335,23 @@ impl CachedPageReadSession {
         {
             let metadata = metadata(stamp, CacheCompleteness::Complete, true);
             self.blocking(move |store, _| {
-                store.put(complete, &[], metadata.clone())?;
-                store.put(partial, &[], metadata)?;
-                Ok(())
+                if denied_release_list {
+                    // Old lists, latest snapshots and exact details would otherwise
+                    // remain reachable offline through a different representation.
+                    store.invalidate_repository_resources(
+                        &complete,
+                        &[
+                            "repository-releases",
+                            "repository-latest-release",
+                            "repository-release-page",
+                            "repository-release-detail",
+                        ],
+                    )
+                } else {
+                    store.put(complete, &[], metadata.clone())?;
+                    store.put(partial, &[], metadata)?;
+                    Ok(())
+                }
             })
             .await?;
             let value = result.map_err(PageCacheError::Read)?.value;

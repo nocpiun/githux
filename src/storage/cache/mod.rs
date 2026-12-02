@@ -665,22 +665,7 @@ impl CacheStore {
         objects::collect(&self.inner.config.root, &state.db)?;
         let State { db, pins, .. } = &mut *state;
         let tx = db.transaction()?;
-        if ticket.instance != self.inner.instance
-            || validate_scope(&tx, &ticket.scope)?.1 != ticket.epoch
-            || gate(&tx, &ticket.scope, &ticket.key.repository_key())?.1 != ticket.gate
-            || tx
-                .query_row(
-                    "SELECT revision FROM slots WHERE partition=?1 AND key=?2",
-                    params![ticket.scope.partition, ticket.key.encoded()?],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-                .as_deref()
-                != Some(&ticket.revision)
-        {
-            return Err(CacheError::Stale);
-        }
-        check_access(&tx, &ticket.scope, &ticket.key)?;
+        self.validate_write_ticket(&tx, &ticket)?;
         // no-store also invalidates the previously reusable representation.
         if !metadata.permits_storage() {
             tx.execute(
@@ -719,6 +704,29 @@ impl CacheStore {
         tx.commit()?;
         Ok(WriteOutcome::Stored)
     }
+    fn validate_write_ticket(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        ticket: &CacheWrite,
+    ) -> Result<()> {
+        if ticket.instance != self.inner.instance
+            || validate_scope(tx, &ticket.scope)?.1 != ticket.epoch
+            || gate(tx, &ticket.scope, &ticket.key.repository_key())?.1 != ticket.gate
+            || tx
+                .query_row(
+                    "SELECT revision FROM slots WHERE partition=?1 AND key=?2",
+                    params![ticket.scope.partition, ticket.key.encoded()?],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .as_deref()
+                != Some(&ticket.revision)
+        {
+            return Err(CacheError::Stale);
+        }
+        check_access(tx, &ticket.scope, &ticket.key)
+    }
+
     pub fn read(&self, scope: &CacheScope, key: &CacheKey) -> Result<CacheRead> {
         let mut state = self.lock()?;
         check_local_access(&state, scope)?;
@@ -807,14 +815,43 @@ impl CacheStore {
         check_local_access(&state, scope)?;
         let tx = state.db.transaction()?;
         validate_scope(&tx, scope)?;
-        tx.execute(
-            "DELETE FROM entries WHERE partition=?1 AND key=?2",
-            params![scope.partition, key.encoded()?],
-        )?;
-        tx.execute(
-            "DELETE FROM slots WHERE partition=?1 AND key=?2",
-            params![scope.partition, key.encoded()?],
-        )?;
+        forget_key(&tx, scope, &key.encoded()?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forget a repository's related mutable representations and their write slots together.
+    pub(crate) fn invalidate_repository_resources(
+        &self,
+        ticket: &CacheWrite,
+        resources: &[&str],
+    ) -> Result<()> {
+        let repository = ticket.key.repository.ok_or(CacheError::InvalidInput)?;
+        if !ticket.key.is_repository_resource(repository, resources) {
+            return Err(CacheError::InvalidInput);
+        }
+        let scope = &ticket.scope;
+        let mut state = self.lock()?;
+        check_local_access(&state, scope)?;
+        let tx = state.db.transaction()?;
+        self.validate_write_ticket(&tx, ticket)?;
+        let keys = {
+            let mut query = tx.prepare("SELECT key FROM slots WHERE partition=?1 UNION SELECT key FROM entries WHERE partition=?1 AND repository=?2")?;
+            let mut rows = query.query(params![scope.partition, repository.to_string()])?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next()? {
+                let encoded: String = row.get(0)?;
+                if serde_json::from_str::<CacheKey>(&encoded)
+                    .is_ok_and(|key| key.is_repository_resource(repository, resources))
+                {
+                    keys.push(encoded);
+                }
+            }
+            keys
+        };
+        for key in keys {
+            forget_key(&tx, scope, &key)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -860,6 +897,18 @@ impl CacheStore {
         Ok(())
     }
 }
+fn forget_key(tx: &rusqlite::Transaction<'_>, scope: &CacheScope, key: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM entries WHERE partition=?1 AND key=?2",
+        params![scope.partition, key],
+    )?;
+    tx.execute(
+        "DELETE FROM slots WHERE partition=?1 AND key=?2",
+        params![scope.partition, key],
+    )?;
+    Ok(())
+}
+
 fn nonce() -> String {
     Uuid::new_v4().to_string()
 }
