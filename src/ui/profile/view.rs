@@ -54,6 +54,7 @@ pub struct ProfileView {
     pub(super) heatmap_keyboard_focus: bool,
     pub(super) selected_day: Option<usize>,
     pub(super) page_scroll: ScrollHandle,
+    pub(super) owned_repositories: super::owned_repositories::OwnedRepositories,
     pub(super) heatmap_scroll: ScrollHandle,
     pub(super) page_motion: Motion<ScrollHandle>,
     pub(super) heatmap_motion: Motion<ScrollHandle>,
@@ -86,6 +87,7 @@ impl ProfileView {
         let activation = cx.observe_window_activation(window, move |view, window, cx| {
             if !window.is_window_active() {
                 scroll::cancel_region(&mut view.page_bars, &activation_page);
+                view.owned_repositories.motion.cancel();
                 scroll::cancel_region(&mut view.heatmap_bars, &activation_heatmap);
                 cx.notify();
             }
@@ -116,6 +118,7 @@ impl ProfileView {
             heatmap_keyboard_focus: false,
             selected_day: None,
             page_scroll,
+            owned_repositories: super::owned_repositories::OwnedRepositories::new(cx),
             heatmap_scroll,
             page_motion,
             heatmap_motion,
@@ -146,6 +149,7 @@ impl ProfileView {
             .checked_add(1)
             .expect("profile request generation exhausted");
         self.target = target;
+        self.owned_repositories = super::owned_repositories::OwnedRepositories::new(cx);
         self.binding = binding;
         self.range = range;
         self.basic = SectionState::Loading;
@@ -638,6 +642,7 @@ impl ProfileView {
     /// attached image provider and navigation stay intact; the host separately clears them when
     /// authorization changes or when the README is replaced.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.owned_repositories.motion.cancel();
         scroll::cancel_region(&mut self.page_bars, &self.page_motion);
         scroll::cancel_region(&mut self.heatmap_bars, &self.heatmap_motion);
         if let Some(reader) = &self.reader {
@@ -740,7 +745,8 @@ impl ProfileView {
     pub(super) fn advance_scroll(&self, now: Instant, reduce: bool) -> bool {
         let page_moving = self.page_motion.tick(now, reduce);
         let heatmap_moving = self.heatmap_motion.tick(now, reduce);
-        page_moving || heatmap_moving
+        let owned_moving = self.owned_repositories.motion.tick(now, reduce);
+        page_moving || heatmap_moving || owned_moving
     }
 
     #[cfg(test)]

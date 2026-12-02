@@ -1,13 +1,23 @@
 # Profile 数据适配服务（R4）
 
-更新：2026-10-25。R4 Profile 的数据适配基础，位于 `src/domain/profile.rs` 和 `src/github/profile/**`。它提供用户资料、Pinned/Popular 来源与贡献热力图的只读契约，并为此补齐了只读 GraphQL POST 传输（`src/network/transport.rs`、`src/github/client.rs`）。尚未接入 data 层、账户上下文或 UI；页面与产品 fallback 不在本任务。
+更新：2026-12-02。Profile 的只读适配器覆盖用户资料、Pinned/Popular、贡献热力图与目标用户拥有的仓库。正式账户与页面接线见 [页面数据服务](page-data-service.md#profile) 和 [Profile 展示组件](profile-view.md)。
 
 ## 范围与边界
 
-- 只做读取。没有任何 mutation 入口，也没有写队列；`HttpRequest` 只有 `Get`/`Post`，`Post` 仅用于 GraphQL query。
-- 不修改 `src/data/**`、`src/auth/**`、`src/storage/**`、`src/content/**`，也不改其他 github 领域。后续接线需要按现有约定捕获授权代次并在发布前复查。
-- 不实现个人 README 启发式、2020 旧仓库“分享到 Profile”标记、gist-only 的最终呈现或 Popular 排序策略；也不拉取 README 正文。这些仍待产品裁决。
-- Contribution Activity 列表和 Profile 其他 Tabs 属首版排除项，未实现。
+Profile 通过既有请求层执行 REST GET 和只读 GraphQL query。正式 host 捕获账户授权代次和 Profile 资源身份，并在后台读取结束后复核。个人 README 的发现与正文读取见 [页面数据服务](page-data-service.md#个人-readme-helper)。Contribution Activity 和 Repositories 以外的新增内容标签仍单独定范围。
+
+## 目标用户仓库列表
+
+`PageReadSession::owned_profile_repositories` 复用取消与活动账户授权检查。Profile Basic 确认的目标 host 与数字 ID 和当前账户相同才使用本人端点。
+
+| 目标 | REST 查询 |
+| --- | --- |
+| 本人 | `GET /user/repos?affiliation=owner&visibility=all`，包含当前授权可见的本人私有仓库 |
+| 他人 | `GET /users/{canonical_login}/repos?type=owner`，仅接收可见性为 `public` 的仓库 |
+
+两种查询均按 `full_name` 升序、每页 30 项。逐行核对 `owner.id`，允许目标用户拥有的 fork 和归档仓库。`Link` 的下一页必须保持 API origin、查询范围与前向页号。他人列表也接受与目标 ID 相同的 `/user/{id}/repos`。SSO 部分结果、未知可见性和无效下一页保持部分状态，HTTP 错误继续按权限、限流及网络分类。
+
+`CachedPageReadSession::owned_profile_repositories` 在当前账户聚合授权范围内保存 HTTP 页快照。键包含 Profile 的 ID、canonical login、本人模式和页游标，续页还绑定第一页面的集合代次。刷新成功替换首屏，旧代次的续页不会并入新集合。缓存重放使用同一个 REST 适配器，HTTP `no-store`、拒绝凭据和撤权遵循现有 [页面缓存](page-cache.md) 门禁。
 
 ## 接口
 

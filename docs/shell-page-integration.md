@@ -67,6 +67,7 @@ Profile 不把 hash/login/0 当作稳定数字 id：路由先保留请求 login�
 ## Profile
 
 - 范围沿用已确认首版：基本资料、同名公开仓库根 `README.md`、repository pins（有 gist 时提示）、无任何 pin 时 Popular、host 生成的最近滚动一年贡献区间。
+- Repositories 作为 Overview 旁的独立内容标签按需读取，返回同一个 Profile 会话保留筛选、已读页和滚动。路径与回退见 [Profile Repositories](profile-view.md#repositories)。
 - README 是可选 section；`Missing`/`Unavailable`/`NotEligible` 直接省略，不显示空框或错误句。可用正文继承 Profile 背景、使用 Reader Flow 自然高度和内部 padding；真实操作错误继续走紧凑状态。
 - 每个 section 独立失败，不擦除其他成功结果。
 - 头像通过 `app::avatar` 加载并由组件接收已解码图片；失败/加载中保持首字母与固定尺寸。
@@ -120,7 +121,7 @@ Home、Profile、Repository、Notifications、Issue 详情与全局 Issues/PR �
 | 路由 | 适用性 | 刷新范围与边界 |
 | --- | --- | --- |
 | `Route::Home` | 适用（需有效账户会话） | 同步重验证 Home 工作项列与 Feed 列，保留屏上内容、滚动与选择；Feed 处于 `X-Poll-Interval` 冷却期时不违背冷却，仍允许 Home 列刷新 |
-| `Route::Profile` / `Route::UserProfile` | 适用（需有效账户会话） | 同步重验证 Basic、Pinned/Popular 仓库、Contributions 与 README 四个分区，保留屏上内容与阅读器；瞬态 Basic 错误原地报在 Basic 分区，不拆毁兄弟分区 |
+| `Route::Profile` / `Route::UserProfile` | 适用（需有效账户会话） | 同步重验证 Basic、Pinned/Popular 仓库、Contributions 与 README 四个分区，保留屏上内容与阅读器；瞬态 Basic 错误原地报在 Basic 分区。选中 Repositories 时也刷新该列表，成功后替换首屏并保留筛选值 |
 | `Route::Repository` | 适用（需有效活动会话） | 复用 `refresh_repository` 重验证仓库摘要、分支列表、当前分支固定快照/已展开目录/当前正文、overview 四组与 OPEN Issues/PR 计数；不遍历未展开目录，不触发任何写操作；通过 `Work` 在途计数与 `extras.has_in_flight()` 跨阶段追踪直到全部收尾 |
 | `Route::Notifications` | 适用（需有效会话且不在冷却期） | 触发收件箱刷新，保留现有行与在途条目动作；服务端 `X-Poll-Interval` / 限流冷却期间禁用并提示冷却 |
 | `Route::Issues` / `Route::PullRequests` | 适用（需有效账户会话） | 触发当前筛选的替换刷新，保留旧快照直到结果返回 |
