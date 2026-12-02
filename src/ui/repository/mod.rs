@@ -4215,16 +4215,14 @@ async fn write_identity(hint: CacheHint, identity: RepositoryIdentity) {
 }
 
 /// A short, human-readable "synced N ago" label for an explicit historical
-/// snapshot. This never presents cached data as freshly verified.
+/// snapshot. This never presents cached data as freshly verified. Near-time copy
+/// stays short, while month/year boundaries and plurals come from the shared
+/// [`crate::ui::relative_time::compact`] formatter instead of a second ladder.
 pub(crate) fn format_sync_age(verified_at_ms: i64) -> String {
     let now = crate::data::reader_image_cache::now_ms();
-    let seconds = ((now - verified_at_ms).max(0) / 1000) as u64;
-    match seconds {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{} min ago", seconds / 60),
-        3600..=86_399 => format!("{} h ago", seconds / 3600),
-        _ => format!("{} d ago", seconds / 86_400),
-    }
+    // A future or malformed stamp must not panic or fabricate a negative age.
+    let seconds = now.saturating_sub(verified_at_ms).max(0) as u128 / 1000;
+    crate::ui::relative_time::compact(seconds)
 }
 
 impl Render for RepositoryPage {

@@ -2610,3 +2610,14 @@ fn tab_boxes_keep_their_geometry_when_the_active_tab_changes_with_bundled_fonts(
     let code_again = all_tab_bounds(cx);
     assert_tabs_kept_their_boxes(&inactive_state, &code_again);
 }
+
+#[test]
+fn cached_sync_age_uses_the_shared_month_year_copy_and_clamps_future_stamps() {
+    let now = crate::data::reader_image_cache::now_ms();
+    let days = |days: i64| days * 24 * 60 * 60 * 1000;
+    assert_eq!(super::format_sync_age(now - days(29)), "29 d ago");
+    assert_eq!(super::format_sync_age(now - days(102)), "3 months ago");
+    assert_eq!(super::format_sync_age(now - days(365)), "1 year ago");
+    // A clock-skewed future stamp keeps the accepted near-time label instead of panicking.
+    assert_eq!(super::format_sync_age(now + 60_000), "just now");
+}

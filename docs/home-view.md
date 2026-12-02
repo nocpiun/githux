@@ -149,7 +149,8 @@ host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签
 
 ## 相对时间与刷新生命周期
 
-- `time.rs` 无新增依赖，校验 RFC3339 日期、闰年、UTC/显式 offset、小数秒；以 UTC elapsed time 格式化 Just now、1 minute、N minutes、1 hour、Yesterday、N days。无效/缺失为 Time unavailable，未来为 In the future，不显示负值。原始时间保留 tooltip。
+- 共享 `src/ui/relative_time.rs` 无新增依赖，校验 RFC3339 日期、闰年、UTC/显式 offset、小数秒；以 UTC elapsed time 格式化 Just now、N minutes、N hours、Yesterday、N days、N months、N years。`relative`、`relative_days`、`snapshot_time` 与缓存来源的紧凑标签（`compact`，保留 just now/min/h/d 近时缩写）共用同一个 `age` 选择：30 天进入月、365 天进入年，月数封顶 11，因此不会出现 0 months 或 12 months；单复数由同一套 `quantity` 生成。无效/缺失为 Time unavailable，未来为 In the future，不显示负值。原始时间保留 tooltip。
+- 覆盖路径：Home/Feed、Notifications、全局与仓库 Issue/PR 行、Issue/PR 详情与时间线、Releases、Profile provenance、仓库/缓存 `Cached · …` 标签、账户侧栏同步行。commit history 的日期分组与绝对日期仍是绝对语义，不经过该 formatter。
 - 默认使用 `SystemTime::now()`；`set_now(Some(instant), cx)` 注入固定时间，None 恢复实际时间。每个视图只有一个 30 秒任务，不按行建 timer，不请求网络。
 - `set_active(false, cx)` 供保留页面的宿主在切 Tab 时调用；窗口失活/隐藏、view dispose、退出 rendered tree 都停止 timer 并清理 motion。重显时由真实 render 恢复；window observers 只取消，不为已卸载的保留实体启动任务。固定 clock 不创建 timer。
 - 刷新为 Ely `IconButton(RotateCw)`，busy 在同一固定方槽显示 Ely 动画 `Spinner`，没有独立 Refreshing 文本。Tooltip/accessibility label 保留；Loading/refreshing/cooldown 继续禁止重复动作。
