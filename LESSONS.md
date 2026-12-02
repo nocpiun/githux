@@ -268,9 +268,9 @@
 - **证据** 2026-12-02 `reading-component-consistency` 把 Profile 条改为 `content_tabs::render`，删除本地固定宽度、居中与 hover 背景；随后把窄态 Settings 逐项重复的 padding/图标/hover/focus 定义也收敛到同一 `content_tabs::draw_tab`，只保留它自己的横滚、键盘 reveal 与 `shrinkable: false`。回归 `profile_tabs_share_hover_focus_and_the_animated_band` 断言 pointer hover 不在 tab 盒上画背景、键盘 focus 填充 tab 自身盒、共享 accent band 移动/变宽；`narrow_tabs_scroll_without_content_overflow_and_keyboard_reveals_last` 加入窄态 hover 无底色断言，并继续验证 End 键揭示最末项。仓库/PR/窄态 Settings 的既有几何与键盘用例保留为同一控件的其他调用点证据。见[开发日志](docs/devlog/2026-12-02-reading-component-consistency.md)与[Settings 共享下划线](docs/settings.md#共享的活动-tab-下划线)。
 - **范围** 页内内容 Tab、设置分类 Tab 等“同一语义、多个入口”的通用控件，以及后续新增同类页面。视觉修复的完成标准包含调用点清单和至少一个能区分旧实现的回归；不要求把语义不同的控件强并为同一个组件。
 
-## L036：增量列表的续读方式按场景选择，不能一刀切成全站滚底加载
+## L036：长列表按阅读方式选用触底续读或页码
 
-- **规则** 去掉普通“Load more”增量按钮后，为每个列表按其阅读场景选择续读方式：需要连续阅读的文件流（如活动、评论、通知这类按时间/内容顺序展开的流）在滚到底时自动续读；需要定位、跳转或回到某页的列表使用有意义的页码导航。仓库 Issue/PR 列表、全局 Issue/PR 列表与 Files changed 保持原页码导航，不改成滚底自动追加。两种方式都必须保留已有内容与可重试错误：续页失败时不清空已显示项，重试继续同一页/同一游标；不要把 Load more 改名成伪装成自动加载的增量按钮。不要据此制定“全站必须无限滚动”或“所有 Load more 一律删除”的强制规则，分页状态机仍由各自任务按上述选择实现。
-- **原因** 负责人在 2026-12-02 明确澄清：并非所有列表都适合触底追加；把单个阅读流的选择推广成全站规则会让需要页码定位的列表失去可直接返回、跳页和确认范围的能力，也会把“去掉按钮”误做成“所有列表都改成无限滚动”。
-- **证据** 2026-12-02 负责人澄清（本任务交接第 5 条修订）。当前代码可核对场景差异：仓库/全局 Issue/PR 列表使用 `src/ui/work_list_pager.rs` 的页码栏，Files changed 使用 `Previous`/`Next` 与页码区间；阅读流已按场景选择滚到底续读——#190（`9ac259a`）覆盖 Profile Repositories、Notifications 与 palette 搜索，#187（`13ded667`）覆盖 Issue/PR 活动与 PR Conversation 评论，#189（`81b8516`）覆盖 Releases，代码中不再有普通 `Load more` 增量按钮。两种方式都不是全站规则。分页实现属于其他执行者任务，本条只记录选择依据与不得推广的边界。
-- **范围** 任何长列表的续读、预加载与分页交互。阅读流的具体可见加载态、失败保留和空页语义仍按各主题文档；本条不替代缓存、取消与旧响应保护规则，也不授权在本任务中改动分页实现。
+- **规则** 连续阅读活动、评论或通知时，滚到列表末尾自动追加。需要定位、跳转或返回某页时，保留上一页、下一页和页码。普通续页不使用 `Load more` 按钮。续页失败应保留已有内容，重试同一页或游标。
+- **原因** 用户在时间线上关心下一条内容，在可定位的结果列表中关心当前页和返回位置。两种任务需要不同的导航。
+- **证据** 仓库与全局 Issue/PR 列表使用 `src/ui/work_list_pager.rs`，Files changed 保留页码。Issue/PR 活动、Profile 仓库、通知、远端搜索、提交历史与 Releases 滚到末尾续读。Release 的 Show all assets 在本地展开已获取的附件。[Windows 复查路径](docs/devlog/2026-12-02-reading-ui-follow-up.md)
+- **范围** 设计和审查长列表时，按正常入口核对分页、焦点、已有内容和错误重试。
