@@ -11,6 +11,8 @@
 // it is compiled only through this development-only assembly.
 #![allow(dead_code, unused_imports)]
 
+#[path = "../ui/avatar.rs"]
+pub mod avatar;
 #[path = "../ui/badge.rs"]
 pub mod badge;
 #[path = "../ui/compact_status.rs"]
