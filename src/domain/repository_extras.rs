@@ -99,7 +99,7 @@ impl Release {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|asset| serde::Deserialize::deserialize(asset).ok())
+            .filter_map(ReleaseAsset::from_json)
     }
 
     pub(crate) fn from_json(raw: serde_json::Value) -> Result<Self, RepositoryExtrasError> {
@@ -137,13 +137,34 @@ impl Release {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug)]
 pub struct ReleaseAsset<'a> {
     pub id: u64,
     pub name: &'a str,
-    pub size: u64,
-    pub state: &'a str,
+    pub size: Option<u64>,
+    pub state: Option<&'a str>,
     pub browser_download_url: Option<&'a str>,
+    pub digest: Option<&'a str>,
+    pub download_count: Option<u64>,
+    pub created_at: Option<&'a str>,
+    pub updated_at: Option<&'a str>,
+}
+
+impl<'a> ReleaseAsset<'a> {
+    fn from_json(value: &'a serde_json::Value) -> Option<Self> {
+        let text = |field: &str| value[field].as_str().filter(|text| !text.trim().is_empty());
+        Some(Self {
+            id: value["id"].as_u64()?,
+            name: text("name")?,
+            size: value["size"].as_u64(),
+            state: text("state"),
+            browser_download_url: text("browser_download_url"),
+            digest: text("digest"),
+            download_count: value["download_count"].as_u64(),
+            created_at: text("created_at"),
+            updated_at: text("updated_at"),
+        })
+    }
 }
 
 /// One list page and GitHub's validated next page number, if available.
