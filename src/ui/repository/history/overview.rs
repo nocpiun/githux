@@ -24,21 +24,21 @@ impl CommitOverview {
 
     fn summary(&self) -> CommitSummary {
         if let Some((page, cached)) = &self.value {
-            if page.total_count == Some(0) {
-                return CommitSummary::Empty { cached: *cached };
-            }
-            if let (Some(count), Some(tip)) = (page.total_count, page.entries.first()) {
+            if let Some(tip) = page.entries.first() {
                 return CommitSummary::Tip {
-                    count,
+                    count: page.total_count.filter(|count| *count > 0),
                     subject: tip.subject().to_string(),
-                    short_sha: tip.sha[..7].to_string(),
                     cached: *cached,
                 };
             }
-            return CommitSummary::Unavailable;
+            return if page.total_count == Some(0) {
+                CommitSummary::Empty { cached: *cached }
+            } else {
+                CommitSummary::Unknown
+            };
         }
         if self.failed {
-            CommitSummary::Unavailable
+            CommitSummary::Failed
         } else {
             CommitSummary::Loading
         }

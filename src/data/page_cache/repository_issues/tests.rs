@@ -31,7 +31,11 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
     let cancel = CancellationToken::default();
     let filter = IssueFilter::Open;
     let generation = new_collection_generation();
-    fixture.enqueue(&issue_page(42, Some("page:2"))).await;
+    let mut response =
+        serde_json::from_str::<serde_json::Value>(&issue_page(42, Some("page:2"))).unwrap();
+    response["data"]["repository"]["issues"]["nodes"][0]["issueType"] =
+        json!({"name":"Feature", "color":"BLUE"});
+    fixture.enqueue(&response.to_string()).await;
     let first_page = cached
         .repository_issues_online(&first, filter, None, generation, cancel.clone())
         .await
@@ -78,6 +82,11 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
             .collect::<Vec<_>>(),
         [42, 29]
     );
+    assert_eq!(offline[0].rows[0].issue_type, first_page.rows[0].issue_type);
+    let issue_type = offline[0].rows[0].issue_type.as_ref().unwrap();
+    assert_eq!(issue_type.name, "Feature");
+    assert_eq!(issue_type.color, Some("0969da"));
+    assert_eq!(offline[1].rows[0].issue_type, None);
     assert!(offline[1].next.is_some());
     for (repository, filter) in [(&second, filter), (&first, IssueFilter::Closed)] {
         assert!(
@@ -244,9 +253,68 @@ async fn repository_issue_cache_replays_the_previous_graphql_projection() {
     let item = &pages[0].rows[0];
     assert_eq!(item.number, 42);
     assert_eq!(item.metadata, Default::default());
+    assert_eq!(item.issue_type, None);
     assert_eq!(
         fixture.mock.recorded_requests().await.len() - initial_requests,
         1
+    );
+}
+
+#[tokio::test]
+async fn repository_issue_cache_replays_an_active_snapshot_from_before_issue_types() {
+    let fixture = Fixture::new().await;
+    let (_temp, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = repository(12, "first");
+    let filter = IssueFilter::Active;
+    let cancel = CancellationToken::default();
+    let initial_requests = fixture.mock.recorded_requests().await.len();
+    fixture
+        .enqueue(
+            r#"{"data":{"repository":{"fullDatabaseId":"12"},"activeIssues":{
+        "issueCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},
+        "nodes":[{"number":42,"title":"Active snapshot","state":"OPEN",
+            "status":{"id":"IS_1","name":"Todo","category":{"key":"planned"}}}]
+    }}}"#,
+        )
+        .await;
+    let request_cancel = cancel.clone();
+    let identity = &repository;
+    cached
+        .read(
+            PageReadMode::Online,
+            Some(repository.id()),
+            "repository-issues",
+            json!(["octo", "first", "active"]),
+            cancel.clone(),
+            |session| async move {
+                session
+                    .replay_previous_repository_issues(identity, filter, None, request_cancel)
+                    .await
+            },
+            |_| crate::domain::cache::CacheCompleteness::Complete,
+            None,
+        )
+        .await
+        .unwrap();
+    let (pages, _) = cached
+        .repository_issues_restore(&repository, filter, cancel)
+        .await
+        .unwrap();
+    let row = &pages[0].rows[0];
+    assert_eq!(row.number, 42);
+    assert_eq!(row.status.as_ref().unwrap().name, "Todo");
+    assert_eq!(row.issue_type, None);
+    let requests = fixture.mock.recorded_requests().await;
+    assert_eq!(requests.len() - initial_requests, 1);
+    assert!(
+        !requests
+            .last()
+            .unwrap()
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("issueType")
     );
 }
 
@@ -256,7 +324,15 @@ async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
     let (_temp, store) = temp();
     let cached = fixture.cached(&store);
     let first = repository(12, "first");
-    fixture.enqueue(r#"[{"number":42,"title":"Old snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z"}]"#).await;
+    fixture
+        .enqueue(
+            r#"[
+        {"number":42,"title":"Old snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z"},
+        {"number":41,"title":"Typed snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z",
+         "type":{"name":"Bug","color":"red"}}
+    ]"#,
+        )
+        .await;
     let cancel = CancellationToken::default();
     let request_cancel = cancel.clone();
     let repository = &first;
@@ -290,5 +366,9 @@ async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
         .unwrap();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].rows[0].title, "Old snapshot");
+    assert_eq!(pages[0].rows[0].issue_type, None);
+    let issue_type = pages[0].rows[1].issue_type.as_ref().unwrap();
+    assert_eq!(issue_type.name, "Bug");
+    assert_eq!(issue_type.color, Some("cf222e"));
     assert_eq!(pages[0].total_count, None);
 }
