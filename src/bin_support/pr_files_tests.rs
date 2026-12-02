@@ -225,12 +225,21 @@ fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppCont
     let assert_seam = |cx: &mut gpui::VisualTestContext| {
         let tree = cx.debug_bounds("pr-files-navigator").unwrap();
         let sash = cx.debug_bounds("pr-files-sash").unwrap();
+        let indicator = cx.debug_bounds("pr-files-sash-indicator").unwrap();
         let diff = cx.debug_bounds("pr-diff-viewport").unwrap();
         let row = cx.debug_bounds("pr-diff-row-0").unwrap();
         let file_header = cx.debug_bounds("pr-diff-file-header").unwrap();
         let filter = cx.debug_bounds("pr-files-filter").unwrap();
-        assert_eq!(sash.size.width, px(5.));
-        assert_eq!(tree.right(), sash.left());
+        assert_eq!(
+            sash.size.width,
+            px(crate::ui::geometry::SIDEBAR_RESIZE_HIT_WIDTH)
+        );
+        assert_eq!(
+            indicator.size.width,
+            px(crate::ui::geometry::SIDEBAR_SASH_WIDTH)
+        );
+        assert_eq!(sash.center().x, tree.right());
+        assert_eq!(indicator.center().x, sash.center().x);
         assert_eq!(tree.right(), diff.left());
         assert_eq!(diff.left(), row.left());
         assert_eq!(diff.left(), file_header.left());
@@ -238,6 +247,33 @@ fn files_changed_navigates_filters_and_copies_rendered_code(cx: &mut TestAppCont
         sash.center()
     };
     let sash = assert_seam(cx);
+    // Resting sash indicator is invisible, hovering fades it in, and leaving hides it again.
+    cx.update(|_, cx| {
+        cx.update_global::<ely_core::theme::Theme, _>(|theme, _| {
+            theme.reduced_motion = true;
+        });
+    });
+    assert_eq!(
+        view.read_with(cx, |view, _| view.navigator.sash_opacity()),
+        0.0
+    );
+    cx.simulate_mouse_move(sash, None, gpui::Modifiers::none());
+    paint(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.navigator.sash_opacity()),
+        1.0
+    );
+    cx.simulate_mouse_move(
+        sash + gpui::point(px(80.), px(0.)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    paint(cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.navigator.sash_opacity()),
+        0.0
+    );
+
     let before = cx.debug_bounds("pr-files-navigator").unwrap().size.width;
     let after = sash + gpui::point(px(65.), px(0.));
     cx.simulate_mouse_down(sash, gpui::MouseButton::Left, gpui::Modifiers::none());

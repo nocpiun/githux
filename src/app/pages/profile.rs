@@ -36,6 +36,9 @@ use crate::workspace::{Route, TabId};
 
 use super::{NavigationSink, PageAvatars, PageNavigation};
 
+mod owned_repositories;
+use owned_repositories::OwnedRepositories;
+
 /// The last rolling inclusive UTC year. GitHub accepts at most 366 days between endpoints; a
 /// leap-year interval therefore moves the start forward one day instead of requesting an invalid
 /// 367-day inclusive range.
@@ -193,8 +196,9 @@ pub struct ProfilePage {
     generation: u64,
     requests: [u64; 4],
     work: [Option<Work>; 4],
+    owned_repositories: OwnedRepositories,
     cache_monitor: Option<Work>,
-    authorizations: Arc<Mutex<[Option<CacheAuthorization>; 4]>>,
+    authorizations: Arc<Mutex<[Option<CacheAuthorization>; 5]>>,
     inbox: Arc<Mutex<VecDeque<Reply>>>,
     /// Generation-tagged invalidation produced by a monitor. An older monitor may still be in
     /// the middle of an iteration when its binding was replaced; its verdict must never be
@@ -243,8 +247,9 @@ impl ProfilePage {
             generation: 0,
             requests: [0; 4],
             work: [None, None, None, None],
+            owned_repositories: OwnedRepositories::default(),
             cache_monitor: None,
-            authorizations: Arc::new(Mutex::new([None, None, None, None])),
+            authorizations: Arc::new(Mutex::new([None, None, None, None, None])),
             inbox: Arc::new(Mutex::new(VecDeque::new())),
             cache_invalidated: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             alive: Arc::new(alive),
@@ -286,7 +291,7 @@ impl ProfilePage {
         if !self.has_current_session() {
             return crate::ui::shell_refresh::RefreshState::disabled("Sign in to refresh Profile");
         }
-        if self.work.iter().any(Option::is_some) {
+        if self.work.iter().any(Option::is_some) || self.owned_repositories.loading() {
             return crate::ui::shell_refresh::RefreshState::refreshing("Refreshing Profile");
         }
         crate::ui::shell_refresh::RefreshState::ready("Refresh Profile")
@@ -303,6 +308,9 @@ impl ProfilePage {
         self.unavailable = None;
         if let Some(view) = &self.view {
             let has_basic = matches!(view.read(cx).basic(), SectionState::Ready(_));
+            if view.read(cx).showing_owned_repositories() {
+                self.start_owned_repositories(false, cx);
+            }
             self.pending_readme_refresh = !has_basic;
             self.start(Section::Basic, cx);
             self.start(Section::Repositories, cx);
@@ -315,7 +323,7 @@ impl ProfilePage {
             self.start(Section::Basic, cx);
         }
         cx.notify();
-        self.work.iter().any(Option::is_some)
+        self.work.iter().any(Option::is_some) || self.owned_repositories.loading()
     }
 
     pub fn rebind(&mut self, services: Option<AccountServices>, cx: &mut Context<Self>) {
@@ -332,7 +340,6 @@ impl ProfilePage {
         self.pending_readme_refresh = false;
         self.cache_invalidated
             .store(u64::MAX, std::sync::atomic::Ordering::Release);
-        *self.authorizations.lock().expect("profile authorizations") = [None, None, None, None];
         self._avatars_changed = None;
         self.view = None;
         self._changed = None;
@@ -529,6 +536,11 @@ impl ProfilePage {
         if self.request.as_ref() != Some(&action.request) {
             return;
         }
+        if let ProfileActionKind::OpenOwnedRepository(repository) = &action.kind
+            && !self.accepts_owned_repository(repository, cx)
+        {
+            return;
+        }
         match action.kind {
             ProfileActionKind::Profile => {
                 let active = self
@@ -541,7 +553,8 @@ impl ProfilePage {
                     cx,
                 );
             }
-            ProfileActionKind::Repository(repository) => {
+            ProfileActionKind::Repository(repository)
+            | ProfileActionKind::OpenOwnedRepository(repository) => {
                 if let Some((owner, name)) = repository.name_with_owner.split_once('/') {
                     (self.navigation)(
                         PageNavigation::Open(Route::Repository {
@@ -591,6 +604,9 @@ impl ProfilePage {
             ProfileActionKind::RetryReadme => {
                 self.retry_section(Section::Readme, window, cx);
             }
+            ProfileActionKind::ShowOwnedRepositories => self.show_owned_repositories(cx),
+            ProfileActionKind::LoadMoreOwnedRepositories => self.start_owned_repositories(true, cx),
+            ProfileActionKind::RefreshOwnedRepositories => self.start_owned_repositories(false, cx),
         }
     }
 
@@ -948,6 +964,7 @@ impl ProfilePage {
         for reply in replies {
             self.apply(reply, window, cx);
         }
+        self.drain_owned_repositories(cx);
     }
 
     fn check_authorization(&mut self, cx: &mut Context<Self>) -> bool {
@@ -979,7 +996,7 @@ impl ProfilePage {
             // account session is still valid (explicit repository revocation does not advance the
             // auth epoch). The verdict comes from the background monitor, so this foreground tick
             // performs no store access at all.
-            if invalidated || binding_lost {
+            if invalidated || binding_lost || !self.owned_repository_authorization_current() {
                 if let Some(monitor) = self.cache_monitor.take() {
                     monitor.source.cancel();
                 }
@@ -1010,7 +1027,9 @@ impl ProfilePage {
         if let Some(monitor) = self.cache_monitor.take() {
             monitor.source.cancel();
         }
-        *self.authorizations.lock().expect("profile authorizations") = [None, None, None, None];
+        self.owned_repositories.reset();
+        *self.authorizations.lock().expect("profile authorizations") =
+            [None, None, None, None, None];
         // Cancelling a token cannot stop a reply that a worker already finished and enqueued.
         // Advancing the page generation and clearing the per-section request ids makes every
         // outstanding reply fail `accepts()`, so a stale sibling reply cannot retire — and cancel —
@@ -1366,7 +1385,7 @@ impl ProfilePage {
                 if mounted {
                     auths[Section::Basic.index()] = authorization;
                 } else {
-                    *auths = [authorization, None, None, None];
+                    *auths = [authorization, None, None, None, None];
                 }
                 drop(auths);
                 // Server id/login are authoritative. An earlier login-only action is never used as
@@ -1380,6 +1399,7 @@ impl ProfilePage {
                     self.login = basic.login.clone();
                 }
                 if !mounted {
+                    self.owned_repositories.reset();
                     self.create_view(&basic, &reply.context, window, cx);
                 }
                 let request = self.request.clone().expect("view request");
@@ -1390,6 +1410,7 @@ impl ProfilePage {
                     });
                     self.sync_avatar(basic.clone(), cx);
                 }
+                self.update_owned_repository_login(&basic.login, cx);
                 if changed_login {
                     // The README comes from the public repository whose name is the profile login, so
                     // a canonical rename changes which repository that is. A cached Basic may
@@ -1455,6 +1476,7 @@ impl ProfilePage {
                         view.update_basic(&request, SectionState::Error(error), cx);
                     });
                 } else {
+                    self.clear_owned_repositories();
                     self.view = None;
                     self.request = None;
                     self.unavailable = Some(error);
@@ -1527,7 +1549,9 @@ impl ProfilePage {
         if let Some(monitor) = self.cache_monitor.take() {
             monitor.source.cancel();
         }
-        *self.authorizations.lock().expect("profile authorizations") = [None, None, None, None];
+        self.owned_repositories.reset();
+        *self.authorizations.lock().expect("profile authorizations") =
+            [None, None, None, None, None];
         self.inbox.lock().expect("profile inbox").clear();
         self.session = None;
         self.cached_session = None;
@@ -2327,6 +2351,9 @@ fn repository_error(error: RepositoryError) -> PresentationError {
 impl Render for ProfilePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(view) = self.view.clone() {
+            if !self.owned_repository_authorization_current() {
+                return self.error_placeholder(&PresentationError::Forbidden, cx);
+            }
             return view.into_any_element();
         }
         if let Some(error) = &self.unavailable {
@@ -2530,6 +2557,8 @@ mod tests {
         calendar_partial: AtomicBool,
         calendar_fail: AtomicBool,
         pinned_fail: AtomicBool,
+        owned_next_fails: AtomicBool,
+        owned_empty: AtomicBool,
         user_id: Mutex<u64>,
         user_login: Mutex<String>,
         reads: Mutex<Vec<String>>,
@@ -2558,6 +2587,8 @@ mod tests {
                 calendar_partial: AtomicBool::new(false),
                 calendar_fail: AtomicBool::new(false),
                 pinned_fail: AtomicBool::new(false),
+                owned_next_fails: AtomicBool::new(false),
+                owned_empty: AtomicBool::new(false),
                 user_id: Mutex::new(1),
                 user_login: Mutex::new("alice".into()),
                 reads: Mutex::new(Vec::new()),
@@ -2671,7 +2702,9 @@ mod tests {
             Box::pin(async move {
                 let url = request.url.clone();
                 self.reads.lock().unwrap().push(url.clone());
-                let exempt = url.ends_with("/user") || url.contains("/user/repos");
+                let owned = url.contains("per_page=30") && url.contains("/repos?");
+                let sidebar = !owned && url.contains("/user/repos");
+                let exempt = url.ends_with("/user") || sidebar;
                 let hold_all = !exempt && self.held.load(Ordering::SeqCst);
                 let hold_siblings = !exempt
                     && self.hold_siblings.load(Ordering::SeqCst)
@@ -2687,13 +2720,16 @@ mod tests {
                     let login = self.user_login.lock().unwrap().clone();
                     return Ok(json(200, serde_json::json!({"id": id, "login": login})));
                 }
-                if url.contains("/user/repos") {
+                if sidebar {
                     return Ok(json(200, serde_json::json!([])));
                 }
                 if self.offline.load(Ordering::SeqCst) {
                     return Err(TransportError::Network {
                         message: "simulated offline".into(),
                     });
+                }
+                if owned {
+                    return Ok(self.owned_fixture_page(&url));
                 }
                 let lower = url.to_ascii_lowercase();
                 if lower.ends_with("/users/alice") {
@@ -4268,7 +4304,8 @@ mod tests {
                     })
             })
         });
-        // Every section that was read online — including Basic — carries the authorization it was read under.
+        // Every section read online, including Basic, carries its original authorization.
+        // The Repositories content tab has yet to be selected.
         let authorized = harness.page.read_with(cx, |page, _| {
             page.authorizations
                 .lock()
@@ -4280,7 +4317,13 @@ mod tests {
         });
         assert_eq!(
             authorized,
-            vec![(0, true), (1, true), (2, true), (3, true)],
+            vec![
+                (0, true),
+                (1, true),
+                (2, true),
+                (3, true),
+                (super::owned_repositories::AUTHORIZATION_INDEX, false),
+            ],
             "online results keep their authorization: {authorized:?}"
         );
 
@@ -4729,5 +4772,6 @@ mod tests {
             assert!(ContributionRange::new(range.from(), range.to()).is_ok());
         }
     }
+    mod owned_repositories;
     include!("profile_acceptance_tests.rs");
 }

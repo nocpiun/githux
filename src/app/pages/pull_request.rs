@@ -532,7 +532,7 @@ impl PullRequestPage {
                             .rounded(radius_sm)
                             .bg(colors.hover)
                             .text_color(colors.fg_muted)
-                            .child(base_label),
+                            .child(crate::ui::script_runs::styled_code(base_label, [])),
                     )
                     .child("←")
                     .child(
@@ -544,7 +544,7 @@ impl PullRequestPage {
                             .rounded(radius_sm)
                             .bg(colors.hover)
                             .text_color(colors.fg_muted)
-                            .child(head_label),
+                            .child(crate::ui::script_runs::styled_code(head_label, [])),
                     )
                     .children(source_notice.map(|status| {
                         div()

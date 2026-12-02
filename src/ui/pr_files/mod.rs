@@ -241,6 +241,31 @@ impl FilesView {
     fn file(&self) -> Option<&File> {
         self.page.as_ref()?.files.get(self.selected)
     }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn load_test_files(&mut self, files: Vec<File>, cx: &mut Context<Self>) {
+        self.active = true;
+        self.page = Some(Page {
+            number: 1,
+            files,
+            end: crate::github::pr_files::PageEnd::Complete,
+        });
+        self.reset_selection(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn select_all_for_test(&mut self) {
+        self.select_all();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn selected_text_for_test(&self) -> Option<String> {
+        self.selected_text()
+    }
 }
 
 impl Drop for FilesView {
@@ -303,6 +328,13 @@ impl Render for FilesView {
                 let motion = self.diff_motion.clone();
                 self.diff_bars.settle(&motion, now_ms, reduced);
             }
+        }
+        if self.navigator.sash_dragging && !cx.has_active_drag() {
+            let hovered = self
+                .navigator
+                .sash_bounds
+                .is_some_and(|band| band.contains(&window.mouse_position()));
+            self.navigator.end_sash_drag(hovered, now_ms, reduced);
         }
         // Advance both scrollbar fades unconditionally so hidden panes, empty
         // filter states, or unavailable patches never strand `is_animating()`.
@@ -546,6 +578,28 @@ impl Render for FilesView {
             .flex()
             .relative()
             .overflow_hidden()
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
+                    let now = view.now_ms();
+                    let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                    let hovered = view
+                        .navigator
+                        .sash_bounds
+                        .is_some_and(|band| band.contains(&event.position));
+                    view.navigator.end_sash_drag(hovered, now, reduced);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    let now = view.now_ms();
+                    let reduced = cx.reduce_motion() || cx.theme().reduced_motion;
+                    view.navigator.end_sash_drag(false, now, reduced);
+                    cx.notify();
+                }),
+            )
             .when(stacked, |el| el.flex_col());
         if pane_visible {
             let navigator = self.navigator(navigator_width, window, cx);
@@ -575,11 +629,8 @@ impl Render for FilesView {
                     .flex_none()
                     .overflow_hidden()
                     .bg(colors.surface)
-                    // While the sash is gone during a closing move, the pane's own edge keeps
-                    // the same hairline between the tree and the diff.
-                    .when(!self.navigator.shown, |el| {
-                        el.border_r_1().border_color(colors.border)
-                    })
+                    .border_r_1()
+                    .border_color(colors.border)
                     .child(navigator.w(navigator_width).h_full());
                 body = body.child(pane);
             }

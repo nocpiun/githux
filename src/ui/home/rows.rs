@@ -328,6 +328,7 @@ pub(super) fn home_row(
             selectors,
             metadata: &item.metadata,
             on_author,
+            state_metadata: work_item_row::StateMetadata::Label,
             status: status.clone(),
             number: item.number,
             title: title_label,

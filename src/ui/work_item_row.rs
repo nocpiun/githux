@@ -21,7 +21,7 @@ use super::{
 use crate::domain::{
     issue_detail::{IssueState, IssueStateReason, PlanningStatus},
     pr_conversation::State as PullState,
-    work_item::RowMetadata,
+    work_item::{IssueType, RowMetadata},
 };
 
 /// The single row height both lists reserve in their virtual list state.
@@ -126,9 +126,15 @@ pub(crate) enum RepositoryLink {
     },
 }
 
+pub(crate) enum StateMetadata<'a> {
+    Label,
+    IssueType(Option<&'a IssueType>),
+}
+
 pub(crate) struct Row<'a> {
     pub selectors: Selectors,
     pub status: StateChipSpec,
+    pub state_metadata: StateMetadata<'a>,
     pub metadata: &'a RowMetadata,
     pub on_author: Option<RowAction>,
     pub number: u64,
@@ -252,7 +258,12 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
     let tiny = theme.text_size(TextSize::Xs);
     let mono = theme.mono_family.clone();
     let body = theme.text_size(TextSize::Base);
-    let icon = row.status.glyph(IconSize::Sm, &colors);
+    let issue_list = matches!(row.state_metadata, StateMetadata::IssueType(_));
+    let icon = if issue_list {
+        work_item_visuals::render_issue_list_glyph(&row.status, cx)
+    } else {
+        row.status.glyph(IconSize::Sm, &colors)
+    };
     let primary = row.on_title_click.clone();
     let selectors = row.selectors.clone();
 
@@ -413,17 +424,26 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
             metadata = metadata.child(repo_cell);
         }
     }
-    metadata = metadata.child(
-        div()
-            .id(format!("{}-status", selectors.row))
-            .flex_none()
-            .aria_label(row.status.aria_label)
-            .debug_selector({
-                let debug = format!("{}-state", selectors.row);
-                move || debug.clone()
-            })
-            .child(row.status.label),
-    );
+    metadata = match row.state_metadata {
+        StateMetadata::IssueType(issue_type) => metadata.children(issue_type.map(|issue_type| {
+            work_item_visuals::render_issue_type_chip(
+                format!("{}-type", selectors.row),
+                issue_type,
+                cx,
+            )
+        })),
+        StateMetadata::Label => metadata.child(
+            div()
+                .id(format!("{}-status", selectors.row))
+                .flex_none()
+                .aria_label(row.status.aria_label.clone())
+                .debug_selector({
+                    let debug = format!("{}-state", selectors.row);
+                    move || debug.clone()
+                })
+                .child(row.status.label.clone()),
+        ),
+    };
     if let Some(login) = row.metadata.author_login() {
         let id = format!("{}-author", selectors.row);
         let author = if let Some(action) = row.on_author {
@@ -502,6 +522,12 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
                 .flex()
                 .items_center()
                 .child(icon);
+            if issue_list {
+                icon_slot = icon_slot.tooltip(text_tooltip(
+                    row.status.label.to_string(),
+                    format!("{}-status-tooltip", selectors.row),
+                ));
+            }
             if let Some(debug) = selectors.icon.clone() {
                 icon_slot = icon_slot.debug_selector(move || debug);
             }

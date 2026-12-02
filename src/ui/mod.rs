@@ -2839,9 +2839,12 @@ impl Shell {
             .min_w_0()
             .min_h_0()
             // The island's own corner; the inset keeps it clear of the window's edge.
+            // Keep the 1px layout border in `surface` here and let `rounded_island` paint the
+            // visible border ring once after corner clipping, avoiding double-blended border
+            // anti-aliasing at fractional DPI scales.
             .rounded(px(geometry::ISLAND_RADIUS))
             .border_1()
-            .border_color(border)
+            .border_color(surface)
             .bg(surface)
             .text_color(fg)
             .overflow_hidden()

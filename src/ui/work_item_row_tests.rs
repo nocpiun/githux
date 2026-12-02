@@ -30,6 +30,7 @@ impl Render for ListRow {
                         owner: None,
                         updated: None,
                     },
+                    state_metadata: StateMetadata::Label,
                     status: self.glyph.status("open", false, None),
                     metadata: &RowMetadata::default(),
                     on_author: None,

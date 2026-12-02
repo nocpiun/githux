@@ -701,7 +701,7 @@ impl Render for ConversationView {
                         .px(px(PAGE_GUTTER + 8.0))
                         .pb(px(PAGE_BOTTOM + 24.0))
                         .min_w_0()
-                        .child(self.render_comments(cx)),
+                        .child(self.render_comments(summary, cx)),
                 )
                 .into_any_element()
         } else {

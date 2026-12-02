@@ -486,7 +486,8 @@ fn runs(
         }
         runs.push(run);
     }
-    runs
+    let ui = crate::ui::script_runs::ui_family();
+    crate::ui::script_runs::split_mono_runs(&inline.text, runs, mono, &ui)
 }
 
 /// How far a row of `width` shifts inside a `box_width` box.
@@ -573,6 +574,8 @@ impl Paragraph {
                     .w(bounds.size.width)
                     .h(bounds.size.height)
                     .rounded_sm()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .focus_visible(move |style| style.border_1().border_color(focus))
                     .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                         if !event.is_held

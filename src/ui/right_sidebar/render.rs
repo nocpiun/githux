@@ -512,8 +512,9 @@ impl crate::ui::Shell {
             .child(tree_viewport)
             .into_any_element();
 
-        // Keep the sash centered on the panel's left edge. During opening it needs enough
-        // panel width to fit inside the client area, and during closing it cannot start a drag.
+        // Mirror the left sidebar's sash geometry against the island's right outer edge: the
+        // 8px hit band starts flush with `island.right()` and extends into the gap/panel, and the
+        // painted capsule sits at the band's left edge so left and right sash-to-island gaps match.
         if !self.right_sidebar.open || frame_width < RIGHT_SIDEBAR_RESIZE_HIT_WIDTH / 2.0 {
             self.right_sidebar_resize_band = None;
             return Some((panel, None));
@@ -526,7 +527,9 @@ impl crate::ui::Shell {
             .absolute()
             .top_0()
             .bottom(px(ISLAND_INSET))
-            .right(px(frame_width - RIGHT_SIDEBAR_RESIZE_HIT_WIDTH / 2.0))
+            .right(px(
+                frame_width + ISLAND_INSET - RIGHT_SIDEBAR_RESIZE_HIT_WIDTH
+            ))
             .w(px(RIGHT_SIDEBAR_RESIZE_HIT_WIDTH))
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
@@ -535,9 +538,7 @@ impl crate::ui::Shell {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px((RIGHT_SIDEBAR_RESIZE_HIT_WIDTH
-                        - RIGHT_SIDEBAR_SASH_WIDTH)
-                        / 2.0))
+                    .left_0()
                     .w(px(RIGHT_SIDEBAR_SASH_WIDTH))
                     .rounded(px(RIGHT_SIDEBAR_SASH_WIDTH / 2.0))
                     .bg(colors.fg_muted.opacity(sash_opacity)),
@@ -671,9 +672,11 @@ impl crate::ui::Shell {
             .items_center()
             .gap(px(6.0))
             .h(px(RIGHT_SIDEBAR_ROW_HEIGHT))
-            .pl(px(8.0 + visual.indent))
-            .pr(px(4.0))
+            .pl(px(7.0 + visual.indent))
+            .pr(px(3.0))
             .rounded(visual.radius_md)
+            .border_1()
+            .border_color(gpui::transparent_black())
             .text_size(visual.text_sm)
             .text_color(if active { fg } else { muted })
             .when(active, |row| row.font_weight(FontWeight::MEDIUM))
@@ -693,7 +696,15 @@ impl crate::ui::Shell {
                 }
             })
             .tooltip(ui_tooltip(visual.description))
-            .child(icon)
+            .child(
+                div()
+                    .debug_selector(move || format!("right-tree-tab-icon-{}", id.get()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .child(icon),
+            )
             .child(label_el)
             .child(
                 div()
@@ -791,15 +802,12 @@ impl crate::ui::Shell {
         let group_key = group.key.clone();
         let group_slug = format!("{}/{}", group.key.namespace, group.key.name);
         let group_slug_debug = group_slug.clone();
+        let icon_slug = group_slug.clone();
         let chevron_slug = group_slug.clone();
         let label_text = group.label.clone();
-        let tooltip_text = if group.repo_tab.is_some() {
-            format!("Repository · {}", group.label)
-        } else {
-            group.label.clone()
-        };
+        let tooltip_text = format!("Repository · {}", group.label);
 
-        let chevron = if has_children {
+        let chevron = has_children.then(|| {
             let toggle_key = group_key.clone();
             let toggle_entity = cx.entity();
             let chevron_label = if collapsed {
@@ -847,8 +855,14 @@ impl crate::ui::Shell {
                     .color(muted),
                 )
                 .into_any_element()
+        });
+
+        let (row_gap, row_pl) = if has_children {
+            (px(5.0), px(3.0))
         } else {
-            div().flex_none().size(px(16.0)).into_any_element()
+            // Empty repo leaves omit the disclosure slot and match top-level standalone rows
+            // (such as Settings) so their icons share one vertical axis.
+            (px(6.0), px(7.0))
         };
 
         let key_rows = visible_rows.to_vec();
@@ -879,11 +893,13 @@ impl crate::ui::Shell {
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap(px(5.0))
+                .gap(row_gap)
                 .h(px(RIGHT_SIDEBAR_ROW_HEIGHT))
-                .pl(px(4.0))
-                .pr(px(4.0))
+                .pl(row_pl)
+                .pr(px(3.0))
                 .rounded(radius_md)
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .text_size(text_sm)
                 .text_color(if active { fg } else { muted })
                 .font_weight(FontWeight::MEDIUM)
@@ -903,11 +919,19 @@ impl crate::ui::Shell {
                     }
                 })
                 .tooltip(ui_tooltip(tooltip_text))
-                .child(chevron)
+                .children(chevron)
                 .child(
-                    Icon::new(IconName::Folder)
-                        .size(IconSize::Xs)
-                        .color(if active { fg } else { muted }),
+                    div()
+                        .debug_selector(move || format!("right-tree-group-icon-{icon_slug}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .size(IconSize::Xs)
+                                .color(if active { fg } else { muted }),
+                        ),
                 )
                 .child(div().flex_1().min_w_0().child(Ellipsis::new(label_text)))
                 .child(
@@ -974,7 +998,11 @@ impl crate::ui::Shell {
                 .child(row_body)
                 .into_any_element()
         } else {
-            // Group-only row: no repository tab is open, so clicking the name does not navigate.
+            // Synthetic parent row: no repository tab is open yet, so clicking the row opens (or
+            // focuses) that repository's detail tab in the active workspace while the separate
+            // disclosure button toggles children without navigating.
+            let open_key = group_key.clone();
+            let open_entity = cx.entity();
             let row_body = div()
                 .id(ElementId::Name(
                     format!("right-tree-group-only-{group_slug}").into(),
@@ -986,24 +1014,43 @@ impl crate::ui::Shell {
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap(px(5.0))
+                .gap(row_gap)
                 .h(px(RIGHT_SIDEBAR_ROW_HEIGHT))
-                .pl(px(4.0))
-                .pr(px(4.0))
+                .pl(row_pl)
+                .pr(px(3.0))
                 .rounded(radius_md)
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .text_size(text_sm)
                 .text_color(muted)
                 .font_weight(FontWeight::MEDIUM)
+                .hover(move |style| style.bg(hover).text_color(fg))
+                .active(interaction::pressed_fill(cx))
                 .focus(interaction::focus_ring(cx))
+                .cursor_pointer()
                 .when_some(focus, |row, handle| row.track_focus(&handle))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, window, cx| {
+                    open_entity.update(cx, |shell, cx| {
+                        shell.open_right_tree_repo(open_key.clone(), window, cx);
+                    });
+                })
                 .on_key_down(move |event: &KeyDownEvent, window, cx| {
                     key_entity.update(cx, |shell, cx| {
                         shell.handle_right_tree_key(event, row_idx, &key_rows, window, cx);
                     });
                 })
                 .tooltip(ui_tooltip(tooltip_text))
-                .child(chevron)
-                .child(Icon::new(IconName::Folder).size(IconSize::Xs).color(muted))
+                .children(chevron)
+                .child(
+                    div()
+                        .debug_selector(move || format!("right-tree-group-icon-{icon_slug}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Folder).size(IconSize::Xs).color(muted)),
+                )
                 .child(div().flex_1().min_w_0().child(Ellipsis::new(label_text)))
                 .child(div().flex_none().size(px(TAB_CLOSE_SIZE)));
 
@@ -1016,6 +1063,37 @@ impl crate::ui::Shell {
                 .px(px(RIGHT_SIDEBAR_PADDING))
                 .child(row_body)
                 .into_any_element()
+        }
+    }
+
+    fn open_right_tree_repo(
+        &mut self,
+        key: RepoGroupKey,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let was_focused = self
+            .right_sidebar_row_focus
+            .get(&RowFocusKey::GroupOnly(key.clone()))
+            .is_some_and(|handle| handle.is_focused(window));
+        self.navigate(
+            Route::Repository {
+                namespace: key.namespace.clone(),
+                name: key.name.clone(),
+            },
+            window,
+            cx,
+        );
+        let active_id = self.workspace.active_id();
+        if let Some(handle) = self
+            .right_sidebar_row_focus
+            .remove(&RowFocusKey::GroupOnly(key))
+        {
+            self.right_sidebar_row_focus
+                .insert(RowFocusKey::Tab(active_id), handle.clone());
+            if was_focused {
+                window.focus(&handle, cx);
+            }
         }
     }
 
@@ -1112,15 +1190,9 @@ impl crate::ui::Shell {
                 if let Some(id) = row.tab_id {
                     self.activate_tab(id, window, cx);
                     cx.stop_propagation();
-                } else if let Some(group_key) = &row.group_key
-                    && row.has_children
-                {
-                    let account = self.account_state.active.clone();
-                    self.right_sidebar
-                        .toggle_group_collapsed(&account, group_key.clone());
-                    self.right_sidebar_active.reset();
+                } else if let Some(group_key) = &row.group_key {
+                    self.open_right_tree_repo(group_key.clone(), window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }
             _ => {}

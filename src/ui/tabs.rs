@@ -452,6 +452,8 @@ pub(super) fn toolbar(
         .justify_center()
         .size(side)
         .rounded(radius)
+        .border_1()
+        .border_color(transparent_black())
         .cursor_pointer()
         .when(right_sidebar_open, |button| button.bg(toggle_active))
         .when(!right_sidebar_open, |button| {

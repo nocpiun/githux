@@ -124,6 +124,81 @@ pub(crate) fn render_progress_ring(quarters: u8, size: IconSize, color: Hsla) ->
     .into_any_element()
 }
 
+fn issue_circle(path: &mut PathBuilder, center: gpui::Point<gpui::Pixels>, radius: gpui::Pixels) {
+    let top = point(center.x, center.y - radius);
+    let bottom = point(center.x, center.y + radius);
+    let radii = point(radius, radius);
+    path.move_to(top);
+    path.arc_to(radii, px(0.0), false, true, bottom);
+    path.arc_to(radii, px(0.0), false, true, top);
+    path.close();
+}
+
+/// Draw repository Issue symbols on one 16px grid with a consistent outline and optical center.
+pub(crate) fn render_issue_list_glyph(spec: &StateChipSpec, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let visual = spec.visual;
+    if !matches!(
+        visual,
+        StateVisual::Open | StateVisual::Completed | StateVisual::NotPlanned
+    ) && spec.icon != IconName::CircleX
+    {
+        return spec.glyph(IconSize::Sm, &theme.colors);
+    }
+    let ink = state_ink(visual, &theme.colors);
+    let quarters = spec.progress_quarters;
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let center = bounds.center();
+            let unit = bounds.size.width.min(bounds.size.height) / 16.0;
+            let at = |x, y| point(center.x + unit * x, center.y + unit * y);
+            let mut outline = PathBuilder::stroke(unit * 1.45);
+            issue_circle(&mut outline, center, unit * 6.65);
+            match (visual, quarters) {
+                (StateVisual::Open, Some(quarters)) => {
+                    let radius = unit * 3.75;
+                    outline.move_to(at(0.0, -3.75));
+                    for end in [at(3.75, 0.0), at(0.0, 3.75), at(-3.75, 0.0)]
+                        .into_iter()
+                        .take(usize::from(quarters))
+                    {
+                        outline.arc_to(point(radius, radius), px(0.0), false, true, end);
+                    }
+                }
+                (StateVisual::Open, None) => {
+                    let mut dot = PathBuilder::fill();
+                    issue_circle(&mut dot, center, unit * 1.25);
+                    if let Ok(path) = dot.build() {
+                        window.paint_path(path, ink);
+                    }
+                }
+                (StateVisual::Completed, _) => {
+                    outline.move_to(at(-2.9, 0.05));
+                    outline.line_to(at(-0.9, 2.0));
+                    outline.line_to(at(3.1, -2.15));
+                }
+                (StateVisual::NotPlanned, _) => {
+                    outline.move_to(at(-4.6, 4.6));
+                    outline.line_to(at(4.6, -4.6));
+                }
+                _ => {
+                    outline.move_to(at(-2.3, -2.3));
+                    outline.line_to(at(2.3, 2.3));
+                    outline.move_to(at(-2.3, 2.3));
+                    outline.line_to(at(2.3, -2.3));
+                }
+            }
+            if let Ok(path) = outline.build() {
+                window.paint_path(path, ink);
+            }
+        },
+    )
+    .flex_none()
+    .size(theme.icon_size(IconSize::Sm))
+    .into_any_element()
+}
+
 /// Map a GitHub Issue's planning status (when present) or its fallback state + state reason
 /// to an accessible state chip.
 pub(crate) fn issue_planning_status_chip(
@@ -520,6 +595,33 @@ pub(crate) fn render_label_chip(
     description: Option<&str>,
     cx: &App,
 ) -> AnyElement {
+    let theme = cx.theme();
+    let mut chip = label_chip(id, name, color, cx).h(theme.control_height(ControlSize::Sm) * 0.78);
+    if let Some(desc) = description.map(str::trim).filter(|text| !text.is_empty()) {
+        chip = chip.tooltip(ui_tooltip(desc.to_string()));
+    }
+    chip.into_any_element()
+}
+
+pub(crate) fn render_issue_type_chip(
+    id: impl Into<SharedString>,
+    issue_type: &crate::domain::work_item::IssueType,
+    cx: &App,
+) -> AnyElement {
+    label_chip(id, &issue_type.name, issue_type.color, cx)
+        .h(cx.theme().text_size(TextSize::Xs) * 1.5)
+        .max_w(gpui::relative(0.35))
+        .aria_label(format!("Issue type: {}", issue_type.name))
+        .tooltip(ui_tooltip(issue_type.name.clone()))
+        .into_any_element()
+}
+
+fn label_chip(
+    id: impl Into<SharedString>,
+    name: &str,
+    color: Option<&str>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     let theme = cx.theme();
     let colors = &theme.colors;
@@ -531,8 +633,7 @@ pub(crate) fn render_label_chip(
         colors.border,
         colors.fg_muted,
     );
-    let height = theme.control_height(ControlSize::Sm) * 0.78;
-    let mut chip = div()
+    div()
         .id(id.clone())
         .debug_selector(move || id.to_string())
         .aria_label(name.to_owned())
@@ -543,7 +644,6 @@ pub(crate) fn render_label_chip(
         .min_w_0()
         .max_w(px(240.0))
         .overflow_hidden()
-        .h(height)
         // 6 logical px per side: the shared list/detail pill keeps its height, border and
         // truncation, so this inset only decides how much room the label text gets. It is
         // deliberately narrower than the earlier 10px, which left visible slack around
@@ -558,12 +658,7 @@ pub(crate) fn render_label_chip(
         .line_height(theme.text_size(TextSize::Xs) * 1.5)
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.fg)
-        .child(div().min_w_0().truncate().child(name.to_owned()));
-
-    if let Some(desc) = description.map(str::trim).filter(|text| !text.is_empty()) {
-        chip = chip.tooltip(ui_tooltip(desc.to_string()));
-    }
-    chip.into_any_element()
+        .child(div().min_w_0().truncate().child(name.to_owned()))
 }
 
 fn hsla_to_rgba(color: Hsla) -> (f32, f32, f32, f32) {

@@ -7,7 +7,7 @@ use ely_core::{
 use gpui::{
     AnyElement, App, Axis, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, Role, StatefulInteractiveElement, Styled,
-    Window, div, px, relative,
+    Window, div, prelude::FluentBuilder, px, relative,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -242,22 +242,72 @@ impl Render for ProfileView {
         self.repository_keyboard_focus = self.repository_focus.is_focused(window);
         self.heatmap_keyboard_focus = self.heatmap_focus.is_focused(window);
         let header = self.identity_header(cx);
-        let readme = self.render_readme(cx);
-        let repositories = self.render_repositories(cx);
-        let contributions = self.render_contributions(window, cx);
+        let owned = self.showing_owned_repositories();
+        let tabs = self.profile_tabs(cx);
+        let (header, content) = if owned {
+            let controls = self.owned_repository_controls(window, cx);
+            (
+                Some(
+                    div()
+                        .px_6()
+                        .pt_4()
+                        .pb_2()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(header)
+                        .child(tabs)
+                        .child(controls),
+                ),
+                None,
+            )
+        } else {
+            let readme = self.render_readme(cx);
+            let repositories = self.render_repositories(cx);
+            let contributions = self.render_contributions(window, cx);
+            (
+                None,
+                Some(
+                    div()
+                        .w_full()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .min_w_0()
+                        .px_6()
+                        .py_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(header)
+                        .child(tabs)
+                        .children(readme)
+                        .child(repositories)
+                        .child(contributions),
+                ),
+            )
+        };
+        let (page_scroll, page_motion) = if owned {
+            (
+                &self.owned_repositories.scroll,
+                &self.owned_repositories.motion,
+            )
+        } else {
+            (&self.page_scroll, &self.page_motion)
+        };
         let now = self.now_ms();
         if self.page_bars.dragging().is_some() && !cx.has_active_drag() {
-            let target = self.page_motion.clone();
-            self.page_bars.settle(&target, now, cx.reduce_motion());
+            self.page_bars.settle(page_motion, now, cx.reduce_motion());
         }
         let page_opacity = self.page_bars.opacity(now);
         if self.page_bars.is_animating() {
             window.request_animation_frame();
         }
-        let page_target = self.page_motion.clone();
+        let page_target = page_motion.clone();
         let page_drag = cx.entity().downgrade();
         let page_bar = Bar {
-            target: &self.page_motion,
+            target: page_motion,
             id: BarId {
                 owner: cx.entity_id(),
                 name: "profile-page-scrollbar",
@@ -282,8 +332,17 @@ impl Render for ProfileView {
         .render(cx);
         div()
             .id("profile-overview")
-            .debug_selector(|| "profile-overview".to_string())
+            .debug_selector(move || {
+                if owned {
+                    "profile-owned-repositories"
+                } else {
+                    "profile-overview"
+                }
+                .to_string()
+            })
             .relative()
+            .flex()
+            .flex_col()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -298,74 +357,114 @@ impl Render for ProfileView {
                     cx.notify();
                 }
             }))
+            .children(header)
             .child(
                 div()
-                    .id("profile-page-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .child(
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(if owned {
+                        // The cards are direct scroll children so keyboard selection can reveal them.
                         div()
-                            .w_full()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .min_w_0()
+                            .id("profile-owned-scroll")
+                            .debug_selector(|| "profile-owned-scroll".to_string())
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(page_scroll)
+                            .track_focus(&self.owned_repositories.focus)
+                            .on_key_down(cx.listener(Self::owned_repository_key))
                             .px_6()
-                            .py_4()
+                            .py_2()
+                            .gap_2()
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .child(header)
-                            .child(self.overview_marker(cx))
-                            .children(readme)
-                            .child(repositories)
-                            .child(contributions),
-                    ),
+                            .children(self.owned_repository_rows(window, cx))
+                    } else {
+                        div()
+                            .id("profile-page-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(page_scroll)
+                            .children(content)
+                    })
+                    .child(scroll::wheel_overlay(
+                        "profile-page",
+                        Axis::Vertical,
+                        page_motion.clone(),
+                    ))
+                    .child(page_bar),
             )
-            .child(scroll::wheel_overlay(
-                "profile-page",
-                Axis::Vertical,
-                self.page_motion.clone(),
-            ))
-            .child(page_bar)
             .child(measure)
     }
 }
 
 impl ProfileView {
-    /// The Profile tab strip. It has one tab this round, but it is the same shared strip
-    /// presentation as the repository content tabs and the narrow Settings categories, so a second
-    /// tab moves the same band instead of drawing a second style of underline.
-    fn overview_marker(&self, cx: &App) -> AnyElement {
+    fn profile_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let active = usize::from(self.showing_owned_repositories());
+        let hover = theme.colors.hover;
         let band = self.overview_underline.layer(
-            0,
+            active,
             theme.colors.accent,
             theme.reduced_motion || cx.reduce_motion(),
             self.now_ms(),
         );
+        let tabs = [
+            ("Overview", "profile-overview-tab", IconName::BookOpen),
+            ("Repositories", "profile-owned-tab", IconName::BookOpen),
+        ];
         div()
+            .id("profile-tabs")
             .w_full()
+            .flex()
+            .role(Role::TabList)
             .border_b_1()
             .border_color(theme.colors.border)
-            .child(
-                div()
-                    .debug_selector(|| "profile-overview-tab".to_string())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .pt_2()
-                    // The 2px band's own room: same text box and total height as the previous
-                    // bottom border, now painted by the shared strip instead.
-                    .pb(px(10.0))
-                    .px_2()
-                    .w(px(112.0))
-                    .text_size(theme.text_size(TextSize::Sm))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(Icon::new(IconName::BookOpen).size(IconSize::Sm))
-                    .child("Overview")
-                    .child(self.overview_underline.probe(0)),
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(index, (label, id, icon))| {
+                        let selected = index == active;
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.to_string())
+                            .role(Role::Tab)
+                            .aria_selected(selected)
+                            .track_focus(&self.owned_repositories.tab_focus[index])
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .pt_2()
+                            .pb(px(10.0))
+                            .px_2()
+                            .w(px(if index == 0 { 112.0 } else { 130.0 }))
+                            .text_size(theme.text_size(TextSize::Sm))
+                            .when(selected, |tab| tab.font_weight(FontWeight::SEMIBOLD))
+                            .when(!selected, |tab| tab.text_color(theme.colors.fg_muted))
+                            .hover(move |tab| tab.bg(hover))
+                            .focus_visible(move |tab| tab.bg(hover))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_profile_tab(index == 1, window, cx)
+                            }))
+                            .on_key_down(cx.listener(
+                                move |view, event: &KeyDownEvent, window, cx| {
+                                    let next = match event.keystroke.key.as_str() {
+                                        "left" | "right" => 1 - index,
+                                        "enter" | "space" => index,
+                                        _ => return,
+                                    };
+                                    window.focus(&view.owned_repositories.tab_focus[next], cx);
+                                    view.select_profile_tab(next == 1, window, cx);
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(Icon::new(icon).size(IconSize::Sm))
+                            .child(label)
+                            .child(self.overview_underline.probe(index))
+                    }),
             )
             .child(band)
             .into_any_element()
@@ -436,7 +535,7 @@ impl ProfileView {
                             .font_family(cx.theme().mono_family.clone())
                             .text_size(cx.theme().text_size(TextSize::Xs))
                             .text_color(cx.theme().colors.fg_muted)
-                            .child(identity)
+                            .child(crate::ui::script_runs::styled_code(identity, []))
                     }))
                     .children(readme_badges)
                     .into_any_element(),
@@ -506,7 +605,9 @@ impl ProfileView {
             .repositories
             .iter()
             .enumerate()
-            .map(|(index, repo)| self.repository_card(index, repo, cx))
+            .map(|(index, repo)| {
+                self.repository_card(index, repo, false, self.repository_keyboard_focus, cx)
+            })
             .collect::<Vec<_>>();
         let body = if cards.is_empty() {
             div()
@@ -525,6 +626,8 @@ impl ProfileView {
                 .debug_selector(|| "profile-repository-list".to_string())
                 .id("profile-repository-list")
                 .track_focus(&self.repository_focus)
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .focus(|style| style.border_1().border_color(cx.theme().colors.focus))
                 .rounded(cx.theme().radius(Radius::Md))
                 .grid()
@@ -559,17 +662,28 @@ impl ProfileView {
             .into_any_element()
     }
 
-    fn repository_card(
+    pub(super) fn repository_card(
         &self,
         index: usize,
         repo: &ProfileRepo,
+        owned: bool,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let request = self.request();
         let target = RepositoryTarget::from_repo(repo);
         let name = target.name_with_owner.clone();
-        let focused = self.repository_keyboard_focus;
+        let selected = if owned {
+            self.owned_repositories.selected_row
+        } else {
+            self.selected_repository
+        };
+        let card_id = if owned {
+            "profile-owned-repository"
+        } else {
+            "profile-repository"
+        };
         let description = clean(&repo.description).unwrap_or("").to_string();
         let visibility = repo
             .is_private
@@ -598,11 +712,12 @@ impl ProfileView {
             stats.push(stat(IconName::GitBranch, compact_count(forks), cx));
         }
         div()
-            .id(("profile-repository", index))
-            .debug_selector(move || format!("profile-repository-{index}"))
+            .id((card_id, index))
+            .debug_selector(move || format!("{card_id}-{index}"))
             .role(Role::Button)
             .aria_label(format!("Open repository {name}"))
             .cursor_pointer()
+            .when(owned, |card| card.flex_none())
             .min_w_0()
             // No fixed card height: a 1–3 line description makes the card and its grid row grow,
             // while the description itself is clamped by real line layout, never by char count.
@@ -612,7 +727,7 @@ impl ProfileView {
             .gap_1()
             .rounded(theme.radius(Radius::Md))
             .border_1()
-            .border_color(if focused && self.selected_repository == index {
+            .border_color(if focused && selected == index {
                 theme.colors.focus
             } else {
                 theme.colors.border
@@ -623,8 +738,17 @@ impl ProfileView {
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.accepts(&request) {
-                    view.selected_repository = index;
-                    view.emit(ProfileActionKind::Repository(target.clone()), window, cx);
+                    if owned {
+                        view.owned_repositories.selected_row = index;
+                        view.emit(
+                            ProfileActionKind::OpenOwnedRepository(target.clone()),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        view.selected_repository = index;
+                        view.emit(ProfileActionKind::Repository(target.clone()), window, cx);
+                    }
                 }
             }))
             .child(
@@ -912,6 +1036,8 @@ impl ProfileView {
             .debug_selector(|| "profile-heatmap-grid".to_string())
             .id("profile-heatmap-grid")
             .track_focus(&self.heatmap_focus)
+            .border_1()
+            .border_color(gpui::transparent_black())
             .focus(|style| style.border_1().border_color(cx.theme().colors.focus))
             .relative()
             .flex_none()

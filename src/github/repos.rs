@@ -11,6 +11,11 @@ use crate::network::cancel::CancellationToken;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+mod profile_owned;
+pub(crate) use profile_owned::{
+    OwnedRepoCursor, OwnedRepoPage, OwnedRepoQuery, fetch_owned_repo_page,
+};
+
 const AFFILIATION: &str = "owner,collaborator,organization_member";
 const PER_PAGE: u32 = 100;
 const MAX_PAGES: usize = 50;

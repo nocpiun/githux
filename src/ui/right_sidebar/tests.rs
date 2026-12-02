@@ -355,7 +355,7 @@ fn production_route_tree_two_repos_standalone_children_reorder_collapse_switch_a
         .is_some()
     );
 
-    // Closing repo tab when children remain keeps the repo group row as group-only.
+    // Closing repo tab when children remain keeps the repo group row as a synthetic parent.
     cx.update_window_entity(&view, |shell, window, cx| {
         shell.close_tab(desk_repo, window, cx);
     });
@@ -364,17 +364,29 @@ fn production_route_tree_two_repos_standalone_children_reorder_collapse_switch_a
         cx.debug_bounds("right-tree-group-studio/desk").is_some(),
         "repo group stays while child tabs remain"
     );
-    // Clicking the group-only repo name does not change the active tab.
-    let active_before = view.read_with(cx, |shell, _| shell.workspace.active_id());
-    click("right-tree-group-studio/desk", cx);
+    // Clicking the disclosure chevron on a synthetic parent toggles children without navigating.
+    let active_before_chevron = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    click("right-tree-chevron-studio/desk", cx);
     assert_eq!(
         view.read_with(cx, |shell, _| shell.workspace.active_id()),
-        active_before,
-        "group-only repo row does not navigate when clicked"
+        active_before_chevron,
+        "clicking disclosure on synthetic parent must not navigate"
+    );
+    // Clicking the synthetic parent repo row opens/focuses its repository detail tab.
+    click("right-tree-group-studio/desk", cx);
+    let reopened_desk_repo = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.route().clone()),
+        Route::Repository {
+            namespace: "studio".into(),
+            name: "desk".into(),
+        },
+        "clicking synthetic parent opens its repository detail tab"
     );
 
-    // Closing the last child removes the repo group completely.
+    // Closing the reopened repo tab and last child removes the repo group completely.
     cx.update_window_entity(&view, |shell, window, cx| {
+        shell.close_tab(reopened_desk_repo, window, cx);
         shell.close_tab(desk_issue, window, cx);
     });
     cx.run_until_parked();
@@ -550,6 +562,8 @@ fn open_panel_sits_beside_the_whole_island_at_wide_and_minimum_window_widths(
             let panel = bounds("right-sidebar", cx);
             let island = bounds("island", cx);
             let sash = bounds("right-sidebar-resize", cx);
+            let left_sash = bounds("sidebar-sash", cx);
+            let right_sash = bounds("right-sidebar-sash", cx);
             let active = view.read_with(cx, |shell, _| shell.workspace.active_id());
             let marker = bounds(
                 selector(format!("right-tree-indicator-{}", active.get())),
@@ -559,8 +573,21 @@ fn open_panel_sits_beside_the_whole_island_at_wide_and_minimum_window_widths(
             assert_eq!(panel.right(), shell_body.right());
             assert_eq!(panel.left() - island.right(), px(ISLAND_INSET));
             assert_eq!(panel.top(), island.top());
-            assert_eq!(sash.center().x, panel.left());
+            assert_eq!(
+                right_sash.left() - island.right(),
+                island.left() - left_sash.right(),
+                "right sash-to-island painted gap must mirror left sash-to-island gap"
+            );
+            assert_eq!(right_sash.left(), island.right());
+            assert_eq!(right_sash.size.width, left_sash.size.width);
+            assert_eq!(
+                sash.size.width,
+                px(crate::ui::geometry::RIGHT_SIDEBAR_RESIZE_HIT_WIDTH)
+            );
+            assert_eq!(sash.left(), island.right());
             assert_eq!(sash.bottom(), island.bottom());
+            assert_eq!(right_sash.top(), island.top());
+            assert_eq!(right_sash.bottom(), island.bottom());
             assert_eq!(marker.right(), panel.right());
             assert_eq!(island.left(), closed_island.left());
             assert_eq!(island.size.height, closed_island.size.height);
@@ -766,4 +793,275 @@ fn rapid_open_close_animation_reverses_and_switching_accounts_isolates_tree(
     cx.run_until_parked();
     assert!(cx.debug_bounds("right-tree-group-org/alpha").is_some());
     assert!(cx.debug_bounds("right-tree-group-org/beta").is_none());
+}
+
+#[gpui::test]
+fn right_tree_focus_ring_produces_zero_content_or_bounds_shift(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    set_reduced_motion(cx, true);
+
+    let home = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    let atlas_repo = open_route(
+        &view,
+        Route::Repository {
+            namespace: "studio".into(),
+            name: "atlas".into(),
+        },
+        cx,
+    );
+    let atlas_pr = open_route(
+        &view,
+        Route::PullRequest {
+            namespace: "studio".into(),
+            name: "atlas".into(),
+            number: 12,
+        },
+        cx,
+    );
+    let desk_issue = open_route(
+        &view,
+        Route::Issue {
+            namespace: "studio".into(),
+            name: "desk".into(),
+            number: 42,
+        },
+        cx,
+    );
+    click("right-sidebar-toggle", cx);
+
+    let targets = [
+        (
+            RowFocusKey::Tab(home),
+            format!("right-tree-tab-{}", home.get()),
+            format!("right-tree-tab-icon-{}", home.get()),
+            "right-tree-group-studio/atlas".to_string(),
+        ),
+        (
+            RowFocusKey::Tab(atlas_repo),
+            "right-tree-group-studio/atlas".to_string(),
+            "right-tree-group-icon-studio/atlas".to_string(),
+            format!("right-tree-tab-{}", atlas_pr.get()),
+        ),
+        (
+            RowFocusKey::Tab(atlas_pr),
+            format!("right-tree-tab-{}", atlas_pr.get()),
+            format!("right-tree-tab-icon-{}", atlas_pr.get()),
+            "right-tree-group-studio/desk".to_string(),
+        ),
+        (
+            RowFocusKey::GroupOnly(crate::workspace::tree::RepoGroupKey {
+                namespace: "studio".into(),
+                name: "desk".into(),
+            }),
+            "right-tree-group-studio/desk".to_string(),
+            "right-tree-group-icon-studio/desk".to_string(),
+            format!("right-tree-tab-{}", desk_issue.get()),
+        ),
+    ];
+
+    for (focus_key, row_sel, icon_sel, next_sel) in targets {
+        let row_before = bounds(selector(row_sel.clone()), cx);
+        let icon_before = bounds(selector(icon_sel.clone()), cx);
+        let next_before = bounds(selector(next_sel.clone()), cx);
+
+        let handle = view.read_with(cx, |shell, _| {
+            shell
+                .right_sidebar_row_focus
+                .get(&focus_key)
+                .cloned()
+                .expect("row focus handle")
+        });
+        cx.update_window_entity(&view, |_, window, cx| {
+            window.focus(&handle, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            bounds(selector(row_sel.clone()), cx),
+            row_before,
+            "focusing {row_sel} must not shift row bounds"
+        );
+        assert_eq!(
+            bounds(selector(icon_sel.clone()), cx),
+            icon_before,
+            "focusing {row_sel} must not shift inner icon bounds"
+        );
+        assert_eq!(
+            bounds(selector(next_sel.clone()), cx),
+            next_before,
+            "focusing {row_sel} must not shift following row bounds"
+        );
+    }
+
+    // Also verify the tab-strip right-sidebar toggle button reserves its border so focusing it
+    // produces zero bounds shift.
+    let toggle_before = bounds("right-sidebar-toggle", cx);
+    let toggle_handle = view.read_with(cx, |shell, _| shell.right_sidebar_toggle_focus.clone());
+    cx.update_window_entity(&view, |_, window, cx| {
+        window.focus(&toggle_handle, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        bounds("right-sidebar-toggle", cx),
+        toggle_before,
+        "focusing right-sidebar-toggle must not shift its bounds"
+    );
+}
+
+#[gpui::test]
+fn empty_repo_leaf_has_no_disclosure_slot_and_aligns_icon_with_settings(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    set_reduced_motion(cx, true);
+
+    let settings = open_route(&view, Route::Settings, cx);
+    let _empty_repo = open_route(
+        &view,
+        Route::Repository {
+            namespace: "nocpiun".into(),
+            name: "gitlab-ui-react".into(),
+        },
+        cx,
+    );
+    let parent_pr = open_route(
+        &view,
+        Route::PullRequest {
+            namespace: "opanel-mc".into(),
+            name: "opanel".into(),
+            number: 611,
+        },
+        cx,
+    );
+    click("right-sidebar-toggle", cx);
+
+    assert!(
+        cx.debug_bounds("right-tree-chevron-nocpiun/gitlab-ui-react")
+            .is_none(),
+        "empty repo leaf must not render a disclosure slot"
+    );
+    let settings_icon = bounds(
+        selector(format!("right-tree-tab-icon-{}", settings.get())),
+        cx,
+    );
+    let leaf_icon = bounds("right-tree-group-icon-nocpiun/gitlab-ui-react", cx);
+    assert_eq!(
+        leaf_icon.left(),
+        settings_icon.left(),
+        "empty repo leaf folder icon must align vertically with Settings icon"
+    );
+    assert!(
+        cx.debug_bounds("right-tree-chevron-opanel-mc/opanel")
+            .is_some(),
+        "parent repo with children keeps its separate disclosure control"
+    );
+    let parent_icon = bounds("right-tree-group-icon-opanel-mc/opanel", cx);
+    let child_icon = bounds(
+        selector(format!("right-tree-tab-icon-{}", parent_pr.get())),
+        cx,
+    );
+    assert!(
+        child_icon.left() > leaf_icon.left(),
+        "child tab remains indented at level 2"
+    );
+    assert!(parent_icon.left() > leaf_icon.left());
+}
+
+#[gpui::test]
+fn synthetic_parent_keyboard_opens_repo_while_arrows_toggle_without_navigating(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = shell(cx);
+    set_reduced_motion(cx, true);
+
+    let home = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    let desk_pr = open_route(
+        &view,
+        Route::PullRequest {
+            namespace: "studio".into(),
+            name: "desk".into(),
+            number: 42,
+        },
+        cx,
+    );
+    click("right-sidebar-toggle", cx);
+
+    let synthetic_key = RowFocusKey::GroupOnly(crate::workspace::tree::RepoGroupKey {
+        namespace: "studio".into(),
+        name: "desk".into(),
+    });
+    let handle = view.read_with(cx, |shell, _| {
+        shell
+            .right_sidebar_row_focus
+            .get(&synthetic_key)
+            .cloned()
+            .expect("synthetic parent focus handle")
+    });
+    cx.update_window_entity(&view, |_, window, cx| {
+        window.focus(&handle, cx);
+    });
+    cx.run_until_parked();
+
+    // Left arrow collapses without navigating away from the PR tab.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        desk_pr
+    );
+    assert!(
+        cx.debug_bounds(selector(format!("right-tree-tab-{}", desk_pr.get())))
+            .is_none(),
+        "left arrow collapses synthetic parent children"
+    );
+
+    // Right arrow expands without navigating away from the PR tab.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        desk_pr
+    );
+    assert!(
+        cx.debug_bounds(selector(format!("right-tree-tab-{}", desk_pr.get())))
+            .is_some(),
+        "right arrow expands synthetic parent children"
+    );
+
+    // Enter opens/focuses the repository detail tab using active workspace state.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let repo_tab = view.read_with(cx, |shell, _| shell.workspace.active_id());
+    assert_ne!(repo_tab, desk_pr);
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.route().clone()),
+        Route::Repository {
+            namespace: "studio".into(),
+            name: "desk".into(),
+        }
+    );
+
+    // Switch to Home, then press Space on the repo row: reuses the existing repo tab.
+    click(selector(format!("right-tree-tab-{}", home.get())), cx);
+    let repo_handle = view.read_with(cx, |shell, _| {
+        shell
+            .right_sidebar_row_focus
+            .get(&RowFocusKey::Tab(repo_tab))
+            .cloned()
+            .expect("upgraded repo row focus handle")
+    });
+    cx.update_window_entity(&view, |_, window, cx| {
+        window.focus(&repo_handle, cx);
+    });
+    cx.run_until_parked();
+    let count_before = view.read_with(cx, |shell, _| shell.workspace.sessions().len());
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.active_id()),
+        repo_tab
+    );
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.workspace.sessions().len()),
+        count_before,
+        "re-activating repo row must focus existing tab without duplicating"
+    );
 }

@@ -2899,6 +2899,410 @@ mod shaped_subject_fonts {
             "native truncation must keep its ellipsis: {shaped_text:?}"
         );
     }
+
+    struct WindowsShapingApp {
+        app: TestAppContext,
+        native: Arc<dyn PlatformTextSystem>,
+        shaping: Arc<Mutex<Vec<Shaping>>>,
+        ui_ids: std::collections::HashSet<FontId>,
+        code_ids: std::collections::HashSet<FontId>,
+    }
+
+    fn resolve_family_ids(
+        native: &Arc<dyn PlatformTextSystem>,
+        family: &str,
+    ) -> std::collections::HashSet<FontId> {
+        let mut ids = std::collections::HashSet::new();
+        for weight in [
+            gpui::FontWeight::NORMAL,
+            gpui::FontWeight::MEDIUM,
+            gpui::FontWeight::SEMIBOLD,
+            gpui::FontWeight::BOLD,
+        ] {
+            for style in [gpui::FontStyle::Normal, gpui::FontStyle::Italic] {
+                let font = Font {
+                    family: gpui::SharedString::from(family.to_owned()),
+                    weight,
+                    style,
+                    ..Default::default()
+                };
+                if let Ok(id) = native.font_id(&font) {
+                    ids.insert(id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn build_windows_app() -> WindowsShapingApp {
+        assert_eq!(
+            crate::ui::script_runs::BUNDLED_UI_FAMILY,
+            crate::platform::fonts::UI_FAMILY
+        );
+        let native = gpui_platform::current_platform(false).text_system();
+        let shaping = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::new(RecordingTextSystem {
+            inner: native.clone(),
+            shaping: shaping.clone(),
+        });
+        let app =
+            TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, recorder);
+        app.update(|cx| {
+            ely_core::init_for_tests(cx);
+            crate::platform::fonts::register(cx).expect("register bundled fonts");
+            ely_core::theme::Theme::update(cx, |theme| {
+                theme.reduced_motion = true;
+                theme.font_family = crate::platform::fonts::UI_FAMILY.into();
+                theme.mono_family = crate::platform::fonts::CODE_FAMILY.into();
+            });
+        });
+        let ui_ids = resolve_family_ids(&native, crate::platform::fonts::UI_FAMILY);
+        let code_ids = resolve_family_ids(&native, crate::platform::fonts::CODE_FAMILY);
+        assert!(
+            ui_ids.is_disjoint(&code_ids),
+            "bundled UI and code font faces must be distinct"
+        );
+        WindowsShapingApp {
+            app,
+            native,
+            shaping,
+            ui_ids,
+            code_ids,
+        }
+    }
+
+    fn assert_script_shaping(
+        label: &str,
+        shaped: &Shaping,
+        native: &Arc<dyn PlatformTextSystem>,
+        ui_ids: &std::collections::HashSet<FontId>,
+        code_ids: &std::collections::HashSet<FontId>,
+    ) -> (usize, usize) {
+        let mut latin = 0usize;
+        let mut chinese = 0usize;
+        for run in &shaped.runs {
+            for &index in &run.glyphs {
+                let ch = shaped.text[index..].chars().next().expect("glyph index");
+                match crate::ui::script_runs::script_of(ch) {
+                    crate::ui::script_runs::Script::Ui => {
+                        assert!(
+                            ui_ids.contains(&run.font_id),
+                            "{label}: CJK {ch:?} at byte {index} used {:?} instead of bundled {} ({:?})",
+                            run.font_id,
+                            crate::platform::fonts::UI_FAMILY,
+                            ui_ids
+                        );
+                        assert!(
+                            native.glyph_for_char(run.font_id, ch).is_some(),
+                            "{label}: CJK {ch:?} missing in bundled {}",
+                            crate::platform::fonts::UI_FAMILY
+                        );
+                        chinese += 1;
+                    }
+                    crate::ui::script_runs::Script::Code => {
+                        assert!(
+                            code_ids.contains(&run.font_id),
+                            "{label}: code {ch:?} at byte {index} used {:?} instead of {} ({:?})",
+                            run.font_id,
+                            crate::platform::fonts::CODE_FAMILY,
+                            code_ids
+                        );
+                        latin += 1;
+                    }
+                }
+            }
+        }
+        (latin, chinese)
+    }
+
+    fn assert_mixed_shaping(
+        label: &str,
+        shaped: &Shaping,
+        native: &Arc<dyn PlatformTextSystem>,
+        ui_ids: &std::collections::HashSet<FontId>,
+        code_ids: &std::collections::HashSet<FontId>,
+    ) {
+        let (latin, chinese) = assert_script_shaping(label, shaped, native, ui_ids, code_ids);
+        assert!(
+            latin > 0 && chinese > 0,
+            "{label}: expected both Latin and CJK glyphs (latin={latin}, chinese={chinese}) in {:?}",
+            shaped.text
+        );
+    }
+
+    #[test]
+    fn source_viewer_shapes_mixed_chinese_and_syntax_spans_with_bundled_faces() {
+        let WindowsShapingApp {
+            mut app,
+            native,
+            shaping,
+            ui_ids,
+            code_ids,
+        } = build_windows_app();
+        let comment = "// 中文注释：检查斜体与标点，完成！";
+        let code_line = "let 标题 = \"分支提交和 PR 标题都要遵循 Conventional Commits\";";
+        let source = format!("{comment}\n{code_line}\n");
+
+        let (_view, cx) = app.add_window_view(|window, cx| {
+            crate::ui::reader::SourceView::new(source, Some("rs".into()), window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(900.0), gpui::px(400.0)));
+        cx.run_until_parked();
+
+        let log = shaping.lock().expect("shaping log");
+        let shaped_comment = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text == comment)
+            .expect("source comment line must be shaped");
+        assert_mixed_shaping(
+            "source comment",
+            shaped_comment,
+            &native,
+            &ui_ids,
+            &code_ids,
+        );
+
+        let shaped_code = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text == code_line)
+            .expect("source code line must be shaped");
+        assert_mixed_shaping("source code", shaped_code, &native, &ui_ids, &code_ids);
+    }
+
+    #[test]
+    fn markdown_inline_fenced_and_math_shape_mixed_chinese_with_bundled_faces() {
+        let WindowsShapingApp {
+            mut app,
+            native,
+            shaping,
+            ui_ids,
+            code_ids,
+        } = build_windows_app();
+        let inline_code = "let 标题 = \"中文：测试\";";
+        let fenced_line = "let msg = \"分支提交，完成！\";";
+        let math_line = "\\text{中文公式：测试} = x + 1";
+        let md = format!(
+            "正文 `{inline_code}` 结束。\n\n```rust\n// 中文注释：测试\n{fenced_line}\n```\n\n$$\n{math_line}\n$$\n"
+        );
+        let prepared = crate::content::PreparedBody::Utf8 {
+            text: md,
+            has_bom: false,
+        };
+        let ctx = crate::ui::reader::ResourceContext::new("octo", "demo", "main", "README.md");
+
+        let (_reader, cx) = app.add_window_view(|window, cx| {
+            crate::ui::reader::ReaderView::new(
+                prepared,
+                crate::ui::reader::DocumentKind::Markdown,
+                ctx,
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(gpui::px(900.0), gpui::px(600.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let log = shaping.lock().expect("shaping log");
+        let shaped_para = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text.contains(inline_code))
+            .expect("markdown paragraph with inline code must be shaped");
+        let code_start = shaped_para.text.find(inline_code).unwrap();
+        let code_end = code_start + inline_code.len();
+        let mut inline_latin = 0usize;
+        let mut inline_cjk = 0usize;
+        for run in &shaped_para.runs {
+            for &index in &run.glyphs {
+                if index >= code_start && index < code_end {
+                    let ch = shaped_para.text[index..].chars().next().unwrap();
+                    match crate::ui::script_runs::script_of(ch) {
+                        crate::ui::script_runs::Script::Ui => {
+                            assert!(ui_ids.contains(&run.font_id));
+                            assert!(native.glyph_for_char(run.font_id, ch).is_some());
+                            inline_cjk += 1;
+                        }
+                        crate::ui::script_runs::Script::Code => {
+                            assert!(code_ids.contains(&run.font_id));
+                            inline_latin += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inline_latin > 0 && inline_cjk > 0);
+
+        let shaped_fenced = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text.contains(fenced_line))
+            .expect("markdown fenced code block must be shaped");
+        assert_mixed_shaping(
+            "markdown fenced",
+            shaped_fenced,
+            &native,
+            &ui_ids,
+            &code_ids,
+        );
+
+        let shaped_math = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text.contains(math_line))
+            .expect("markdown math block must be shaped");
+        assert_mixed_shaping("markdown math", shaped_math, &native, &ui_ids, &code_ids);
+    }
+
+    #[test]
+    fn files_changed_diff_paths_hunk_headers_and_body_shape_chinese_with_bundled_faces() {
+        let WindowsShapingApp {
+            mut app,
+            native,
+            shaping,
+            ui_ids,
+            code_ids,
+        } = build_windows_app();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executor = Arc::new(crate::network::executor::BackgroundExecutor::new(2));
+        let transport = Arc::new(ReadingDetailTransport::new());
+        let service = runtime.block_on(async {
+            let service = crate::data::AccountService::open(
+                crate::storage::accounts::AccountDatabaseConfig::at(dir.path().join("diff.db")),
+                Arc::new(crate::auth::InMemoryCredentialStore::new()),
+                Arc::new(crate::github::GitHubClient::new(
+                    crate::github::GitHubConfig::default(),
+                    transport,
+                )),
+                executor.clone(),
+            )
+            .await
+            .unwrap();
+            service
+                .login(crate::auth::token::Pat::from_str("test-diff-token"))
+                .await
+                .unwrap();
+            service
+        });
+        let session = crate::data::pr_files::FilesSession::new(
+            service.repo_service().session().unwrap(),
+            crate::github::pr_files::Target {
+                repository: crate::domain::repository::RepositoryLocator::new("alice", "demo")
+                    .unwrap(),
+                number: 5u64.try_into().unwrap(),
+            },
+        );
+
+        let current_path = "docs/中文说明.md";
+        let previous_path = "docs/旧路径.md";
+        let hunk_header = "@@ -251,3 +251,10 @@ ## L034: 分支提交和 PR 标题";
+        let context_line = "- **原因** 截图分析脚本把输出路径写成了 `D:/tmp-*.png`，PR 正文草稿。";
+        let body_line = "- **规则** 写提交和开 PR 时就按改动性质加类型前缀，合并前核对。";
+
+        let (view, cx) = app
+            .add_window_view(|_, _| crate::ui::pr_files::FilesView::new(session, executor.clone()));
+        cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(720.0)));
+        view.update(cx, |view, cx| {
+            view.load_test_files(
+                vec![crate::github::pr_files::File {
+                    filename: current_path.into(),
+                    previous_filename: Some(previous_path.into()),
+                    status: crate::github::pr_files::Status::Renamed,
+                    additions: 1,
+                    deletions: 0,
+                    blob: None,
+                    patch: crate::github::pr_files::Patch::Text {
+                        rows: Arc::new(vec![
+                            crate::github::pr_files::patch::Row {
+                                kind: crate::github::pr_files::patch::RowKind::Header,
+                                old: None,
+                                new: None,
+                                text: hunk_header.into(),
+                            },
+                            crate::github::pr_files::patch::Row {
+                                kind: crate::github::pr_files::patch::RowKind::Context,
+                                old: Some(251),
+                                new: Some(251),
+                                text: context_line.into(),
+                            },
+                            crate::github::pr_files::patch::Row {
+                                kind: crate::github::pr_files::patch::RowKind::Addition,
+                                old: None,
+                                new: Some(252),
+                                text: body_line.into(),
+                            },
+                        ]),
+                        partial: false,
+                    },
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Unwrapped mode:
+        {
+            let log = shaping.lock().expect("shaping log");
+            for (label, expected) in [
+                ("current path", current_path),
+                ("previous path", previous_path),
+                ("hunk header", hunk_header),
+                ("diff context", context_line),
+                ("diff addition", body_line),
+            ] {
+                let shaped = log
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.text == expected)
+                    .unwrap_or_else(|| panic!("unwrapped: {label} ({expected:?}) must be shaped"));
+                assert_mixed_shaping(
+                    &format!("unwrapped {label}"),
+                    shaped,
+                    &native,
+                    &ui_ids,
+                    &code_ids,
+                );
+            }
+        }
+
+        // Selection + copy preserves exact UTF-8 text across script boundaries:
+        view.update(cx, |view, _| view.select_all_for_test());
+        let copied = view
+            .read_with(cx, |view, _| view.selected_text_for_test())
+            .unwrap();
+        assert_eq!(copied, format!("{context_line}\n{body_line}"));
+
+        // Toggle wrap mode and re-verify shaping:
+        shaping.lock().expect("shaping log").clear();
+        let wrap_bounds = cx.debug_bounds("pr-diff-wrap").expect("wrap toggle button");
+        cx.simulate_click(wrap_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let log = shaping.lock().expect("shaping log");
+        let shaped_body = log
+            .iter()
+            .rev()
+            .find(|entry| entry.text.contains("写提交和开 PR"))
+            .expect("wrapped diff body must be shaped");
+        let (latin, chinese) = assert_script_shaping(
+            "wrapped diff body",
+            shaped_body,
+            &native,
+            &ui_ids,
+            &code_ids,
+        );
+        assert!(latin > 0 && chinese > 0);
+    }
 }
 
 #[gpui::test]

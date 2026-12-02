@@ -4,6 +4,12 @@
 
 **本文区分 API 研究与已确认产品决定。** 2026-10-22 负责人已选 PAT 登录、`/user/repos` 可见集合及 Home/Feed 的标题和方向，权威约定见 [产品文档](product.md)。HTTP 库、运行时、数据库、私有缓存政策及下文标明的剩余细节仍未定；研究矩阵不是已实现或已验证的业务能力。
 
+## 仓库 Packages 的读取边界
+
+2026-12-02 核对 N3 时，已有 GitHub CLI 身份查询 `GET /orgs/grafana/packages?package_type=container&per_page=1` 得到 HTTP 403，响应明确要求 `read:packages`。同一身份查询 `grafana/grafana` 的 GraphQL `Repository.packages.nodes.name` 得到 `INSUFFICIENT_SCOPES`。对只读容器包切片的决定是暂缓仓库 Packages 入口。[组织 Packages API](https://docs.github.com/en/rest/packages/packages#list-packages-for-an-organization)
+
+REST 列表按所有者及包类型分页。后续用具备 `read:packages` 的身份读取同一组织下两个仓库的样本，按包明确关联的仓库 ID 归组，再核对分页与版本标签。未关联的包留在所有者名下。仓库改名、镜像名与仓库名不同、包与仓库的可见性不同都需要覆盖。权限不足不能缓存为零个包。[包与仓库的访问权限](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+
 ## 结论速览
 
 | 能力域 | 结论 | 常用入口 | 主要限制 |

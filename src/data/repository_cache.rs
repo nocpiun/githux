@@ -1322,6 +1322,7 @@ struct RepositoryMetadataDto {
 #[derive(Serialize, Deserialize)]
 struct RepositoryLicenseDto {
     name: String,
+    spdx_id: Option<String>,
     html_url: String,
 }
 
@@ -1344,6 +1345,7 @@ fn encode_details(value: &RepositoryDetails) -> Result<Vec<u8>, RepositoryCacheE
                     .as_ref()
                     .map(|license| RepositoryLicenseDto {
                         name: license.name.clone(),
+                        spdx_id: license.spdx_id.clone(),
                         html_url: license.html_url.clone(),
                     }),
             }),
@@ -1413,6 +1415,7 @@ fn decode_details(
                 homepage: metadata.homepage,
                 license: metadata.license.map(|license| RepositoryLicense {
                     name: license.name,
+                    spdx_id: license.spdx_id,
                     html_url: license.html_url,
                 }),
             })

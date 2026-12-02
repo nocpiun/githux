@@ -1857,9 +1857,6 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
                     "{omitted} must not paint for a cached empty release list"
                 );
             }
-            let people = cx
-                .debug_bounds("overview-contributors")
-                .expect("the contributor group renders without releases");
             let strip = cx
                 .debug_bounds("repository-overview")
                 .expect("the overview strip renders");
@@ -1870,10 +1867,18 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
                 (commits.left() - strip.left()).abs() < gpui::px(0.5),
                 "Commits keeps the leading edge while releases is omitted"
             );
-            assert!(
-                (people.left() - commits.right() - gpui::px(32.0)).abs() < gpui::px(0.5),
-                "Contributors follows Commits at the shared gap without a Releases slot"
-            );
+            // Assert that a confirmed empty contributor observation also has no group. The
+            // sibling read can still be loading when the release observation first arrives.
+            if page.read_with(cx, |page, cx| {
+                page.overview()
+                    .unwrap()
+                    .read(cx)
+                    .contributors()
+                    .value()
+                    .is_some_and(|outcome| outcome.contributors.is_empty())
+            }) {
+                assert!(cx.debug_bounds("overview-contributors").is_none());
+            }
             // Other summary reads finish after the release observation; the omission must hold
             // for every frame, not only after the whole strip settles.
             if page.read_with(cx, |page, cx| {
@@ -1917,7 +1922,12 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
         let settled = page.read_with(cx, |page, cx| {
             page.overview().is_some_and(|view| {
                 let view = view.read(cx);
-                !view.releases().is_loading() && !view.releases().is_historical()
+                !view.releases().is_loading()
+                    && !view.releases().is_historical()
+                    && view
+                        .contributors()
+                        .value()
+                        .is_some_and(|outcome| outcome.contributors.is_empty())
             })
         });
         if settled {
@@ -1930,7 +1940,7 @@ fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext)
         cx.debug_bounds("overview-releases").is_none(),
         "the refreshed page keeps the empty group omitted"
     );
-    assert!(cx.debug_bounds("overview-contributors").is_some());
+    assert!(cx.debug_bounds("overview-contributors").is_none());
     release_page(&host, cx);
 }
 
