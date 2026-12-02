@@ -1,10 +1,15 @@
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use ely_core::theme::ActiveTheme;
+use gpui::{
+    Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
+    VisualTestContext, point, px, size,
+};
 use std::cell::RefCell;
 
 use super::*;
 use crate::repository_modules::fixture::Scene;
 use crate::ui::repository::tests::{frames, normal, settle};
 use crate::ui::repository_overview::CommitSummary;
+use crate::ui::work_item_chips::DETAIL_COLUMN_MAX_WIDTH;
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let target = cx.debug_bounds(selector).expect(selector);
@@ -12,8 +17,20 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     frames(cx);
 }
 
+fn wheel_down(cx: &mut VisualTestContext, selector: &'static str, pixels: f32) {
+    let target = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_event(ScrollEvent {
+        position: target.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-pixels))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    frames(cx);
+}
+
 #[gpui::test]
-fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repository(
+fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repository(
     cx: &mut TestAppContext,
 ) {
     let (fixture, page, cx) = normal(cx);
@@ -21,7 +38,7 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         matches!(
             page.commit_summary(),
             CommitSummary::Tip {
-                count: Some(31),
+                count: Some(33),
                 cached: false,
                 ..
             }
@@ -59,7 +76,14 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         assert_eq!(body.top(), cx.debug_bounds(neighbor_body).unwrap().top());
     }
     assert!(cx.debug_bounds("overview-commits-count").is_some());
-    assert!(page.read_with(cx, |page, _| matches!(page.commit_summary(), CommitSummary::Tip { count: Some(31), subject, cached: false } if subject == "Maintain ledger")));
+    assert!(page.read_with(cx, |page, _| matches!(
+        page.commit_summary(),
+        CommitSummary::Tip {
+            count: Some(33),
+            subject,
+            cached: false
+        } if subject == "Maintain ledger"
+    )));
     cx.simulate_mouse_move(tip.center(), None, Modifiers::none());
     frames(cx);
     cx.update(|window, _| {
@@ -67,16 +91,17 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
             quad.bounds == card.scale(window.scale_factor()) && !quad.background.is_transparent()
         }));
     });
-    cx.simulate_resize(gpui::size(px(380.0), px(720.0)));
+    cx.simulate_resize(size(px(380.0), px(720.0)));
     frames(cx);
     let compact_card = cx.debug_bounds("overview-commits").unwrap();
     let strip = cx.debug_bounds("repository-overview").unwrap();
     assert_eq!(compact_card.left(), strip.left());
     assert!(compact_card.right() <= strip.right());
-    cx.simulate_resize(gpui::size(px(1024.0), px(720.0)));
+    cx.simulate_resize(size(px(1024.0), px(720.0)));
     frames(cx);
     assert_eq!(fixture.transport.count("/repositories/42/commits?"), 1);
     assert_eq!(fixture.transport.count("per_page=1&page=1"), 1);
+
     fixture.switch_scene(Scene::CommitPageFailure);
     let actions = Rc::new(RefCell::new(Vec::new()));
     page.update(cx, |page, _| {
@@ -88,52 +113,161 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
 
     click(cx, "overview-commits-body");
     settle(&page, cx, |page| {
-        page.history.first.is_some() && !page.history.busy()
+        page.history.loaded && !page.history.busy()
     });
     assert_eq!(fixture.transport.count("sha=refs%2Fheads%2Fmain"), 1);
-    assert_eq!(
-        page.read_with(cx, |page, _| page
+    // Tall first page has 30 entries across 4 calendar days and must NOT prematurely drain page 2.
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.history.entries.len(), 30);
+        assert!(page.history.has_next);
+        assert_eq!(page.history.pages.len(), 1);
+        let day_headers: Vec<_> = page
             .history
-            .first
-            .as_ref()
-            .unwrap()
-            .page
-            .entries
-            .len()),
-        30
-    );
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ListItem::DayHeader { day, .. } => Some(*day),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(day_headers.len(), 4);
+    });
+    assert_eq!(fixture.transport.count("page=2"), 0);
     assert!(cx.debug_bounds("repository-commit-history").is_some());
+    assert!(cx.debug_bounds("commit-history-day-2026-11-25").is_some());
+    assert!(cx.debug_bounds("commit-history-branch").is_some());
 
-    page.update(cx, |page, cx| page.history_page(2, cx));
+    // Drive real mouse wheel events until reaching the tail; page 2 triggers automatically and
+    // hits the armed 503 failure while preserving all 30 page-1 entries.
+    for _ in 0..16 {
+        wheel_down(cx, "commit-history-viewport", 320.0);
+        let triggered = page.read_with(cx, |page, _| {
+            page.history.busy() || page.history.append_error.is_some()
+        });
+        if triggered {
+            break;
+        }
+    }
     settle(&page, cx, |page| {
-        page.history.error.is_some() && !page.history.busy()
+        page.history.append_error.is_some() && !page.history.busy()
     });
-    assert!(cx.debug_bounds("commit-history-error").is_some());
-    let query = page.read_with(cx, |page, _| {
-        assert_eq!(page.history.current.as_ref().unwrap().query.page(), 1);
-        page.history.error.as_ref().unwrap().0.clone()
+    assert!(cx.debug_bounds("commit-history-append-error").is_some());
+    assert_eq!(fixture.transport.count("page=2"), 1);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.history.entries.len(), 30);
+        let top = page.history.list_state.logical_scroll_top();
+        assert!(
+            top.item_ix > 0,
+            "real wheel must have scrolled down before append triggered, got {top:?}"
+        );
     });
-    page.update(cx, |page, cx| page.request_history(query, cx));
+
+    // Repeated wheel hits after failure must NOT auto-retry in a loop.
+    wheel_down(cx, "commit-history-viewport", 320.0);
+    wheel_down(cx, "commit-history-viewport", 320.0);
+    assert_eq!(fixture.transport.count("page=2"), 1);
+    let scroll_before_retry =
+        page.read_with(cx, |page, _| page.history.list_state.logical_scroll_top());
+
+    // One explicit Retry recovers and appends page 2 in place without jumping back to top.
+    click(cx, "commit-history-append-retry");
     settle(&page, cx, |page| {
-        page.history
-            .current
-            .as_ref()
-            .is_some_and(|value| value.query.page() == 2)
-            && !page.history.busy()
+        page.history.entries.len() == 33 && !page.history.busy()
     });
-    let sha = page.read_with(cx, |page, _| {
-        let entry = &page.history.current.as_ref().unwrap().page.entries[0];
-        assert_eq!(entry.message, "Initialize ledger");
-        entry.sha.clone()
+    assert!(cx.debug_bounds("commit-history-append-error").is_none());
+    page.read_with(cx, |page, _| {
+        assert!(!page.history.has_next);
+        let top_after = page.history.list_state.logical_scroll_top();
+        assert_eq!(
+            top_after.item_ix, scroll_before_retry.item_ix,
+            "appending page 2 must preserve scroll anchor instead of jumping to top"
+        );
+        // Page 2 starts with two Nov 22 commits (merged into page 1's Nov 22 group -> still ONE
+        // Nov 22 header) and ends with Nov 21 ("Initialize ledger").
+        let day_headers: Vec<_> = page
+            .history
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ListItem::DayHeader { day, .. } => Some(day.selector_suffix()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            day_headers,
+            vec![
+                "2026-11-25",
+                "2026-11-24",
+                "2026-11-23",
+                "2026-11-22",
+                "2026-11-21",
+            ]
+        );
+        // Entry 29 (last of page 1, Nov 22) is now joined seamlessly to entry 30 (first of page 2).
+        let row29 = page.history.items.iter().find(|item| {
+            matches!(
+                item,
+                ListItem::Commit {
+                    entry_index: 29,
+                    ..
+                }
+            )
+        });
+        assert!(matches!(
+            row29,
+            Some(ListItem::Commit {
+                is_first_in_group: false,
+                is_last_in_group: false,
+                ..
+            })
+        ));
+        let row31 = page.history.items.iter().find(|item| {
+            matches!(
+                item,
+                ListItem::Commit {
+                    entry_index: 31,
+                    ..
+                }
+            )
+        });
+        assert!(matches!(
+            row31,
+            Some(ListItem::Commit {
+                is_first_in_group: false,
+                is_last_in_group: true,
+                ..
+            })
+        ));
+        assert_eq!(page.history.entries[32].message, "Initialize ledger");
     });
-    click(cx, "commit-history-row");
+
+    // Scroll to the very bottom so entry 32 ("Initialize ledger") is visible and click it.
+    for _ in 0..6 {
+        wheel_down(cx, "commit-history-viewport", 320.0);
+    }
+    let scroll_before_detail =
+        page.read_with(cx, |page, _| page.history.list_state.logical_scroll_top());
+    let root_sha = page.read_with(cx, |page, _| page.history.entries[32].sha.clone());
+    click(cx, "commit-history-row-32");
     assert!(cx.debug_bounds("commit-history-detail").is_some());
+    assert!(cx.debug_bounds("commit-history-sha").is_some());
     click(cx, "commit-history-open-github");
     assert!(
-        matches!(actions.borrow().as_slice(), [PageAction::OpenExternal(url)] if url == &format!("https://github.com/octo/ledger/commit/{sha}"))
+        matches!(actions.borrow().as_slice(), [PageAction::OpenExternal(url)] if url == &format!("https://github.com/octo/ledger/commit/{root_sha}"))
     );
+
+    // Back to commits returns to the list and preserves scroll position.
     click(cx, "commit-history-back");
     assert!(cx.debug_bounds("commit-history-list").is_some());
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.history.list_state.logical_scroll_top().item_ix,
+            scroll_before_detail.item_ix,
+            "returning from commit detail must preserve list scroll position"
+        );
+    });
+
+    // Back to repository restores the underlying Repository tab and branch.
     click(cx, "commit-history-back");
     assert!(cx.debug_bounds("repository-body").is_some());
     page.update_in(cx, |page, window, cx| {
@@ -150,6 +284,7 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         Some("main".into())
     );
 
+    // Switching branch cancels/replaces history with the new branch's commits.
     fixture.switch_scene(Scene::Delayed);
     page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
     frames(cx);
@@ -165,7 +300,7 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
             .is_some()
     );
     settle(&page, cx, |page| {
-        page.history.first.is_some()
+        page.history.loaded
             && !page.history.busy()
             && matches!(
                 page.commit_summary(),
@@ -179,22 +314,223 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         2
     );
     assert_eq!(
-        page.read_with(cx, |page, _| page
-            .history
-            .current
-            .as_ref()
-            .unwrap()
-            .page
-            .entries[0]
-            .subject()
-            .to_string()),
+        page.read_with(cx, |page, _| page.history.entries[0].subject().to_string()),
         "Polish the documentation"
     );
 
+    // Switching account clears displayed history immediately.
     fixture.login_as(7, "other");
     frames(cx);
-    assert!(cx.debug_bounds("commit-history-row").is_none());
-    assert!(page.read_with(cx, |page, _| page.history.current.is_none()));
+    assert!(cx.debug_bounds("commit-history-row-0").is_none());
+    assert!(page.read_with(cx, |page, _| page.history.entries.is_empty()));
+}
+
+#[gpui::test]
+fn keyboard_navigation_end_triggers_single_append_and_copies_sha_with_feedback(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = normal(cx);
+    settle(&page, cx, |page| page.details().is_some());
+
+    click(cx, "overview-commits-body");
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+
+    let (first_sha, second_sha) = page.read_with(cx, |page, _| {
+        (
+            page.history.entries[0].sha.clone(),
+            page.history.entries[1].sha.clone(),
+        )
+    });
+
+    // Clicking the SHA copy button copies full SHA without opening commit detail.
+    click(cx, "commit-history-copy-0");
+    assert!(cx.debug_bounds("commit-history-detail").is_none());
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(first_sha.clone())
+    );
+    assert!(page.read_with(cx, |page, _| page.history.is_copied(&first_sha)));
+
+    // Keyboard navigation on the list viewport: Down -> Down selects index 1, `c` copies its SHA.
+    page.update_in(cx, |page, window, cx| {
+        let focus = page.history.list_focus.clone().expect("list focus handle");
+        window.focus(&focus, cx);
+    });
+    frames(cx);
+    cx.simulate_keystrokes("down down");
+    frames(cx);
+    assert_eq!(page.read_with(cx, |page, _| page.history.selected), Some(1));
+    cx.simulate_keystrokes("c");
+    frames(cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(second_sha.clone())
+    );
+    assert!(page.read_with(cx, |page, _| page.history.is_copied(&second_sha)));
+
+    // Pressing Enter opens commit detail for the selected commit; detail copy works; parent chip
+    // navigates directly to the loaded parent commit.
+    cx.simulate_keystrokes("enter");
+    frames(cx);
+    assert!(cx.debug_bounds("commit-history-detail").is_some());
+    click(cx, "commit-history-detail-copy");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(second_sha.clone())
+    );
+    let parent_sha = page.read_with(cx, |page, _| page.history.entries[1].parents[0].clone());
+    click(cx, "commit-history-parent-0");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.history.detail.clone()),
+        Some(parent_sha)
+    );
+    click(cx, "commit-history-back");
+    assert!(cx.debug_bounds("commit-history-list").is_some());
+
+    // Pressing End under Delayed scene triggers page 2 once; repeated End presses while in flight
+    // must NOT duplicate the request.
+    fixture.switch_scene(Scene::Delayed);
+    page.update_in(cx, |page, window, cx| {
+        let focus = page.history.list_focus.clone().expect("list focus handle");
+        window.focus(&focus, cx);
+    });
+    frames(cx);
+    cx.simulate_keystrokes("end");
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
+    cx.simulate_keystrokes("end end pagedown");
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
+
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert_eq!(fixture.transport.count("page=2"), 1);
+    assert!(
+        page.read_with(cx, |page, _| page
+            .history
+            .list_state
+            .logical_scroll_top()
+            .item_ix)
+            > 0,
+        "keyboard-triggered continuation must keep scroll near the bottom"
+    );
+}
+
+#[gpui::test]
+fn wide_and_narrow_geometry_keeps_bounded_columns_and_unclipped_actions(cx: &mut TestAppContext) {
+    let (_fixture, page, cx) = normal(cx);
+    settle(&page, cx, |page| page.details().is_some());
+
+    // Select the very long branch name so header truncation is also verified at narrow widths.
+    page.update(cx, |page, cx| {
+        page.select_branch(
+            "feature/a-very-long-branch-name-for-narrow-window-and-tooltip-acceptance",
+            cx,
+        );
+    });
+    settle(&page, cx, |page| {
+        page.selected_branch()
+            == Some("feature/a-very-long-branch-name-for-narrow-window-and-tooltip-acceptance")
+    });
+    click(cx, "overview-commits-body");
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+
+    cx.simulate_resize(size(px(460.0), px(720.0)));
+    frames(cx);
+    let root_narrow = cx.debug_bounds("repository-commit-history").unwrap();
+    let back = cx.debug_bounds("commit-history-back").unwrap();
+    let branch = cx.debug_bounds("commit-history-branch").unwrap();
+    let refresh = cx.debug_bounds("commit-history-refresh").unwrap();
+    assert!(back.left() >= root_narrow.left());
+    assert!(branch.left() > back.right());
+    assert!(branch.right() <= refresh.left());
+    assert!(refresh.right() <= root_narrow.right());
+
+    // Switch back to main to inspect long mixed-script title + Verified + SHA copy geometry.
+    click(cx, "commit-history-back");
+    page.update(cx, |page, cx| page.select_branch("main", cx));
+    settle(&page, cx, |page| page.selected_branch() == Some("main"));
+    click(cx, "overview-commits-body");
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+
+    // Wide viewport: reading column stays bounded to DETAIL_COLUMN_MAX_WIDTH.
+    cx.simulate_resize(size(px(1320.0), px(760.0)));
+    frames(cx);
+    let row0_wide = cx.debug_bounds("commit-history-row-0").unwrap();
+    assert!(
+        row0_wide.size.width <= px(DETAIL_COLUMN_MAX_WIDTH),
+        "wide commit card must stay bounded to reading width: {row0_wide:?}"
+    );
+    let subject1_wide = cx.debug_bounds("commit-history-subject-1").unwrap();
+    let copy1_wide = cx.debug_bounds("commit-history-copy-1").unwrap();
+    assert!(subject1_wide.right() <= copy1_wide.left());
+    assert!(copy1_wide.right() <= row0_wide.right());
+
+    // Narrow viewport (480px): long mixed-script title truncates and never overlaps SHA copy.
+    cx.simulate_resize(size(px(480.0), px(760.0)));
+    frames(cx);
+    let list_narrow = cx.debug_bounds("commit-history-list").unwrap();
+    let row1_narrow = cx.debug_bounds("commit-history-row-1").unwrap();
+    let subject1_narrow = cx.debug_bounds("commit-history-subject-1").unwrap();
+    let copy1_narrow = cx.debug_bounds("commit-history-copy-1").unwrap();
+    assert!(subject1_narrow.size.width > px(80.0));
+    assert!(subject1_narrow.right() <= copy1_narrow.left());
+    assert!(copy1_narrow.right() <= row1_narrow.right());
+    assert!(row1_narrow.right() <= list_narrow.right());
+
+    // Pointer click on the SHA copy button must not paint a keyboard focus ring (L032),
+    // and both Light and Dark themes render cleanly.
+    for mode in [ely_core::theme::Mode::Dark, ely_core::theme::Mode::Light] {
+        cx.update(|_, cx| ely_core::theme::Theme::set_mode_now(mode, cx));
+        frames(cx);
+        let copy0 = cx.debug_bounds("commit-history-copy-0").unwrap();
+        cx.simulate_click(copy0.center(), Modifiers::none());
+        frames(cx);
+        cx.update(|window, cx| {
+            let focus_color = cx.theme().colors.focus;
+            let scaled = copy0.scale(window.scale_factor());
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| { quad.bounds == scaled && quad.border_color == focus_color }),
+                "pointer click must not paint a keyboard focus ring in {mode:?}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn leaving_history_cancels_in_flight_continuation(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    settle(&page, cx, |page| page.details().is_some());
+    click(cx, "overview-commits-body");
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+
+    fixture.switch_scene(Scene::Delayed);
+    page.update_in(cx, |page, window, cx| {
+        let focus = page.history.list_focus.clone().expect("list focus handle");
+        window.focus(&focus, cx);
+    });
+    frames(cx);
+    cx.simulate_keystrokes("end");
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
+
+    // Leaving history drops Pending, cancelling the in-flight page-2 request.
+    click(cx, "commit-history-back");
+    assert!(cx.debug_bounds("repository-body").is_some());
+    assert!(page.read_with(cx, |page, _| !page.history.busy() && !page.history.open));
+    assert_eq!(page.read_with(cx, |page, _| page.history.entries.len()), 30);
 }
 
 #[gpui::test]
@@ -206,7 +542,7 @@ fn confirmed_empty_commits_leave_no_overview_card_or_gap_until_repopulated(
         matches!(
             page.commit_summary(),
             CommitSummary::Tip {
-                count: Some(31),
+                count: Some(33),
                 ..
             }
         )
@@ -214,7 +550,7 @@ fn confirmed_empty_commits_leave_no_overview_card_or_gap_until_repopulated(
     fixture.switch_scene(Scene::EmptyRepository);
     click(cx, "overview-commits");
     settle(&page, cx, |page| {
-        page.history.first.is_some() && !page.history.busy()
+        page.history.loaded && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-empty").is_some());
     assert!(cx.debug_bounds("commit-history-error").is_none());
@@ -246,7 +582,7 @@ fn confirmed_empty_commits_leave_no_overview_card_or_gap_until_repopulated(
         matches!(
             page.commit_summary(),
             CommitSummary::Tip {
-                count: Some(31),
+                count: Some(33),
                 ..
             }
         )

@@ -18,6 +18,8 @@ use crate::network::cancel::CancellationToken;
 struct RestEntry {
     sha: String,
     commit: RestCommit,
+    #[serde(default)]
+    author: Option<RestGitHubAuthor>,
     parents: Vec<RestParent>,
 }
 
@@ -25,12 +27,33 @@ struct RestEntry {
 struct RestCommit {
     message: String,
     author: Option<RestAuthor>,
+    #[serde(default)]
+    committer: Option<RestAuthor>,
+    #[serde(default)]
+    verification: Option<RestVerification>,
 }
 
 #[derive(Deserialize)]
 struct RestAuthor {
     name: Option<String>,
     date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RestVerification {
+    #[serde(default)]
+    verified: bool,
+}
+
+#[derive(Deserialize)]
+struct RestGitHubAuthor {
+    id: Option<u64>,
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(rename = "type", default)]
+    user_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,17 +154,55 @@ fn parse_page(
     let entries: Vec<_> = decode::<Vec<RestEntry>>(response, limits)?
         .into_iter()
         .map(|entry| {
-            let (author, date) = entry
+            let (git_author, author_date) = entry
                 .commit
                 .author
                 .map_or((None, None), |author| (author.name, author.date));
+            let date =
+                author_date.or_else(|| entry.commit.committer.and_then(|committer| committer.date));
+            let (author_login, author_id, author_avatar_url, author_is_bot) = match entry.author {
+                Some(user) => {
+                    let login = user
+                        .login
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    let is_bot = user
+                        .user_type
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("Bot"))
+                        || login
+                            .as_deref()
+                            .is_some_and(|value| value.ends_with("[bot]"));
+                    let avatar_url = user
+                        .avatar_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    (login, user.id.filter(|id| *id != 0), avatar_url, is_bot)
+                }
+                None => (None, None, None, false),
+            };
+            let verified = entry
+                .commit
+                .verification
+                .is_some_and(|verification| verification.verified);
             CommitEntry {
                 sha: entry.sha.to_ascii_lowercase(),
                 message: entry.commit.message,
-                author: author
+                author: git_author
                     .filter(|name| !name.trim().is_empty())
+                    .or_else(|| author_login.clone())
                     .unwrap_or_else(|| "Unknown author".to_string()),
+                author_login,
+                author_id,
+                author_avatar_url,
+                author_is_bot,
                 date,
+                verified,
                 parents: entry
                     .parents
                     .into_iter()
@@ -265,5 +326,94 @@ mod tests {
             1
         ));
         assert!(!valid_page(&url, &format!("{valid}&page=2"), sha, 1));
+    }
+
+    #[test]
+    fn commit_entry_parses_linked_author_bot_verification_body_and_legacy_cache() {
+        let url = Url::parse("https://api.github.com/repositories/42/commits?per_page=30&page=1")
+            .unwrap();
+        let query = CommitQuery::First(None);
+        let limits = RepositoryLimits::default();
+        let response = json_response(
+            200,
+            r#"[
+                {
+                    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "commit": {
+                        "message": "feat(ui): 优化提交列表\n\nBody line 1\n  indented line 2",
+                        "author": {"name": "Octo Cat", "date": "2026-11-25T16:40:00Z"},
+                        "verification": {"verified": true}
+                    },
+                    "author": {
+                        "id": 101,
+                        "login": "octo",
+                        "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                        "type": "User"
+                    },
+                    "parents": [{"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+                },
+                {
+                    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "commit": {
+                        "message": "chore(deps): bump crate",
+                        "author": {"name": "dependabot[bot]"},
+                        "committer": {"name": "GitHub", "date": "2026-11-24T10:00:00Z"},
+                        "verification": {"verified": false}
+                    },
+                    "author": {
+                        "id": 49699333,
+                        "login": "dependabot[bot]",
+                        "avatar_url": "https://avatars.githubusercontent.com/in/29110?v=4",
+                        "type": "Bot"
+                    },
+                    "parents": []
+                },
+                {
+                    "sha": "cccccccccccccccccccccccccccccccccccccccc",
+                    "commit": {
+                        "message": "Unlinked git commit",
+                        "author": {"name": "Alex Rivera", "date": "2026-11-23T08:00:00Z"}
+                    },
+                    "author": null,
+                    "parents": []
+                }
+            ]"#,
+        );
+        let page = parse_page(&response, &url, None, &query, &limits).unwrap();
+        assert_eq!(page.entries.len(), 3);
+
+        let first = &page.entries[0];
+        assert_eq!(first.subject(), "feat(ui): 优化提交列表");
+        assert_eq!(first.body(), Some("Body line 1\n  indented line 2"));
+        assert_eq!(first.display_author(), "octo");
+        assert_eq!(first.author, "Octo Cat");
+        assert_eq!(first.author_id, Some(101));
+        assert_eq!(
+            first.author_avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/101?v=4")
+        );
+        assert!(!first.author_is_bot);
+        assert!(first.verified);
+
+        let bot = &page.entries[1];
+        assert_eq!(bot.body(), None);
+        assert!(bot.author_is_bot);
+        assert!(!bot.verified);
+        assert_eq!(bot.date.as_deref(), Some("2026-11-24T10:00:00Z"));
+
+        let unlinked = &page.entries[2];
+        assert_eq!(unlinked.display_author(), "Alex Rivera");
+        assert_eq!(unlinked.author_login, None);
+        assert_eq!(unlinked.author_id, None);
+        assert!(!unlinked.author_is_bot);
+
+        // Older persisted CommitPage JSON without the new fields still decodes cleanly.
+        let legacy: CommitPage = serde_json::from_str(
+            r#"{"entries":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","message":"Old","author":"Octo","date":null,"parents":[]}],"has_next":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.entries[0].display_author(), "Octo");
+        assert!(!legacy.entries[0].verified);
+        assert!(!legacy.entries[0].author_is_bot);
     }
 }
