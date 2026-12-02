@@ -1,8 +1,15 @@
-# Profile Overview 展示组件
+# Profile 展示组件
 
-更新：2026-11-05。可复用只读 Profile Overview 位于 [`src/ui/profile/`](../src/ui/profile/)，由正式 [`app::pages::ProfilePage`](../src/app/pages/profile.rs) 接入账户数据、页面持久缓存、README 图片服务、workspace 与路由。Overview 居中、README 自然高度/背景/缺失省略、Pinned 简介三行及离线快照/图片展示已整合；生命周期和验证边界见[正式页面接入](shell-page-integration.md)。独立预览 `examples/profile.rs` 与 `tests/profile.rs` 的合成场景仍只用于开发验证。
+更新：2026-12-02。正式 Shell 的 Profile 提供 Overview 与 Repositories 两个内容标签。共用组件位于 [`src/ui/profile/`](../src/ui/profile/)，由正式 [`app::pages::ProfilePage`](../src/app/pages/profile.rs) 接入账户数据、页面持久缓存、README 图片服务、workspace 与路由。生命周期见[正式页面接入](shell-page-integration.md)。
 
-## 已实现的展示范围
+## Repositories
+
+- 首次选中时按目标用户读取仓库，每页 30 项，按仓库名称升序展示。本人包含当前账户获准读取的本人私有仓库，他人的列表只含公开仓库。数据与权限契约见 [Profile API](profile-api-service.md#目标用户仓库列表)。
+- 按仓库名称做不区分大小写的本地子串筛选。输入框标明范围为已加载仓库，零命中仍可点 Load more。续页按仓库 ID 去重，失败保留已读仓库和待重试的游标。
+- 列表复用 Overview 仓库卡片的名称、说明和可见性样式，鼠标或键盘激活卡片打开现有应用内 Repository 路由。切回同一个 Profile 会话时保留已选内容标签、筛选值、已加载页和滚动位置。不同 Profile 身份和账户绑定重新从 Overview 开始。
+- 首次打开列表时先展示账户允许读取的历史首屏，同时重查 GitHub。历史列表可用 Load cached page 读取同一首屏代次保存的续页。成功刷新以新首屏替换已加载页并回到列表顶部，保留输入的筛选值。刷新或续页失败时显示原因与相应恢复入口，历史列表标记为缓存。空列表只描述已经确认或已经加载的范围，离线未缓存有独立提示。
+
+## Overview
 
 顺序固定为：
 
@@ -11,7 +18,7 @@
 3. Pinned/Popular repositories：保持服务顺序，显示紧凑仓库摘要：链接层级名称、实际 Public/Private（未知省略）、描述 ellipsis/tooltip、语言点和 star/fork。语言点为中性 token，未发明 API 语言色。正常两列，组件宽度小于 700px 转单列，键盘步长随列数变化。没有 star 排序、自动导航或自动网络调用。
 4. 贡献热力图：消费明确 `ContributionRange` 与 `ContributionCalendar`，展示服务总计和真实 day/count tooltip。键盘聚焦后方向键/Home/End 与 hover 都更新同一天数据说明；左右移动一周、上下移动一天，键盘操作同时滚动显示选中的周；长区间使用共享横向滚动。
 
-不包含 Profile 其他 Tabs、Contribution Activity、gist 浏览、写操作、图片下载、磁盘/离线缓存、新主题或另一套 inline-code/Markdown 渲染器。
+Profile 的其他内容标签、Contribution Activity、gist 浏览和写操作留待独立交付。
 
 ## 正式 Shell 接入（2026-10-29）
 

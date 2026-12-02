@@ -571,6 +571,23 @@ impl PageReadSession {
             .await
     }
 
+    pub(crate) async fn owned_profile_repositories(
+        &self,
+        query: &github::repos::OwnedRepoQuery,
+        cursor: Option<&github::repos::OwnedRepoCursor>,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<github::repos::OwnedRepoPage>, GitHubError> {
+        if query.own_account != (query.id == self.context().auth().account.id) {
+            return Err(GitHubError::StaleContext);
+        }
+        self.repository
+            .read(cancel, async |pat, cancel| {
+                github::repos::fetch_owned_repo_page(&self.client, &pat, query, cursor, cancel)
+                    .await
+            })
+            .await
+    }
+
     pub async fn profile_pinned(
         &self,
         target_login: &str,

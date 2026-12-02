@@ -122,6 +122,32 @@ fn repo(id: u64, name: &str) -> ProfileRepo {
     }
 }
 
+pub fn owned_repositories(scenario: Scenario) -> crate::ui::profile::OwnedRepositoriesContent {
+    use crate::ui::profile::OwnedRepositoriesContent;
+    match scenario {
+        Scenario::Errors => OwnedRepositoriesContent {
+            error: Some(PresentationError::NotCached),
+            ..Default::default()
+        },
+        Scenario::Empty => OwnedRepositoriesContent {
+            ready: true,
+            ..Default::default()
+        },
+        _ => OwnedRepositoriesContent {
+            rows: (0..24)
+                .map(|i| {
+                    let mut row = repo(100 + i, &format!("project-{i:02}"));
+                    row.is_private = Some(i % 3 == 0);
+                    row
+                })
+                .collect(),
+            ready: true,
+            historical: scenario == Scenario::Partial,
+            ..Default::default()
+        },
+    }
+}
+
 fn pinned(showcase: Showcase) -> SectionState<ProfilePinned> {
     SectionState::Ready(ProfilePinned {
         repos: vec![],

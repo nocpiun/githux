@@ -1,0 +1,320 @@
+use super::*;
+
+const OWNED_QUERY: &str =
+    "affiliation=owner&visibility=all&sort=full_name&direction=asc&per_page=30";
+
+impl ProfileFixtureTransport {
+    pub(super) fn owned_fixture_page(&self, url: &str) -> HttpResponse {
+        fn row(
+            id: u64,
+            name: String,
+            owner: u64,
+            login: &str,
+            visibility: &str,
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "id": id, "name": name, "full_name": format!("{login}/{name}"),
+                "owner": { "id": owner, "login": login }, "visibility": visibility,
+                "description": "Example repository description",
+            })
+        }
+
+        if self.owned_empty.load(Ordering::SeqCst) {
+            return json(200, serde_json::json!([]));
+        }
+        if url.contains("/users/bob/repos?") {
+            return json(
+                200,
+                serde_json::json!([
+                    row(80, "public-project".into(), 2, "bob", "public"),
+                    row(81, "private-project".into(), 2, "bob", "private"),
+                    row(82, "member-project".into(), 3, "studio", "public"),
+                ]),
+            );
+        }
+        if url.ends_with("&page=2") {
+            if self.owned_next_fails.load(Ordering::SeqCst) {
+                return json(503, serde_json::json!({}));
+            }
+            let mut rows = vec![row(100, "alpha-00".into(), 1, "alice", "public")];
+            rows.extend(
+                (0..20).map(|i| row(200 + i, format!("needle-{i:02}"), 1, "alice", "public")),
+            );
+            return json(200, serde_json::json!(rows));
+        }
+        assert!(
+            url.ends_with(OWNED_QUERY),
+            "unexpected owned repositories URL {url}"
+        );
+        let mut rows = vec![
+            row(120, "secret-project".into(), 1, "alice", "private"),
+            row(900, "collaboration".into(), 2, "bob", "public"),
+            row(901, "org-member".into(), 3, "studio", "private"),
+        ];
+        rows.extend((0..20).map(|i| row(100 + i, format!("alpha-{i:02}"), 1, "alice", "public")));
+        let mut response = json(200, serde_json::json!(rows));
+        response.headers.push((
+            "link".into(),
+            format!("<https://api.github.com/user/repos?{OWNED_QUERY}&page=2>; rel=\"next\""),
+        ));
+        response
+    }
+}
+
+fn click_owned_control(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn owned_content_is(
+    harness: &Harness,
+    cx: &mut VisualTestContext,
+    predicate: impl FnOnce(&crate::ui::profile::OwnedRepositoriesContent) -> bool,
+) -> bool {
+    harness.page.read_with(cx, |page, cx| {
+        page.view
+            .as_ref()
+            .is_some_and(|view| predicate(view.read(cx).owned_repositories_for_test().0))
+    })
+}
+
+#[gpui::test]
+fn owned_repositories_filter_loaded_rows_retry_the_same_page_and_preserve_position(
+    cx: &mut TestAppContext,
+) {
+    let routes = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let records = routes.clone();
+    let navigation: NavigationSink = Rc::new(move |event, _, _| {
+        if let PageNavigation::Open(route) = event {
+            records.borrow_mut().push(route);
+        }
+    });
+    let (harness, cx) = build_harness_full(cx, true, "alice", |_| {}, Some(navigation));
+    cx.simulate_resize(gpui::size(px(690.0), px(520.0)));
+    wait_for_profile(&harness, cx, |cx| {
+        cx.debug_bounds("profile-owned-tab").is_some()
+    });
+    assert!(cx.debug_bounds("profile-overview-tab").is_some());
+    assert!(
+        harness
+            .transport
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|url| !url.ends_with(OWNED_QUERY))
+    );
+    click_owned_control(cx, "profile-owned-tab");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.ready && !content.loading)
+    });
+    assert!(owned_content_is(&harness, cx, |content| {
+        content.rows.len() == 21
+            && content
+                .rows
+                .iter()
+                .any(|row| row.name == "secret-project" && row.is_private == Some(true))
+    }));
+    click_owned_control(cx, "profile-owned-filter");
+    cx.simulate_input("NEEDLE");
+    pump_page(&harness, cx);
+    assert!(cx.debug_bounds("profile-owned-empty").is_some());
+    assert!(cx.debug_bounds("profile-owned-repository-0").is_none());
+
+    harness
+        .transport
+        .owned_next_fails
+        .store(true, Ordering::SeqCst);
+    click_owned_control(cx, "profile-owned-load-more");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.append_failed)
+    });
+    assert!(owned_content_is(&harness, cx, |content| content.rows.len()
+        == 21
+        && content.has_more));
+    harness
+        .transport
+        .owned_next_fails
+        .store(false, Ordering::SeqCst);
+    click_owned_control(cx, "profile-owned-load-more");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.rows.len() == 41)
+    });
+    assert!(owned_content_is(&harness, cx, |content| !content.has_more
+        && !content.loading
+        && content.error.is_none()));
+    assert!(cx.debug_bounds("profile-owned-empty").is_none());
+
+    let handle = harness.page.read_with(cx, |page, cx| {
+        page.view
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .owned_repositories_for_test()
+            .1
+            .clone()
+    });
+    assert!(handle.max_offset().y > px(300.0));
+    for offset in [
+        px(0.0),
+        -handle.max_offset().y / 2.0,
+        -handle.max_offset().y,
+    ] {
+        handle.set_offset(gpui::point(px(0.0), offset));
+        pump_page(&harness, cx);
+        assert_eq!(handle.offset().y, offset);
+        let viewport = cx.debug_bounds("profile-owned-scroll").unwrap();
+        let visible: Vec<_> = (0..20)
+            .filter_map(|i| {
+                let center = handle.bounds_for_item(i)?.center() + handle.offset();
+                (center.y > viewport.top() && center.y < viewport.bottom()).then_some((i, center))
+            })
+            .collect();
+        assert!(!visible.is_empty());
+        if offset == -handle.max_offset().y / 2.0 {
+            let (index, center) = visible[0];
+            cx.simulate_click(center, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                matches!(routes.borrow().last(), Some(Route::Repository { namespace, name }) if namespace == "alice" && name == &format!("needle-{index:02}"))
+            );
+            harness
+                .page
+                .update(cx, |page, cx| page.set_active(false, cx));
+            harness
+                .page
+                .update(cx, |page, cx| page.set_active(true, cx));
+            pump_page(&harness, cx);
+            assert_eq!(handle.offset().y, offset);
+            assert_eq!(
+                handle.bounds_for_item(index).unwrap().center() + handle.offset(),
+                center
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &mut TestAppContext) {
+    let (harness, cx) = build_harness(cx, true);
+    cx.simulate_resize(gpui::size(px(850.0), px(620.0)));
+    wait_for_profile(&harness, cx, |cx| {
+        harness
+            .page
+            .read_with(cx, |page, _| page.work.iter().all(Option::is_none))
+    });
+    harness.transport.set_offline(true);
+    click_owned_control(cx, "profile-owned-tab");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| {
+            content.error == Some(PresentationError::NotCached)
+        })
+    });
+    assert!(cx.debug_bounds("profile-owned-empty").is_none());
+    harness.transport.set_offline(false);
+    harness
+        .page
+        .update(cx, |page, cx| page.start_owned_repositories(false, cx));
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.ready && !content.loading)
+    });
+    harness
+        .page
+        .update(cx, |page, cx| page.start_owned_repositories(true, cx));
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.rows.len() == 41)
+    });
+    harness.transport.hold(true);
+    harness.transport.set_offline(true);
+    harness
+        .page
+        .update(cx, |page, cx| page.rebind(page.services.clone(), cx));
+    wait_for_profile(&harness, cx, |cx| {
+        cx.debug_bounds("profile-owned-tab").is_some()
+    });
+    assert!(cx.debug_bounds("profile-overview").is_some());
+    click_owned_control(cx, "profile-owned-tab");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| {
+            content.rows.len() == 21
+                && content.historical
+                && content.loading
+                && content.error.is_none()
+        })
+    });
+    harness.transport.release_all();
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| {
+            content.rows.len() == 21
+                && content.historical
+                && content.error == Some(PresentationError::Offline)
+        })
+    });
+    harness
+        .page
+        .update(cx, |page, cx| page.start_owned_repositories(true, cx));
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| {
+            content.rows.len() == 41 && content.historical && !content.has_more
+        })
+    });
+    let session = harness.accounts.page_session().unwrap();
+    let cache = harness
+        .accounts
+        .repo_service()
+        .cache(session.context())
+        .unwrap();
+    cache
+        .store()
+        .revoke_repository(cache.scope(), Some(120))
+        .unwrap();
+    pump_page(&harness, cx);
+    assert!(harness.page.read_with(cx, |page, _| page.view.is_none()));
+}
+
+#[gpui::test]
+fn owned_repositories_on_another_profile_only_include_public_owned_rows(cx: &mut TestAppContext) {
+    let (harness, cx) = build_harness_with_login(cx, true, "bob");
+    cx.simulate_resize(gpui::size(px(850.0), px(620.0)));
+    wait_for_profile(&harness, cx, |cx| {
+        cx.debug_bounds("profile-owned-tab").is_some()
+    });
+    click_owned_control(cx, "profile-owned-tab");
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| content.ready && !content.loading)
+    });
+    assert!(owned_content_is(&harness, cx, |content| {
+        content.rows.len() == 1 && content.rows[0].name == "public-project" && !content.has_more
+    }));
+    {
+        let reads = harness.transport.reads.lock().unwrap();
+        assert!(reads.iter().any(|url| {
+            url.ends_with("/users/bob/repos?type=owner&sort=full_name&direction=asc&per_page=30")
+        }));
+        assert!(reads.iter().all(|url| !url.ends_with(OWNED_QUERY)));
+    }
+
+    wait_for_profile(&harness, cx, |cx| {
+        harness
+            .page
+            .read_with(cx, |page, _| page.refresh_state().is_ready())
+    });
+    harness.transport.owned_empty.store(true, Ordering::SeqCst);
+    harness
+        .page
+        .update(cx, |page, cx| assert!(page.refresh_all(cx)));
+    wait_for_profile(&harness, cx, |cx| {
+        owned_content_is(&harness, cx, |content| {
+            content.ready
+                && !content.loading
+                && content.rows.is_empty()
+                && !content.has_more
+                && !content.historical
+                && content.error.is_none()
+        })
+    });
+    assert!(cx.debug_bounds("profile-owned-empty").is_some());
+}

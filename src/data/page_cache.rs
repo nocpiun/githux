@@ -26,6 +26,7 @@ mod description_tests;
 mod graphql_feed_tests;
 #[cfg(test)]
 mod localhost_tests;
+mod profile_owned;
 #[cfg(test)]
 mod readme_tests;
 mod reads;
