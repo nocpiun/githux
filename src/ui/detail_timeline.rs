@@ -27,7 +27,7 @@ use super::{
     avatar::{AvatarShape, AvatarSlot, rounded_square_radius},
     reader::ReaderView,
     relative_time,
-    scroll::Motion,
+    scroll::{self, Motion},
     tooltip::ui_tooltip,
     work_item_chips::{LinkCallback, render_comment_card, render_text_link},
     work_item_visuals::{ChipPalette, StateVisual, state_chip_palette},
@@ -47,28 +47,19 @@ const TIMELINE_TOP_LEAD: f32 = 16.;
 const COMMENT_OUTER_PADDING: f32 = 16.;
 pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
 
-// Read the native viewport after its sibling has laid out and clamped the offset.
-// Like Feed, defer the request until the frame has finished.
+// Detail uses one flowing document inside the viewport. Its measured range includes the
+// bottom inset, so the end must be visible after scrolling that inset into view.
 pub(super) fn continue_at_end(
     scroll: ScrollHandle,
     request: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    gpui::canvas(
-        move |_, window, cx| {
-            let viewport = scroll.bounds().size;
-            if window.is_visible()
-                && viewport.width > Pixels::ZERO
-                && viewport.height > Pixels::ZERO
-                && scroll.max_offset().y + scroll.offset().y <= px(1.0)
-            {
-                let request = request.clone();
-                window.defer(cx, request);
-            }
+    scroll::on_viewport_end(
+        move |visible_bottom| {
+            let end = scroll.bounds().bottom() + scroll.max_offset().y + scroll.offset().y;
+            end <= visible_bottom + px(1.0)
         },
-        |_, _, _, _| {},
+        request,
     )
-    .absolute()
-    .size_0()
 }
 
 pub(super) fn handle_scroll_key(

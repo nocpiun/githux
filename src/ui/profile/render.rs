@@ -388,6 +388,7 @@ impl Render for ProfileView {
                             .track_scroll(page_scroll)
                             .children(content)
                     })
+                    .children(self.owned_repository_continuation(cx))
                     .child(scroll::wheel_overlay(
                         "profile-page",
                         Axis::Vertical,

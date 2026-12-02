@@ -93,9 +93,9 @@ GPUI `List` 的 prepaint/paint 以真实 list bounds 建立 `ContentMask`，`uni
 | Home/Feed | header 下 8px gap、Partial 提示后 8px margin；外层底部 8px padding | header/实际提示区下沿至面板底边；有实际追加状态控件时截止于控件上沿 |
 | Files | pane 内上下各 7px | pane 顶边至底边，左右仍为 7px |
 | 全局 Issues/PR | 固定区之后的 flex gap、空 status 节点及页底 8px | header/filter/非空状态构成固定区，列表直接接续；有分页控件时截止于控件上沿 |
-| Notifications | 页底 8px | 固定 header/实际状态区至页底或分页控件上沿 |
+| Notifications | 页底 8px | 固定 header/实际状态区至页底 |
 
-固定 header、工具条和实际分页状态保留其占用空间。**初始/末尾呼吸留白是必需行为**：Files 上下 7px，页面底部 `PAGE_BOTTOM=8`，Home/Feed 标题到内容 8px，Partial 提示前后各 8px。上述数据留白随内容滚动，不能在 viewport 内永久截出空白带。全局列表保留原有 filter/status 间距：无 status 时起点为原来的两段 8px，有实际 status 时其后为 8px；分页按钮仍保留页底 8px。Notifications 无新增起点间距，末尾 8px 在无分页控件时属于列表内容，有分页控件时保留在控件之后。
+固定 header、工具条和实际分页状态保留其占用空间。**初始/末尾呼吸留白是必需行为**：Files 上下 7px，页面底部 `PAGE_BOTTOM=8`，Home/Feed 标题到内容 8px，Partial 提示前后各 8px。上述数据留白随内容滚动，不能在 viewport 内永久截出空白带。全局列表保留原有 filter/status 间距：无 status 时起点为原来的两段 8px，有实际 status 时其后为 8px；分页按钮仍保留页底 8px。Notifications 无新增起点间距，末尾 8px 属于列表内容。
 
 固定 GPUI `List` 的 `padding.top` 会加到每个 logical anchor 的 item origin，不能表达只在内容起点出现的间距。因此仅给第一个数据项的布局 envelope 加起点空间，真实行样式、高度和业务索引不变；空列表用普通空态布局，不创建假数据行。末尾直接用原生 `List` 的 bottom padding，追加不会把旧末项变成带额外间距的中间行。该版本原生 scrollbar maximum 漏算 bottom padding；`InsetListTarget` 在真实 native viewport、offset 和冻结的内容高度上补齐这一已知范围，并通过公开 `scroll_by` 写入，drag hooks 仍委托原生。未测量末项时也能到达正确末尾，不全量测量或重置数据列表。GPUI 首次布局及宽度变化会清掉显式高度 hint，view 在已测量项可用后、每个新宽度/数量下通过公开 API 补齐未测量项的高度估值；已有测量、focus 和 anchor 保留。这是估值元数据更新，不对全部行执行 layout。
 
@@ -170,6 +170,10 @@ scroll::cancel_region(&mut bars, &motion);
 ```
 
 `wheel_overlay_with(id, WheelAxes, motion, now)` 在同一公共输入路径上提供明确轴归属和 owner 时钟。`Mapped(axis)` 保留原有单轴消费者的主轴/备用轴映射；`Both` 保留原生 x/y，Shift 仅在没有原生 x 时将 y 交给横轴；`Vertical` 不把 x 转成 y，并阻止原生纵向列表把 Shift+y 再当纵向输入。双轴 precise 输入在同一事件中各应用一次。旧 `wheel_overlay` 接口保持不变。账户消费者的后续迁移由 account-shell 独立交付，本任务不修改其它 worktree。
+
+## 布局后的触底续读
+
+`scroll::on_viewport_end` 放在实际滚动内容之后，通过当前内容裁剪取得可见视口，在测量完成后提交检查。普通 `ScrollHandle` 列表可用 `last_scroll_row_visible` 比较末行和视口底部；虚拟列表由消费者提供已测量行边界，避免用未测量的滚动范围判断到尾。有效的空视口可以续读。宿主在回调内复核浮层覆盖、当前入口、授权、请求状态和后页游标。失败后的 Retry 仍由消费者独立绘制。
 
 ## 动画与输入边界（已实现）
 

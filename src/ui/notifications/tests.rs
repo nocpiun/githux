@@ -434,28 +434,105 @@ fn notification_edge_rows_and_background_stay_outside_scrollbar_lane(cx: &mut Te
 }
 
 #[gpui::test]
-fn endpoint_notification_footer_spacing_is_preserved(cx: &mut TestAppContext) {
-    let (controller, executor, _) = setup(cx);
-    let (view, cx) = cx.add_window_view(|w, cx| {
-        NotificationsView::new(controller, executor, Rc::new(|_, _, _| {}), w, cx)
+fn notifications_continuation_waits_for_uncovered_viewport_and_retries_once(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    cx.executor().allow_parking();
+    let executor = Arc::new(BackgroundExecutor::new(2));
+    let fixture = Arc::new(fixture::Fixture::new(fixture::Scene::AppendFailure));
+    let accounts = AccountService::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(GitHubClient::new(GitHubConfig::default(), fixture.clone())),
+        executor.clone(),
+    );
+    let controller = executor.raw_handle().block_on(async {
+        accounts.login(Pat::from_str("synthetic")).await.unwrap();
+        let controller = accounts.repo_service().notifications().unwrap();
+        controller
+            .execute(controller.begin(RequestKind::First).unwrap().unwrap())
+            .await;
+        controller
     });
-    cx.update(|w, _| w.activate_window());
-    view.update(cx, |v, cx| {
-        v.snapshot.has_more = true;
-        cx.notify();
+    let covered = Rc::new(std::cell::Cell::new(true));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view =
+            NotificationsView::new(controller, executor, Rc::new(|_, _, _| {}), window, cx);
+        let covered = covered.clone();
+        view.continuation_guard = Some(Rc::new(move |_| !covered.get()));
+        view.use_shell_refresh();
+        view
     });
-    cx.simulate_resize(size(px(960.0), px(740.0)));
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(480.0), px(360.0)));
+    covered.set(false);
+    view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
+    let page_two = || {
+        fixture
+            .requests()
+            .iter()
+            .filter(|req| req.url.ends_with("&page=2"))
+            .count()
+    };
+    assert_eq!(
+        page_two(),
+        0,
+        "a measured tall first page waits for scrolling"
+    );
+    assert!(cx.debug_bounds("notifications-more-footer").is_none());
     let root = cx.debug_bounds("notifications-view").unwrap();
-    let footer = cx.debug_bounds("notifications-more-footer").unwrap();
-    assert!((root.bottom() - footer.bottom() - px(8.0)).abs() < px(0.01));
-    cx.update(|w, cx| view.update(cx, |v, cx| v.focus.focus(w, cx)));
+    let viewport = cx.debug_bounds("notifications-list-viewport").unwrap();
+    assert_eq!(viewport.bottom(), root.bottom());
+
+    covered.set(true);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
-    let last = cx.debug_bounds("notification-row-13").unwrap();
-    let viewport = view.read_with(cx, |v, _| v.list.viewport_bounds());
-    assert!((viewport.bottom() - footer.top()).abs() < px(0.01));
-    assert!((last.bottom() - footer.top()).abs() < px(0.02));
+    assert_eq!(view.read_with(cx, |view, _| view.selected), Some(7));
+    assert_eq!(
+        page_two(),
+        0,
+        "a covered viewport may lay out without reading another page"
+    );
+    let anchor = view.read_with(cx, |view, _| view.list.logical_scroll_top());
+    covered.set(false);
+    view.update(cx, |_, cx| cx.notify());
+    let wait_for = |cx: &mut gpui::VisualTestContext,
+                    predicate: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if predicate(cx) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Inbox did not reach expected state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(cx, &|cx| cx.debug_bounds("notifications-error").is_some());
+    assert_eq!(page_two(), 1);
+    assert_eq!(view.read_with(cx, |view, _| view.snapshot.items.len()), 8);
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    assert_eq!(page_two(), 1, "viewport redraws cannot retry a failed page");
+    let retry = cx.debug_bounds("notifications-error").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    wait_for(cx, &|cx| {
+        view.read_with(cx, |view, _| view.snapshot.items.len()) == 14
+    });
+    assert_eq!(page_two(), 2);
+    assert_eq!(view.read_with(cx, |view, _| view.selected), Some(7));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.list.logical_scroll_top()),
+        anchor
+    );
+    assert!(view.read_with(cx, |view, _| !view.snapshot.has_more));
 }
 
 #[gpui::test]

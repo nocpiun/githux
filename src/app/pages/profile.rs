@@ -196,6 +196,7 @@ pub struct ProfilePage {
     generation: u64,
     requests: [u64; 4],
     work: [Option<Work>; 4],
+    pub(crate) owned_repository_guard: Option<crate::ui::scroll::ContinuationGuard>,
     owned_repositories: OwnedRepositories,
     cache_monitor: Option<Work>,
     authorizations: Arc<Mutex<[Option<CacheAuthorization>; 5]>>,
@@ -247,6 +248,7 @@ impl ProfilePage {
             generation: 0,
             requests: [0; 4],
             work: [None, None, None, None],
+            owned_repository_guard: None,
             owned_repositories: OwnedRepositories::default(),
             cache_monitor: None,
             authorizations: Arc::new(Mutex::new([None, None, None, None, None])),
@@ -272,8 +274,13 @@ impl ProfilePage {
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
-        if !active && let Some(view) = &self.view {
+        let Some(view) = &self.view else {
+            return;
+        };
+        if !active {
             view.update(cx, |view, cx| view.suspend(cx));
+        } else if view.read(cx).showing_owned_repositories() {
+            self.show_owned_repositories(cx);
         }
     }
 
@@ -494,6 +501,7 @@ impl ProfilePage {
         let view = cx.new(|cx| ProfileView::new(target, binding, self.range.clone(), window, cx));
         let weak = cx.weak_entity();
         view.update(cx, |view, _| {
+            view.owned_repository_guard = self.owned_repository_guard.clone();
             view.on_action(Rc::new(move |action, window, cx| {
                 // ProfileView is still being updated while it emits this action. Navigation or a
                 // reader link that re-enters the same host would panic, so dispatch after the
@@ -605,7 +613,15 @@ impl ProfilePage {
                 self.retry_section(Section::Readme, window, cx);
             }
             ProfileActionKind::ShowOwnedRepositories => self.show_owned_repositories(cx),
-            ProfileActionKind::LoadMoreOwnedRepositories => self.start_owned_repositories(true, cx),
+            ProfileActionKind::LoadMoreOwnedRepositories => {
+                if self
+                    .owned_repository_guard
+                    .as_ref()
+                    .is_none_or(|allow| allow(cx))
+                {
+                    self.start_owned_repositories(true, cx);
+                }
+            }
             ProfileActionKind::RefreshOwnedRepositories => self.start_owned_repositories(false, cx),
         }
     }

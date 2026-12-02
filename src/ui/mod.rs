@@ -16,8 +16,8 @@ use ely_core::{
 #[cfg(test)]
 use gpui::Point;
 use gpui::{
-    App, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, Styled, Window, actions, div, prelude::*, px,
+    App, Axis, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, Styled, Window, actions, div, prelude::*, px,
 };
 
 use crate::{
@@ -641,6 +641,15 @@ impl Shell {
         let route = self.workspace.route().clone();
         let avatars = crate::app::pages::PageAvatars::new(self.accounts.clone());
         let navigation = self.page_navigation_sink(cx);
+        let continuation_guard: scroll::ContinuationGuard = Rc::new({
+            let shell = cx.weak_entity();
+            move |cx| {
+                shell.upgrade().is_some_and(|shell| {
+                    let shell = shell.read(cx);
+                    shell.palette.is_none() && shell.workspace.active_id() == id
+                })
+            }
+        });
         let page = match &route {
             Route::Home => Some(crate::app::pages::MountedPage::Home(cx.new(|cx| {
                 crate::app::pages::HomePage::new(
@@ -657,9 +666,11 @@ impl Shell {
                 self.active_account().and_then(|account| {
                     route.profile_login(Some(account)).map(|login| {
                         crate::app::pages::MountedPage::Profile(cx.new(|cx| {
-                            crate::app::pages::ProfilePage::new(
+                            let mut page = crate::app::pages::ProfilePage::new(
                                 id, login, services, navigation, avatars, cx,
-                            )
+                            );
+                            page.owned_repository_guard = Some(continuation_guard);
+                            page
                         }))
                     })
                 })
@@ -684,7 +695,12 @@ impl Shell {
                     })
             }
             Route::Notifications => Some(crate::app::pages::MountedPage::Notifications(cx.new(
-                |cx| crate::app::pages::NotificationsPage::new(services, navigation, window, cx),
+                |cx| {
+                    let mut page =
+                        crate::app::pages::NotificationsPage::new(services, navigation, window, cx);
+                    page.set_continuation_guard(continuation_guard, cx);
+                    page
+                },
             ))),
             Route::Issues => Some(crate::app::pages::MountedPage::WorkItems(cx.new(|cx| {
                 crate::app::pages::WorkItemsPage::new(
@@ -886,8 +902,8 @@ impl Shell {
                 scroll::cancel_region(&mut state.bars, &state.smooth);
             }
         }
-        if let Some(palette) = &self.palette {
-            palette.smooth.cancel();
+        if let Some(palette) = &mut self.palette {
+            scroll::cancel_region(&mut palette.bars, &palette.smooth);
         }
         cx.notify();
     }
@@ -1983,6 +1999,7 @@ impl Shell {
         if session.composing(window, cx) {
             return;
         }
+        let input_focused = session.input.read(cx).focus_handle(cx).is_focused(window);
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt
             && !modifiers.control
@@ -1994,7 +2011,7 @@ impl Shell {
             let category = number
                 .checked_sub(2)
                 .map(|index| crate::github::search::Category::ALL[index]);
-            self.select_palette_category(category, cx);
+            self.select_palette_category(category, window, cx);
             return;
         }
         match key.as_str() {
@@ -2002,12 +2019,12 @@ impl Shell {
                 cx.stop_propagation();
                 self.close_palette(cx);
             }
-            "up" | "down" => {
+            "up" | "down" if input_focused => {
                 cx.stop_propagation();
                 let by = if event.keystroke.key == "up" { -1 } else { 1 };
                 self.move_palette_cursor(by, cx);
             }
-            "enter" => {
+            "enter" if input_focused => {
                 cx.stop_propagation();
                 self.pick_palette(cursor, None, window, cx);
             }
@@ -2018,6 +2035,7 @@ impl Shell {
     fn select_palette_category(
         &mut self,
         category: Option<crate::github::search::Category>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.palette.as_mut()
@@ -2029,6 +2047,8 @@ impl Shell {
             session.search.reset();
             session.reset_cursor();
             session.search.start(&query, 1, true, cx);
+            let focus = session.input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
             cx.notify();
         }
     }
@@ -2076,11 +2096,6 @@ impl Shell {
                     }
                 }
             }
-            Some(palette::Action::Page(page)) => {
-                let query = session.query(cx);
-                session.search.start(&query, *page, false, cx);
-                cx.notify();
-            }
             None if session.search.category.is_none() => self.close_palette(cx),
             None => {}
         }
@@ -2089,10 +2104,10 @@ impl Shell {
     /// Closes the palette. Focus returns to the search entry on the next frame, so it is never
     /// left on a card that just left the tree.
     pub fn close_palette(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.palette.take() else {
+        let Some(mut session) = self.palette.take() else {
             return;
         };
-        session.smooth.cancel();
+        scroll::cancel_region(&mut session.bars, &session.smooth);
         self.restore_focus = true;
         cx.notify();
     }
@@ -3281,9 +3296,66 @@ impl Shell {
         cx.notify();
     }
 
-    fn palette(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let session = self.palette.take()?;
+    fn palette(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let mut session = self.palette.take()?;
         let this = cx.entity();
+        let weak = cx.weak_entity();
+        let input = session.input.entity_id();
+        let now = self.tab_now_ms();
+        let reduced = cx.theme().reduced_motion || cx.reduce_motion();
+        if !cx.has_active_drag() {
+            session.bars.settle(&session.smooth, now, reduced);
+        }
+        let opacity = session.bars.opacity(now);
+        if session.bars.is_animating() {
+            window.request_animation_frame();
+        }
+        let hover = {
+            let weak = weak.clone();
+            Rc::new(move |hovered, cx: &mut App| {
+                let _ = weak.update(cx, |shell, cx| {
+                    let now = shell.tab_now_ms();
+                    if let Some(session) = &mut shell.palette
+                        && session.bars.hover(
+                            hovered,
+                            now,
+                            cx.theme().reduced_motion || cx.reduce_motion(),
+                        )
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+        };
+        let bar = scroll::Bar {
+            target: &session.smooth,
+            id: scroll::BarId {
+                owner: input,
+                name: "palette-scrollbar",
+                axis: Axis::Vertical,
+            },
+            placement: scroll::Placement::overlay(1.5, scroll::LIST_BAR_LANE),
+            style: scroll::Style::DEFAULT,
+            opacity,
+            on_drag: Rc::new(move |axis, dragging, _, cx| {
+                let _ = weak.update(cx, |shell, cx| {
+                    let now = shell.tab_now_ms();
+                    if let Some(session) = &mut shell.palette
+                        && session.input.entity_id() == input
+                        && session.bars.drag(
+                            &session.smooth,
+                            axis,
+                            dragging,
+                            now,
+                            cx.theme().reduced_motion || cx.reduce_motion(),
+                        )
+                    {
+                        cx.notify();
+                    }
+                });
+            }),
+        }
+        .render(cx);
         let close = {
             let this = this.clone();
             Rc::new(move |_: &mut Window, cx: &mut App| {
@@ -3311,8 +3383,39 @@ impl Shell {
         };
         let category = {
             let this = this.clone();
-            Rc::new(move |category, cx: &mut App| {
-                this.update(cx, |shell, cx| shell.select_palette_category(category, cx));
+            Rc::new(move |category, window: &mut Window, cx: &mut App| {
+                this.update(cx, |shell, cx| {
+                    shell.select_palette_category(category, window, cx)
+                });
+            })
+        };
+        let read_page = |page, retry| -> palette::Run {
+            let weak = cx.weak_entity();
+            let category = session.search.category;
+            let query = session.last_query.trim().to_owned();
+            Rc::new(move |window, cx| {
+                let _ = weak.update(cx, |shell, cx| {
+                    let Some(session) = &mut shell.palette else {
+                        return;
+                    };
+                    let available = if retry {
+                        session.search.retry_page()
+                    } else {
+                        session.search.next_page()
+                    };
+                    if session.input.entity_id() == input
+                        && session.search.category == category
+                        && session.query(cx).trim() == query
+                        && available == Some(page)
+                    {
+                        if retry {
+                            let focus = session.input.read(cx).focus_handle(cx);
+                            window.focus(&focus, cx);
+                        }
+                        session.search.start(&query, page, false, cx);
+                        cx.notify();
+                    }
+                });
             })
         };
         let view = palette::View {
@@ -3327,6 +3430,17 @@ impl Shell {
                 .search
                 .status(&session.last_query)
                 .map(str::to_owned),
+            appending: session.search.appending(),
+            bar,
+            on_hover: hover,
+            on_continue: session
+                .search
+                .next_page()
+                .map(|page| read_page(page, false)),
+            on_retry: session
+                .search
+                .retry_page()
+                .map(|page| read_page(page, true)),
             on_category: category,
             open_states: self
                 .workspace
@@ -3515,7 +3629,7 @@ impl Render for Shell {
         let (right_sidebar, right_sash) = self
             .right_sidebar_elements(window, cx)
             .map_or((None, None), |(panel, sash)| (Some(panel), sash));
-        let palette = self.palette(cx);
+        let palette = self.palette(window, cx);
 
         // Closing the palette puts focus back on the search entry, never on a card that left the
         // tree; this also keeps Tab walking stable after an overlay.
