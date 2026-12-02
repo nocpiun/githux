@@ -131,31 +131,6 @@ fn word_space(text_size: Rems, cx: &App) -> Rems {
         })
 }
 
-// GitHub puts the implicit close immediately after the merge, with the same
-// actor and timestamp. The close has no reason or commit reference of its own.
-fn is_implicit_merge_close(entry: &TimelineEntry, previous: &TimelineEntry) -> bool {
-    let (TimelineEntry::Event(close), TimelineEntry::Event(merge)) = (entry, previous) else {
-        return false;
-    };
-    if close.kind != "closed"
-        || merge.kind != "merged"
-        || close.state_reason.is_some()
-        || close.object.is_some()
-        || close.occurred_at.is_none()
-        || close.occurred_at != merge.occurred_at
-    {
-        return false;
-    }
-    match (close.actor.as_ref(), merge.actor.as_ref()) {
-        (Some(close), Some(merge)) => match (close.id, merge.id) {
-            (Some(close_id), Some(merge_id)) => close_id == merge_id,
-            (None, None) => close.login.eq_ignore_ascii_case(&merge.login),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 fn icon_node(selector: String, icon: IconName, palette: ChipPalette) -> AnyElement {
     let glyph_size = if icon == IconName::GitCommitHorizontal {
         IconSize::Md
@@ -227,9 +202,9 @@ fn author_link(
         .into_any_element()
 }
 
-pub(super) fn render_timeline(
+pub(super) fn render_timeline<'a>(
     prefix: &str,
-    entries: &[TimelineEntry],
+    entries: impl IntoIterator<Item = &'a TimelineEntry>,
     now: SystemTime,
     avatars: &PageAvatars,
     reader: impl Fn(TimelineKey) -> Option<Entity<ReaderView>>,
@@ -240,17 +215,7 @@ pub(super) fn render_timeline(
     let text_size = cx.theme().text_size(TextSize::Xs);
     let border = colors.border;
     let word_space = word_space(text_size, cx);
-    // Work over the assembled pages so the same rule applies to continuations
-    // and to cached timelines. Rail geometry uses the resulting visible rows.
-    let entries = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let implicit_close =
-                prefix == "pr" && index > 0 && is_implicit_merge_close(entry, &entries[index - 1]);
-            (!implicit_close).then_some(entry)
-        })
-        .collect::<Vec<_>>();
+    let entries = entries.into_iter().collect::<Vec<_>>();
     let rows = entries
         .iter()
         .copied()
