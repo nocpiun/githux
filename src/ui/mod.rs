@@ -2208,14 +2208,12 @@ impl Shell {
         )
     }
 
-    /// Maps the controller's repository state to the one status line the sidebar may show. A
-    /// complete list produces nothing: there is no success narration and no permanent refresh
-    /// control, because the list loads itself. Loading shows a light indicator, a partial read keeps
-    /// its reason visible, and only a real failure offers a retry that disappears with the failure.
-    fn repository_list_status(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> (Option<sidebar::RepositoryStatus>, Option<gpui::AnyElement>) {
+    /// Maps the controller's repository state to the fixed line the sidebar may show above the
+    /// repository viewport. A complete list produces nothing: there is no aggregate title, success
+    /// narration or permanent refresh control, because the list loads itself and every group counts
+    /// itself. Loading shows a light indicator, a partial read keeps its reason visible, and only a
+    /// real failure offers a retry that disappears with the failure.
+    fn repository_list_status(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let state = &self.account_state.repositories;
         let loading = matches!(state.preview, RepositoryPreview::Loading);
         let mut retry: Option<sidebar::SharedRun> = None;
@@ -2282,7 +2280,7 @@ impl Shell {
         }
         let has_line = message.is_some() || loading;
         if !has_line {
-            return (None, None);
+            return None;
         }
         let status = sidebar::RepositoryStatus {
             message,
@@ -2290,8 +2288,7 @@ impl Shell {
             loading,
             retry,
         };
-        let line = sidebar::repository_status(&status, cx);
-        (Some(status), line)
+        sidebar::repository_status(&status, cx)
     }
 
     fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2367,12 +2364,10 @@ impl Shell {
             .children([home, settings])
             .into_any_element();
 
-        let (status, status_line) = self.repository_list_status(cx);
-        let heading = sidebar::group_heading(
-            format!("Repositories ({})", self.repositories.len()),
-            status.as_ref(),
-            cx,
-        );
+        // The repository list has no aggregate `Repositories (N)` title. Only state the user must
+        // know (loading, partial, failed, empty, pin-save failure) keeps a fixed line above the
+        // viewport; the per-group counts live on the titles that scroll with their rows.
+        let status_line = self.repository_list_status(cx);
         let empty_notice = self.repository_empty_notice(cx);
         let pin_error = self
             .accounts
@@ -2391,15 +2386,17 @@ impl Shell {
                 )
             })
             .flatten();
-        let heading = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .child(heading)
-            .children(empty_notice)
-            .children(status_line)
-            .children(pin_error)
-            .into_any_element();
+        let status_band = (status_line.is_some() || empty_notice.is_some() || pin_error.is_some())
+            .then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(empty_notice)
+                    .children(status_line)
+                    .children(pin_error)
+                    .into_any_element()
+            });
 
         let account = self
             .account_state
@@ -2420,8 +2417,9 @@ impl Shell {
         let mut rows = Vec::with_capacity(self.repositories.len() + groups.len());
         for group in groups {
             if frame.expansion > 0.0 && !group.label.is_empty() {
-                rows.push(sidebar::repository_owner_heading(
+                rows.push(sidebar::repository_group_heading(
                     group.label,
+                    group.count(),
                     frame.expansion,
                     cx,
                 ));
@@ -2701,7 +2699,7 @@ impl Shell {
         sidebar::sidebar(
             active_layer,
             nav,
-            heading,
+            status_band,
             repositories,
             account,
             quarters,

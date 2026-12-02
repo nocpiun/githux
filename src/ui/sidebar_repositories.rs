@@ -10,6 +10,14 @@ pub(super) struct Group<'a> {
     pub rows: Vec<usize>,
 }
 
+impl Group<'_> {
+    /// The number of rows this group really displays: the same deduplicated membership the
+    /// headings count, so a heading can never disagree with the rows below it.
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+}
+
 /// Keep server order within each group. Group by stable repository and owner IDs, using login
 /// only for presentation and sorting. Legacy owners get their own neutral group.
 pub(super) fn groups<'a>(

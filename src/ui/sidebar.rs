@@ -1,10 +1,12 @@
 //! Fixed global sidebar: top navigation, a bounded repository group, the account row and the four
 //! quick entries.
 //!
-//! Only the repository group scrolls. Home, Settings, the group heading, the account row and the
-//! quick entries are flex-none children of a full-height column, so resizing the window moves the
-//! boundary of the scroll group and never the fixed parts. Rows expose accessible names and full
-//! identifiers; long names are cut inside the column instead of widening it.
+//! Only the repository group scrolls. Home, Settings, the account row and the quick entries are
+//! flex-none children of a full-height column, so resizing the window moves the boundary of the
+//! scroll group and never the fixed parts. The repository group titles scroll with their rows and
+//! carry their own membership counts; there is no aggregate title above the viewport. Rows expose
+//! accessible names and full identifiers; long names are cut inside the column instead of widening
+//! it.
 
 use crate::ui::tooltip::ui_tooltip;
 use ely_core::{
@@ -498,25 +500,51 @@ pub(super) fn repo_row(view: RepoRowView<'_>, cx: &App) -> AnyElement {
     marked(row, active, height, selection.probe(), cx)
 }
 
-pub(super) fn repository_owner_heading(label: &str, expansion: f32, cx: &App) -> AnyElement {
+/// One group title inside the repository viewport, for example `Pinned (2)` or
+/// `Your repositories (7)`.
+///
+/// The count comes from the same group rows that are drawn below it, so collapsing or toggling a
+/// pin (which re-projects the groups) cannot leave a stale number behind. The leading inset is the
+/// one the removed aggregate `Repositories (N)` title used, so group titles keep the old text
+/// origin. Collapsed rails draw no titles, exactly as before.
+pub(super) fn repository_group_heading(
+    label: &str,
+    count: usize,
+    expansion: f32,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let label = label.to_string();
     let selector = format!("repo-owner-heading-{label}");
+    let label_selector = format!("repo-group-label-{label}");
+    let count_selector = format!("repo-group-count-{label}-{count}");
     div()
         .debug_selector(move || selector.clone())
         .flex()
         .items_center()
         .flex_none()
+        .gap_1()
         .h(px(20.0 * expansion))
         .min_w_0()
         .overflow_hidden()
-        .pl(px(SIDEBAR_PADDING + REPO_LEFT_PADDING))
+        .pl(px(SIDEBAR_PADDING + 8.0))
         .pr_2()
         .opacity(expansion)
         .text_size(theme.text_size(TextSize::Xs))
         .text_color(theme.colors.fg_subtle)
         .font_weight(FontWeight::MEDIUM)
-        .child(Ellipsis::new(label))
+        .child(
+            div()
+                .debug_selector(move || label_selector.clone())
+                .min_w_0()
+                .child(Ellipsis::new(label)),
+        )
+        .child(
+            div()
+                .debug_selector(move || count_selector.clone())
+                .flex_none()
+                .child(format!("({count})")),
+        )
         .into_any_element()
 }
 
@@ -881,12 +909,12 @@ pub(super) fn quarter_row(buttons: [AnyElement; 4]) -> AnyElement {
         .into_any_element()
 }
 
-/// What the repository group says below its heading. There is no permanent refresh button and no
-/// success narration: a complete list shows only `Repositories (N)` and its rows. Only a real
+/// What the repository list reports above its viewport. There is no permanent refresh button and
+/// no success narration: a complete list shows only its group titles and rows. Only a real
 /// loading, partial or failed read produces a line, and a failed one may offer a recovery action
 /// that exists only while the failure does.
 pub(super) struct RepositoryStatus {
-    /// The one line under the heading, when the current state has something the user must know.
+    /// The one line above the viewport, when the current state has something the user must know.
     pub message: Option<String>,
     /// Only a genuine incomplete or failed read is a warning.
     pub warning: bool,
@@ -896,47 +924,15 @@ pub(super) struct RepositoryStatus {
     pub retry: Option<SharedRun>,
 }
 
-/// The `Repositories (N)` heading. It never carries a permanent refresh control; a loading read only
-/// adds a small spinner so the list area does not jump.
-pub(super) fn group_heading(
-    text: String,
-    status: Option<&RepositoryStatus>,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let colors = &theme.colors;
-    div()
-        .debug_selector(|| "repo-heading".to_string())
-        .flex()
-        .items_center()
-        .gap_2()
-        .flex_none()
-        .pl(px(SIDEBAR_PADDING + 8.0))
-        .pt_1()
-        .text_size(theme.text_size(TextSize::Xs))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(colors.fg_subtle)
-        .child(div().min_w_0().child(text))
-        .when(status.is_some_and(|status| status.loading), |heading| {
-            // A light, size-stable indicator instead of a "Reading…" button: the old control
-            // looked like an action and occupied the action slot even while disabled.
-            heading.child(
-                div()
-                    .debug_selector(|| "repo-loading".to_string())
-                    .flex_none()
-                    .size(px(10.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(colors.fg_subtle),
-            )
-        })
-        .into_any_element()
-}
-
-/// The line under the heading for a partial, failed or reading state. A complete list shows
-/// nothing here, so no "Complete set of N repositories" text remains on a successful screen.
+/// The line above the repository viewport for a partial, failed, reading or empty state. A
+/// complete list shows nothing here, so no "Complete set of N repositories" text remains on a
+/// successful screen. The loading indicator lives in this line now that no aggregate title sits
+/// between the navigation rows and the scrolling group titles.
 pub(super) fn repository_status(status: &RepositoryStatus, cx: &App) -> Option<AnyElement> {
-    let message = status.message.as_deref()?;
+    let message = status.message.as_deref();
+    if message.is_none() && !status.loading {
+        return None;
+    }
     let theme = cx.theme();
     let colors = &theme.colors;
     let retry = status.retry.clone();
@@ -955,7 +951,22 @@ pub(super) fn repository_status(status: &RepositoryStatus, cx: &App) -> Option<A
             } else {
                 colors.fg_subtle
             })
-            .child(div().min_w_0().child(message.to_string()))
+            .when_some(message, |row, message| {
+                row.child(div().min_w_0().child(message.to_string()))
+            })
+            // A light, size-stable indicator instead of a "Reading…" button: the old control
+            // looked like an action and occupied the action slot even while disabled.
+            .when(status.loading, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "repo-loading".to_string())
+                        .flex_none()
+                        .size(px(10.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.fg_subtle),
+                )
+            })
             .when_some(retry, |row, retry| {
                 // Only a real failure offers this; it is not a permanent refresh control.
                 row.child(
@@ -1383,7 +1394,9 @@ fn footer_divider(cx: &App) -> AnyElement {
 pub(super) fn sidebar(
     active_layer: AnyElement,
     nav: AnyElement,
-    heading: AnyElement,
+    // Loading, partial, failed, empty or pin-save state only. A healthy list has no fixed line
+    // above its viewport: the counts live on the group titles that scroll with their rows.
+    status: Option<AnyElement>,
     repositories: AnyElement,
     account: AnyElement,
     quarters: AnyElement,
@@ -1405,15 +1418,18 @@ pub(super) fn sidebar(
         .pb(px(SIDEBAR_PADDING))
         .child(active_layer)
         .child(nav)
-        .when(frame.expansion > 0.0, |sidebar| {
-            sidebar.child(
-                div()
-                    .flex_none()
-                    .overflow_hidden()
-                    .opacity(frame.expansion)
-                    .child(heading),
-            )
-        })
+        .when_some(
+            status.filter(|_| frame.expansion > 0.0),
+            |sidebar, status| {
+                sidebar.child(
+                    div()
+                        .flex_none()
+                        .overflow_hidden()
+                        .opacity(frame.expansion)
+                        .child(status),
+                )
+            },
+        )
         .child(repositories)
         // The divider owns its full band; the column gap is cancelled for this child so the rule
         // has equal space above and below in both modes.

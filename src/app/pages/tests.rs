@@ -1008,6 +1008,15 @@ fn selected_repository_keeps_sidebar_avatars_under_contributor_pressure(cx: &mut
     assert!(top(cx, "repo-owner-heading-owner-3") < top(cx, "repo-owner-heading-owner-4"));
     assert!(top(cx, "repo-owner-heading-owner-4") < top(cx, "repo-owner-heading-owner-2"));
     assert!(top(cx, "repo-owner-heading-owner-2") < top(cx, "repo-owner-heading-owner-10"));
+    // Mixed ownership keeps one title per real group and each title counts only its own rows.
+    for selector in [
+        "repo-group-count-Your repositories-1",
+        "repo-group-count-owner-2-1",
+        "repo-group-count-owner-3-1",
+        "repo-group-count-owner-5-1",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+    }
     let row = cx.debug_bounds("repo-row-0").unwrap();
     cx.simulate_click(row.center(), gpui::Modifiers::none());
     assert!(matches!(
@@ -1094,6 +1103,19 @@ fn repository_pin_button_moves_rows_without_navigating_and_keeps_keyboard_focus(
     cx.run_until_parked();
     cx.simulate_click(pin.center(), gpui::Modifiers::none());
     wait_for_pin_group(cx, true);
+    // The counts are read from the same groups that draw the rows: one pinned row plus the one
+    // remaining owner row, with no aggregate `Repositories (N)` title above the viewport.
+    // No aggregate title or healthy-state line sits above the scrolling group titles.
+    assert!(cx.debug_bounds("repo-list-status").is_none());
+    assert!(
+        cx.debug_bounds("repo-group-count-Pinned-1").is_some(),
+        "the Pinned title must count its one row"
+    );
+    assert!(
+        cx.debug_bounds("repo-group-count-Your repositories-1")
+            .is_some(),
+        "the owner title must lose the pinned row"
+    );
     let pinned = cx.debug_bounds("repo-row-1").unwrap();
     let first_owner = cx.debug_bounds("repo-row-0").unwrap();
     assert!(pinned.bottom() < first_owner.top());
@@ -1112,6 +1134,15 @@ fn repository_pin_button_moves_rows_without_navigating_and_keeps_keyboard_focus(
     };
     activate(cx, "enter");
     wait_for_pin_group(cx, false);
+    assert!(
+        cx.debug_bounds("repo-group-count-Pinned-1").is_none(),
+        "the Pinned title disappears with its last row"
+    );
+    assert!(
+        cx.debug_bounds("repo-group-count-Your repositories-2")
+            .is_some(),
+        "the owner title must count the unpinned row again"
+    );
     assert_eq!(view.read_with(cx, |shell, _| shell.route()), Route::Home);
     activate(cx, "space");
     wait_for_pin_group(cx, true);
@@ -1123,6 +1154,10 @@ fn repository_pin_button_moves_rows_without_navigating_and_keeps_keyboard_focus(
     });
     wait_for_gone(cx, "repo-pin-1");
     assert!(cx.debug_bounds("repo-owner-heading-Pinned").is_none());
+    assert!(
+        cx.debug_bounds("repo-group-count-Pinned-1").is_none(),
+        "the rail keeps the pinned order but draws no titles or counts"
+    );
     assert!(
         cx.debug_bounds("repo-row-1").unwrap().bottom()
             < cx.debug_bounds("repo-row-0").unwrap().top()

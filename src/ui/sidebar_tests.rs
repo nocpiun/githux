@@ -1,5 +1,6 @@
 //! Interaction and measured layout coverage for the resizable sidebar.
 use super::{Shell, geometry::*, sidebar_state::SidebarState};
+use crate::domain::repo::RepoOwnerKind;
 use crate::domain::{
     AccountIdentity, AccountKey, AccountSummary, AuthEpoch, HostId, RepoOwner, RepoSummary,
     RepoVisibility,
@@ -67,6 +68,25 @@ fn shell(cx: &mut TestAppContext) -> (gpui::Entity<Shell>, &mut VisualTestContex
     cx.run_until_parked();
     (view, cx)
 }
+fn repo_in_group(id: u64, owner_id: u64, owner: &str, kind: RepoOwnerKind) -> RepoSummary {
+    RepoSummary {
+        id,
+        full_name: format!("{owner}/repo-{id}"),
+        name: format!("repo-{id}"),
+        owner: RepoOwner {
+            id: owner_id,
+            login: owner.to_string(),
+            avatar_url: None,
+            kind,
+        },
+        visibility: RepoVisibility::Public,
+        fork: false,
+        archived: false,
+        description: None,
+        default_branch: Some("main".to_string()),
+    }
+}
+
 fn bounds(name: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
     cx.debug_bounds(name)
         .unwrap_or_else(|| panic!("missing {name}"))
@@ -468,7 +488,13 @@ fn collapse_restores_width_route_scroll_and_has_a_real_menu(cx: &mut TestAppCont
         bounds("sidebar", cx).size.width,
         px(SIDEBAR_COLLAPSED_WIDTH)
     );
-    assert!(cx.debug_bounds("repo-heading").is_none());
+    // Group titles scroll with their rows and are hidden in the rail, exactly as before; only the
+    // counts moved onto them.
+    assert!(
+        cx.debug_bounds("repo-owner-heading-Your repositories")
+            .is_none(),
+        "the collapsed rail must not draw group titles"
+    );
     assert_eq!(view.read_with(cx, |s, _| s.route()), Route::Home);
     assert_eq!(view.read_with(cx, |s, _| s.repo_offset()), before);
     click("sidebar-more", cx);
@@ -499,6 +525,108 @@ fn collapse_restores_width_route_scroll_and_has_a_real_menu(cx: &mut TestAppCont
     assert_eq!(bounds("sidebar", cx).size.width, px(320.0));
     assert_eq!(view.read_with(cx, |s, _| s.route()), Route::Settings);
     assert_eq!(view.read_with(cx, |s, _| s.repo_offset()), before);
+}
+
+#[gpui::test]
+fn every_group_title_counts_its_own_rows_and_keeps_the_old_repositories_inset(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = shell(cx);
+    // Mixed ownership: the account's own repositories (id 1), one organization and one other user.
+    // The repeated id 101 stands for a paginated `/user/repos` answer that repeats a page item; it
+    // must not be counted or drawn twice.
+    view.update(cx, |shell, cx| {
+        // The fixture shell's account row and the repository list it owns are separate pieces of
+        // state; production `sync_accounts` publishes both from the controller snapshot.
+        shell.account_state.repositories.account = Some(AccountKey::new(1, HostId::github()));
+        shell.set_repositories(
+            vec![
+                repo_in_group(100, 1, "lin-dev", RepoOwnerKind::User),
+                repo_in_group(101, 1, "lin-dev", RepoOwnerKind::User),
+                repo_in_group(102, 2, "northstar", RepoOwnerKind::Organization),
+                repo_in_group(103, 3, "octo", RepoOwnerKind::User),
+                repo_in_group(104, 3, "octo", RepoOwnerKind::User),
+                repo_in_group(101, 1, "lin-dev", RepoOwnerKind::User),
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // No aggregate title above the viewport: the group titles below are the first repository
+    // text, and they sit inside the scrolling viewport.
+    let viewport = bounds("repo-scroll", cx);
+    let mut previous_top = None;
+    for selector in [
+        "repo-owner-heading-Your repositories",
+        "repo-group-count-Your repositories-2",
+        "repo-owner-heading-northstar",
+        "repo-group-count-northstar-1",
+        "repo-owner-heading-octo",
+        "repo-group-count-octo-2",
+    ] {
+        let heading = bounds(selector, cx);
+        // The titles belong to the scrolling list, not to a fixed band above it.
+        assert!(
+            heading.top() >= viewport.top() && heading.bottom() <= viewport.bottom(),
+            "{selector} must scroll with its rows"
+        );
+        if selector.starts_with("repo-owner-heading-") {
+            if let Some(previous) = previous_top {
+                assert!(
+                    previous < heading.top(),
+                    "{selector} must follow the previous group"
+                );
+            }
+            previous_top = Some(heading.top());
+        }
+    }
+    // Group titles keep the old `Repositories (N)` text origin. Measure the label child, not the
+    // padded row: the row's own `.pl` starts at the column edge.
+    assert_eq!(
+        bounds("repo-group-label-Your repositories", cx).left(),
+        px(SIDEBAR_PADDING + 8.0)
+    );
+    // The counted rows are the same rows the groups draw: 2 + 1 + 2, with the repeat dropped.
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.repositories().len()),
+        6,
+        "the duplicate is still part of the raw list"
+    );
+    for selector in [
+        "repo-row-0",
+        "repo-row-1",
+        "repo-row-2",
+        "repo-row-3",
+        "repo-row-4",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+    }
+
+    // Collapsed rails keep the rows but draw no titles; the counts return with the titles.
+    click("sidebar-toggle", cx);
+    for selector in [
+        "repo-owner-heading-Your repositories",
+        "repo-group-count-Your repositories-2",
+        "repo-group-count-northstar-1",
+        "repo-group-count-octo-2",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} must stay hidden in the rail"
+        );
+    }
+    click("sidebar-toggle", cx);
+    for selector in [
+        "repo-group-count-Your repositories-2",
+        "repo-group-count-northstar-1",
+        "repo-group-count-octo-2",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} must match the rows again after expanding"
+        );
+    }
 }
 
 #[gpui::test]
