@@ -609,7 +609,7 @@ impl Transport for ReadingDetailTransport {
                             "event": "commented",
                             "id": 801,
                             "user": { "id": 22, "login": "carol" },
-                            "body": "First page comment on legacy partial PR. Thanks @james-elicx.",
+                            "body": format!("First page comment on legacy partial PR. Thanks @james-elicx.\n\n{}", "Keep reading the first page before reaching the next cursor.\n\n".repeat(36)),
                             "created_at": "2026-11-21T10:00:00Z",
                             "updated_at": "2026-11-21T10:00:00Z"
                         }
@@ -1701,7 +1701,6 @@ fn legacy_partial_cached_pr_omits_unqualified_count_badge_while_known_zero_shows
             );
         });
         wait_for_bounds(cx, "pr-comment-801");
-        wait_for_bounds(cx, "pr-comments-load-more");
         assert!(
             cx.debug_bounds("pr-tab-conversation-count").is_none(),
             "paginated legacy PR without authoritative total must omit unqualified count badge"
@@ -2113,7 +2112,7 @@ fn single_event_timeline_attaches_rail_to_extended_divider_and_empty_omits_rail(
             cx,
         );
     });
-    click_selector(cx, "issue-detail-load-more");
+    // The compact first page fits, so the rendered viewport continues without input.
     wait_for_bounds(cx, "issue-event-milestoned-milestoned:856-object");
     assert!(
         cx.debug_bounds("issue-event-subscribed-subscribed:851-node")

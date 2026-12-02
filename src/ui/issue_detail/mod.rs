@@ -237,6 +237,11 @@ impl IssueDetailView {
         self.controller.issue.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
+        self.scroll.offset()
+    }
+
     pub fn is_refreshing(&self) -> bool {
         self.controller.is_busy()
     }
@@ -347,6 +352,14 @@ impl IssueDetailView {
         };
         self.dispatch_issue(request, read_cache, cx);
         true
+    }
+
+    fn can_continue_activity(&self) -> bool {
+        self.active
+            && !self.controller.issue_busy
+            && !self.controller.status_mutation_busy
+            && self.summary().is_some()
+            && self.controller.can_continue_activity()
     }
 
     pub(super) fn request_comments(

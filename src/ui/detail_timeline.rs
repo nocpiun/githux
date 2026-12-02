@@ -12,8 +12,9 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Rems,
-    SharedString, StatefulInteractiveElement, Styled, div, font, prelude::*, px, rems,
+    AnyElement, App, Axis, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, Modifiers, ParentElement, Pixels, Rems, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, font, prelude::*, px, rems,
 };
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
@@ -26,6 +27,7 @@ use super::{
     avatar::{AvatarShape, AvatarSlot, rounded_square_radius},
     reader::ReaderView,
     relative_time,
+    scroll::Motion,
     tooltip::ui_tooltip,
     work_item_chips::{LinkCallback, render_comment_card, render_text_link},
     work_item_visuals::{ChipPalette, StateVisual, state_chip_palette},
@@ -44,6 +46,59 @@ const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
 const COMMENT_OUTER_PADDING: f32 = 16.;
 pub(crate) const EVENT_RAIL_GAP: f32 = 2.;
+
+// Read the native viewport after its sibling has laid out and clamped the offset.
+// Like Feed, defer the request until the frame has finished.
+pub(super) fn continue_at_end(
+    scroll: ScrollHandle,
+    request: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |_, window, cx| {
+            let viewport = scroll.bounds().size;
+            if window.is_visible()
+                && viewport.width > Pixels::ZERO
+                && viewport.height > Pixels::ZERO
+                && scroll.max_offset().y + scroll.offset().y <= px(1.0)
+            {
+                let request = request.clone();
+                window.defer(cx, request);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+}
+
+pub(super) fn handle_scroll_key(
+    event: &KeyDownEvent,
+    focus: &FocusHandle,
+    scroll: &ScrollHandle,
+    motion: &Motion<ScrollHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !focus.is_focused(window) || event.keystroke.modifiers != Modifiers::none() {
+        return;
+    }
+    let offset = scroll.offset().y;
+    let end = -scroll.max_offset().y;
+    let page = scroll.bounds().size.height;
+    let line = window.line_height();
+    let next = match event.keystroke.key.as_str() {
+        "home" => Pixels::ZERO,
+        "end" => end,
+        "pageup" => offset + page,
+        "pagedown" => offset - page,
+        "up" => offset + line,
+        "down" => offset - line,
+        _ => return,
+    };
+    motion.set_axis_offset(Axis::Vertical, next.clamp(end, Pixels::ZERO));
+    cx.stop_propagation();
+    window.refresh();
+}
 
 pub(super) fn separator(cx: &App) -> gpui::Div {
     div()

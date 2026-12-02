@@ -18,7 +18,9 @@ use crate::domain::error::GitHubError;
 use crate::domain::issue_detail::{IssueDetail, IssueDetailError, TimelineReferenceTarget};
 use crate::ui::avatar::{AvatarShape, AvatarSlot};
 use crate::ui::compact_status;
-use crate::ui::detail_timeline::{TimelineNavigation, render_timeline, separator};
+use crate::ui::detail_timeline::{
+    TimelineNavigation, continue_at_end, handle_scroll_key, render_timeline, separator,
+};
 use crate::ui::page_layout::{PAGE_BOTTOM, PAGE_GUTTER, PAGE_TOP};
 use crate::ui::relative_time;
 use crate::ui::scroll::{self, Bar, BarId, Placement, Style};
@@ -147,6 +149,8 @@ impl IssueDetailView {
         .absolute()
         .size(px(0.0));
 
+        let weak = cx.weak_entity();
+        let can_continue = self.can_continue_activity();
         div()
             .id("issue-detail-root")
             .debug_selector(|| "issue-detail".into())
@@ -172,8 +176,20 @@ impl IssueDetailView {
                 self.motion.clone(),
                 Instant::now,
             ))
+            .when(can_continue, |root| {
+                root.child(continue_at_end(self.scroll.clone(), move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.can_continue_activity() {
+                            view.request_comments(CommentsRequestMode::Append, cx);
+                        }
+                    });
+                }))
+            })
             .child(bar)
             .child(lease)
+            .on_key_down(cx.listener(|view, event, window, cx| {
+                handle_scroll_key(event, &view.focus, &view.scroll, &view.motion, window, cx);
+            }))
             .on_hover(cx.listener(|view, hovered, _, cx| {
                 if view.bars.hover(
                     *hovered,
@@ -264,7 +280,9 @@ impl IssueDetailView {
             ))
         });
 
-        let busy = self.controller.is_busy();
+        // Continuations show their spinner at the tail so the header keeps its height.
+        let refreshing = self.controller.issue_busy
+            || self.controller.comments_busy == Some(CommentsRequestMode::Replace);
 
         let mut meta_row = div()
             .flex()
@@ -285,7 +303,7 @@ impl IssueDetailView {
             );
 
         let mut right_controls = div().flex().items_center().gap_2();
-        if busy {
+        if refreshing {
             right_controls = right_controls.child(
                 div()
                     .debug_selector(|| "issue-detail-refreshing".into())
@@ -712,44 +730,12 @@ impl IssueDetailView {
             );
         }
 
-        // Load more button when a next page cursor exists and there is no failed append to retry.
-        if self.controller.comments_next.is_some()
-            && comments_mode != Some(CommentsRequestMode::Append)
-        {
-            let appending = self.controller.comments_busy == Some(CommentsRequestMode::Append);
-            section = section.child(
-                div()
-                    .debug_selector(|| "issue-detail-comments-footer".into())
-                    .pt_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .debug_selector(|| "issue-detail-load-more".into())
-                            .child(
-                                Button::new(
-                                    "issue-detail-load-more",
-                                    if appending {
-                                        "Loading more…"
-                                    } else {
-                                        "Load more activity"
-                                    },
-                                )
-                                .size(ControlSize::Sm)
-                                .disabled(self.controller.comments_busy.is_some())
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.request_comments(CommentsRequestMode::Append, cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .when(appending, |footer| {
-                        footer
-                            .child(Spinner::new("issue-comments-append-spinner").size(IconSize::Xs))
-                    }),
-            );
+        if self.controller.comments_busy == Some(CommentsRequestMode::Append) {
+            section = section.child(div().pt_1().child(compact_status::loading(
+                "issue-comments-append-spinner",
+                "Loading more activity",
+                cx,
+            )));
         }
 
         section.into_any_element()

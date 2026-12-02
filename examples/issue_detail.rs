@@ -364,7 +364,7 @@ impl Transport for IssueDetailPreviewTransport {
                                     "event": "commented",
                                     "id": 9002,
                                     "user": { "id": 13, "login": "bob", "avatar_url": null },
-                                    "body": "Click **Load more activity** below to fetch page 2 without disturbing the issue body above.",
+                                    "body": "Scroll to the end of the activity to read page 2 and keep your place.",
                                     "created_at": "2026-11-17T15:30:00Z",
                                     "updated_at": "2026-11-17T15:30:00Z",
                                     "author_association": "CONTRIBUTOR"

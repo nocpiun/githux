@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use ely_core::{
-    buttons::{Button, ButtonVariant},
-    theme::{ActiveTheme, ControlSize, TextSize},
-};
+use ely_core::theme::{ActiveTheme, TextSize};
 use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, prelude::*};
 
 use crate::data::pr_conversation::{LiveComments, Refresh};
@@ -21,6 +18,13 @@ use crate::ui::{
 use super::{CommentRead, CommentsRequestMode, ConversationAction, ConversationView};
 
 impl ConversationView {
+    pub(super) fn can_continue_activity(&self) -> bool {
+        !self.is_refreshing()
+            && self.summary().is_some()
+            && self.cached_comments_partial.is_none()
+            && self.comments.can_continue_activity()
+    }
+
     pub(super) fn request_comments(
         &mut self,
         mode: CommentsRequestMode,
@@ -92,7 +96,7 @@ impl ConversationView {
                 live.page
             });
             if self.cached_comments_partial.is_some()
-                && matches!(&result, Err(error) if refresh.no_store || !error.is_transient())
+                && matches!(&result, Err(error) if refresh.no_store || (!error.is_transient() && !error.is_cancelled()))
             {
                 self.comments.activity.clear();
                 self.comments.comments_loaded = false;
@@ -276,23 +280,6 @@ impl ConversationView {
             );
         } else if let Some(retry) = append_retry {
             content = content.child(div().flex().child(retry));
-        } else if self.comments.comments_next.is_some() {
-            let view = cx.weak_entity();
-            content = content.child(
-                div()
-                    .debug_selector(|| "pr-comments-load-more".into())
-                    .pt_1()
-                    .child(
-                        Button::new("pr-comments-load-more", "Load more activity")
-                            .size(ControlSize::Sm)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.request_comments(CommentsRequestMode::Append, window, cx)
-                                });
-                            }),
-                    ),
-            );
         }
         content
     }
