@@ -283,6 +283,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
                 title: "Cached issue".into(),
                 state_reason: None,
                 status: None,
+                issue_type: None,
                 metadata: Default::default(),
                 updated_at: "2026-11-01T12:00:00Z".into(),
             }],
@@ -389,9 +390,7 @@ fn repository_issue_filter_and_account_changes_retire_previous_delivery(cx: &mut
 }
 
 #[gpui::test]
-fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
-    cx: &mut TestAppContext,
-) {
+fn repository_issues_show_reported_types_and_keep_the_three_filters(cx: &mut TestAppContext) {
     use crate::domain::issue_detail::PlanningStatusKind;
 
     let (fixture, page, cx) = normal(cx);
@@ -399,12 +398,25 @@ fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
     settle(&page, cx, |page| {
         page.issues.history.current() == 1 && !page.issues.busy()
     });
-    assert!(cx.debug_bounds("repository-issue-filter-open").is_some());
-    assert!(cx.debug_bounds("repository-issue-filter-active").is_some());
-    assert!(cx.debug_bounds("repository-issue-filter-closed").is_some());
-    assert!(cx.debug_bounds("repository-issue-count-open").is_some());
-    assert!(cx.debug_bounds("repository-issue-count-active").is_some());
-    assert!(cx.debug_bounds("repository-issue-count-closed").is_some());
+    for selector in ["segment open", "segment active", "segment closed"] {
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+    for selector in [
+        "repository-issue-100-type",
+        "repository-issue-99-type",
+        "repository-issue-98-type",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+    let chip = cx.debug_bounds("repository-issue-100-type").unwrap();
+    let title = cx.debug_bounds("repository-issue-title-100").unwrap();
+    let number_cell = cx.debug_bounds("repository-issue-number-100").unwrap();
+    assert!(chip.center().y > title.center().y);
+    assert!(chip.left() > number_cell.right());
+    assert!(cx.debug_bounds("repository-issue-100-state").is_none());
+    assert!(cx.debug_bounds("repository-issue-97-label-0").is_some());
+    assert!(cx.debug_bounds("repository-issue-97-type").is_none());
+    assert!(cx.debug_bounds("repository-issue-97-state").is_none());
 
     page.read_with(cx, |page, _| {
         assert_eq!(page.issues.counts.open, Some(31));
@@ -420,9 +432,22 @@ fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
             Some(PlanningStatusKind::Backlog)
         );
         assert_eq!(page.issues.rows[4].status, None);
+        assert_eq!(
+            page.issues.rows[0].issue_type.as_ref().unwrap().name,
+            "Feature"
+        );
+        assert_eq!(
+            page.issues.rows[1].issue_type.as_ref().unwrap().color,
+            Some("cf222e")
+        );
+        assert_eq!(
+            page.issues.rows[2].issue_type.as_ref().unwrap().name,
+            "Performance"
+        );
+        assert_eq!(page.issues.rows[3].issue_type, None);
     });
 
-    click(cx, "repository-issue-filter-active");
+    click(cx, "segment active");
     settle(&page, cx, |page| {
         page.issues.filter == IssueFilter::Active && page.issues.loaded && !page.issues.busy()
     });
@@ -450,7 +475,8 @@ fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
         );
     });
 
-    click(cx, "repository-issue-filter-closed");
+    assert!(cx.debug_bounds("repository-issue-98-type").is_some());
+    click(cx, "segment closed");
     settle(&page, cx, |page| {
         page.issues.filter == IssueFilter::Closed && page.issues.loaded && !page.issues.busy()
     });
@@ -464,4 +490,7 @@ fn repository_issues_show_open_active_closed_counts_and_filter_active_statuses(
             vec![42, 41]
         );
     });
+    assert!(cx.debug_bounds("repository-issue-icon-42").is_some());
+    assert!(cx.debug_bounds("repository-issue-icon-41").is_some());
+    assert!(cx.debug_bounds("repository-issue-41-type").is_some());
 }
