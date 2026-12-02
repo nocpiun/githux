@@ -534,6 +534,69 @@ fn leaving_history_cancels_in_flight_continuation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    settle(&page, cx, |page| page.details().is_some());
+    click(cx, "overview-commits-body");
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+
+    // Simulate a cached page-2 preview followed by a non-discarding online storage error:
+    // page 2 is already retained in `history.pages` while `append_error` offers Retry.
+    let page2_query = page.read_with(cx, |page, _| {
+        page.history
+            .next_continuation()
+            .expect("page 2 continuation")
+    });
+    let cached_page2 = CommitPage {
+        entries: vec![CommitEntry {
+            sha: "c0ffee0000000000000000000000000000000003".into(),
+            message: "Cached preview entry".into(),
+            author: "Octo".into(),
+            author_login: Some("octo".into()),
+            author_id: Some(101),
+            author_avatar_url: None,
+            author_is_bot: false,
+            date: Some("2026-11-21T08:00:00Z".into()),
+            verified: false,
+            parents: Vec::new(),
+        }],
+        has_next: false,
+        total_count: None,
+    };
+    page.update(cx, |page, cx| {
+        page.history
+            .apply_page(page2_query.clone(), cached_page2, Some(1_700_000_000_000));
+        page.apply_history(
+            &page2_query,
+            Err(CommitHistoryFailure::from(RepositoryCacheError::Storage)),
+            cx,
+        );
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("commit-history-append-error").is_some());
+    assert_eq!(page.read_with(cx, |page, _| page.history.pages.len()), 2);
+
+    // Clicking Retry must actually issue a new page-2 request instead of silently dropping it.
+    let before_page2_requests = fixture.transport.count("page=2");
+    click(cx, "commit-history-append-retry");
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert_eq!(
+        fixture.transport.count("page=2"),
+        before_page2_requests + 1,
+        "retrying a retained cached tail page must execute a fresh request"
+    );
+    assert!(cx.debug_bounds("commit-history-append-error").is_none());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.history.entries[32].message.clone()),
+        "Initialize ledger"
+    );
+}
+
+#[gpui::test]
 fn confirmed_empty_commits_leave_no_overview_card_or_gap_until_repopulated(
     cx: &mut TestAppContext,
 ) {

@@ -691,8 +691,16 @@ impl RepositoryPage {
             CommitQuery::Summary(_) => false,
             CommitQuery::First(_) => &query == first,
             CommitQuery::Anchored { page, .. } => {
+                let page_usize = *page as usize;
+                let is_next = page_usize == self.history.pages.len() + 1;
+                let is_retained_tail = page_usize == self.history.pages.len()
+                    && self
+                        .history
+                        .pages
+                        .last()
+                        .is_some_and(|tail| tail.query == query);
                 *page > 1
-                    && *page as usize == self.history.pages.len() + 1
+                    && (is_next || is_retained_tail)
                     && self.history.continuation(*page).as_ref() == Some(&query)
             }
         };
@@ -711,7 +719,8 @@ impl RepositoryPage {
         } else {
             self.history.append_error = None;
         }
-        let display_cached = !self.history.loaded || query.page() > 1;
+        let display_cached =
+            !self.history.loaded || query.page() as usize > self.history.pages.len();
         self.history.pending = self.spawn_commit_read(repository.clone(), query, display_cached);
         cx.notify();
     }

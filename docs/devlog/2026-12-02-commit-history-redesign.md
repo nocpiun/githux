@@ -33,6 +33,9 @@ Branch: `feat/commit-history-redesign`
 - `cargo build --locked --example repository` — passed (run `0e028436`, running 26.7s, slot wait 0.2s).
 - `git diff --check` — clean.
 
+### Review follow-up
+- Addressed Codex P2 finding on PR #191 (`PRRT_kwDOVN_Iuc6-rgMP`): `request_history` now allows revalidating a retained failed tail page (`page == pages.len()` matching the last loaded page's query) in addition to loading `pages.len() + 1`, with regression test `retrying_a_retained_cached_tail_page_starts_a_fresh_request`.
+
 ### Native Windows Ely window verification
 Built `examples/repository.rs` (`cargo build --locked --example repository`) and captured DPI-aware `PrintWindow` screenshots (150% DPI) under `.agents/task/tmp/` (gitignored):
 - **Wide Dark (`1240×820`, `1882×1286` px)**: pixel-aligned header (`< Repository | Commits 33 [main]` + Refresh) and bounded day-group cards (`Nov 25`, `Nov 24`, ...), circular/rounded-square avatars, `···` body hint, `Verified` badges, distinct mono short-SHA copy controls.
