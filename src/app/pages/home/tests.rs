@@ -259,7 +259,8 @@ impl DelayedDescriptions {
 #[derive(Default)]
 struct DescriptionGate {
     delayed_descriptions: std::sync::OnceLock<DelayedDescriptions>,
-    release: tokio::sync::Notify,
+    release_search: tokio::sync::Notify,
+    release_events: tokio::sync::Notify,
     pause_search: std::sync::atomic::AtomicBool,
     pause_events: std::sync::atomic::AtomicBool,
     online_responses: std::sync::atomic::AtomicBool,
@@ -267,9 +268,18 @@ struct DescriptionGate {
     /// refresh is observably a new value.
     refreshed: std::sync::atomic::AtomicBool,
     search_entered: std::sync::atomic::AtomicBool,
+    events_entered: std::sync::atomic::AtomicBool,
     /// Serves a small Home list that distinguishes Issue vs Pull request in the same repository and
     /// the same number in another repository, so Host navigation can be exercised deterministically.
     work_item_list: std::sync::atomic::AtomicBool,
+}
+
+impl DescriptionGate {
+    fn release_columns(&self) {
+        // Each column keeps its own permit if its request has yet to reach the transport.
+        self.release_search.notify_one();
+        self.release_events.notify_one();
+    }
 }
 
 struct ControlledTransport {
@@ -298,15 +308,16 @@ impl crate::network::transport::Transport for ControlledTransport {
             if self.gate.pause_search.load(SeqCst) && request.url.contains("/search/issues") {
                 self.gate.search_entered.store(true, SeqCst);
                 tokio::select! {
-                    _ = self.gate.release.notified() => {},
+                    _ = self.gate.release_search.notified() => {},
                     _ = cancel.clone().cancelled() => return Err(crate::network::transport::TransportError::Cancelled),
                 }
             }
             if self.gate.pause_events.load(SeqCst)
                 && request.url.contains("/users/octo/received_events")
             {
+                self.gate.events_entered.store(true, SeqCst);
                 tokio::select! {
-                    _ = self.gate.release.notified() => {},
+                    _ = self.gate.release_events.notified() => {},
                     _ = cancel.clone().cancelled() => return Err(crate::network::transport::TransportError::Cancelled),
                 }
             }
@@ -939,7 +950,7 @@ fn offline_miss_partial_and_refresh_replacement_are_distinct(cx: &mut TestAppCon
     });
     assert_eq!(home_title(&page, cx).as_deref(), Some("cached home"));
     assert_eq!(feed_ids(&page, cx), ["online"]);
-    fixture.gate.release.notify_one();
+    fixture.gate.release_search.notify_one();
     settle(&page, cx);
     assert_eq!(home_title(&page, cx).as_deref(), Some("online only"));
     assert_eq!(feed_ids(&page, cx), ["online"]);
@@ -1119,7 +1130,7 @@ fn append_keeps_a_delayed_first_page_description(cx: &mut TestAppContext) {
             PanelState::Loading
         ));
     });
-    gate.release.notify_one();
+    gate.release_search.notify_one();
     let descriptions = gate.delayed_descriptions.get().unwrap();
     descriptions.release_append.notify_one();
     pump_until(&page, cx, |page, cx| {
@@ -1909,7 +1920,7 @@ fn assert_no_cache_online_path(cx: &mut TestAppContext, feed_first: bool) {
             assert!(matches!(view.feed_state(), PanelState::Loading));
         }
     });
-    fixture.gate.release.notify_one();
+    fixture.gate.release_columns();
     settle(&page, cx);
     assert_eq!(
         home_title(&page, cx).as_deref(),
@@ -1978,7 +1989,7 @@ fn cached_home_and_feed_paint_before_the_network_read_finishes_then_are_replaced
     });
 
     // Release the network: the fresh result replaces the snapshot in both columns.
-    fixture.gate.release.notify_waiters();
+    fixture.gate.release_columns();
     settle(&page, cx);
     assert_eq!(
         home_title(&page, cx).as_deref(),
@@ -2182,13 +2193,9 @@ fn a_cache_miss_keeps_the_ordinary_online_loading_path(cx: &mut TestAppContext) 
     fixture.gate.pause_search.store(true, SeqCst);
     fixture.gate.pause_events.store(true, SeqCst);
     let (page, cx) = open_page(&mut fixture, cx);
-    // Give the cache half ample opportunity to publish something it does not have.
-    for _ in 0..120 {
-        cx.run_until_parked();
-        page.update(cx, |page, cx| page.drain_for_test(cx));
-        cx.update(|window, _| window.refresh());
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    drive_until(&page, cx, |_, _| {
+        fixture.gate.search_entered.load(SeqCst) && fixture.gate.events_entered.load(SeqCst)
+    });
     page.read_with(cx, |page, cx| {
         assert!(matches!(
             page.view.read(cx).home_state(),
@@ -2199,7 +2206,7 @@ fn a_cache_miss_keeps_the_ordinary_online_loading_path(cx: &mut TestAppContext) 
             PanelState::Loading
         ));
     });
-    fixture.gate.release.notify_waiters();
+    fixture.gate.release_columns();
     settle(&page, cx);
     assert_eq!(home_title(&page, cx).as_deref(), Some("online only"));
     assert_eq!(feed_ids(&page, cx), ["online"]);

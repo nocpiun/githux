@@ -3766,12 +3766,10 @@ mod tests {
     fn uncached_offline_and_online_recovery_work_without_masking_errors_as_absent_readme(
         cx: &mut TestAppContext,
     ) {
-        let (harness, cx) = build_harness(cx, true);
-        // Start offline with an empty cache: basic fails with NotCached and offers retry.
-        harness.transport.set_offline(true);
-        cx.update_window_entity(&harness.page, |page, _, cx| {
-            let services = harness.controller.read(cx).services();
-            page.rebind(services, cx);
+        // The first mount starts reads immediately. Start offline so even a fast worker
+        // cannot seed the basic cache before the cold-start assertion.
+        let (harness, cx) = build_harness_configured(cx, true, "alice", |transport| {
+            transport.set_offline(true);
         });
         wait_for_profile(&harness, cx, |cx| {
             cx.debug_bounds("profile-page-basic-error").is_some()
