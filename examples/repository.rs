@@ -96,14 +96,30 @@ fn main() {
             ely_core::init(cx).expect("Ely failed to start");
             fonts::register(cx).expect("the bundled fonts failed to register");
             app_theme::install(cx);
+            if let Ok(mode) = std::env::var("GITHUX_REPO_PREVIEW_MODE") {
+                if mode.eq_ignore_ascii_case("light") {
+                    Theme::set_mode_now(Mode::Light, cx);
+                } else if mode.eq_ignore_ascii_case("dark") {
+                    Theme::set_mode_now(Mode::Dark, cx);
+                }
+            }
             Theme::update(cx, |theme| {
                 theme.font_family = fonts::UI_FAMILY.into();
                 theme.mono_family = fonts::CODE_FAMILY.into();
             });
-            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+            let width: f32 = std::env::var("GITHUX_REPO_PREVIEW_WIDTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1240.0);
+            let height: f32 = std::env::var("GITHUX_REPO_PREVIEW_HEIGHT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(820.0);
+            let min_width = width.clamp(420.0, 820.0);
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.0), px(520.0))),
+                window_min_size: Some(size(px(min_width), px(520.0))),
                 // The platform title bar keeps this a preview, not a second Shell.
                 titlebar: Some(TitlebarOptions {
                     title: Some("Githux · Repository page preview".into()),
@@ -208,6 +224,39 @@ impl Preview {
             corner_clip: true,
         };
         this.wire_actions(cx);
+        if let Ok(view) = std::env::var("GITHUX_REPO_PREVIEW_VIEW")
+            && (view.eq_ignore_ascii_case("commits") || view.eq_ignore_ascii_case("commits_detail"))
+        {
+            let open_detail = view.eq_ignore_ascii_case("commits_detail");
+            let page = this.page.clone();
+            cx.spawn(async move |_, cx| {
+                let mut opened_history = false;
+                for _ in 0..80 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(50))
+                        .await;
+                    let done = page.update(cx, |page, cx| {
+                        if !opened_history && page.details().is_some() {
+                            page.open_commit_history(cx);
+                            opened_history = true;
+                            return !open_detail;
+                        }
+                        if opened_history
+                            && open_detail
+                            && let Some(sha) = page.first_commit_sha()
+                        {
+                            page.open_commit_detail(&sha, cx);
+                            return true;
+                        }
+                        false
+                    });
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         this
     }
 

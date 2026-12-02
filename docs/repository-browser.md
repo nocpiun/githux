@@ -22,14 +22,18 @@
 
 ## 仓库提交历史
 
-正式 Shell 的仓库页从摘要条首项 **Commits** 打开页内提交历史。Commits 与 Releases、Contributors 共用标题、数量胶囊、正文与自适应宽度的摘要结构。数量和最新提交属于 Code 已选分支或仓库默认分支，整组可用时支持点按和 Enter 或 Space，确认当前 ref 无提交时整组省略。条目展示提交标题、作者、日期和短 SHA，点按或键盘激活后可在应用内阅读完整提交消息、完整 SHA 与父提交，并打开该提交的 GitHub 页面。`Back to commits` 回到原来的一页，`Back to repository` 恢复原仓库 Tab 和 Code 的阅读位置。
+正式 Shell 的仓库页从摘要条首项 **Commits** 打开页内提交历史。Commits 与 Releases、Contributors 共用标题、数量胶囊、正文与自适应宽度的摘要结构。数量和最新提交属于 Code 已选分支或仓库默认分支，整组可用时支持点按和 Enter 或 Space，确认当前 ref 无提交时整组省略。
 
-- 摘要只读同一个提交集合的首条记录（`per_page=1`）。当 `rel="next"` 和 `rel="last"` 分别确认紧邻的下一页及末页，且仓库、ref 和页大小匹配时，末页号即提交总数。单页得到 1，确认空仓库的零计数保留在内部观察中。未确认末页、读取失败和加载中不显示推算数字。首条提交的标题与计数来自同一次读取，计数未知时仍显示已读取的标题。缓存与历史列表分页各用独立表示，沿用同一账户、仓库数字 ID、ref 与缓存授权。切 ref 清除旧数量，Shell 的 Refresh 重读当前 ref，历史快照标记 `Cached`。
-- 首次打开历史读取所选 ref，按 GitHub 返回的分页信息提供 Previous / Next。请求使用仓库数字 ID、每页最多 30 条，并从首屏提交 SHA 开始读取后续页，使一次浏览固定在同一个历史起点。分页失败保留原页，Retry 重试同一请求。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
-- Shell 的 Refresh 重读历史首屏。请求期间保留当前内容，成功后用新首屏替换。缓存按账户、仓库数字 ID 和首屏 ref 或后续页的起点 SHA 与页码保存，离线时可访问已保存的页。`Cached` 表示当前页来自保存的快照，未保存的页读取失败时仍可返回或 Retry。缓存采用现有仓库缓存的授权与淘汰策略。
-- 离开历史、切换 ref 或授权上下文变化会取消对应在途读取。结果发布、提交打开与 GitHub 链接激活复核当前仓库和授权。401 按账户凭据拒绝处理，明确的读取拒绝清空当前历史，读取失败的缓存失效限制在该请求表示。
+页内提交历史采用与仓库阅读页一致的有界阅读列宽（`DETAIL_COLUMN_MAX_WIDTH`）与共享纵向滚动条（`scroll::Bar` / `scroll::Motion`，尾侧预留 `LIST_BAR_LANE` 通道），按自然日（UTC 日历日）将连续提交组织为分组卡片：
 
-开发预览通过联合 `repository` example，Normal 含两个提交页，`Commits · page retry` 的第二页只失败一次，`Empty repository` 返回确认空仓库。 [交付与验证记录](devlog/2026-12-01-repository-history.md)
+- **紧凑顶栏与分支上下文**：单行页头依次放置紧凑返回按钮（`Repository` / 详情页 `Commits`）、标题、已确认总数胶囊、带分支图标的截断分支标签（悬停显示完整分支名）以及缓存/刷新状态；窄窗下分支名自动省略，不挤坏返回与刷新动作。
+- **自然日分组与跨页同日合组**：同一日期的提交共用一个日期标题（`Commits on <date>`）与圆角边框卡片，行间采用卡片内细分隔线；无日期提交归入 `Date unavailable`。后续页追加时若首条提交与前页末条同日，直接并入已有日期分组，不产生重复日期标题。
+- **作者、次要信息与短 SHA 复制**：每行展示截断标题（长标题与混排中英文悬停显示完整主题）、多行正文提示 `···`、`Verified` 签名徽章、作者头像（正式 Shell 复用 `sync_repository_avatars` 解码，机器人账号使用圆角方形，未关联 GitHub 账号或未就绪时显示着色首字母）、作者名、相对时间（悬停显示完整 UTC 时间）与合并提交标记。右侧等宽短 SHA 按钮支持鼠标点击、键盘聚焦 Enter/Space，以及列表选中态 `c` / `Ctrl+C` 复制完整 40 位 SHA，并提供临时成功反馈（图标切换为绿色对勾，不引起行宽抖动）且不误打开详情。
+- **滚底自动续读与原位追加**：首次打开历史读取所选 ref（仓库数字 ID、每页最多 30 条），后续页固定以首屏首条提交 SHA 作为 `CommitQuery::Anchored` 起点，避免上游新推送导致行漂移。滚动（真实滚轮、滚动条拖动或键盘 `Down`/`PageDown`/`End`）接近尾部时自动续读下一页，并通过 `ListState::splice` 原位追加，保持当前阅读位置不跳回页首；在途单请求门控防止重复触底或连按重入。无 Previous / Next 翻页条或额外的 Load more 按钮。续页失败或离线缺页时保留已加载内容、停止自动重试，并在底部提供单次可操作的 `Retry` 或离线提示。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
+- **提交详情与返回定位**：点击行或在键盘选中态按 Enter/Space 打开页内详情，分卡片展示完整提交主题、作者头像与时间、等宽混排正文（CJK 走内置 `Githux UI`、`script_runs::styled_code`）、完整 40 位 SHA 与复制按钮、可跳转到已加载父提交（或复制未加载父提交 SHA）的父提交标签，以及 `Open on GitHub`。`Back to commits` 恢复列表原滚动位置与键盘焦点，`Back to repository` 恢复原仓库 Tab 和 Code 阅读位置。
+- **摘要、刷新、缓存与授权隔离**：摘要仍通过独立 `per_page=1` 读取最新提交与经验证的精确总数；缓存与历史分页各用独立键并兼容旧版快照反序列化。Shell 的 Refresh 在保留当前内容的同时重读首屏，首屏未变化时保留已加载续页与滚动位置，变化时更新列表；离开历史、切换 ref 或授权变化会取消在途请求。401 按账户凭据拒绝处理，明确拒绝清空历史，失败缓存失效限制在该请求表示。
+
+开发预览通过联合 `repository` example：Normal 在 `main` 上提供跨 5 个自然日、含多作者/机器人/验证徽章/长中英混排标题与跨页同日合组的 33 条提交（两页），`Commits · page retry` 的第二页只失败一次，`Empty repository` 返回确认空仓库。 [首版接入记录](devlog/2026-12-01-repository-history.md) · [重设计交付记录](devlog/2026-12-02-commit-history-redesign.md)
 
 ## 仓库 Issues
 

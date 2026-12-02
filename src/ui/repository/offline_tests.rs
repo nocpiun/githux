@@ -2770,3 +2770,60 @@ fn repository_revocation_clears_the_displayed_page_in_one_drain(cx: &mut TestApp
     );
     release_page(&host, cx);
 }
+
+#[gpui::test]
+fn commit_history_replays_cached_page_one_and_handles_missing_page_two_offline(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+
+    // Online warm-up: open repository and commit history page 1 (without loading page 2).
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    page.update(cx, |page, cx| page.activate(cx));
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 30 && !page.history.busy()
+    });
+    release_page(&host, cx);
+
+    // Go offline and open a fresh page from the persisted cache.
+    fixture.transport.set_offline(true);
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    page.update(cx, |page, cx| page.activate(cx));
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 30 && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-cached").is_some());
+
+    // Scroll to end via keyboard: page 2 is not cached offline -> honest offline notice,
+    // page 1 remains readable, and repeated End presses do not loop.
+    page.update_in(cx, |page, window, cx| {
+        let focus = page.history.list_focus.clone().expect("list focus handle");
+        window.focus(&focus, cx);
+    });
+    frames(cx);
+    cx.simulate_keystrokes("end");
+    settle(&page, cx, |page| {
+        page.history.append_error.is_some() && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-append-offline").is_some());
+    assert_eq!(page.read_with(cx, |page, _| page.history.entries.len()), 30);
+
+    // Return online and retry once: page 2 appends in place cleanly.
+    fixture.transport.set_offline(false);
+    let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-append-offline").is_none());
+    release_page(&host, cx);
+}

@@ -849,6 +849,7 @@ impl RepositoryPage {
         self.suspend_pulls();
         self.releases.cancel_interactions(cx);
         self.issues.cancel_seek();
+        self.history.cancel_interactions();
         self.cancel_scroll(cx);
         self.cancel_reader_interactions(cx);
     }
@@ -4232,7 +4233,7 @@ impl Render for RepositoryPage {
         // SQLite.
         self.check_authorization(cx);
         let view = if self.history.open {
-            self.render_history(cx)
+            self.render_history(window, cx)
         } else {
             let rows = self.refresh_rows();
             view::render(self, rows, window, cx)
@@ -4262,6 +4263,7 @@ impl Drop for RepositoryPage {
         self.stop_star();
         self.alive.send_replace(false);
         self.releases.clear();
+        self.history.cancel_interactions();
         if let Some(work) = self.work.take() {
             work.source.cancel();
         }
