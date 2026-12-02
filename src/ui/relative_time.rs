@@ -3,7 +3,17 @@
 //! Parses the RFC3339 calendar/clock/offset representation (including fractional
 //! seconds), rather than comparing timestamp strings. Invalid/missing values do
 //! not become successful times. Leap-second spellings are left unavailable.
+//!
+//! Every relative-time surface uses the boundaries below. Days are not stretched
+//! into hundreds: 30 days start a month, 365 days start a year, and the twelfth
+//! month is capped at eleven so neither "0 months" nor "12 months" can appear.
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MINUTE: u128 = 60;
+const HOUR: u128 = 60 * MINUTE;
+const DAY: u128 = 24 * HOUR;
+const MONTH: u128 = 30 * DAY;
+const YEAR: u128 = 365 * DAY;
 
 pub(crate) fn relative(value: Option<&str>, now: SystemTime) -> String {
     format_relative(value, now, true)
@@ -16,6 +26,22 @@ pub(crate) fn relative(value: Option<&str>, now: SystemTime) -> String {
 #[allow(dead_code)]
 pub(crate) fn relative_days(value: Option<&str>, now: SystemTime) -> String {
     format_relative(value, now, false)
+}
+
+/// Compact provenance copy ("synced N ago") for cache labels. The accepted
+/// near-time wording stays short; the coarse range shares [`age`], so its
+/// month/year boundaries and singular/plural rules cannot drift from [`relative`].
+pub(crate) fn compact(seconds: u128) -> String {
+    match seconds {
+        0..MINUTE => "just now".to_string(),
+        MINUTE..HOUR => format!("{} min ago", seconds / MINUTE),
+        HOUR..DAY => format!("{} h ago", seconds / HOUR),
+        DAY..MONTH => format!("{} d ago", seconds / DAY),
+        _ => {
+            let (value, unit) = age(seconds);
+            quantity(value, unit)
+        }
+    }
 }
 
 pub(crate) fn snapshot_time(stamp_ms: i64, now: SystemTime) -> Option<String> {
@@ -40,16 +66,61 @@ fn format_relative(value: Option<&str>, now: SystemTime, yesterday: bool) -> Str
 
 fn elapsed_label(seconds: u128, yesterday: bool) -> String {
     match seconds {
-        0..60 => "Just now".to_string(),
-        60..3600 => quantity(seconds / 60, "minute"),
-        3600..86400 => quantity(seconds / 3600, "hour"),
-        86400..172800 if yesterday => "Yesterday".to_string(),
-        _ => quantity(seconds / 86400, "day"),
+        0..MINUTE => "Just now".to_string(),
+        MINUTE..HOUR => quantity(seconds / MINUTE, Unit::Minute),
+        HOUR..DAY => quantity(seconds / HOUR, Unit::Hour),
+        DAY.. if yesterday && seconds < 2 * DAY => "Yesterday".to_string(),
+        _ => {
+            let (value, unit) = age(seconds);
+            quantity(value, unit)
+        }
     }
 }
 
-fn quantity(value: u128, unit: &str) -> String {
-    format!("{value} {unit}{} ago", if value == 1 { "" } else { "s" })
+#[derive(Clone, Copy)]
+enum Unit {
+    Minute,
+    Hour,
+    Day,
+    Month,
+    Year,
+}
+
+impl Unit {
+    fn singular(self) -> &'static str {
+        match self {
+            Self::Minute => "minute",
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+}
+
+/// The one coarse unit selection for every relative-time consumer. Callers only
+/// reach it after one minute, so every returned quantity is at least one.
+fn age(seconds: u128) -> (u128, Unit) {
+    if seconds < HOUR {
+        (seconds / MINUTE, Unit::Minute)
+    } else if seconds < DAY {
+        (seconds / HOUR, Unit::Hour)
+    } else if seconds < MONTH {
+        (seconds / DAY, Unit::Day)
+    } else if seconds < YEAR {
+        // 360..364 days would otherwise read as the over-boundary "12 months".
+        ((seconds / MONTH).min(11), Unit::Month)
+    } else {
+        (seconds / YEAR, Unit::Year)
+    }
+}
+
+fn quantity(value: u128, unit: Unit) -> String {
+    format!(
+        "{value} {}{} ago",
+        unit.singular(),
+        if value == 1 { "" } else { "s" }
+    )
 }
 
 /// UTC nanoseconds since Unix epoch. Strict fixed-width fields, real calendar
@@ -146,7 +217,7 @@ fn parse(value: &str) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, relative, relative_days};
+    use super::{compact, parse, relative, relative_days};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn instant(value: &str) -> SystemTime {
@@ -172,6 +243,60 @@ mod tests {
             (172800, "2 days ago"),
         ] {
             assert_eq!(relative(date, at + Duration::from_secs(seconds)), expected);
+        }
+    }
+
+    #[test]
+    fn months_and_years_replace_long_day_counts() {
+        let at = instant("2026-10-28T12:00:00Z");
+        let date = Some("2026-10-28T12:00:00Z");
+        for (seconds, expected) in [
+            (29 * 86_400, "29 days ago"),
+            (30 * 86_400 - 1, "29 days ago"),
+            (30 * 86_400, "1 month ago"),
+            (59 * 86_400, "1 month ago"),
+            (60 * 86_400, "2 months ago"),
+            (102 * 86_400, "3 months ago"),
+            (359 * 86_400, "11 months ago"),
+            (360 * 86_400, "11 months ago"),
+            (364 * 86_400, "11 months ago"),
+            (365 * 86_400, "1 year ago"),
+            (729 * 86_400, "1 year ago"),
+            (730 * 86_400, "2 years ago"),
+            (3 * 365 * 86_400, "3 years ago"),
+            (5 * 365 * 86_400, "5 years ago"),
+        ] {
+            assert_eq!(
+                relative(date, at + Duration::from_secs(seconds)),
+                expected,
+                "{seconds}"
+            );
+        }
+        // Inbox copy has no Yesterday tier but uses the same coarse units.
+        assert_eq!(
+            relative_days(date, at + Duration::from_secs(102 * 86_400)),
+            "3 months ago"
+        );
+    }
+
+    #[test]
+    fn compact_provenance_copy_shares_the_long_range_boundaries() {
+        for (seconds, expected) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 min ago"),
+            (3_599, "59 min ago"),
+            (3_600, "1 h ago"),
+            (86_399, "23 h ago"),
+            (86_400, "1 d ago"),
+            (29 * 86_400, "29 d ago"),
+            (30 * 86_400, "1 month ago"),
+            (102 * 86_400, "3 months ago"),
+            (364 * 86_400, "11 months ago"),
+            (365 * 86_400, "1 year ago"),
+            (730 * 86_400, "2 years ago"),
+        ] {
+            assert_eq!(compact(seconds), expected, "{seconds}");
         }
     }
 
