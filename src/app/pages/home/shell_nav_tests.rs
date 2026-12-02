@@ -67,6 +67,7 @@ fn json(status: u16, body: serde_json::Value) -> HttpResponse {
 struct NavTransport {
     reads: Mutex<Vec<String>>,
     release_search: tokio::sync::Notify,
+    release_notifications: tokio::sync::Notify,
 }
 
 impl NavTransport {
@@ -164,6 +165,30 @@ impl Transport for NavTransport {
                 let (id, login) = if other { (8, "carol") } else { (1, "alice") };
                 return Ok(json(200, serde_json::json!({"id": id, "login": login})));
             }
+            if url.contains("/notifications?") {
+                let first = url.ends_with("&page=1");
+                if first {
+                    self.release_notifications.notified().await;
+                }
+                let number = if first { 21 } else { 22 };
+                let mut response = json(
+                    200,
+                    serde_json::json!([{
+                        "id": number.to_string(), "unread": true, "reason": "mention",
+                        "updated_at": "2026-12-01T12:00:00Z",
+                        "repository": {"id": 10, "name": "demo", "owner": {"login": "alice"}},
+                        "subject": {"title": format!("Inbox issue {number}"), "type": "Issue",
+                            "url": format!("https://api.github.com/repos/alice/demo/issues/{number}")}
+                    }]),
+                );
+                if first {
+                    response.headers.push((
+                        "link".into(),
+                        format!("<{}>; rel=\"next\"", url.replace("&page=1", "&page=2")),
+                    ));
+                }
+                return Ok(response);
+            }
             if url.contains("/search/repositories?q=palette-status-") {
                 let status = if url.contains("palette-status-forbidden") {
                     403
@@ -186,6 +211,12 @@ impl Transport for NavTransport {
                 return Ok(response);
             }
             if url.contains("/search/repositories?q=palette-") {
+                let first = url.ends_with("&page=1");
+                let paged = url.contains("q=palette-page&");
+                let empty_paged = url.contains("q=palette-empty-page&");
+                if paged && !first && self.seen("q=palette-page&per_page=20&page=2") == 1 {
+                    return Ok(json(503, serde_json::json!({})));
+                }
                 let repo = if url.contains("palette-slow-new") {
                     "alice/other"
                 } else if url.contains("palette-slow") {
@@ -196,13 +227,20 @@ impl Transport for NavTransport {
                 } else {
                     "alice/demo"
                 };
+                let items = match (first, paged, empty_paged) {
+                    (true, true, _) => (0..20)
+                        .map(|i| serde_json::json!({"full_name": format!("alice/result-{i:02}")}))
+                        .collect(),
+                    (true, _, true) => Vec::new(),
+                    _ => vec![serde_json::json!({"full_name": repo})],
+                };
                 let mut response = json(
                     200,
                     serde_json::json!({
-                        "total_count": 21, "incomplete_results": false, "items": [{"full_name": repo}]
+                        "total_count": 21, "incomplete_results": false, "items": items
                     }),
                 );
-                if url.contains("palette-page") && url.ends_with("&page=1") {
+                if first && (paged || empty_paged) {
                     response.headers.push((
                         "link".into(),
                         "<https://api.github.com/search/repositories?page=2>; rel=\"next\"".into(),

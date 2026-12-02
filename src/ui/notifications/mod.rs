@@ -19,7 +19,7 @@ use crate::network::executor::BackgroundExecutor;
 use crate::ui::relative_time::relative_days as relative;
 use crate::ui::scroll::{self, Bars, Motion};
 use ely_core::{
-    buttons::{Button, IconButton},
+    buttons::IconButton,
     motion::Spinner,
     primitives::{Icon, IconName, Tooltip},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
@@ -70,6 +70,7 @@ pub struct NotificationsView {
     authorization_task: Option<gpui::Task<()>>,
     cooldown_until: Option<Instant>,
     action_cooldown_until: Option<Instant>,
+    pub(crate) continuation_guard: Option<scroll::ContinuationGuard>,
     cooldown_wake: Option<gpui::Task<()>>,
     on_repository: OnRepository,
     on_subject: Option<OnSubject>,
@@ -125,6 +126,7 @@ impl NotificationsView {
             authorization_task: None,
             cooldown_until: None,
             action_cooldown_until: None,
+            continuation_guard: None,
             cooldown_wake: None,
             on_repository,
             on_subject: None,
@@ -363,6 +365,18 @@ impl NotificationsView {
         self.cooldown_wake = None;
         self.sync_cooldown_wake(cx);
         cx.notify();
+    }
+
+    fn can_continue(&self) -> bool {
+        self.active
+            && self.snapshot.has_more
+            && self.snapshot.busy.is_none()
+            && self.snapshot.error.is_none()
+            && self.snapshot.display_is_current()
+            && self.controller.verify()
+            && !self
+                .action_cooldown_until
+                .is_some_and(|deadline| deadline > Instant::now())
     }
 
     fn request(&mut self, kind: RequestKind, cx: &mut Context<Self>) {
@@ -941,8 +955,8 @@ impl Focusable for NotificationsView {
 impl Render for NotificationsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_time_task(window, cx);
-        // Only local animation/clock state is sampled here. Requests originate
-        // in construction or explicit controls; no request is issued by render.
+        // A continuation is checked against the measured list below. Retire stale
+        // content before exposing its rows or considering its cursor.
         if !self.controller.verify() && (self.snapshot.loaded || self.snapshot.busy.is_some()) {
             self.controller.cancel();
             self.sync(cx);
@@ -979,14 +993,7 @@ impl Render for NotificationsView {
             window.request_animation_frame();
         }
         let colors = cx.theme().colors.clone();
-        let insets = scroll::ContentInsets::new(
-            px(0.0),
-            if self.snapshot.has_more && self.snapshot.failed_request != Some(RequestKind::More) {
-                px(0.0)
-            } else {
-                px(crate::ui::page_layout::PAGE_BOTTOM)
-            },
-        );
+        let insets = scroll::ContentInsets::new(px(0.0), px(crate::ui::page_layout::PAGE_BOTTOM));
         insets.sync(
             &self.list,
             self.snapshot.items.len(),
@@ -1118,8 +1125,31 @@ impl Render for NotificationsView {
         let partial = !snapshot.partial.is_empty();
         let empty = snapshot.is_empty();
         let no_rows = snapshot.items.is_empty();
-        let has_more = snapshot.has_more && !retry_more;
         let count = snapshot.items.len();
+        let continuation = self.can_continue().then(|| {
+            let list = self.list.clone();
+            let weak = cx.weak_entity();
+            scroll::on_viewport_end(
+                move |bottom| {
+                    count.checked_sub(1).is_none_or(|last| {
+                        list.bounds_for_item(last)
+                            .is_some_and(|row| row.bottom() <= bottom + px(1.0))
+                    })
+                },
+                move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.can_continue()
+                            && view
+                                .continuation_guard
+                                .as_ref()
+                                .is_none_or(|allow| allow(cx))
+                        {
+                            view.request(RequestKind::More, cx);
+                        }
+                    });
+                },
+            )
+        });
         let list = gpui::list(
             self.list.clone(),
             cx.processor(move |view, index, _, cx| {
@@ -1195,6 +1225,7 @@ impl Render for NotificationsView {
                     .child(list)
                     .into_any_element()
             })
+            .children(continuation)
             .child(scroll::wheel_overlay_with(
                 "notifications-wheel",
                 scroll::WheelAxes::Vertical,
@@ -1224,9 +1255,6 @@ impl Render for NotificationsView {
             // the bottom edge instead of reserving a fixed blank strip there.
             .px(px(crate::ui::page_layout::PAGE_GUTTER))
             .pt(px(crate::ui::page_layout::PAGE_TOP))
-            .when(has_more, |element| {
-                element.pb(px(crate::ui::page_layout::PAGE_BOTTOM))
-            })
             .bg(colors.surface)
             .text_color(colors.fg)
             .child(visible_lifetime(cx))
@@ -1260,27 +1288,6 @@ impl Render for NotificationsView {
                 },
             )
             .child(viewport)
-            .when(has_more, |element| {
-                element.child(
-                    div()
-                        .debug_selector(|| "notifications-more-footer".into())
-                        .flex_none()
-                        .py_2()
-                        .child(
-                            Button::new("notifications-more", "Load more")
-                                .size(ControlSize::Sm)
-                                .disabled(busy)
-                                .on_click({
-                                    let weak = cx.entity().downgrade();
-                                    move |_, _, cx| {
-                                        let _ = weak.update(cx, |view, cx| {
-                                            view.request(RequestKind::More, cx)
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-            })
     }
 }
 /// The unread dot shares the `info` hue of the unread row tint in both themes.

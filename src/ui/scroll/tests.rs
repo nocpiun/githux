@@ -11,6 +11,60 @@ use gpui::{
 
 use super::*;
 
+#[gpui::test]
+fn empty_continuation_requires_a_visible_viewport(cx: &mut TestAppContext) {
+    struct EmptyList {
+        visible: bool,
+        read_more: Rc<Cell<bool>>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for EmptyList {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let scroll = self.scroll.clone();
+            let read_more = self.read_more.clone();
+            div().relative().size(px(100.0)).overflow_hidden().child(
+                div()
+                    .absolute()
+                    .top(px(if self.visible { 0.0 } else { 120.0 }))
+                    .size(px(100.0))
+                    .child(
+                        div()
+                            .id("empty-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll),
+                    )
+                    .child(on_viewport_end(
+                        move |bottom| last_scroll_row_visible(&scroll, 0, bottom),
+                        move |_, _| read_more.set(true),
+                    )),
+            )
+        }
+    }
+
+    let read_more = Rc::new(Cell::new(false));
+    let (list, cx) = cx.add_window_view(|_, _| EmptyList {
+        visible: false,
+        read_more: read_more.clone(),
+        scroll: ScrollHandle::new(),
+    });
+    cx.run_until_parked();
+    assert!(
+        !read_more.get(),
+        "a clipped viewport must not start an empty continuation"
+    );
+    list.update(cx, |list, cx| {
+        list.visible = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        read_more.get(),
+        "a visible empty viewport requests a continuation without input"
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Region {
     List,

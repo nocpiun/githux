@@ -10,7 +10,9 @@
 use std::rc::Rc;
 
 use ely_core::{
+    buttons::Button,
     forms::TextInput,
+    motion::Spinner,
     primitives::{Backdrop, FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, Elevation, IconSize, Radius, TextSize},
 };
@@ -26,18 +28,20 @@ use crate::domain::{AccountSummary, RepoSummary};
 use crate::github::search::{Category, Target, repository_locator};
 use crate::workspace::Route;
 
+use super::scroll;
+
 mod search;
 
 pub(super) type Run = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub(super) type Move = Rc<dyn Fn(isize, &mut Window, &mut App) + 'static>;
 pub(super) type Pick = Rc<dyn Fn(usize, &Action, &mut Window, &mut App) + 'static>;
-pub(super) type SelectCategory = Rc<dyn Fn(Option<Category>, &mut App) + 'static>;
+pub(super) type SelectCategory = Rc<dyn Fn(Option<Category>, &mut Window, &mut App) + 'static>;
+type Hover = Rc<dyn Fn(bool, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Local(String),
     Open(Target),
-    Page(u32),
 }
 
 pub(super) enum Destination {
@@ -388,7 +392,8 @@ pub(super) struct Session {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
     pub scroll: ScrollHandle,
-    pub smooth: super::scroll::Motion<ScrollHandle>,
+    pub smooth: scroll::Motion<ScrollHandle>,
+    pub bars: scroll::Bars,
     pub cursor: usize,
     pub commands: Vec<Command>,
     pub search: search::Search,
@@ -413,12 +418,13 @@ impl Session {
         let field = input.read(cx).focus_handle(cx);
         window.focus(&field, cx);
         let scroll = ScrollHandle::new();
-        let smooth = super::scroll::Motion::new(scroll.clone());
+        let smooth = scroll::Motion::new(scroll.clone());
         Self {
             input,
             focus,
             scroll,
             smooth,
+            bars: scroll::Bars::new(),
             cursor: 0,
             commands,
             search: search::Search::new(services),
@@ -446,7 +452,7 @@ impl Session {
             if !self.search.authorized() || query.trim() != self.last_query.trim() {
                 return Vec::new();
             }
-            let mut rows: Vec<_> = self
+            return self
                 .search
                 .hits
                 .iter()
@@ -467,15 +473,6 @@ impl Session {
                     }
                 })
                 .collect();
-            if let Some((page, label)) = self.search.page_action() {
-                rows.push(Command {
-                    action: Action::Page(page),
-                    label: label.into(),
-                    group: "",
-                    icon: IconName::ChevronDown,
-                });
-            }
-            return rows;
         }
         let mut rows: Vec<_> = results(&self.commands, &query)
             .into_iter()
@@ -515,8 +512,7 @@ impl Session {
 
     pub(super) fn reset_cursor(&mut self) {
         self.cursor = 0;
-        self.scroll.set_offset(gpui::Point::default());
-        self.smooth.cancel();
+        self.smooth.set_offset(gpui::Point::default());
     }
 
     /// Wraps the highlight by `by` inside `count` and keeps it in view.
@@ -541,11 +537,16 @@ pub(super) struct View {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
     pub scroll: ScrollHandle,
-    pub smooth: super::scroll::Motion<ScrollHandle>,
+    pub smooth: scroll::Motion<ScrollHandle>,
     pub cursor: usize,
     pub commands: Vec<Command>,
     pub category: Option<Category>,
     pub status: Option<String>,
+    pub appending: bool,
+    pub bar: AnyElement,
+    pub on_hover: Hover,
+    pub on_continue: Option<Run>,
+    pub on_retry: Option<Run>,
     pub on_category: SelectCategory,
     pub open_states: std::collections::HashMap<String, super::work_item_visuals::StateChipSpec>,
     pub on_close: Run,
@@ -661,21 +662,40 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
             }
         }
     }
-    if let Some(status) = view
+    let status = view
         .status
-        .or_else(|| (count == 0 && view.category.is_none()).then(|| "No matching commands".into()))
-    {
-        rows.push(
-            div()
-                .id("palette-status")
-                .role(Role::Status)
-                .px_2()
-                .py_3()
-                .text_color(subtle)
-                .child(status)
-                .into_any_element(),
-        );
-    }
+        .or_else(|| (count == 0 && view.category.is_none()).then(|| "No matching commands".into()));
+    let status = status.map(|message| {
+        div()
+            .id("palette-status")
+            .role(Role::Status)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_1()
+            .text_color(subtle)
+            .child(div().min_w_0().flex_1().child(message))
+            .when_some(view.on_retry, |status, retry| {
+                status.child(
+                    div()
+                        .debug_selector(|| "palette-search-retry".to_string())
+                        .child(
+                            Button::new("palette-search-retry", "Retry GitHub search")
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, window, cx| retry(window, cx)),
+                        ),
+                )
+            })
+    });
+    let continuation = view.on_continue.map(|read_more| {
+        let scroll = view.scroll.clone();
+        scroll::on_viewport_end(
+            move |bottom| scroll::last_scroll_row_visible(&scroll, count, bottom),
+            move |window, cx| read_more(window, cx),
+        )
+    });
 
     let close_click = view.on_close.clone();
     let card = div()
@@ -754,14 +774,17 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                                 .on_mouse_down(MouseButton::Left, |_, window, _| {
                                     window.prevent_default()
                                 })
-                                .on_click(move |_, _, cx| change(category, cx))
+                                .on_click(move |_, window, cx| change(category, window, cx))
                                 .child(label)
                         }),
                 ),
         )
+        .children(status)
         .child(
             div()
+                .id("palette-list-region")
                 .debug_selector(|| "palette-list-region".to_string())
+                .on_hover(move |hovered, _, cx| (view.on_hover)(*hovered, cx))
                 .relative()
                 .flex()
                 .flex_col()
@@ -782,11 +805,13 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                         .track_scroll(&view.scroll)
                         .children(rows),
                 )
-                .child(super::scroll::wheel_overlay(
+                .children(continuation)
+                .child(scroll::wheel_overlay(
                     "palette",
                     gpui::Axis::Vertical,
                     view.smooth.clone(),
-                )),
+                ))
+                .child(view.bar),
         )
         .child(
             div()
@@ -805,9 +830,19 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .debug_selector(|| "palette-footer-hint".to_string())
+                        .flex_1()
                         .whitespace_nowrap()
                         .child("↑ ↓ move · Enter selects · Alt+1–7 changes category · Esc closes"),
-                ),
+                )
+                .when(view.appending, |footer| {
+                    footer.child(
+                        div()
+                            .id("palette-append-status")
+                            .role(Role::Status)
+                            .aria_label("Loading search results")
+                            .child(Spinner::new("palette-append-loading").size(IconSize::Xs)),
+                    )
+                }),
         );
 
     let scope = view.focus;
