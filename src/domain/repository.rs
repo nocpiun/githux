@@ -136,6 +136,7 @@ pub struct RepositoryMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryLicense {
     pub name: String,
+    pub spdx_id: Option<String>,
     pub html_url: String,
 }
 

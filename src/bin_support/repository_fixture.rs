@@ -692,10 +692,12 @@ impl FixtureTransport {
                 Ok(json_response(503, "{}"))
             }
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
-            "/license" if scene == Scene::OverviewLong => Ok(json_response(
-                200,
-                r#"{"html_url":"https://github.com/octo/ledger/blob/main/legal/LICENSE.md"}"#,
-            )),
+            "/license" if matches!(scene, Scene::OverviewLong | Scene::OverviewNoDependents) => {
+                Ok(json_response(
+                    200,
+                    r#"{"html_url":"https://github.com/octo/ledger/blob/main/legal/LICENSE.md"}"#,
+                ))
+            }
             "/license" if scene == Scene::OverviewError => Ok(json_response(403, "{}")),
             "/branches" => Ok(self.branches(scene, url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
@@ -1568,6 +1570,9 @@ impl Transport for FixtureTransport {
                 (true, "https://avatars.githubusercontent.com/u/230757888?s=40&v=4") => {
                     [25, 88, 146, 255]
                 }
+                (true, "https://avatars.githubusercontent.com/u/3") => [193, 104, 60, 255],
+                (true, "https://avatars.githubusercontent.com/u/4") => [124, 84, 156, 255],
+                (true, "https://avatars.githubusercontent.com/u/5") => [160, 132, 50, 255],
                 _ => {
                     let response = self.mismatch(&request.url);
                     return Ok(HttpBytesResponse {
@@ -1895,12 +1900,13 @@ fn details_body(scene: Scene) -> serde_json::Value {
             "rust",
             "small-business-accounting",
         ]);
-        details["license"] = serde_json::json!({"name": "MIT License"});
+        details["license"] = serde_json::json!({"name": "GNU Affero General Public License v3.0", "spdx_id": "AGPL-3.0"});
     }
     if scene == Scene::OverviewNoDependents {
         details["private"] = false.into();
         details["visibility"] = "public".into();
         details["homepage"] = "https://example.invalid/projects/ledger".into();
+        details["license"] = serde_json::json!({"name": "Other", "spdx_id": "NOASSERTION"});
     }
     if scene == Scene::LatestUnavailable {
         details["private"] = false.into();
@@ -1923,13 +1929,19 @@ fn anonymous(request: &HttpRequest) -> bool {
     })
 }
 
-// Minimal document in the shape observed anonymously on Tokio's Dependents page.
-// The displayed repository is the fixture ledger. The two owner and repository pairs
-// come from the public sample. The photo responses are deterministic test PNGs.
+// The header follows the public Dependents shape. The visible links and PNGs are deterministic
+// fixture data, with a formatted repository total and a separate Packages count.
 const DEPENDENTS_HTML: &str = r#"
 <div id="dependents">
   <nav><a href="/octo/ledger/network/dependents" aria-current="page">Dependents</a></nav>
-  <a class="btn-link selected" href="/octo/ledger/network/dependents?dependent_type=REPOSITORY">620,129 Repositories</a>
+  <div role="status" class="table-list-header-toggle states flex-auto pl-0">
+    <a class="btn-link selected" href="/octo/ledger/network/dependents?dependent_type=REPOSITORY">
+      <svg aria-hidden="true"></svg>
+      257,910
+      Repositories
+    </a>
+    <a class="btn-link" href="/octo/ledger/network/dependents?dependent_type=PACKAGE">3,835 Packages</a>
+  </div>
   <div data-test-id="dg-repo-pkg-dependent">
     <img class="avatar mr-2" src="https://avatars.githubusercontent.com/u/330458045?s=40&amp;v=4" alt="@cloverx-id">
     <a data-hovercard-type="organization" href="/cloverx-id">cloverx-id</a> /
@@ -1939,6 +1951,22 @@ const DEPENDENTS_HTML: &str = r#"
     <img class="avatar mr-2 avatar-user" src="https://avatars.githubusercontent.com/u/230757888?s=40&amp;v=4" alt="@fifacollection71-cell">
     <a data-hovercard-type="user" href="/fifacollection71-cell">fifacollection71-cell</a> /
     <a data-hovercard-type="repository" href="/fifacollection71-cell/rufy-linux">rufy-linux</a>
+  </div>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar" src="https://avatars.githubusercontent.com/u/3" alt="@fixture-third">
+    <a data-hovercard-type="repository" href="/fixture-third/ledger-client">ledger-client</a>
+  </div>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar" src="https://avatars.githubusercontent.com/u/4" alt="@fixture-fourth">
+    <a data-hovercard-type="repository" href="/fixture-fourth/ledger-client">ledger-client</a>
+  </div>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar" src="https://avatars.githubusercontent.com/u/5" alt="@fixture-fifth">
+    <a data-hovercard-type="repository" href="/fixture-fifth/ledger-client">ledger-client</a>
+  </div>
+  <div data-test-id="dg-repo-pkg-dependent">
+    <img class="avatar" src="https://avatars.githubusercontent.com/u/6" alt="@fixture-sixth">
+    <a data-hovercard-type="repository" href="/fixture-sixth/ledger-client">ledger-client</a>
   </div>
 </div>
 "#;

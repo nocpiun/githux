@@ -493,7 +493,7 @@ async fn repository_metadata_survives_offline_and_license_refresh_uses_its_own_r
     let mut summary = details();
     summary["topics"] = json!(["rust"]);
     summary["homepage"] = json!("https://example.invalid");
-    summary["license"] = json!({"name":"MIT License","url":"https://api.github.com/licenses/mit"});
+    summary["license"] = json!({"name":"GNU General Public License v3.0","spdx_id":"GPL-3.0"});
     fixture.headers(200, summary.clone(), &[("etag", "\"repo-v1\"")]);
     fixture.push(
         200,
@@ -513,8 +513,10 @@ async fn repository_metadata_survives_offline_and_license_refresh_uses_its_own_r
         metadata.homepage.as_deref(),
         Some("https://example.invalid")
     );
+    let license = metadata.license.as_ref().unwrap();
+    assert_eq!(license.spdx_id.as_deref(), Some("GPL-3.0"));
     assert_eq!(
-        metadata.license.as_ref().unwrap().html_url,
+        license.html_url,
         "https://github.com/octo/repo/blob/main/legal/COPYING"
     );
     assert_eq!(

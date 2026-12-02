@@ -62,7 +62,7 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
         let overview = bounds(cx, "repository-overview");
         let tabs = bounds(cx, "repository-tabs");
         assert!(header.bottom() <= website.top());
-        assert!(website.bottom() <= topics.top() && website.top() < topics.top());
+        assert!(topics.top() - website.bottom() >= px(8.));
         assert!(topics.bottom() <= overview.top() && overview.bottom() <= tabs.top());
         let commits = bounds(cx, "overview-commits");
         let releases = bounds(cx, "overview-releases");
@@ -73,7 +73,11 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
         let b = bounds(cx, "overview-dependent-avatar-fifacollection71-cell");
         let row = bounds(cx, "overview-dependents-row");
         assert_eq!(a.top(), b.top());
-        assert!(row.left() <= a.left() && a.right() <= b.left() && b.right() <= row.right());
+        assert!(row.left() <= a.left() && a.left() < b.left() && b.left() < a.right());
+        assert!(a.center().x < b.left() && b.right() <= row.right());
+        let last = bounds(cx, "overview-dependent-fixture-fifth");
+        let overflow = bounds(cx, "overview-used-by-link");
+        assert!(last.top() < overflow.top() || last.right() < overflow.left());
     }
     let topics = bounds(cx, "repository-topics-row");
     let first = bounds(cx, "repository-topic-accounting");
@@ -91,6 +95,10 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
         let target = bounds(cx, selector).center();
         cx.simulate_click(target, Modifiers::none());
     }
+    let rear = bounds(cx, "overview-dependent-cloverx-id");
+    let front = bounds(cx, "overview-dependent-fifacollection71-cell");
+    let overlap = gpui::point((front.left() + rear.right()) / 2., front.center().y);
+    cx.simulate_click(overlap, Modifiers::none());
     cx.simulate_keystrokes("enter");
     assert_eq!(
         *opened.lock().unwrap(),
@@ -101,12 +109,34 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
             "https://github.com/cloverx-id/luminamoon",
             "https://github.com/fifacollection71-cell/rufy-linux",
             "https://github.com/octo/ledger/network/dependents",
-            "https://github.com/octo/ledger/network/dependents",
+            "https://github.com/fifacollection71-cell/rufy-linux",
+            "https://github.com/fifacollection71-cell/rufy-linux",
         ]
     );
     assert_eq!(fixture.transport.count("/license"), 1);
     assert_eq!(fixture.transport.count("/network/dependents"), 1);
-    assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 2);
+    assert_eq!(fixture.transport.count("avatars.githubusercontent.com"), 5);
+    page.read_with(cx, |page, _| {
+        use super::super::dependents::Observation;
+        use crate::github::dependents::DependentOverflow;
+        assert!(matches!(
+            &page.extras.dependents.value,
+            Observation::Owners {
+                visible,
+                overflow: DependentOverflow::Repositories(257_905)
+            } if visible.len() == 5
+        ));
+        let license = page
+            .details()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .license
+            .as_ref()
+            .unwrap();
+        assert_eq!(license.spdx_id.as_deref(), Some("AGPL-3.0"));
+    });
     assert_eq!(fixture.transport.count("/luminamoon"), 0);
     assert!(fixture.transport.mismatches().is_empty());
 
@@ -157,7 +187,9 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
         });
         assert!(cx.debug_bounds(visible_row).is_some());
         assert!(cx.debug_bounds(absent_row).is_none());
-        assert!(cx.debug_bounds("overview-used-by-link").is_some());
+        assert_eq!(cx.debug_bounds("overview-used-by").is_none(), empty);
+        assert_eq!(cx.debug_bounds("overview-used-by-link").is_none(), empty);
+        assert_eq!(cx.debug_bounds("overview-license-link").is_some(), empty);
         assert!(
             cx.debug_bounds("overview-dependent-avatar-cloverx-id")
                 .is_none()
@@ -167,7 +199,7 @@ fn repository_metadata_links_wrap_open_and_follow_refresh(cx: &mut TestAppContex
             assert!(match &page.extras.dependents.value {
                 Observation::Empty => empty,
                 Observation::Unavailable => !empty,
-                Observation::Owners(_) => false,
+                Observation::Unobserved | Observation::Owners { .. } => false,
             });
         });
         assert_eq!(fixture.transport.count("/network/dependents"), 1);
@@ -375,6 +407,7 @@ fn partial_latest404_and_zero_keep_honest_independent_values(cx: &mut TestAppCon
             if scene == Scene::OverviewZero {
                 assert_eq!(view.languages().value().unwrap().total_bytes, 0);
                 assert_eq!(view.releases().value().unwrap().release_count(), Some(0));
+                assert!(view.contributors().value().unwrap().contributors.is_empty());
             }
             if scene == Scene::OverviewPartial {
                 assert!(matches!(
@@ -383,6 +416,22 @@ fn partial_latest404_and_zero_keep_honest_independent_values(cx: &mut TestAppCon
                 ));
             }
         });
+        if scene == Scene::OverviewZero {
+            for selector in [
+                "overview-releases",
+                "overview-contributors",
+                "overview-language-bar",
+            ] {
+                assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+            }
+        }
+        if scene == Scene::OverviewPartial {
+            assert!(cx.debug_bounds("overview-contributors").is_some());
+            assert!(
+                cx.debug_bounds("overview-contributors-overflow-95")
+                    .is_none()
+            );
+        }
     }
 }
 #[gpui::test]

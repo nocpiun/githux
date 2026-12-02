@@ -6,12 +6,12 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
     typography::Ellipsis,
 };
-use gpui::{AnyElement, App, KeyDownEvent, WeakEntity, div, prelude::*};
+use gpui::{AnyElement, App, KeyDownEvent, WeakEntity, div, prelude::*, px};
 use reqwest::Url;
 
 use super::{PageAction, RepositoryPage, dependents::Observation};
 use crate::domain::repo::RepoVisibility;
-use crate::github::dependents::dependents_url;
+use crate::github::dependents::{DependentOverflow, dependents_url};
 use crate::ui::{repository_overview::RepositoryOverview, tooltip::ui_tooltip};
 
 #[derive(Clone)]
@@ -62,10 +62,10 @@ impl MetadataLink {
             Self::Downstream { owner, repository }
                 if details.visibility == RepoVisibility::Public =>
             {
-                let Observation::Owners(owners) = &page.extras.dependents.value else {
+                let Observation::Owners { visible, .. } = &page.extras.dependents.value else {
                     return None;
                 };
-                owners
+                visible
                     .iter()
                     .any(|item| &item.owner == owner && &item.repository == repository)
                     .then(|| github_url(&[owner, repository]))
@@ -73,6 +73,17 @@ impl MetadataLink {
             Self::UsedBy | Self::Downstream { .. } => None,
         }
     }
+}
+
+fn license_label(spdx_id: Option<&str>) -> &str {
+    spdx_id
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && !id.eq_ignore_ascii_case("NOASSERTION")
+                && !id.eq_ignore_ascii_case("NONE")
+        })
+        .unwrap_or("View license")
 }
 
 fn web_url(raw: &str) -> Option<Url> {
@@ -143,7 +154,7 @@ pub(super) fn title_links(
             .debug_selector(|| "repository-title-links".into())
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .min_w_0()
             .w_full()
             .flex_none()
@@ -188,7 +199,7 @@ pub(super) fn summary_groups(
             owner,
             MetadataLink::License,
             "overview-license-link",
-            &license.name,
+            license_label(license.spdx_id.as_deref()),
             cx,
         )
     {
@@ -201,58 +212,87 @@ pub(super) fn summary_groups(
     }
     let dependents = &page.extras.dependents.value;
     let label = match dependents {
-        Observation::Owners(_) => "View",
-        Observation::Empty => "No dependents",
-        Observation::Unavailable => "Dependents",
+        Observation::Owners { overflow, .. } if overflow.count() > 0 => {
+            dependent_overflow_label(overflow.count())
+        }
+        Observation::Owners { .. } => "View".to_owned(),
+        Observation::Unavailable => "Dependents".to_owned(),
+        Observation::Empty | Observation::Unobserved => return groups,
     };
     if let Some(destination) = link(
         page,
         owner,
         MetadataLink::UsedBy,
         "overview-used-by-link",
-        label,
+        &label,
         cx,
     ) {
-        let mut row = div()
+        let row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap_2()
             .min_w_0()
             .debug_selector(|| "overview-dependents-row".into());
-        if let Observation::Owners(owners) = dependents {
-            row = row.children(owners.iter().filter_map(|person| {
-                let label = format!("{}/{}", person.owner, person.repository);
-                let id = format!("overview-dependent-{}", person.owner);
-                let selector = if person.avatar.is_some() {
-                    "avatar"
-                } else {
-                    "initials"
-                };
-                let selector = format!("overview-dependent-{selector}-{}", person.owner);
-                let mut face = Avatar::new(id.clone(), person.owner.clone()).size(AvatarSize::Xs);
-                if let Some(image) = &person.avatar {
-                    face = face.image(image.clone());
-                }
-                let face = div()
-                    .debug_selector(move || selector.clone())
-                    .child(face)
-                    .into_any_element();
-                let target = MetadataLink::Downstream {
-                    owner: person.owner.clone(),
-                    repository: person.repository.clone(),
-                };
-                link_element(page, owner, target, id, &label, face, cx)
-            }));
-        }
+        let faces = if let Observation::Owners { visible, .. } = dependents {
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .children(visible.iter().enumerate().filter_map(|(index, person)| {
+                        let label = format!("{}/{}", person.owner, person.repository);
+                        let id = format!("overview-dependent-{}", person.owner);
+                        let selector = if person.avatar.is_some() {
+                            "avatar"
+                        } else {
+                            "initials"
+                        };
+                        let selector = format!("overview-dependent-{selector}-{}", person.owner);
+                        let mut face =
+                            Avatar::new(id.clone(), person.owner.clone()).size(AvatarSize::Xs);
+                        if let Some(image) = &person.avatar {
+                            face = face.image(image.clone());
+                        }
+                        let face = div()
+                            .debug_selector(move || selector.clone())
+                            .child(face)
+                            .into_any_element();
+                        let target = MetadataLink::Downstream {
+                            owner: person.owner.clone(),
+                            repository: person.repository.clone(),
+                        };
+                        let face = link_element(page, owner, target, id, &label, face, cx)?;
+                        Some(
+                            div()
+                                .flex_none()
+                                .when(index > 0, |face| face.ml(-px(6.0)))
+                                .child(face),
+                        )
+                    })),
+            )
+        } else {
+            None
+        };
         groups.push(RepositoryOverview::summary_group(
             "overview-used-by",
             "Used by".into(),
-            row.child(destination).into_any_element(),
+            row.children(faces).child(destination).into_any_element(),
             cx,
         ));
     }
     groups
+}
+
+fn dependent_overflow_label(count: usize) -> String {
+    let digits = count.to_string();
+    let mut label = String::from("+");
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            label.push(',');
+        }
+        label.push(digit);
+    }
+    label
 }
 
 fn link(
@@ -308,10 +348,19 @@ fn link_element(
         MetadataLink::Downstream { .. } => label.to_owned(),
         _ => url.to_string(),
     };
-    let aria_label = if matches!(link, MetadataLink::UsedBy) {
-        tooltip.clone()
-    } else {
-        label.to_owned()
+    let aria_label = match &link {
+        MetadataLink::UsedBy if label.starts_with('+') => {
+            let omitted_items = match &page.extras.dependents.value {
+                Observation::Owners {
+                    overflow: DependentOverflow::Repositories(_),
+                    ..
+                } => "dependent repositories",
+                _ => "observed dependent owners",
+            };
+            format!("{label} {omitted_items}. {tooltip}")
+        }
+        MetadataLink::UsedBy => tooltip.clone(),
+        _ => label.to_owned(),
     };
     let owner = owner.clone();
     let activate = move |window: &mut gpui::Window, cx: &mut App| {
@@ -340,13 +389,15 @@ fn link_element(
             .gap_1p5()
             .min_w_0()
             .max_w_full()
-            .text_color(colors.link)
+            .text_color(if chip { colors.fg } else { colors.link })
             .text_size(cx.theme().text_size(TextSize::Sm))
             .when(chip, |element| {
                 element.rounded_full().px_2().py_0p5().bg(colors.hover)
             })
             .when(avatar, |element| {
+                // Later portraits paint over the overlap and own pointer hits there.
                 element
+                    .block_mouse_except_scroll()
                     .rounded_full()
                     .border_1()
                     .border_color(colors.surface)
@@ -383,7 +434,23 @@ fn link_element(
 
 #[cfg(test)]
 mod tests {
-    use super::web_url;
+    use super::{dependent_overflow_label, license_label, web_url};
+
+    #[test]
+    fn repository_dependents_overflow_keeps_the_full_number() {
+        assert_eq!(dependent_overflow_label(15), "+15");
+        assert_eq!(dependent_overflow_label(257_905), "+257,905");
+    }
+
+    #[test]
+    fn repository_license_displays_the_reported_id_or_links_to_the_file_without_one() {
+        for id in ["GPL-3.0", "AGPL-3.0-only", "LGPL-2.1-or-later", "MIT"] {
+            assert_eq!(license_label(Some(id)), id);
+        }
+        for id in [None, Some(""), Some("NOASSERTION"), Some("NONE")] {
+            assert_eq!(license_label(id), "View license");
+        }
+    }
 
     #[test]
     fn repository_metadata_website_requires_an_absolute_http_url_without_userinfo() {
