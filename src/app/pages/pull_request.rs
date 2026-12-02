@@ -621,6 +621,7 @@ impl PullRequestPage {
                     |count| format!("Conversation tab, {count} comments"),
                 ),
                 focus: self.tab_focus[0].clone(),
+                shrinkable: true,
             },
             crate::ui::content_tabs::Item {
                 selector: "pr-tab-files-changed".into(),
@@ -633,6 +634,7 @@ impl PullRequestPage {
                     |count| format!("Files changed tab, {count} files"),
                 ),
                 focus: self.tab_focus[1].clone(),
+                shrinkable: true,
             },
         ];
         let on_select: crate::ui::content_tabs::OnSelect = {

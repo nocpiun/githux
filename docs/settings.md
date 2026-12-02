@@ -12,7 +12,7 @@
 
 ### 共享的活动 tab 下划线
 
-仓库页内容 Tabs、PR Conversation/Files changed 与 Profile Overview/Repositories 是同一个页内控件，统一由 `src/ui/content_tabs.rs` 绘制：图标 + 标签（可带 count/统计）、`TextSize::Sm`、`IconSize::Xs`、`gap_1p5`、单项 `px_2`/`py_2`、项间 `gap_2`，未选 `NORMAL` + `fg_muted`，选中 `MEDIUM` + `fg`，hover 只改文字为 `fg`（不画背景块），键盘 focus 用背景色表达，选中底部 2px `accent` 下划线落在整条 1px `border` 基线上。Profile 不再保留自己的固定宽度、居中与 hover 背景版本。本页窄态分类 Tabs 因需要横向滚动而不是压缩/省略标签，保留自己的行容器，但与上述控件共用同一组主题参数和 `src/ui/tab_underline.rs` 的呈现。
+仓库页内容 Tabs、PR Conversation/Files changed 与 Profile Overview/Repositories 是同一个页内控件，统一由 `src/ui/content_tabs.rs` 绘制：图标 + 标签（可带 count/统计）、`TextSize::Sm`、`IconSize::Xs`、`gap_1p5`、单项 `px_2`/`py_2`、项间 `gap_2`，未选 `NORMAL` + `fg_muted`，选中 `MEDIUM` + `fg`，hover 只改文字为 `fg`（不画背景块），键盘 focus 用背景色表达，选中底部 2px `accent` 下划线落在整条 1px `border` 基线上。Profile 不再保留自己的固定宽度、居中与 hover 背景版本。本页窄态分类 Tabs 因需要横向滚动而不是压缩/省略标签，保留自己的行容器与滚动/键盘 reveal，但每一项都由 `content_tabs::draw_tab` 绘制：同一 padding、图标尺寸、hover 只改文字、键盘 focus 填充、`Role::Tab`/`aria-selected` 与下划线 probe，不再在 `settings/layout.rs` 重复定义这些视觉规则；`shrinkable: false` 只影响是否省略标签。
 
 每条 tab 条都用 `src/ui/tab_underline.rs` 的一份下划线呈现，而不是各自把 2px 下划线画在被选中项上。每个 tab 用一个不注册命中区的 `probe` 上报自身真实绘制边界，tab 条再用 `layer` 在该边界上画出同宽、贴住 tab 底边的下划线：切换 tab 时一个对象移动并改变宽度，不再是一项消失、另一项出现。
 

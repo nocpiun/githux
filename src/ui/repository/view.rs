@@ -788,6 +788,7 @@ fn tab_strip(
                 active: tab == active,
                 aria: format!("{} tab", tab.label()),
                 focus: page.tab_focus[index].clone(),
+                shrinkable: true,
             }
         })
         .collect();

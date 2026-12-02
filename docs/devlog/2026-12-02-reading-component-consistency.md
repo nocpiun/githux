@@ -8,6 +8,7 @@
 **一、页内横向下划线 Tab 只保留一份呈现。** 仓库内容 Tabs 与 Pull request Conversation / Files changed 已使用 `src/ui/content_tabs.rs`；本页窄态 Settings 共用同一组主题参数和 `src/ui/tab_underline.rs`。Profile Overview / Repositories 仍是第二份实现：固定 112px/130px 宽度、`justify_center`、`SEMIBOLD`、只属于 Profile 的 `.hover(bg(hover))`。
 
 - Profile 条改为调用 `content_tabs::render`（`divider: true`、`inset: 0.0`、无 accessory），复用同一 `TabUnderline`、同一 `fitted_label` 字重占位层和同一键盘/`Role::TabList` 语义。固定宽度、居中、Profile 专属 hover 背景与手写键盘处理一并删除，行为改由共享控件提供。
+- 随后把窄态 Settings 的分类项也收敛到同一 `content_tabs::draw_tab`：`settings/layout.rs` 不再逐项重复 padding、图标尺寸、hover、focus 和 key handler，只保留自己的横向滚动容器、focus observer reveal 与 `shrinkable: false`（整标签不省略）。宽屏 sidebar 与 `settings-category-*` selectors 不变。共享 `Item` 因此增加 `shrinkable` 字段；仓库/PR/Profile 传 `true`，窄态 Settings 传 `false`。
 - 共享控件的行为保持不变：活动 2px `accent` 下划线、hover 只改文字颜色、键盘 focus 用背景色填充 tab 自身盒、Enter/Space 与方向键/Home/End 选择。工作区文档标签（`src/ui/tabs.rs`）与分段筛选器（`SegmentedControl`）是不同语义控件，未并入，也未改动。
 - 共享 `content_tabs` 的 strip 根节点补 `Role::TabList`（需求 `id` 才能设置 role），使仓库/PR/Profile 三条同类 tab 条对辅助技术暴露一致结构；tab 本身原有的 `Role::Tab` + `aria-selected` 未变。
 
@@ -21,8 +22,12 @@
 
 - `node scripts/verify.mjs -- cargo fmt --all`（格式化后同一 worktree 再构建）。
 - 最终一轮 Windows 验证合并到一次 verify：`cargo test --locked --bins --tests -- ui::repository::pulls::tests profile_tabs_share_hover_focus_and_the_animated_band overview_tab_band_covers_the_measured_tab_box ui::work_item_row_tests ui::repository::header_tests ui::settings::flow_tests pr_conversation app::pages::profile app::pages::tests::repository_pull`，80 passed / 0 failed（runner `a930c35b`）。
-- 与 `main` #190（`9ac259a`）重基后，同一轮分组验证：`cargo test --locked --bins --tests -- profile ui::scroll::tests ui::repository::pulls::tests work_item_row tab_`，194 passed / 0 failed（runner `24b92f66`），覆盖 #190 的 Profile 自动续读、共享滚动测试与本地 Tab/PR 行用例。
-- 重基前的全量 Windows 检查：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --bins --tests`（1896 passed / 9 ignored）、`cargo build --locked` 均通过；重基只组合 #190 的 Profile 路径与文档，分组用例已重跑。
+- 最终同步 `main` `13ded667`（含 #187 活动滚底续读、#189 Releases、#191 提交历史）。与前一基线相比只多阅读流续读，不触及 Tab/PR 行；组合验证见下。
+- 在 #189/#191 基线上：`git diff --stat 81b8516` 只有本任务的 17 个文件；分组用例 `settings::flow_tests profile ui::repository::header_tests ui::repository::pulls::tests work_item_row tab_ ui::scroll::tests ui::repository::releases app::pages::tests::repository_pull` 224 passed / 0 failed（runner `639c6feb`），`cargo fmt --all -- --check` 通过（`b46f261a`）。
+- 最终 `13ded667` 组合：`cargo test --locked --bins --tests -- settings::flow_tests profile ui::repository::pulls::tests work_item_row tab_ ui::scroll::tests ui::repository::releases issue_detail pr_conversation`（runner `91bec6cf`，269 passed / 0 failed），确认 #187 的活动续读与本轮的共享 Tab、PR 行状态改动同批通过。
+- 与 `main` #190（`9ac259a`）重基后，同一轮分组验证：`cargo test --locked --bins --tests -- settings::flow_tests profile ui::repository::header_tests ui::repository::pulls::tests work_item_row tab_ ui::scroll::tests`，215 passed / 0 failed（runner `3652cc0a`），覆盖 #190 的 Profile 自动续读、共享滚动测试、窄态 Settings 与本地 Tab/PR 行用例。
+- `cargo clippy --locked --all-targets -- -D warnings`（runner `a7c71bee`）与 `cargo fmt --all`（`bedca2f7`）通过。窄态新增断言位于 `narrow_tabs_scroll_without_content_overflow_and_keyboard_reveals_last`：pointer hover 不在分类项盒上画背景，原有 End 键滚动 reveal 最末项与共享 band 断言保留。
+- 较早基线（窄态 Settings 收敛与 #190 组合前）已通过全量 Windows 检查：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --bins --tests`（1896 passed / 9 ignored）、`cargo build --locked`。之后改动仅组合 #190 与收敛窄态 Settings 项，已重跑 fmt/clippy 和上述分组用例；未再重跑全量套件，交由 CI 覆盖。
 - 新增回归：
   - `profile_tabs_share_hover_focus_and_the_animated_band`：pointer hover 不在 tab 盒上画背景（旧实现的 Profile 专属 hover 会命中）、键盘 Right 切换后 `content_tabs` 的 focus 填充落在 tab 自身盒、共享下划线从旧 tab 出发在中途插值并落位到新 tab 的整宽，提交的 quad 使用 `colors.accent`。
   - `the_draft_row_uses_the_draft_icon_without_repeating_the_state_text`：Draft/Open 行保留状态 glyph 与 `#number`，不再有 `-state` 文本元素，作者起点紧接编号后一个共享 `gap_2`（无空槽）。

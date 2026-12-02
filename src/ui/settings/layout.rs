@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use ely_core::{
     primitives::{Icon, IconName},
@@ -162,13 +162,7 @@ impl SettingsView {
             .clamp(SIDEBAR_INDICATOR_MIN_HEIGHT, SIDEBAR_INDICATOR_MAX_HEIGHT);
         let indicator_inset = ((row_height - indicator_height) / 2.0).max(0.0);
         let (fg, hover, muted) = (colors.fg, colors.hover, colors.fg_muted);
-        let (active_fg, muted_fg, hover_bg, accent, border) = (
-            colors.fg,
-            colors.fg_muted,
-            colors.hover,
-            colors.accent,
-            colors.border,
-        );
+        let (accent, border) = (colors.accent, colors.border);
         let mut items = div()
             .id("settings-category-list")
             .debug_selector(|| "settings-category-list".into())
@@ -192,61 +186,33 @@ impl SettingsView {
                 IconName::Layers
             };
             items = items.child(if narrow {
-                div()
-                    .id(("settings-category", index))
-                    .debug_selector(move || format!("settings-category-{index}"))
-                    .role(gpui::Role::Tab)
-                    .aria_label(label.clone())
-                    .aria_selected(selected)
-                    .track_focus(&self.tab_focus[index])
-                    .relative()
-                    .cursor_pointer()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_2()
-                    .whitespace_nowrap()
-                    .text_size(small)
-                    .text_color(if selected { active_fg } else { muted_fg })
-                    .hover(move |style| style.text_color(active_fg))
-                    .focus_visible(move |style| style.bg(hover_bg))
-                    .child(Icon::new(icon).size(IconSize::Xs).color(if selected {
-                        active_fg
-                    } else {
-                        muted_fg
-                    }))
-                    // Width is the active-weight width in both states, so selecting a category
-                    // never shifts the tabs to its right and the shared band stays on one box.
-                    .child(crate::ui::tab_underline::TabUnderline::label(
-                        label, selected,
-                    ))
-                    // Invisible measurement for the shared band: no hitbox, so the tab keeps its
-                    // cursor, hover, focus background and click target exactly as before.
-                    .child(self.category_underline.probe(index))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.select(index, window, cx)),
-                    )
-                    .on_key_down(cx.listener(
-                        move |this, event: &gpui::KeyDownEvent, window, cx| {
-                            let next = match event.keystroke.key.as_str() {
-                                "enter" | "space" => Some(index),
-                                "right" | "down" => Some((index + 1) % (this.fixtures + 1)),
-                                "left" | "up" => {
-                                    Some((index + this.fixtures) % (this.fixtures + 1))
-                                }
-                                "home" => Some(0),
-                                "end" => Some(this.fixtures),
-                                _ => None,
-                            };
-                            if let Some(next) = next {
-                                cx.stop_propagation();
-                                this.select(next, window, cx);
-                            }
-                        },
-                    ))
-                    .into_any_element()
+                // The narrow strip is the same item as every other in-page underline tab; only
+                // this container scrolls instead of shrinking. `shrinkable: false` keeps whole
+                // labels, and focusing a tab still reveals it through the observers below.
+                let on_select: crate::ui::content_tabs::OnSelect = {
+                    let this = cx.entity().downgrade();
+                    Rc::new(move |index, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.select(index, window, cx));
+                    })
+                };
+                crate::ui::content_tabs::draw_tab(
+                    index,
+                    self.fixtures,
+                    crate::ui::content_tabs::Item {
+                        selector: format!("settings-category-{index}"),
+                        label: label.clone().into(),
+                        icon: Some(icon),
+                        trailing: None,
+                        active: selected,
+                        aria: label,
+                        focus: self.tab_focus[index].clone(),
+                        shrinkable: false,
+                    },
+                    &self.tab_focus,
+                    &self.category_underline,
+                    on_select,
+                    cx,
+                )
             } else {
                 div()
                     .id(("settings-category", index))

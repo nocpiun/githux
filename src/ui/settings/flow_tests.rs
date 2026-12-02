@@ -285,6 +285,33 @@ fn narrow_tabs_scroll_without_content_overflow_and_keyboard_reveals_last(cx: &mu
     cx.simulate_resize(size(px(648.0), px(720.0)));
     draw(cx);
     draw(cx);
+    // The narrow category tabs are the shared item renderer: hovering one recolours its label and
+    // paints no background wash of its own. The wide rail's selected fill is a different layout.
+    let hover_color = cx.update(|_, cx| {
+        use ely_core::theme::ActiveTheme;
+        cx.theme().colors.hover
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+    let hovered = cx
+        .debug_bounds("settings-category-1")
+        .expect("a category tab");
+    cx.simulate_mouse_move(hovered.center(), None, gpui::Modifiers::none());
+    draw(cx);
+    let washes = cx.update(|window, _| {
+        let box_ = hovered.scale(scale);
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.bounds == box_ && quad.background.as_solid() == Some(hover_color))
+            .count()
+    });
+    assert_eq!(
+        washes, 0,
+        "a hovered narrow category tab must not paint a background wash"
+    );
+    // Moving away leaves the row reachable: the pointer must not be consumed by a hover fill.
+    cx.simulate_mouse_move(hovered.center(), None, gpui::Modifiers::none());
+    draw(cx);
     open(&binding, FormMode::Replace(key(2)), cx);
     let root = cx.debug_bounds("settings-root").expect("root");
     let tabs = cx

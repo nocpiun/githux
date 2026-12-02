@@ -424,6 +424,7 @@ impl ProfileView {
                 active: index == active,
                 aria: format!("{label} tab"),
                 focus: self.owned_repositories.tab_focus[index].clone(),
+                shrinkable: true,
             },
         )
         .collect();
