@@ -91,6 +91,11 @@ impl Transport for ConversationTransport {
                             "nameWithOwner": "alice/demo", "databaseId": 10,
                             "pullRequest": {"number": 5, "title": "Conversation fixture",
                                 "state": if mode == UPDATED { "OPEN" } else { "MERGED" },
+                                "mergeCommit": if mode == UPDATED {
+                                    serde_json::Value::Null
+                                } else {
+                                    serde_json::json!({"oid":"72e861d50eee5b205bd2a4a10da2dc621e3422e4"})
+                                },
                                 "isDraft": false, "author": null, "body": body,
                                 "baseRefName": "main", "headRefName": "change", "headRef": null,
                                 "headRepository": null,

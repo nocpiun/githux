@@ -20,6 +20,7 @@ const QUERY: &str = "query PRConversation($owner: String!, $name: String!, $numb
     nameWithOwner databaseId
     pullRequest(number: $number) {
       number title state isDraft createdAt
+      mergeCommit { oid }
       author {
         __typename
         login
@@ -60,6 +61,7 @@ struct PullRequest {
     is_draft: bool,
     #[serde(default)]
     created_at: Option<String>,
+    merge_commit: Option<MergeCommit>,
     author: Option<Author>,
     body: String,
     #[serde(default)]
@@ -80,6 +82,11 @@ struct PullRequest {
     additions: Option<u64>,
     #[serde(default)]
     deletions: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct MergeCommit {
+    oid: String,
 }
 
 #[derive(Deserialize)]
@@ -144,18 +151,19 @@ pub(crate) async fn fetch(
     let outcome = run_query(client, pat, QUERY, &variables, &limits, cancel)
         .await
         .map_err(query_error)?;
-    // Reaction counts are optional. Preserve the rest of the reading on a field-local
-    // error, and discard any partial counts from the failed projection.
+    // Keep the rest of the reading when an optional projection fails.
     let mut data = outcome.data;
     let mut errors = outcome.errors.into_iter().filter_map(|error| {
-        if matches!(error.path.as_slice(), [repository, pr, reactions, ..]
-            if repository == "repository" && pr == "pullRequest" && reactions == "reactionGroups")
+        if let [repository, pr, projection, ..] = error.path.as_slice()
+            && repository == "repository"
+            && pr == "pullRequest"
+            && matches!(projection.as_str(), "reactionGroups" | "mergeCommit")
         {
             if let Some(pr) = data
                 .as_mut()
                 .and_then(|data| data.pointer_mut("/repository/pullRequest")?.as_object_mut())
             {
-                pr.remove("reactionGroups");
+                pr.remove(projection);
             }
             None
         } else {
@@ -240,6 +248,10 @@ fn decode(
         ConversationReading {
             title: pr.title,
             state: pr.state,
+            merge_commit_oid: pr
+                .merge_commit
+                .map(|commit| commit.oid)
+                .filter(|oid| oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())),
             draft: pr.is_draft,
             author,
             author_id,
@@ -316,6 +328,7 @@ mod tests {
                     "number": 5,
                     "title": "Stream the index",
                     "state": "MERGED",
+                    "mergeCommit": {"oid": "72e861d50eee5b205bd2a4a10da2dc621e3422e4"},
                     "isDraft": false,
                     "createdAt": "2026-11-20T09:30:00Z",
                     "author": {
@@ -352,6 +365,10 @@ mod tests {
         let (repo_id, reading) = decode(target(), data).unwrap();
         assert_eq!(repo_id, Some(10));
         assert_eq!(reading.state, State::Merged);
+        assert_eq!(
+            reading.merge_commit_oid.as_deref(),
+            Some("72e861d50eee5b205bd2a4a10da2dc621e3422e4")
+        );
         assert_eq!(reading.author.as_deref(), Some("bob"));
         assert_eq!(reading.author_id, Some(42));
         assert_eq!(reading.author_is_bot, Some(false));

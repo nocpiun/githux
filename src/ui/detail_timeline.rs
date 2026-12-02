@@ -7,7 +7,6 @@ mod reference;
 
 use std::time::SystemTime;
 
-use chrono::{DateTime, TimeDelta};
 use ely_core::{
     primitives::{Icon, IconName},
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
@@ -132,43 +131,6 @@ fn word_space(text_size: Rems, cx: &App) -> Rems {
         })
 }
 
-// GitHub records the merge before its implicit close. PR #172's separate
-// events are one second apart, so allow that lag for an otherwise matching pair.
-fn is_implicit_merge_close(entry: &TimelineEntry, previous: &TimelineEntry) -> bool {
-    let (TimelineEntry::Event(close), TimelineEntry::Event(merge)) = (entry, previous) else {
-        return false;
-    };
-    if close.kind != "closed"
-        || merge.kind != "merged"
-        || close.state_reason.is_some()
-        || close.object.is_some()
-    {
-        return false;
-    }
-    let (Some(close_actor), Some(merge_actor)) = (&close.actor, &merge.actor) else {
-        return false;
-    };
-    let same_actor = match (close_actor.id, merge_actor.id) {
-        (Some(close_id), Some(merge_id)) => close_id == merge_id,
-        (None, None) => close_actor.login.eq_ignore_ascii_case(&merge_actor.login),
-        _ => false,
-    };
-    same_actor
-        && close
-            .occurred_at
-            .as_deref()
-            .zip(merge.occurred_at.as_deref())
-            .is_some_and(|(close_at, merge_at)| {
-                let (Ok(close_at), Ok(merge_at)) = (
-                    DateTime::parse_from_rfc3339(close_at),
-                    DateTime::parse_from_rfc3339(merge_at),
-                ) else {
-                    return false;
-                };
-                (TimeDelta::zero()..=TimeDelta::seconds(1)).contains(&(close_at - merge_at))
-            })
-}
-
 fn icon_node(selector: String, icon: IconName, palette: ChipPalette) -> AnyElement {
     let glyph_size = if icon == IconName::GitCommitHorizontal {
         IconSize::Md
@@ -240,9 +202,9 @@ fn author_link(
         .into_any_element()
 }
 
-pub(super) fn render_timeline(
+pub(super) fn render_timeline<'a>(
     prefix: &str,
-    entries: &[TimelineEntry],
+    entries: impl IntoIterator<Item = &'a TimelineEntry>,
     now: SystemTime,
     avatars: &PageAvatars,
     reader: impl Fn(TimelineKey) -> Option<Entity<ReaderView>>,
@@ -253,17 +215,7 @@ pub(super) fn render_timeline(
     let text_size = cx.theme().text_size(TextSize::Xs);
     let border = colors.border;
     let word_space = word_space(text_size, cx);
-    // Work over the assembled pages so the same rule applies to continuations
-    // and to cached timelines. Rail geometry uses the resulting visible rows.
-    let entries = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let implicit_close =
-                prefix == "pr" && index > 0 && is_implicit_merge_close(entry, &entries[index - 1]);
-            (!implicit_close).then_some(entry)
-        })
-        .collect::<Vec<_>>();
+    let entries = entries.into_iter().collect::<Vec<_>>();
     let rows = entries
         .iter()
         .copied()
@@ -549,79 +501,4 @@ pub(super) fn render_timeline(
         })
         .collect::<Vec<_>>();
     div().w_full().min_w_0().flex().flex_col().children(rows)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn event(kind: &str, occurred_at: &str) -> TimelineEvent {
-        TimelineEvent {
-            identity: TimelineEventIdentity::Upstream(kind.into()),
-            kind: kind.into(),
-            actor: Some(IssueAuthor {
-                id: Some(42),
-                login: "alex".into(),
-                avatar_url: None,
-                is_bot: None,
-            }),
-            actor_name: None,
-            occurred_at: Some(occurred_at.into()),
-            detail: None,
-            object: None,
-            review_state: None,
-            state_reason: None,
-            body: None,
-            reactions: Default::default(),
-            commit: None,
-            cross_reference: None,
-        }
-    }
-
-    #[test]
-    fn timeline_merge_close_accepts_only_the_observed_forward_lag() {
-        let merge = TimelineEntry::Event(event("merged", "2026-12-01T23:59:59Z"));
-        for (timestamp, expected) in [
-            ("2026-12-01T23:59:58Z", false),
-            ("2026-12-01T23:59:59Z", true),
-            ("2026-12-02T00:00:00Z", true),
-            ("2026-12-02T00:00:01Z", false),
-            ("unknown", false),
-        ] {
-            let close = TimelineEntry::Event(event("closed", timestamp));
-            assert_eq!(
-                is_implicit_merge_close(&close, &merge),
-                expected,
-                "{timestamp}"
-            );
-        }
-    }
-
-    #[test]
-    fn timeline_merge_close_keeps_independent_activity() {
-        let timestamp = "2026-12-01T23:23:56Z";
-        let merge = TimelineEntry::Event(event("merged", timestamp));
-        let reopen = TimelineEntry::Event(event("reopened", timestamp));
-        let close = event("closed", timestamp);
-        assert!(!is_implicit_merge_close(
-            &TimelineEntry::Event(close.clone()),
-            &reopen
-        ));
-
-        let mut different_actor = close.clone();
-        different_actor.actor.as_mut().unwrap().id = Some(43);
-        let mut reason = close.clone();
-        reason.state_reason = Some(IssueStateReason::Completed);
-        let mut referenced = close;
-        referenced.object = Some(Box::new(TimelineEventObject::CommitReference {
-            oid: "72e861d50eee5b205bd2a4a10da2dc621e3422e4".into(),
-            url: None,
-        }));
-        for close in [different_actor, reason, referenced] {
-            assert!(!is_implicit_merge_close(
-                &TimelineEntry::Event(close),
-                &merge
-            ));
-        }
-    }
 }
