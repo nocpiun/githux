@@ -12,13 +12,15 @@
 
 ### 共享的活动 tab 下划线
 
-三条横向 tab 条（本页窄态分类、仓库页内容 Tabs、Profile Overview 条）共用 `src/ui/tab_underline.rs` 的一份呈现，而不是各自把 2px 下划线画在被选中项上。每个 tab 用一个不注册命中区的 `probe` 上报自身真实绘制边界，tab 条再用 `layer` 在该边界上画出同宽、贴住 tab 底边的下划线：切换 tab 时一个对象移动并改变宽度，不再是一项消失、另一项出现。
+仓库页内容 Tabs、PR Conversation/Files changed 与 Profile Overview/Repositories 是同一个页内控件，统一由 `src/ui/content_tabs.rs` 绘制：图标 + 标签（可带 count/统计）、`TextSize::Sm`、`IconSize::Xs`、`gap_1p5`、单项 `px_2`/`py_2`、项间 `gap_2`，未选 `NORMAL` + `fg_muted`，选中 `MEDIUM` + `fg`，hover 只改文字为 `fg`（不画背景块），键盘 focus 用背景色表达，选中底部 2px `accent` 下划线落在整条 1px `border` 基线上。Profile 不再保留自己的固定宽度、居中与 hover 背景版本。本页窄态分类 Tabs 因需要横向滚动而不是压缩/省略标签，保留自己的行容器，但与上述控件共用同一组主题参数和 `src/ui/tab_underline.rs` 的呈现。
+
+每条 tab 条都用 `src/ui/tab_underline.rs` 的一份下划线呈现，而不是各自把 2px 下划线画在被选中项上。每个 tab 用一个不注册命中区的 `probe` 上报自身真实绘制边界，tab 条再用 `layer` 在该边界上画出同宽、贴住 tab 底边的下划线：切换 tab 时一个对象移动并改变宽度，不再是一项消失、另一项出现。
 
 - 过渡从当前插值位置出发，快速连选不会退回旧 tab；宽度同样插值，所以不等宽标签与后来才出现的 count pill 都是同一对象的变化。
 - 首次布局、resize、字体/DPI 变化、count pill 改变标签宽度、tab 条横向滚动都按布局事实立即采纳，不下滑一段 tab 没有走过的路径；滚动与裁剪由 tab 条自身的 `overflow` 负责，`probe` 不改间距、命中区、焦点或 role。
 - reduced motion 立即落位；只有移动期间请求动画帧，静止的 tab 条不请求。
 - 选中态不再改变 tab 宽度：`FontWeight::MEDIUM` 的字形横向推进比 `NORMAL` 宽（bundled `Githux UI` 在 14px 下 `Pull requests` 实测 84.952px vs 87.304px），若直接把字重切换在流式布局的文字上，被选中 tab 会宽几个像素并把右侧所有 tab 推开。三个横向 tab 条统一改用 `TabUnderline::label(text, active, color)`：可见文字按当前字重绘制，其下方叠一个零高度、裁剪、完全透明、无 id/role/命中区/tooltip 的 `MEDIUM` 尺寸占位，因此每个 tab 的布局盒在选中与未选中时都是 active 宽度，颜色与字重仍区分状态。
-- 被测行为：`src/ui/tab_underline.rs` 的状态机用例、仓库页 `the_active_tab_band_starts_on_its_tab_and_moves_and_resizes_between_tabs` 与 `tab_boxes_keep_their_geometry_when_the_active_tab_changes_with_bundled_fonts`、本页窄态键盘用例与 `narrow_tab_boxes_keep_their_geometry_when_the_category_changes_with_bundled_fonts`、Profile `overview_tab_band_covers_the_measured_tab_box`。两项几何回归用 bundled Regular/Medium 字体逐个记录所有 tab 的 `origin.x`/`size.width`，切换选中后要求差值 ≤ 0.01px；去掉占位层时它们分别实测到 `96px → 97px`（仓库 Issues）与 `87px → 86px`（窄态 Accounts）而失败。
+- 被测行为：`src/ui/tab_underline.rs` 的状态机用例、仓库页 `the_active_tab_band_starts_on_its_tab_and_moves_and_resizes_between_tabs` 与 `tab_boxes_keep_their_geometry_when_the_active_tab_changes_with_bundled_fonts`、本页窄态键盘用例与 `narrow_tab_boxes_keep_their_geometry_when_the_category_changes_with_bundled_fonts`、Profile `overview_tab_band_covers_the_measured_tab_box` 与 `profile_tabs_share_hover_focus_and_the_animated_band`。两项几何回归用 bundled Regular/Medium 字体逐个记录所有 tab 的 `origin.x`/`size.width`，切换选中后要求差值 ≤ 0.01px；去掉占位层时它们分别实测到 `96px → 97px`（仓库 Issues）与 `87px → 86px`（窄态 Accounts）而失败。Profile 的新用例同时断言 pointer hover 不在 tab 盒上画背景、键盘 focus 填充 tab 自身盒，以及共享 accent 下划线的移动/宽度插值。
 
 PAT 表单默认收起。Add account 和账户行 Replace PAT 通过 Ely `Dialog` 打开应用级模态：卡片居中、整窗 scrim、Tab 限制在卡片内、Esc／点击 scrim／Cancel 关闭，打开时焦点进入 masked 输入框，完成或取消后回到触发控件（`Add account` 或原行 `Replace PAT`）。保存列表在打开期间保持原布局，不再把表单插入列表下方；空账户页面的首次 Add 也走同一模态。替换绑定被点击身份，允许目标为非当前账户。当前账户用 `✓ Current` 标记，勾号与文字均使用主题 `success` 绿。标记取决于已保存的当前账户选择，凭据状态继续在独立状态行显示。当前账户不生成 Switch 控件。账户状态来自服务权威目录，Verified、PendingVerification、MissingCredential、CredentialUnavailable、过期/拒绝与连接失败保持区别。
 

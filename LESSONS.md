@@ -260,3 +260,17 @@
 - **原因**　原约定要求 PR 标题用英文，也要求保留 GitHub 默认合并消息，但漏了类型前缀。提交与 PR 都使用普通英文句子时，`main` 上的 squash 提交也会缺少类型。
 - **证据**　#171 的唯一提交与 PR 都以 `Keep task temporary files` 开头，合入后 `cf6f4bf` 仍缺少 `docs:` 前缀。[PR #171](https://github.com/nocpiun/githux/pull/171) · [核对记录](docs/devlog/2026-12-02-conventional-commits.md)
 - **范围**　所有新写的任务提交及 PR 标题，包括文档、草稿 PR 和审查后的修复提交。
+
+## L035：同类通用控件只能有一份呈现，修复要核查全部调用点
+
+- **规则** 相同语义的通用控件（这里指页内横向下划线 Tab）必须复用同一共享实现或同一组明确列出的通用样式参数；改动其中一个页面的控件时，先列出并核对所有调用点。只统一被反馈的那一处会把“同一种控件长得不一样”继续留给下一条路径。判定是否同类要按语义，不按外形近似：工作区文档标签、分段筛选器属于不同控件，不因为都有横向排列或下划线就被并进来。
+- **原因** 仓库内容 Tabs 与 Pull request Conversation / Files changed 已迁到 `src/ui/content_tabs.rs`，本页窄态 Settings 也共用同一组主题参数和 `src/ui/tab_underline.rs`，但 Profile Overview / Repositories 仍保留自己的固定 112px/130px 宽度、居中文字、`SEMIBOLD` 和只属于 Profile 的 hover 背景。负责人用对照图指出同一页内 Tab 的 hover 行为不一致；问题不是某一条样式写错，而是第二份实现没有随共享控件一起迁移。
+- **证据** 2026-12-02 `reading-component-consistency` 把 Profile 条改为 `content_tabs::render`，删除本地固定宽度、居中与 hover 背景；回归 `profile_tabs_share_hover_focus_and_the_animated_band` 断言 pointer hover 不在 tab 盒上画背景、键盘 focus 填充 tab 自身盒、共享 accent band 移动/变宽，`overview_tab_band_covers_the_measured_tab_box` 继续校验 band 几何。仓库/PR/窄态 Settings 的既有几何与键盘用例保留为同一控件的其他调用点证据。见[开发日志](docs/devlog/2026-12-02-reading-component-consistency.md)与[Settings 共享下划线](docs/settings.md#共享的活动-tab-下划线)。
+- **范围** 页内内容 Tab、设置分类 Tab 等“同一语义、多个入口”的通用控件，以及后续新增同类页面。视觉修复的完成标准包含调用点清单和至少一个能区分旧实现的回归；不要求把语义不同的控件强并为同一个组件。
+
+## L036：增量列表的续读方式按场景选择，不能一刀切成全站滚底加载
+
+- **规则** 去掉普通“Load more”增量按钮后，为每个列表按其阅读场景选择续读方式：需要连续阅读的文件流（如活动、评论、通知这类按时间/内容顺序展开的流）在滚到底时自动续读；需要定位、跳转或回到某页的列表使用有意义的页码导航。仓库 Issue/PR 列表、全局 Issue/PR 列表与 Files changed 保持原页码导航，不改成滚底自动追加。两种方式都必须保留已有内容与可重试错误：续页失败时不清空已显示项，重试继续同一页/同一游标；不要把 Load more 改名成伪装成自动加载的增量按钮。不要据此制定“全站必须无限滚动”或“所有 Load more 一律删除”的强制规则，分页状态机仍由各自任务按上述选择实现。
+- **原因** 负责人在 2026-12-02 明确澄清：并非所有列表都适合触底追加；把单个阅读流的选择推广成全站规则会让需要页码定位的列表失去可直接返回、跳页和确认范围的能力，也会把“去掉按钮”误做成“所有列表都改成无限滚动”。
+- **证据** 2026-12-02 负责人澄清（本任务交接第 5 条修订）。当前代码可核对场景差异：仓库/全局 Issue/PR 列表使用 `src/ui/work_list_pager.rs` 的页码栏，Files changed 使用 `Previous`/`Next` 与页码区间；阅读流的续读已按场景分化——#190（`9ac259a`）把 Profile Repositories、Notifications 和 palette 搜索改为滚到底自动续读，Issue/PR 活动、PR Conversation 评论与 Releases 仍是 `Load more` 增量入口，改造时同样选择滚底续读而非页码。分页实现属于其他执行者任务，本条只记录选择依据与不得推广的边界。
+- **范围** 任何长列表的续读、预加载与分页交互。阅读流的具体可见加载态、失败保留和空页语义仍按各主题文档；本条不替代缓存、取消与旧响应保护规则，也不授权在本任务中改动分页实现。

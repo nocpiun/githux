@@ -20,6 +20,10 @@
 
 Profile 的其他内容标签、Contribution Activity、gist 浏览和写操作留待独立交付。
 
+## 内容标签（2026-12-02）
+
+Overview / Repositories 两个页内标签直接使用共享 `src/ui/content_tabs.rs`，不再保留 Profile 专属的固定 112px/130px 宽度、居中文字或 hover 背景：两个标签左对齐、图标 + 文字，hover 只改变文字颜色，键盘 focus 用背景色表达，选中态底部由 `src/ui/tab_underline.rs` 的共享 2px `accent` 下划线标出，切换时同一对象移动并改变宽度。`Role::TabList` / `Role::Tab`、`aria-selected`、无障碍名称以及 Enter/Space、Left/Right、Home/End 键盘行为由共享控件提供。工作区文档标签和分段筛选器是不同控件，不并入此条。
+
 ## 正式 Shell 接入（2026-10-29）
 
 `app::pages::ProfilePage` 已把本组件接入正式 Shell。host 先用目标 login 读取 `ProfileBasic`，只有服务器返回后才用真实数字 id/canonical login 建立 `ProfileTarget`；随后独立读取 pins、host 生成的最近滚动一年贡献区间和同名公开仓库根 README。README 的缺失/不确定/不适用通过新增 `SectionState::Unavailable` 中性呈现，不作为认证或网络错误；2026-10-30 起该中性状态不再绘制任何区块，真实失败仍走 `SectionState::Error`。Header 头像通过新增 `set_avatar` 只接收 `app::avatar` 已解码图片；原有圆形、首字母 fallback 与尺寸不变。本人/他人由 `Route::Profile` / `Route::UserProfile` 统一寻址，canonical 更新只作用于原 TabId。接入细节与真实验证边界见 [Shell 页面接入](shell-page-integration.md)。
@@ -159,4 +163,4 @@ cargo run --example profile
 
 ReaderView 与内部 MarkdownView 当前均 size_full，虚拟 ListState 自持 viewport/Motion；无自然高度或外部纵向流 API。按字符/行猜高度、复制 renderer 或 measure_all 不被采用。已向协调者提交 additive ReaderLayout::Flow 建议：默认 Viewport 不变，复用现有 AST/选择/链接，短正文真实排版占高、长内容保留 lazy 外部页面流，移除冗余纵向 wheel/bar。涉及共享 reader/mod.rs、markdown/document.rs 与 Reader 专属测试/文档，Profile 未越权改这些文件。
 
-负责人最新反馈为除 Overview tab 未居中外，其余当前视觉无问题。Overview 的图标与文字现作为一组在既有 112px tab 内水平居中，保留原高度、间距和下划线范围。下划线现由仓库页/Settings 共用的 `src/ui/tab_underline.rs` 绘制在 tab 自身实测底边上（本轮只有一项，几何与视觉不变；加第二个 tab 时同一对象移动而不是换一项画线），见 [共享下划线](settings.md#共享的活动-tab-下划线)。README 仍使用现有固定 viewport；上述自然流 API 尚未实现，不把这次视觉反馈写成该能力已完成。`blocked` 仍由负责人管理，Agent 不移除。
+负责人最新反馈为除 Overview tab 未居中外，其余当前视觉无问题。Overview 的图标与文字现作为一组在既有 112px tab 内水平居中，保留原高度、间距和下划线范围。下划线现由仓库页/Settings 共用的 `src/ui/tab_underline.rs` 绘制在 tab 自身实测底边上（本轮只有一项，几何与视觉不变；加第二个 tab 时同一对象移动而不是换一项画线），见 [共享下划线](settings.md#共享的活动-tab-下划线)。README 仍使用现有固定 viewport；上述自然流 API 尚未实现，不把这次视觉反馈写成该能力已完成。`blocked` 仍由负责人管理，Agent 不移除。2026-12-02 起该固定宽度/居中外观已被共享内容标签取代，见[内容标签](#内容标签2026-12-02)；本节保留当时的验收事实。

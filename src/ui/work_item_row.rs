@@ -127,8 +127,13 @@ pub(crate) enum RepositoryLink {
 }
 
 pub(crate) enum StateMetadata<'a> {
+    /// The row's state as text after the other metadata. Lists whose colored glyph already
+    /// carries the state use this when a second spoken-visible label would repeat it.
     Label,
     IssueType(Option<&'a IssueType>),
+    /// No state text at all: no element, no reserved slot and no extra gap. The state stays in
+    /// the glyph's accessible name, which callers keep passing as `status`.
+    Omitted,
 }
 
 pub(crate) struct Row<'a> {
@@ -443,6 +448,7 @@ pub(crate) fn render(row: Row<'_>, cx: &App) -> AnyElement {
                 })
                 .child(row.status.label.clone()),
         ),
+        StateMetadata::Omitted => metadata,
     };
     if let Some(login) = row.metadata.author_login() {
         let id = format!("{}-author", selectors.row);

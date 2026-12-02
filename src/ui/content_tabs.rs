@@ -184,7 +184,9 @@ pub(crate) fn render(tabs: Tabs, on_select: OnSelect, cx: &App) -> AnyElement {
         accessory,
     } = strip;
     div()
+        .id(selector)
         .debug_selector(move || selector.to_string())
+        .role(Role::TabList)
         .flex()
         .items_center()
         .gap_2()

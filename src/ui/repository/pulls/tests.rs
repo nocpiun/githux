@@ -232,8 +232,17 @@ fn a_stale_selection_cannot_crash_or_open_a_missing_row(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn the_draft_row_uses_the_draft_icon_and_label(cx: &mut TestAppContext) {
+fn the_draft_row_uses_the_draft_icon_without_repeating_the_state_text(cx: &mut TestAppContext) {
     let (_fixture, page, cx) = normal(cx);
+    // The host action handler is what turns the row's author into a link with its own text-width
+    // box, which is the box the metadata gap is measured against.
+    let _actions = Rc::new(RefCell::new(Vec::new()));
+    page.update(cx, |page, _| {
+        let actions = _actions.clone();
+        page.on_action(Rc::new(move |action, _, _| {
+            actions.borrow_mut().push(action)
+        }));
+    });
     open_tab(&page, cx);
     settle(&page, cx, |page| {
         page.pulls_model().is_some_and(|model| model.loaded()) && !page.pulls.busy()
@@ -259,8 +268,109 @@ fn the_draft_row_uses_the_draft_icon_and_label(cx: &mut TestAppContext) {
             crate::domain::repository_pulls::PullState::Open
         );
     });
-    assert!(cx.debug_bounds("repository-pull-11-state").is_some());
-    assert!(cx.debug_bounds("repository-pull-12-state").is_some());
+    // The colored glyph is the row's only state label; the metadata line must not repeat the word
+    // or leave a reserved slot (and its `gap_2`) behind it.
+    // The colored glyph is the row's only state label; the metadata line must not repeat the word
+    // or leave a reserved slot (and its `gap_2`) behind it. The author link needs a host action
+    // handler, so it is asserted separately below.
+    for (icon, state, number) in [
+        (
+            "repository-pull-icon-11",
+            "repository-pull-11-state",
+            "repository-pull-number-11",
+        ),
+        (
+            "repository-pull-icon-12",
+            "repository-pull-12-state",
+            "repository-pull-number-12",
+        ),
+    ] {
+        assert!(
+            cx.debug_bounds(icon).is_some(),
+            "the row keeps its state glyph"
+        );
+        assert!(
+            cx.debug_bounds(state).is_none(),
+            "the row must not repeat Open/Draft as metadata text"
+        );
+        assert!(
+            cx.debug_bounds(number).is_some(),
+            "the row keeps its number"
+        );
+    }
+    assert!(cx.debug_bounds("repository-pull-12-comments").is_some());
+    // The Open/Closed filter stays the segmented control's own two labels, not a per-row repeat.
+    assert!(cx.debug_bounds("segment open").is_some());
+    assert!(cx.debug_bounds("segment closed").is_some());
+    // Removing the state word closes its gap: the author starts one shared `gap_2` after the
+    // number instead of after a removed text/slot pair.
+    let number = cx
+        .debug_bounds("repository-pull-number-12")
+        .expect("the row number");
+    let author = cx
+        .debug_bounds("repository-pull-12-author")
+        .expect("the author link");
+    assert!(
+        (author.left() - number.right() - gpui::px(8.0)).abs() <= gpui::px(0.5),
+        "the metadata row has no empty state slot: {number:?} then {author:?}"
+    );
+}
+
+/// The closed filter mixes a merged pull request and a closed one; neither may turn its glyph into
+/// a second text status, and the merged row keeps its merged time.
+#[gpui::test]
+fn closed_and_merged_rows_keep_the_state_only_in_the_glyph(cx: &mut TestAppContext) {
+    let (_fixture, page, cx) = normal(cx);
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && !page.pulls.busy()
+    });
+    page.update(cx, |page, cx| page.filter_pulls(PullFilter::Closed, cx));
+    settle(&page, cx, |page| {
+        page.pulls_model()
+            .is_some_and(|model| model.loaded() && model.filter() == PullFilter::Closed)
+            && !page.pulls.busy()
+    });
+    for (icon, state, number) in [
+        (
+            "repository-pull-icon-9",
+            "repository-pull-9-state",
+            "repository-pull-number-9",
+        ),
+        (
+            "repository-pull-icon-8",
+            "repository-pull-8-state",
+            "repository-pull-number-8",
+        ),
+        (
+            "repository-pull-icon-7",
+            "repository-pull-7-state",
+            "repository-pull-number-7",
+        ),
+    ] {
+        assert!(
+            cx.debug_bounds(icon).is_some(),
+            "the row keeps its state glyph"
+        );
+        assert!(
+            cx.debug_bounds(state).is_none(),
+            "the row must not repeat Merged/Closed as metadata text"
+        );
+        assert!(cx.debug_bounds(number).is_some());
+    }
+    // The merged row's visible time still comes from the merge timestamp, not from a status word.
+    let merged = page.read_with(cx, |page, _| {
+        let row = page
+            .pulls_model()
+            .unwrap()
+            .rows()
+            .iter()
+            .find(|row| row.number == 9)
+            .expect("merged row");
+        row.row(std::time::SystemTime::now())
+    });
+    assert!(!merged.updated.is_empty());
+    assert!(merged.updated_tooltip.starts_with("Merged "));
 }
 
 #[gpui::test]
