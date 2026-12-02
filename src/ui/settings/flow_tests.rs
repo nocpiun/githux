@@ -230,6 +230,13 @@ fn double_submit_and_cancellation_use_existing_controller(cx: &mut TestAppContex
             .load(std::sync::atomic::Ordering::SeqCst)
             <= before + 1
     );
+    wait_idle(&binding, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-pat-form").is_none(),
+        "the cancelled request's late reply must not reopen the dialog"
+    );
+    assert!(binding.read_with(cx, |this, cx| this.input.read(cx).is_empty()));
 }
 
 #[gpui::test]
@@ -614,62 +621,199 @@ fn rejected_and_verified_accounts_keep_distinct_row_states(cx: &mut TestAppConte
     }
 }
 
-/// The open form is separated from the saved-account list by exactly one rule, and its PAT help is
-/// left-aligned with the form instead of being stretched and centred by the column layout.
+fn click_add(cx: &mut VisualTestContext) {
+    let add = cx
+        .debug_bounds("settings-add-account")
+        .expect("the page's Add account control")
+        .center();
+    cx.simulate_click(add, Modifiers::none());
+    draw(cx);
+    draw(cx);
+}
+
+/// Opening Add account is an application modal: Ely's dialog centers a card over a full-window scrim
+/// and the saved-account page keeps its exact layout. The form is not appended below the list.
 #[gpui::test]
-fn the_open_form_has_one_separator_and_left_aligned_help(cx: &mut TestAppContext) {
+fn add_account_opens_an_application_modal_without_reflowing_the_page(cx: &mut TestAppContext) {
     let fixture = Fixture::open(Scenario::Normal);
     let (_, binding, cx) = mount(cx, &fixture);
     wait_idle(&binding, cx);
-    // Closed: rows are separated from each other, with no trailing rule and no form rule.
-    assert!(cx.debug_bounds("settings-account-rule-1").is_none());
-    assert!(cx.debug_bounds("settings-account-rule-2").is_some());
-    assert!(cx.debug_bounds("settings-form-rule").is_none());
-
-    open(&binding, FormMode::Add, cx);
     let content = cx
         .debug_bounds("settings-accounts-content")
         .expect("accounts content");
-    let last_row = cx.debug_bounds("settings-account-2").expect("second row");
-    let rule = cx
-        .debug_bounds("settings-form-rule")
-        .expect("the form adds one separator");
-    let form = cx.debug_bounds("settings-pat-form").expect("form");
-    assert_eq!(rule.size.height, px(1.0));
-    assert!(
-        rule.top() >= last_row.bottom() && rule.bottom() <= form.top(),
-        "a single rule sits between the list and the form: rule={rule:?} row={last_row:?} form={form:?}"
-    );
-    assert!(
-        cx.debug_bounds("settings-account-rule-2").is_some(),
-        "the row rule between accounts is untouched"
-    );
+    let row1 = cx.debug_bounds("settings-account-1").expect("first row");
+    let row2 = cx.debug_bounds("settings-account-2").expect("second row");
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert!(cx.debug_bounds("settings-form-rule").is_none());
 
+    click_add(cx);
+
+    assert_eq!(
+        binding.read_with(cx, |this, _| this.mode.clone()),
+        Some(FormMode::Add)
+    );
+    assert!(cx.debug_bounds("settings-pat-form").is_some());
+    assert!(
+        cx.debug_bounds("settings-form-rule").is_none(),
+        "the dialog must not add an inline separator or an inline form"
+    );
+    assert_eq!(
+        cx.debug_bounds("settings-accounts-content"),
+        Some(content),
+        "opening the modal must not reflow or scroll the page behind it"
+    );
+    assert_eq!(cx.debug_bounds("settings-account-1"), Some(row1));
+    assert_eq!(cx.debug_bounds("settings-account-2"), Some(row2));
+
+    let form = cx.debug_bounds("settings-pat-form").expect("dialog form");
     let help = cx
         .debug_bounds("settings-help-link")
         .expect("PAT help link");
     assert_eq!(
         help.left(),
-        content.left(),
-        "PAT help starts at the form's left edge"
+        form.left(),
+        "PAT help starts at the dialog body's left edge"
     );
     assert!(
-        help.size.width < content.size.width * 0.8,
-        "the link hugs its label instead of stretching across the form: {help:?}"
+        help.size.width < form.size.width * 0.8,
+        "the link hugs its label instead of stretching across the dialog: {help:?}"
     );
+    assert!(cx.update(|window, cx| {
+        binding
+            .read(cx)
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }));
 
-    cx.simulate_click(help.center(), Modifiers::none());
+    // A press on the scrim dismisses the modal, clears the secret and returns focus to the invoker.
+    put(&binding, "preview-jordan", cx);
+    cx.simulate_click(gpui::point(px(8.0), px(8.0)), Modifiers::none());
     draw(cx);
-    let create = cx
-        .debug_bounds("settings-create-pat-link")
-        .expect("disclosed PAT page link");
-    assert_eq!(create.left(), content.left());
-    assert!(create.size.width < content.size.width * 0.8);
-    cx.simulate_click(create.center(), Modifiers::none());
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert_eq!(binding.read_with(cx, |this, _| this.mode.clone()), None);
+    assert!(binding.read_with(cx, |this, cx| this.input.read(cx).is_empty()));
+    assert!(cx.update(|window, cx| binding.read(cx).add_focus.is_focused(window)));
+}
+
+/// Tab stays inside the modal; Escape and the dialog's Cancel control both close it and hand focus
+/// back to the page control that opened it.
+#[gpui::test]
+fn dialog_traps_tab_and_closes_on_escape_or_cancel(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Normal);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    click_add(cx);
+    assert!(cx.update(|window, cx| {
+        binding
+            .read(cx)
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }));
+    for _ in 0..8 {
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        assert!(cx.debug_bounds("settings-pat-form").is_some());
+        assert!(
+            !cx.update(|window, cx| binding.read(cx).add_focus.is_focused(window)),
+            "Tab must not leave the modal for the page behind the scrim"
+        );
+    }
+
+    // Escape from a control other than the token field goes through Ely's dialog.
+    cx.update_window_entity(&binding, |this, window, cx| {
+        window.focus(&this.help_focus, cx);
+    });
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert!(cx.update(|window, cx| binding.read(cx).add_focus.is_focused(window)));
+
+    // The action row's Cancel button is a real press target and clears the draft.
+    click_add(cx);
+    put(&binding, "preview-jordan", cx);
+    let cancel = cx
+        .debug_bounds("settings-cancel")
+        .expect("the dialog's Cancel control")
+        .center();
+    cx.simulate_click(cancel, Modifiers::none());
+    draw(cx);
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert!(binding.read_with(cx, |this, cx| this.input.read(cx).is_empty()));
+    assert!(cx.update(|window, cx| binding.read(cx).add_focus.is_focused(window)));
+}
+
+/// The first account can be added from the empty page through the same modal.
+#[gpui::test]
+fn the_first_account_is_added_from_the_modal_on_an_empty_page(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(Scenario::Empty);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    assert!(cx.debug_bounds("settings-account-1").is_none());
+    assert!(cx.debug_bounds("settings-add-account").is_some());
+
+    click_add(cx);
+    assert!(cx.debug_bounds("settings-pat-form").is_some());
+    put(&binding, "preview-jordan", cx);
+    cx.simulate_keystrokes("enter");
+    wait_idle(&binding, cx);
+    draw(cx);
+    assert_eq!(fixture.runtime.accounts.summaries().len(), 1);
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert_eq!(binding.read_with(cx, |this, _| this.mode.clone()), None);
+}
+
+/// An expired PAT keeps the dialog open with the controller's warning. Cancelling after the failure
+/// clears the draft, returns focus to the initiating Replace PAT, and a late settlement cannot
+/// reopen the dialog.
+#[gpui::test]
+fn an_expired_pat_keeps_the_dialog_open_and_dismissal_is_secure(cx: &mut TestAppContext) {
+    use crate::ui::accounts::StatusTone;
+    let fixture = Fixture::open(Scenario::Expired);
+    let (_, binding, cx) = mount(cx, &fixture);
+    wait_idle(&binding, cx);
+    open(&binding, FormMode::Replace(key(1)), cx);
+    put(&binding, "preview-alex", cx);
+    cx.simulate_keystrokes("enter");
+    wait_idle(&binding, cx);
+    draw(cx);
+
     assert_eq!(
-        cx.opened_url().as_deref(),
-        Some(crate::app::accounts::PAT_HELP),
-        "the link opens the documented Classic PAT page"
+        binding.read_with(cx, |this, _| this.mode.clone()),
+        Some(FormMode::Replace(key(1))),
+        "a rejected PAT must not close the dialog as if it had been saved"
+    );
+    assert!(cx.debug_bounds("settings-pat-form").is_some());
+    assert!(cx.debug_bounds("settings-status").is_some());
+    let status = binding.read_with(cx, |this, cx| {
+        this.controller.read(cx).snapshot().status.clone()
+    });
+    assert!(
+        status.is_some_and(
+            |status| matches!(status.tone, StatusTone::Warning | StatusTone::Error)
+                && status.text.contains("401")
+        ),
+        "the rejection keeps an actionable status that names the expired credential"
+    );
+    assert!(binding.read_with(cx, |this, cx| this.input.read(cx).is_empty()));
+
+    let cancel = cx.debug_bounds("settings-cancel").expect("Cancel").center();
+    cx.simulate_click(cancel, Modifiers::none());
+    draw(cx);
+    assert!(cx.debug_bounds("settings-pat-form").is_none());
+    assert_eq!(binding.read_with(cx, |this, _| this.mode.clone()), None);
+    assert!(binding.read_with(cx, |this, cx| this.input.read(cx).is_empty()));
+    assert!(cx.update(|window, cx| binding.read(cx).replace_focus[&key(1)].is_focused(window)));
+
+    wait_idle(&binding, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-pat-form").is_none(),
+        "a late reply must not reopen a dismissed dialog"
     );
 }
 

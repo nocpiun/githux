@@ -1661,13 +1661,10 @@ fn the_settings_accounts_page_is_one_compact_list_plus_a_form(cx: &mut TestAppCo
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-pat-form").is_some());
 
-    // Every drawn row stays inside the island, so nothing is pushed past the edge at 880px.
+    // The page content stays inside the island; the application modal is centered in the window,
+    // so it must fit the viewport rather than the island's narrower content column.
     let island = cx.debug_bounds("island").expect("island");
-    for selector in [
-        "settings-accounts-content",
-        "settings-account-1",
-        "settings-pat-form",
-    ] {
+    for selector in ["settings-accounts-content", "settings-account-1"] {
         let bounds = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector}"));
@@ -1676,6 +1673,14 @@ fn the_settings_accounts_page_is_one_compact_list_plus_a_form(cx: &mut TestAppCo
             "{selector} must stay inside the island at the minimum width"
         );
     }
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let form = cx
+        .debug_bounds("settings-pat-form")
+        .expect("the modal's token form");
+    assert!(
+        form.left() >= gpui::px(0.0) && form.right() <= viewport.width,
+        "the modal must fit the window at the minimum width: {form:?} in {viewport:?}"
+    );
 }
 
 /// The dark theme's accent family drives several pre-existing affordances: the "Current" mark on the
@@ -1723,12 +1728,12 @@ fn the_current_mark_and_primary_button_keep_the_pre_theme_accent(cx: &mut TestAp
     assert_eq!(hex_of_hsla(on_accent), 0x252525, "dark on_accent");
 
     // The Verify button is Ely's primary variant: it fills with `accent` and writes `on_accent`.
-    // Ely's `Button` exposes no debug selector, so read the form's submitted quads instead. Only
-    // the primary control paints the accent fill there, so this asserts what is drawn rather than
-    // what the palette constant claims.
+    // Ely's `Button` exposes no debug selector, and the dialog's action row sits below the body
+    // (`settings-pat-form`), so read the dialog column's submitted quads: the only accent fill
+    // aligned with that body is the enabled Verify control.
     let form = cx
         .debug_bounds("settings-pat-form")
-        .expect("the account form is mounted");
+        .expect("the dialog's token form is mounted");
     cx.update(|window, _| {
         let scale = window.scale_factor();
         let form = form.scale(scale);
@@ -1743,8 +1748,12 @@ fn the_current_mark_and_primary_button_keep_the_pre_theme_accent(cx: &mut TestAp
             {
                 continue;
             }
-            // Only a fill inside the form can be the Verify control.
-            if visible.top() < form.top() || visible.bottom() > form.bottom() {
+            // The dialog body and its action row share the same inner width; other accent fills
+            // (the sidebar selection, the tab underline) sit outside this column or above it.
+            if visible.left() < form.left() || visible.right() > form.right() {
+                continue;
+            }
+            if visible.top() < form.top() {
                 continue;
             }
             let rgb = hex_of_hsla(solid);
