@@ -11,6 +11,7 @@
 mod header;
 mod heatmap;
 mod model;
+mod owned_repositories;
 mod render;
 mod view;
 
@@ -28,6 +29,9 @@ pub use model::{
 };
 
 pub use view::ProfileView;
+
+#[allow(unused_imports)]
+pub(crate) use owned_repositories::OwnedRepositoriesContent;
 
 use crate::ui::reader::ReaderAction;
 
@@ -50,4 +54,8 @@ pub enum ProfileActionKind {
     RetryRepositories,
     RetryContributions,
     RetryReadme,
+    ShowOwnedRepositories,
+    LoadMoreOwnedRepositories,
+    RefreshOwnedRepositories,
+    OpenOwnedRepository(RepositoryTarget),
 }
