@@ -380,6 +380,23 @@ pub fn sync_repository_avatars(page: &Entity<RepositoryPage>, avatars: &PageAvat
             });
         }
     });
+    let commit_targets = page.read(cx).commit_avatar_targets();
+    if !commit_targets.is_empty() {
+        let mut commit_ready = Vec::new();
+        for (id, url) in commit_targets {
+            let key = AvatarKey::new("github.com", id, url);
+            if let Some(source) = avatars.image(key, cx) {
+                commit_ready.push((id, source));
+            }
+        }
+        if !commit_ready.is_empty() {
+            page.update(cx, |page, cx| {
+                for (id, source) in commit_ready {
+                    page.set_commit_avatar_image(id, source, cx);
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]
