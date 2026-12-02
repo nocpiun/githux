@@ -751,10 +751,14 @@ impl FixtureTransport {
         }
         const ROOT: &str = "c0ffee0000000000000000000000000000000003";
         let shas: Vec<String> = match sha {
-            Some("refs/heads/main" | MAIN_COMMIT) | None => std::iter::once(MAIN_COMMIT.to_owned())
-                .chain((4..33).map(|number| format!("{number:040x}")))
-                .chain(std::iter::once(ROOT.to_owned()))
-                .collect(),
+            Some("refs/heads/main" | MAIN_COMMIT) | None => {
+                std::iter::once(MAIN_COMMIT.to_owned())
+                    .chain((4u64..35).map(|number| {
+                        format!("{:07x}{:033x}", 0x8d4e100u64 + number * 0x1a7, number)
+                    }))
+                    .chain(std::iter::once(ROOT.to_owned()))
+                    .collect()
+            }
             Some(
                 "refs/heads/feature/docs-polish"
                 | "refs/heads/feature/a-very-long-branch-name-for-narrow-window-and-tooltip-acceptance"
@@ -768,20 +772,172 @@ impl FixtureTransport {
         if page > last {
             return self.mismatch(url);
         }
-        let entries: Vec<_> = shas.iter().enumerate().skip((page - 1) * size).take(size)
+        let entries: Vec<_> = shas
+            .iter()
+            .enumerate()
+            .skip((page - 1) * size)
+            .take(size)
             .map(|(index, sha)| {
-                let message = match sha.as_str() {
-                    MAIN_COMMIT => "Maintain ledger\n\nWrite up the balance rules.".to_string(),
-                    FEATURE_COMMIT => "Polish the documentation".to_string(),
-                    ROOT => "Initialize ledger".to_string(),
-                    _ => format!("Ledger revision {}", shas.len() - index),
+                let is_main = shas.len() > 2;
+                let (message, git_name, date, verified, github_author) = match sha.as_str() {
+                    MAIN_COMMIT => (
+                        "Maintain ledger\n\nWrite up the balance rules.\n\nEnsure multi-line commit bodies preserve 中文说明 and indented examples."
+                            .to_string(),
+                        "Octo Cat",
+                        "2026-11-25T16:40:00Z".to_string(),
+                        true,
+                        Some(serde_json::json!({
+                            "id": 101,
+                            "login": "octo",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    FEATURE_COMMIT => (
+                        "Polish the documentation".to_string(),
+                        "Octo Cat",
+                        "2026-11-25T11:00:00Z".to_string(),
+                        true,
+                        Some(serde_json::json!({
+                            "id": 101,
+                            "login": "octo",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    ROOT => (
+                        "Initialize ledger".to_string(),
+                        "Octo Cat",
+                        "2026-11-21T08:00:00Z".to_string(),
+                        true,
+                        Some(serde_json::json!({
+                            "id": 101,
+                            "login": "octo",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    _ if is_main && index == 1 => (
+                        "feat(ui): 优化仓库提交历史长标题截断与混合字符排版 when viewport width narrows below 560px without crowding short SHA copy controls"
+                            .to_string(),
+                        "dependabot[bot]",
+                        "2026-11-25T14:12:00Z".to_string(),
+                        true,
+                        Some(serde_json::json!({
+                            "id": 49699333,
+                            "login": "dependabot[bot]",
+                            "avatar_url": "https://avatars.githubusercontent.com/in/29110?v=4",
+                            "type": "Bot"
+                        })),
+                    ),
+                    _ if is_main && index == 2 => (
+                        "Merge pull request #142 from octo/ledger-reconcile\n\nReconcile concurrent balance entries across accounts."
+                            .to_string(),
+                        "Lin Chen",
+                        "2026-11-25T09:05:00Z".to_string(),
+                        false,
+                        Some(serde_json::json!({
+                            "id": 102,
+                            "login": "lin-chen",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/102?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    _ if is_main && index == 3 => (
+                        "fix(cache): 修复跨页同日提交分组与离线快照回退边界".to_string(),
+                        "Alex Rivera",
+                        "2026-11-24T21:30:00Z".to_string(),
+                        false,
+                        None,
+                    ),
+                    _ if is_main && index == 30 => (
+                        "refactor(ledger): consolidate page-two same-day entries".to_string(),
+                        "Lin Chen",
+                        "2026-11-22T12:20:00Z".to_string(),
+                        false,
+                        Some(serde_json::json!({
+                            "id": 102,
+                            "login": "lin-chen",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/102?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    _ if is_main && index == 31 => (
+                        "test(ledger): verify cross-page calendar grouping".to_string(),
+                        "Octo Cat",
+                        "2026-11-22T09:10:00Z".to_string(),
+                        true,
+                        Some(serde_json::json!({
+                            "id": 101,
+                            "login": "octo",
+                            "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                            "type": "User"
+                        })),
+                    ),
+                    _ => {
+                        let (day, hour) = if index <= 11 {
+                            (24, 20usize.saturating_sub(index - 3))
+                        } else if index <= 25 {
+                            (23, 22usize.saturating_sub(index - 12))
+                        } else {
+                            (22, 22usize.saturating_sub((index - 26) * 2))
+                        };
+                        let (git_name, github_author, verified) = match index % 3 {
+                            0 => (
+                                "Octo Cat",
+                                Some(serde_json::json!({
+                                    "id": 101,
+                                    "login": "octo",
+                                    "avatar_url": "https://avatars.githubusercontent.com/u/101?v=4",
+                                    "type": "User"
+                                })),
+                                true,
+                            ),
+                            1 => (
+                                "Lin Chen",
+                                Some(serde_json::json!({
+                                    "id": 102,
+                                    "login": "lin-chen",
+                                    "avatar_url": "https://avatars.githubusercontent.com/u/102?v=4",
+                                    "type": "User"
+                                })),
+                                false,
+                            ),
+                            _ => ("Alex Rivera", None, false),
+                        };
+                        (
+                            format!("Ledger revision {}", shas.len() - index),
+                            git_name,
+                            format!("2026-11-{day:02}T{hour:02}:15:00Z"),
+                            verified,
+                            github_author,
+                        )
+                    }
+                };
+                let parents: Vec<_> = if is_main && index == 2 {
+                    [shas.get(3), shas.get(4)]
+                        .into_iter()
+                        .flatten()
+                        .map(|parent| serde_json::json!({ "sha": parent }))
+                        .collect()
+                } else {
+                    shas.get(index + 1)
+                        .into_iter()
+                        .map(|parent| serde_json::json!({ "sha": parent }))
+                        .collect()
                 };
                 serde_json::json!({
                     "sha": sha,
-                    "commit": { "message": message, "author": { "name": "Octo", "date": "2026-11-23T23:00:00Z" } },
-                    "parents": shas.get(index + 1).into_iter().map(|sha| serde_json::json!({ "sha": sha })).collect::<Vec<_>>()
+                    "commit": {
+                        "message": message,
+                        "author": { "name": git_name, "date": date },
+                        "verification": { "verified": verified }
+                    },
+                    "author": github_author,
+                    "parents": parents
                 })
-            }).collect();
+            })
+            .collect();
         let mut response = json_response(200, &serde_json::to_string(&entries).unwrap());
         if page < last {
             let mut link = |number| {

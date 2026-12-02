@@ -1,6 +1,7 @@
 use ely_core::{
     buttons::Button,
     forms::{Input, InputEvent, TextInput},
+    motion::Spinner,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
@@ -9,7 +10,10 @@ use gpui::{
     div, prelude::*,
 };
 
-use crate::{domain::profile::ProfileRepo, ui::scroll::Motion};
+use crate::{
+    domain::profile::ProfileRepo,
+    ui::scroll::{self, Motion},
+};
 
 use super::{PresentationError, ProfileActionKind, ProfileView, RepositoryTarget, render::loading};
 
@@ -24,6 +28,16 @@ pub(crate) struct OwnedRepositoriesContent {
     pub loading: bool,
     pub error: Option<PresentationError>,
     pub append_failed: bool,
+}
+
+impl OwnedRepositoriesContent {
+    fn can_continue(&self) -> bool {
+        self.ready
+            && self.has_more
+            && !self.loading
+            && !self.append_failed
+            && (self.error.is_none() || self.historical)
+    }
 }
 
 pub(super) struct OwnedRepositories {
@@ -68,7 +82,10 @@ impl OwnedRepositories {
 
     fn empty_message(&self) -> Option<&'static str> {
         let content = &self.content;
-        if !content.ready || self.matching_rows().next().is_some() {
+        if !content.ready
+            || self.matching_rows().next().is_some()
+            || (content.has_more && (content.can_continue() || content.loading))
+        {
             return None;
         }
         Some(if !self.query.is_empty() {
@@ -137,6 +154,35 @@ impl ProfileView {
         cx.notify();
     }
 
+    pub(super) fn owned_repository_continuation(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let list = &self.owned_repositories;
+        if !list.selected || !list.content.can_continue() || self.on_action.is_none() {
+            return None;
+        }
+        let count = list.matching_rows().count();
+        let scroll = list.scroll.clone();
+        let weak = cx.weak_entity();
+        Some(scroll::on_viewport_end(
+            move |bottom| scroll::last_scroll_row_visible(&scroll, count, bottom),
+            move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.showing_owned_repositories()
+                        && view.owned_repositories.content.can_continue()
+                        && view
+                            .owned_repository_guard
+                            .as_ref()
+                            .is_none_or(|allow| allow(cx))
+                    {
+                        view.emit(ProfileActionKind::LoadMoreOwnedRepositories, window, cx);
+                    }
+                });
+            },
+        ))
+    }
+
     pub(super) fn owned_repository_controls(
         &mut self,
         window: &mut Window,
@@ -166,6 +212,7 @@ impl ProfileView {
             .as_ref()
             .expect("initialized filter");
         let content = &self.owned_repositories.content;
+        let refresh_page = !content.append_failed || content.historical;
         let mut status = Vec::new();
         let cached_label = content
             .cached_at_ms
@@ -205,9 +252,24 @@ impl ProfileView {
             .min_w_0()
             .child(
                 div()
+                    .relative()
                     .text_size(theme.text_size(TextSize::Xs))
                     .text_color(theme.colors.fg_muted)
-                    .child("Filter loaded repositories by name"),
+                    .child("Filter loaded repositories by name")
+                    .when(content.ready && content.loading, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .id("profile-owned-append-status")
+                                .role(gpui::Role::Status)
+                                .aria_label("Loading repositories")
+                                .child(
+                                    Spinner::new("profile-owned-append-loading").size(IconSize::Xs),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -229,33 +291,37 @@ impl ProfileView {
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(theme.colors.fg_muted)
                         .child(status.join(" "))
-                        .when(
-                            content.error.is_some()
-                                && (!content.append_failed || content.historical),
-                            |row| {
-                                row.child(
-                                    Button::new(
-                                        "profile-owned-retry",
-                                        if content.append_failed {
-                                            "Refresh"
-                                        } else {
-                                            "Retry"
-                                        },
-                                    )
-                                    .size(ControlSize::Sm)
-                                    .disabled(content.loading)
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| {
-                                            view.emit(
-                                                ProfileActionKind::RefreshOwnedRepositories,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    )),
-                                )
-                            },
-                        ),
+                        .when(content.error.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "profile-owned-retry".to_string())
+                                    .child(
+                                        Button::new(
+                                            "profile-owned-retry",
+                                            if content.append_failed && content.historical {
+                                                "Refresh"
+                                            } else {
+                                                "Retry"
+                                            },
+                                        )
+                                        .size(ControlSize::Sm)
+                                        .disabled(content.loading)
+                                        .on_click(
+                                            cx.listener(move |view, _, window, cx| {
+                                                view.emit(
+                                                    if refresh_page {
+                                                        ProfileActionKind::RefreshOwnedRepositories
+                                                    } else {
+                                                        ProfileActionKind::LoadMoreOwnedRepositories
+                                                    },
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        }),
                 )
             })
             .into_any_element()
@@ -284,35 +350,8 @@ impl ProfileView {
                     .into_any_element(),
             );
         }
-        if content.loading {
+        if content.loading && !content.ready {
             rows.push(loading("Loading repositories…", cx));
-        }
-        if content.has_more && !(content.historical && content.append_failed) {
-            rows.push(
-                div()
-                    .debug_selector(|| "profile-owned-load-more".to_string())
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        Button::new(
-                            "profile-owned-load-more",
-                            if content.append_failed {
-                                "Retry loading more"
-                            } else if content.historical {
-                                "Load cached page"
-                            } else {
-                                "Load more"
-                            },
-                        )
-                        .size(ControlSize::Sm)
-                        .disabled(content.loading)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.emit(ProfileActionKind::LoadMoreOwnedRepositories, window, cx)
-                        })),
-                    )
-                    .into_any_element(),
-            );
         }
         rows
     }
@@ -350,6 +389,7 @@ impl ProfileView {
             }
             _ => return,
         }
+        list.motion.cancel();
         list.scroll.scroll_to_item(list.selected_row);
         cx.stop_propagation();
         cx.notify();

@@ -30,7 +30,7 @@
 - 标题 tooltip 始终给出完整标题（长标题被 truncate 时仍可读）；已验证的 Issue/PR 额外显示 `issue #N` / `pull request #N`。不可识别或宿主未声明的类型保持普通文本，但仍有完整标题 tooltip，不制造详情链接。
 - 行背景（包括标题行剩余空白、元数据空白）和列表焦点的 Enter 都打开 primary target；标题文字 link、仓库 link、Done/Unsubscribe 各自 `stop_propagation`，一次点击只产生一个导航或动作。不可识别/未声明类型的标题文字本身保持 inert，不会因为整行可点而变成仓库点击。动作列即使按钮禁用也有自己的 stop 区域，避免回落到行导航。`row_background_and_enter_open_the_verified_primary_target` 与 `title_hit_area_and_tooltip_cover_the_text_only` 覆盖 Enter、空白点击、文字点击、仓库 link、禁用按钮和 Done 的计数。
 - 仓库 link 的 pointer、hover 下划线、tooltip 与点击都只在仓库名本身的文字盒上：`flex_1` 属于外层非交互 slot，链接自身不 grow。此前 `flex_1` 直接在被链接元素上，链接在 960px 窗口实测宽 740px，点到名字右侧空白仍会打开仓库；回归 `the_repository_link_covers_the_name_and_not_the_row_blank_space` 断言短名字不占半行、点空白不导航、点名字仍导航。
-- 时间复用 Home 已验收的 `relative`（抽取到 `src/ui/relative_time.rs`），显示 Just now / N minutes ago / N hours ago / Yesterday / N days ago，绝对时间只放 tooltip；无效为 Time unavailable、未来为 In the future，不伪装成功 ago。可见时一个 30 秒低频本地时钟刷新，隐藏/释放/失活不留下计时任务，且不触发任何 GitHub 请求。
+- 时间复用 Home 已验收的 `relative`（抽取到 `src/ui/relative_time.rs`），显示 Just now / N minutes ago / N hours ago / Yesterday / N days ago / N months ago / N years ago，绝对时间只放 tooltip；无效为 Time unavailable、未来为 In the future，不伪装成功 ago。可见时一个 30 秒低频本地时钟刷新，隐藏/释放/失活不留下计时任务，且不触发任何 GitHub 请求。
 - 顶部只显示已加载行数 `N`（无 `loaded` 字样），tooltip/无障碍说明它只是当前视图已加载数量，不是远端未读总数。
 
 ## 主题直达（2026-11-24，2026-11-26 打通 Issue）
@@ -76,7 +76,7 @@
 - `RepoService::notifications()` 捕获一个 `RepositorySession`，`Notifications` 通过其 `read` 复用凭据 blocking load、共享 semaphore、取消和 auth epoch/selection/service-instance 检查。没有第二套 PAT 管理或 endpoint 私有 semaphore。
 - `begin` 在请求开始即设置 busy/generation。首次进入幂等；手动刷新可使在途追加失效；重复相同请求不派发。`finish` 在成功、失败、headers、validator 和 busy 发布前核验账户与请求 generation。账户变化必须由宿主创建新 controller，旧 controller 的 snapshot 不返回旧行。
 - 追加失败保留既有行与 continuation；首页失败不变成 empty。只有成功、完整、无错误的空列表才显示 No unread notifications。刷新失败保留旧快照并显示错误；SSO partial 即使零行也不显示有效空。
-- `X-Poll-Interval` 约束手动刷新，缺失时保守 60 秒。若已显示保存条目且本次断网或超时没有收到响应，可显式重试，已有冷却仍有效。响应 headers 在 status/parse 失败时仍进入冷却。限流遵从共享 typed 分类、Retry-After 和 primary reset，未知限流至少 60 秒；冷却不自动重发。分页为显式 continuation，不受 page-one polling interval 阻止，但仍受 rate cooldown 约束。
+- `X-Poll-Interval` 约束手动刷新，缺失时保守 60 秒。若已显示保存条目且本次断网或超时没有收到响应，可显式重试，已有冷却仍有效。响应 headers 在 status/parse 失败时仍进入冷却。限流遵从共享 typed 分类、Retry-After 和 primary reset，未知限流至少 60 秒；冷却不自动重发失败请求。触底续读不受首页轮询间隔阻止，仍遵循 rate cooldown。
 - 仅对同 controller、同参数、已保存且无 partial/error 的首页表示原样发送 `If-Modified-Since`。304 保留后续加载行和 continuation；没有验证器的 304 是错误。partial/失败清除 validator，不能因条件请求跳过缺页补取。
 
 ## 页面背景、标题与内边距（2026-11-04 返工，2026-11-05 二次修正）
@@ -89,9 +89,9 @@
 
 ## 组件与挂载
 
-`src/ui/notifications/mod.rs` 的 `NotificationsView::new(controller, executor, on_repository, window, cx)` 在构造时开始 first load，通过共享后台 executor 和 oneshot 发布完成。render 不请求；实际列表用 GPUI ListState 虚拟化，公共 `scroll::Motion` / `Bars` / `Bar` 驱动 wheel 与 thumb。每个页面自己的列表焦点、选择、scroll/fade 状态不共享。相对时间复用 `src/ui/relative_time.rs`（由 Home 的 `time.rs` 抽取而来，Home、Notifications 与其它已存在消费者共用同一实现；`src/ui/home/time.rs` 保留为仅转发的兼容 shim，避免其它 `#[path]` 消费者出现第二份解析器；Home 的行为与回归测试原样保留）。
+`src/ui/notifications/mod.rs` 的 `NotificationsView::new(controller, executor, on_repository, window, cx)` 在构造时开始 first load，通过共享后台 executor 和 oneshot 发布完成。每次布局完成后检查虚拟列表的末行。滚到底或短页未填满视口时，在当前可见且授权有效的收件箱自动追加。末尾留白随内容滚动，追加保留已加载行、选择和滚动锚点。搜索浮层覆盖收件箱期间暂停自动续读。实际列表用 GPUI ListState 虚拟化，公共 `scroll::Motion` / `Bars` / `Bar` 驱动 wheel 与 thumb。每个页面自己的列表焦点、选择、scroll/fade 状态不共享。相对时间复用 `src/ui/relative_time.rs`（由 Home 的 `time.rs` 抽取而来，Home、Notifications 与其它已存在消费者共用同一实现；`src/ui/home/time.rs` 保留为仅转发的兼容 shim，避免其它 `#[path]` 消费者出现第二份解析器；Home 的行为与回归测试原样保留）。
 
-Arrow/Home/End/PageUp/PageDown 移动选择并 reveal；列表焦点下 Enter 打开当前行 primary target（已验证且宿主支持的 Issue/PR，否则仓库）。仓库 link 与已知标题 link 可单独 Tab/Enter 激活，父列表不重复处理它们的键盘事件。不可识别标题保持普通文本。刷新/加载更多有 in-flight 限制，加载以紧凑 spinner 表示；错误图标 tooltip 包含恢复建议，点击重试对应请求。窗口失活取消交互动画；页面隐藏（keyed state release）或宿主调用 `leave` 时取消在途读取，返回保留实体不会重新首载。宿主仍须在 callback 执行时核验自己的 tab/incarnation。
+Arrow/Home/End/PageUp/PageDown 移动选择并 reveal；列表焦点下 Enter 打开当前行 primary target（已验证且宿主支持的 Issue/PR，否则仓库）。仓库 link 与已知标题 link 可单独 Tab/Enter 激活，父列表不重复处理它们的键盘事件。不可识别标题保持普通文本。刷新和追加同一时间只启动一个请求，进行中显示紧凑 spinner。追加失败暂停续读，错误图标的 tooltip 包含恢复建议，可点击或通过键盘激活 Retry 重试对应页。窗口失活取消交互动画；页面隐藏（keyed state release）或宿主调用 `leave` 时取消在途读取，返回保留实体不会重新首载。宿主仍须在 callback 执行时核验自己的 tab/incarnation。
 
 正式 Shell 宿主见 [`src/app/pages/notifications.rs`](../src/app/pages/notifications.rs)：`AccountServices.repositories().notifications()` 建控制器，`on_repository` 经 `RepoService::is_current` 复核后转 `Route::Repository` 应用内导航；无账户/控制器不可用时显示明确的 unavailable 占位而非空白或 fixture。
 

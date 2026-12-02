@@ -73,7 +73,7 @@ impl OwnedRepositories {
 
 impl ProfilePage {
     pub(super) fn start_owned_repositories(&mut self, append: bool, cx: &mut Context<Self>) {
-        if self.owned_repositories.loading() || !self.has_current_session() {
+        if !self.active || self.owned_repositories.loading() || !self.has_current_session() {
             return;
         }
         let (Some(view), Some(session), Some(services)) = (
@@ -83,7 +83,13 @@ impl ProfilePage {
         ) else {
             return;
         };
+        if !view.read(cx).showing_owned_repositories() {
+            return;
+        }
         let cursor = if append {
+            if !self.owned_repository_authorization_current() {
+                return;
+            }
             let Some(cursor) = self.owned_repositories.cursor.clone() else {
                 return;
             };
