@@ -8,7 +8,9 @@ use ely_core::{
 use gpui::{Context, IntoElement, ParentElement, Styled, Window, div, prelude::*};
 
 use crate::data::pr_conversation::{LiveComments, Refresh};
-use crate::domain::{error::GitHubError, issue_detail::IssueDetailError};
+use crate::domain::{
+    error::GitHubError, issue_detail::IssueDetailError, pr_conversation::Conversation,
+};
 use crate::github::issue_detail::IssueDetailLimits;
 use crate::ui::{
     compact_status,
@@ -129,7 +131,11 @@ impl ConversationView {
         }
     }
 
-    pub(super) fn render_comments(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_comments(
+        &self,
+        summary: &Conversation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut status = Vec::new();
         let theme = cx.theme();
         let text_sm = theme.text_size(TextSize::Sm);
@@ -206,7 +212,7 @@ impl ConversationView {
             .when(!self.comments.activity.is_empty(), |section| {
                 section.child(render_timeline(
                     "pr",
-                    &self.comments.activity,
+                    summary.visible_activity(&self.comments.activity),
                     self.now,
                     &self.avatars,
                     |key| {
