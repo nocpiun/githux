@@ -84,7 +84,7 @@ impl OwnedRepoQuery {
         let valid_path =
             url.path() == first.path() || (!self.own_account && url.path() == numeric_path);
         let pairs = url.query_pairs();
-        let query = pairs.clone().collect::<HashMap<_, _>>();
+        let query = pairs.collect::<HashMap<_, _>>();
         let next = query
             .get("page")
             .and_then(|value| value.parse::<u32>().ok());

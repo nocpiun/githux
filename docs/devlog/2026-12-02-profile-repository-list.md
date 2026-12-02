@@ -15,3 +15,8 @@ Windows 验证 `cargo test --locked --bin githux profile` 通过 119 项，运�
 - 使用 Profile host 和 GPUI 测试窗口操作标签、筛选、续页重试和仓库卡片，核对导航输出与返回位置。滚动检查覆盖起点、中段和终点。[Profile host 回归](../../src/app/pages/profile/tests/owned_repositories.rs)
 - 数据回归覆盖已确认数字 ID 的公开续页、查询和范围漂移，以及 SSO 部分结果。[REST 适配器](../../src/github/repos/profile_owned.rs)
 - 复用 Profile 测试账户与 SQLite 缓存验证离线无首屏、网络请求阻塞时首屏缓存回放、同代次续页和撤权清空。真实个人 PAT 和私有数据未用于验证。
+- 在 150% 缩放的 Windows 原生 Ely 预览中核对起点、中段和末端裁切、输入大写名称、切回 Repositories 保留筛选，以及点击卡片发出仓库动作。预览数据为合成 fixture，正式路由由 Profile host 回归核对（预览构建 runner `1d9a995c`）。
+
+## PR 检查修复
+
+PR #179 的 `f808548` 审查无意见。Clippy 指出公开分页解析器复制 `Copy` 的 iterator 时使用了 `.clone()`。改为直接收集，继续比较原查询参数总数与去重后的键数，保留重复键拒绝行为。格式检查（`9018d083`）和 Windows `cargo clippy --locked --all-targets -- -D warnings`（`3b3f4965`）均通过，后者运行 5 分 24 秒、构建槽等待 48 秒。[此前 CI](https://github.com/nocpiun/githux/actions/runs/46795193298/job/143167864205) · [此前审查](https://github.com/nocpiun/githux/pull/179#issuecomment-7332894126)
