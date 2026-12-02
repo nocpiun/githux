@@ -27,6 +27,8 @@ pub mod interaction;
 pub mod island;
 #[path = "../ui/page_layout.rs"]
 pub mod page_layout;
+#[path = "../ui/reaction_chips.rs"]
+mod reaction_chips;
 #[path = "../ui/reader/mod.rs"]
 pub mod reader;
 #[path = "../ui/relative_time.rs"]
@@ -43,6 +45,8 @@ pub mod scroll;
 pub mod tab_underline;
 #[path = "../ui/tooltip.rs"]
 pub mod tooltip;
+#[path = "../ui/work_item_chips.rs"]
+pub(crate) mod work_item_chips;
 #[path = "../ui/work_item_row.rs"]
 pub mod work_item_row;
 #[path = "../ui/work_item_visuals.rs"]

@@ -635,11 +635,56 @@ impl PageReadSession {
             .await
     }
 
+    /// Read exactly one page of the release browser's ordered list.
+    pub async fn release_page(
+        &self,
+        repository: &RepositoryIdentity,
+        page: u32,
+        limits: &RepositoryExtrasLimits,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<crate::domain::repository_extras::ReleasePage>, RepositoryExtrasError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                github::repository_extras::fetch_release_page(
+                    &self.client,
+                    &pat,
+                    repository,
+                    page,
+                    limits,
+                    cancel,
+                )
+                .await
+            })
+            .await
+    }
+
+    /// Read a version by its immutable REST release ID within the same repository.
+    pub async fn release(
+        &self,
+        repository: &RepositoryIdentity,
+        id: u64,
+        limits: &RepositoryExtrasLimits,
+        cancel: CancellationToken,
+    ) -> Result<Scoped<crate::domain::repository_extras::Release>, RepositoryExtrasError> {
+        self.repository
+            .read(cancel, async move |pat, cancel| {
+                github::repository_extras::fetch_release(
+                    &self.client,
+                    &pat,
+                    repository,
+                    id,
+                    limits,
+                    cancel,
+                )
+                .await
+            })
+            .await
+    }
+
     /// Bounded metadata-only release summary: GitHub's count of visible releases
     /// plus its `latestRelease` selection, with no release bodies or assets.
     ///
-    /// The overview uses this only when a full release body exceeds the REST
-    /// response bound; it is not a replacement for [`PageReadSession::releases`].
+    /// The overview uses this for its compact observation.
     pub async fn release_summary(
         &self,
         repository: &RepositoryIdentity,

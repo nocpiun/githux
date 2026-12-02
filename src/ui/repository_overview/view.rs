@@ -51,6 +51,13 @@ impl RepositoryOverview {
     pub fn releases(&self) -> &ReleasesState {
         &self.releases
     }
+    pub(crate) fn verified_latest_summary_id(&self) -> Option<u64> {
+        let SectionState::Ready(data) = &self.releases else {
+            return None;
+        };
+        let latest = data.summary.as_ref()?.latest.as_ref()?;
+        (!self.failures[0] && !latest.draft && !latest.prerelease).then_some(latest.id)
+    }
     pub fn latest_release(&self) -> Option<&LatestReleaseState> {
         self.latest.as_ref()
     }

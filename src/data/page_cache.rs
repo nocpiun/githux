@@ -320,9 +320,15 @@ impl CachedPageReadSession {
             }
         }
         let stamp = now();
+        // A restricted Releases response cannot leave a more permissive list or
+        // detail eligible for offline replay under the same cache key.
+        let release_access_limited = matches!(
+            resource,
+            "repository-releases" | "repository-release-page" | "repository-release-detail"
+        ) && transport.release_access_limited();
         // no-store invalidates both the complete and partial slots even when a
         // later dependency fails. Tickets prevent an older response deleting new data.
-        if transport.no_store()
+        if (transport.no_store() || release_access_limited)
             && let Some((complete, partial)) = tickets
         {
             let metadata = metadata(stamp, CacheCompleteness::Complete, true);

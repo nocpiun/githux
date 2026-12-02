@@ -20,6 +20,8 @@ let languages = fetch_languages(
 ```
 
 - `fetch_releases`：`GET /repos/{owner}/{repo}/releases`，沿受控 `Link` 读取。`Release` 保留服务端 `draft`、`prerelease`、时间、名称和完整 `raw` JSON；assets、author 及未知字段不因投影丢失。草稿按服务端对当前权限的可见性返回，不在客户端推断或扩大可见范围。只读取元数据，绝不下载 asset 或执行其 URL。
+- `fetch_release_page`：浏览器一次只读取一页。`rel="next"` 必须来自受信任 API origin，地址属于同仓库的 Releases 集合，参数只能包含与当前请求一致的 `per_page` 和紧随当前页的 `page`。续页 GET 由验证后的页号和 canonical 仓库 ID 构建。页快照使用 `repository-release-page`，续页与首屏代次绑定。
+- `fetch_release`：已加载列表未包含摘要选中的版本时，仓库页通过 `GET …/releases/{id}` 读取单个版本。响应 ID 必须匹配请求，404 保留为找不到或不可见。详情使用 `repository-release-detail` 下独立的账户／仓库／Release ID 缓存键。
 - `fetch_latest_release`：`GET …/releases/latest`，返回 `LatestReleaseOutcome`。`release: None` 对应 404，只表示“没有符合条件的可见 Release，或当前 Release/仓库不可见”，不能宣称仓库一定没有 Release。401/403/SSO/限流/解析错误不会变成 None。GitHub 的 latest 是最新非草稿、非预发布版本，按目标提交的 `created_at` 排序，不是按发布动作时间排序；读取器不再对列表或 latest 自行过滤 draft/prerelease 字段。
 - `fetch_contributors`：`GET …/contributors?anon=true`，含关联 GitHub 用户与匿名贡献者。`state` 区分 200 `Content`（包括 `[]`）和 204 `EmptyRepository`。`observed_entries()` 仅报告已取得的条目数，不是权威贡献者总数；短首页、分页 Partial 以及 GitHub 只关联前 500 个作者邮箱都不能被解释为完整人数。403 是权限/策略失败，不是空列表。服务端贡献统计可能延迟数小时。
 - `fetch_languages`：`GET …/languages`，把语言名映射到代码**字节数**，不是 LOC。`LanguagesOutcome` 以 `u64::checked_add` 计算 `total_bytes`，溢出明确报错；每项 `share` 为派生 0..=1 比例。`{}` 或全零是成功观察，零总量时 `share: None`，不伪造 0%。负数、小数、字符串等非法计数值是响应错误。输出按字节数降序、名称升序，比例计算不依赖溢出后的总字节。
@@ -64,8 +66,7 @@ Releases 额外接受 GitHub 的真实续页形状：初始 `GET /repos/{owner}/
 - 边界：本函数不改变 `fetch_releases`/`fetch_latest_release` 的完整 raw REST 契约，它们继续服务
   自己的调用方；摘要只是概览所需的投影，不写、不跟随重定向、不下载资产。
 - 持久化：摘要以独立缓存键 `repository-release-summary-v1` 记录其 HTTP exchange。旧版本保存的
-  `repository-releases`/`repository-latest-release` 快照不被删除，离线仍按历史值回放；新在线读取
-  只写摘要键，因此一个已知过大的完整列表不会在每次打开/刷新时被重复传输。
+  `repository-releases`/`repository-latest-release` 快照继续支持离线回放。Releases Tab 使用自己的列表分页参数；同 ID 的旧版 latest 快照也可作为历史详情回放。概览只写摘要键。
 
 测试使用合成 GraphQL 响应与 MockTransport：查询形状（只要 count/latest 标量、无 mutation/正文/
 资产）、`null` latest、身份不符、GraphQL 拒绝分类、以及超过 128 KiB 的合成响应（`is_response_limit`

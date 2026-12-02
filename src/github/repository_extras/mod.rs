@@ -27,7 +27,7 @@ mod releases;
 pub use contributors::fetch_contributors;
 pub use languages::fetch_languages;
 pub use release_summary::fetch_release_summary;
-pub use releases::{fetch_latest_release, fetch_releases};
+pub use releases::{fetch_latest_release, fetch_release, fetch_release_page, fetch_releases};
 
 #[cfg(test)]
 mod tests;

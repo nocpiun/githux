@@ -58,6 +58,7 @@ pub(super) fn render(
     let body: AnyElement = match page.tab() {
         RepositoryTab::Issues => page.render_issues(window, cx),
         RepositoryTab::PullRequests => page.render_pulls(window, cx),
+        RepositoryTab::Releases => page.render_releases(window, cx),
         // Code is the only branch-scoped tab, and its selector is trailing in the tab strip, so the
         // browsing area itself starts at the Files/Reader headers: no row exists only for it.
         RepositoryTab::Code => match page.error().cloned() {
@@ -82,7 +83,7 @@ pub(super) fn render(
                     .into_any_element()
             }
         },
-        _ => div()
+        RepositoryTab::Settings => div()
             .debug_selector(|| "repository-tab-empty".to_string())
             .flex_1()
             .min_h_0()

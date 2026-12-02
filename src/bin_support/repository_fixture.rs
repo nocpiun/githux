@@ -676,6 +676,9 @@ impl FixtureTransport {
         if path == "/repositories/42/commits" {
             return Ok(self.commit_history(url, scene));
         }
+        if path == "/repositories/42/releases" && query == Some("per_page=10&page=2") {
+            return Ok(self.extras("/releases", query, scene, url));
+        }
         let Some(rest) = path.strip_prefix(&base) else {
             return Ok(self.mismatch(url));
         };
@@ -696,7 +699,7 @@ impl FixtureTransport {
             "/license" if scene == Scene::OverviewError => Ok(json_response(403, "{}")),
             "/branches" => Ok(self.branches(scene, url)),
             "/pulls" => Ok(self.pulls(query.unwrap_or_default(), url, scene)),
-            "/releases" | "/releases/latest" | "/contributors" | "/languages" => {
+            "/releases" | "/releases/latest" | "/releases/501" | "/contributors" | "/languages" => {
                 Ok(self.extras(rest, query, scene, url))
             }
             branch_path => {
@@ -1462,7 +1465,9 @@ impl FixtureTransport {
             .filter_map(|part| part.split_once('='))
             .collect();
         let list = matches!(resource, "/releases" | "/contributors");
-        if (list && query.get("per_page") != Some(&"100"))
+        let browser = resource == "/releases" && query.get("per_page") == Some(&"10");
+        let continuation = browser && query.get("page") == Some(&"2");
+        if (list && !browser && query.get("per_page") != Some(&"100"))
             || (resource == "/contributors" && query.get("anon") != Some(&"true"))
             || (!list && !query.is_empty())
         {
@@ -1470,14 +1475,30 @@ impl FixtureTransport {
         }
         let release = serde_json::json!({
             "id": 501, "tag_name": if scene == Scene::OverviewLong { "v1.0.0-ledger-preview-with-a-long-version-label" } else { "v1.0.0" },
-            "name":"Ledger 1.0", "body":"Ledger release", "draft":false, "prerelease":false,
+            "name":"Ledger 1.0", "body":if scene == Scene::OverviewLong { "# Ledger release\n\n".to_string() + &"A paragraph about the updated ledger.\n\n".repeat(45) } else { "# Ledger release\n\n**Updated** the ledger.".to_string() }, "draft":false, "prerelease":false,
+            "assets":[
+                {"id":801,"name":"ledger.zip","state":"uploaded","size":4096,"browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/ledger.zip")},
+                {"id":802,"name":"unavailable.txt","state":"uploaded","size":12,"browser_download_url":"file:///private.txt"}
+            ],
             "html_url":format!("https://github.com/{OWNER}/{NAME}/releases/tag/v1.0.0"),
             "created_at":"2026-10-20T10:00:00Z", "published_at":"2026-10-20T10:00:00Z"
         });
         let body = match resource {
             "/releases/latest" if matches!(scene, Scene::LatestUnavailable | Scene::OverviewZero) => return json_response(404,"{}"),
-            "/releases/latest" => release,
-            "/releases" => if scene == Scene::OverviewZero {serde_json::json!([])} else {serde_json::json!([release])},
+            "/releases/latest" | "/releases/501" => release,
+            "/releases" if scene == Scene::OverviewZero => serde_json::json!([]),
+            "/releases" if browser && continuation => serde_json::json!([
+                {"id":601,"tag_name":"v0.9-preview","name":"Preview","body":null,"draft":false,"prerelease":true,"published_at":"2026-10-10T10:00:00Z"},
+                {"id":602,"tag_name":"v2.0-draft","name":null,"draft":true,"prerelease":false,"published_at":null}
+            ]),
+            "/releases" if browser && matches!(scene, Scene::LatestUnavailable | Scene::OverviewPartial) => serde_json::json!([
+                {"id":601,"tag_name":"v0.9-preview","name":"Preview","body":null,"draft":false,"prerelease":true,"published_at":"2026-10-10T10:00:00Z"}
+            ]),
+            "/releases" if browser && scene == Scene::OverviewLong => {
+                let older = (510..519).map(|id| serde_json::json!({"id":id,"tag_name":format!("v0.{id}"),"draft":false,"prerelease":false}));
+                serde_json::Value::Array(std::iter::once(release).chain(older).collect())
+            }
+            "/releases" => serde_json::json!([release]),
             "/contributors" => serde_json::Value::Array((0..if scene == Scene::OverviewZero {0} else if scene == Scene::OverviewLong {35} else {4})
                 .map(|index|serde_json::json!({"id":100+index,"login":format!("ledger-{index}"),"contributions":10+index,
                     "html_url":format!("https://github.com/ledger-{index}")})).collect()),
@@ -1488,6 +1509,9 @@ impl FixtureTransport {
             _ => return self.mismatch(url),
         };
         let mut response = json_response(200, &body.to_string());
+        if browser && !continuation && matches!(scene, Scene::Normal | Scene::OverviewLong) {
+            response.headers.push(("link".into(), "<https://api.github.com/repositories/42/releases?per_page=10&page=2>; rel=\"next\"".into()));
+        }
         if scene == Scene::OverviewPartial && list {
             response.headers.push((
                 "x-github-sso".into(),
