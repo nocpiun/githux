@@ -799,6 +799,16 @@ impl FixtureTransport {
         response
     }
 
+    fn issue_type(number: usize) -> serde_json::Value {
+        match number {
+            100 => serde_json::json!({"name": "Feature", "color": "BLUE"}),
+            99 => serde_json::json!({"name": "Bug", "color": "RED"}),
+            98 => serde_json::json!({"name": "Performance", "color": "PURPLE"}),
+            41 => serde_json::json!({"name": "Task", "color": "GREEN"}),
+            _ => serde_json::Value::Null,
+        }
+    }
+
     fn issues(&self, variables: &serde_json::Value, url: &str) -> HttpResponse {
         if variables["owner"] != OWNER || variables["name"] != NAME {
             return self.mismatch(url);
@@ -827,7 +837,9 @@ impl FixtureTransport {
                 _ => serde_json::Value::Null,
             };
             serde_json::json!({
-                "number": number, "title": format!("Fixture issue {number}"),
+                "number": number,
+                "title": if number == 97 { "[Bug] Untyped issue with a documentation label".to_owned() } else { format!("Fixture issue {number}") },
+                "issueType": Self::issue_type(number),
                 "state": state, "updatedAt": "2026-11-01T12:00:00Z",
                 "stateReason": match (state, number) {
                     ("CLOSED", 42) => Some("NOT_PLANNED"),
@@ -965,6 +977,7 @@ impl FixtureTransport {
         let nodes = vec![
             serde_json::json!({
                 "number": 100, "title": "Fixture issue 100",
+                "issueType": Self::issue_type(100),
                 "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
                 "stateReason": null,
                 "status": {"id": "IS_kgAD", "name": "Todo", "category": {"key": "planned"}},
@@ -974,6 +987,7 @@ impl FixtureTransport {
             }),
             serde_json::json!({
                 "number": 99, "title": "Fixture issue 99",
+                "issueType": Self::issue_type(99),
                 "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
                 "stateReason": null,
                 "status": {"id": "IS_kgAE", "name": "In progress", "category": {"key": "started"}},
@@ -983,6 +997,7 @@ impl FixtureTransport {
             }),
             serde_json::json!({
                 "number": 98, "title": "Fixture issue 98",
+                "issueType": Self::issue_type(98),
                 "state": "OPEN", "updatedAt": "2026-11-01T12:00:00Z",
                 "stateReason": null,
                 "status": {"id": "IS_kgAI", "name": "In review", "category": {"key": "started"}},
