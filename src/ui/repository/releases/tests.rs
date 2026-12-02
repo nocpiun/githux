@@ -304,6 +304,32 @@ fn release_browser_reads_verified_latest_outside_first_page_once(cx: &mut TestAp
     click(cx, "release-latest-toggle");
     assert!(cx.debug_bounds("release-notes").is_some());
     assert_eq!(fixture.transport.count("/releases/501"), 1);
+
+    click(cx, "release-latest-toggle");
+    let earlier = page.update(cx, |page, cx| {
+        page.refresh_repository(cx);
+        let (release, cached) = page.releases.featured_release(501).unwrap();
+        assert!(cached.is_some());
+        release.clone()
+    });
+    settle(&page, cx, |page| {
+        !page.is_refreshing()
+            && page
+                .releases
+                .featured_release(501)
+                .is_some_and(|(release, cached)| {
+                    cached.is_none() && !Arc::ptr_eq(release, &earlier)
+                })
+    });
+    assert_eq!(fixture.transport.count("/releases/501"), 2);
+    assert!(cx.debug_bounds("release-featured-cached").is_none());
+    assert!(
+        cx.debug_bounds("release-notes").is_none(),
+        "refresh preserves the collapsed card"
+    );
+    click(cx, "release-latest-toggle");
+    assert!(cx.debug_bounds("release-notes").is_some());
+    assert_eq!(fixture.transport.count("/releases/501"), 2);
 }
 
 #[gpui::test]

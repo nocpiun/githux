@@ -211,6 +211,7 @@ enum DefaultRelease {
         id: u64,
         expanded: bool,
         detail: Option<Result<Observation<Arc<Release>>, Failure>>,
+        detail_needs_refresh: bool,
     },
 }
 
@@ -281,19 +282,34 @@ impl State {
         Some((release, list.cached.as_deref()))
     }
 
-    fn featured_release(&self, id: u64) -> Option<&Arc<Release>> {
-        let release = self
-            .release_in_list(id)
-            .map(|(release, _)| release)
-            .or_else(|| match &self.default_release {
-                DefaultRelease::Featured {
-                    id: featured,
-                    detail: Some(Ok(detail)),
-                    ..
-                } if *featured == id && detail.cached.is_none() => Some(&detail.value),
-                _ => None,
-            })?;
-        (!release.draft && !release.prerelease).then_some(release)
+    fn featured_release(&self, id: u64) -> Option<(&Arc<Release>, Option<&str>)> {
+        let (release, cached) =
+            self.release_in_list(id)
+                .or_else(|| match &self.default_release {
+                    DefaultRelease::Featured {
+                        id: featured,
+                        detail: Some(Ok(detail)),
+                        ..
+                    } if *featured == id => Some((&detail.value, detail.cached.as_deref())),
+                    _ => None,
+                })?;
+        (!release.draft && !release.prerelease).then_some((release, cached))
+    }
+
+    fn invalidate_featured_detail(&mut self) {
+        if let DefaultRelease::Featured {
+            detail,
+            detail_needs_refresh,
+            ..
+        } = &mut self.default_release
+        {
+            *detail_needs_refresh = true;
+            if let Some(Ok(detail)) = detail {
+                detail
+                    .cached
+                    .get_or_insert_with(|| "Earlier in this session".into());
+            }
+        }
     }
 
     fn cancel_read(&mut self) {
@@ -332,6 +348,7 @@ impl RepositoryPage {
 
     pub(super) fn invalidate_release_refresh(&mut self) {
         self.releases.awaiting_repository = self.releases.requested;
+        self.releases.invalidate_featured_detail();
         self.releases.cancel_read();
     }
 
@@ -428,18 +445,21 @@ impl RepositoryPage {
             Request::List(1) => {
                 state.list_error = None;
                 state.awaiting_repository &= preliminary;
+                state.invalidate_featured_detail();
             }
             Request::List(_) => state.continuation_error = None,
             Request::Detail(_) => state.detail_error = None,
-            Request::Featured(id) => {
+            Request::Featured(_) => {
                 if let DefaultRelease::Featured {
-                    id: current,
                     detail,
+                    detail_needs_refresh,
                     ..
                 } = &mut state.default_release
-                    && *current == id
                 {
-                    *detail = None;
+                    *detail_needs_refresh = false;
+                    if detail.as_ref().is_some_and(Result::is_err) {
+                        *detail = None;
+                    }
                 }
             }
         }
@@ -599,8 +619,15 @@ impl RepositoryPage {
                     self.ensure_release_detail(cx);
                 }
                 ResultValue::Detail(result) if matches!(request, Request::Featured(_)) => {
-                    if self.releases.list_viewport.handle.offset().y < gpui::px(-1.0) {
-                        // A late lookup must not insert content above the reader's position.
+                    let shown = matches!(
+                        self.releases.default_release,
+                        DefaultRelease::Featured {
+                            detail: Some(Ok(_)),
+                            ..
+                        }
+                    );
+                    if !shown && self.releases.list_viewport.handle.offset().y < gpui::px(-1.0) {
+                        // The first lookup must not insert content above the reader's position.
                         self.releases.default_release = DefaultRelease::Skipped;
                     } else if let DefaultRelease::Featured { detail, .. } =
                         &mut self.releases.default_release
@@ -666,11 +693,13 @@ impl RepositoryPage {
                 id: latest,
                 expanded: true,
                 detail: None,
+                detail_needs_refresh: true,
             };
             cx.notify();
         }
         if matches!(&self.releases.default_release,
-            DefaultRelease::Featured { id, expanded: true, detail: None } if *id == latest)
+            DefaultRelease::Featured { id, detail_needs_refresh, detail, .. }
+                if *id == latest && (*detail_needs_refresh || detail.is_none()))
             && self.releases.release_in_list(latest).is_none()
         {
             self.request_releases(Request::Featured(latest), false, false, cx);
@@ -736,8 +765,12 @@ impl RepositoryPage {
             return;
         }
         let featured = (self.live_latest(cx) == Some(id))
-            .then(|| self.releases.featured_release(id).cloned())
-            .flatten();
+            .then(|| self.releases.featured_release(id))
+            .flatten()
+            .map(|(release, cached)| Observation {
+                value: release.clone(),
+                cached: cached.map(str::to_owned),
+            });
         if !summary
             && (self.tab != RepositoryTab::Releases
                 || self.releases.release_in_list(id).is_none() && featured.is_none())
@@ -753,8 +786,19 @@ impl RepositoryPage {
             self.select_tab(RepositoryTab::Releases, cx);
             return;
         }
-        if matches!(self.releases.default_release, DefaultRelease::Pending)
-            || matches!(self.releases.work, Some((Request::Featured(_), _)))
+        let reading_featured = matches!(self.releases.work, Some((Request::Featured(_), _)));
+        if reading_featured
+            && matches!(
+                &self.releases.default_release,
+                DefaultRelease::Featured {
+                    detail: Some(Ok(_)),
+                    ..
+                }
+            )
+        {
+            self.releases.invalidate_featured_detail();
+        } else if reading_featured
+            || matches!(self.releases.default_release, DefaultRelease::Pending)
         {
             self.releases.default_release = DefaultRelease::Skipped;
         }
@@ -766,12 +810,7 @@ impl RepositoryPage {
         }
         self.releases.list_viewport.cancel();
         self.releases.detail_viewport = view::Viewport::default();
-        self.releases.detail = featured
-            .filter(|_| self.releases.release_in_list(id).is_none())
-            .map(|value| Observation {
-                value,
-                cached: None,
-            });
+        self.releases.detail = featured.filter(|_| self.releases.release_in_list(id).is_none());
         self.releases.detail_error = None;
         self.releases.reader = None;
         self.releases.selection = Some(Selection { id, return_focus });

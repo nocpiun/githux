@@ -266,12 +266,11 @@ impl RepositoryPage {
             DefaultRelease::Featured { id, expanded, .. } if latest == Some(*id) => self
                 .releases
                 .featured_release(*id)
-                .cloned()
-                .map(|release| (release, *expanded)),
+                .map(|(release, cached)| (release.clone(), cached.map(str::to_owned), *expanded)),
             _ => None,
         };
-        let featured_id = featured.as_ref().map(|(release, _)| release.id);
-        if let Some((release, expanded)) = featured {
+        let featured_id = featured.as_ref().map(|(release, _, _)| release.id);
+        if let Some((release, cached, expanded)) = featured {
             let id = release.id;
             let toggle_label = if expanded {
                 "Collapse release"
@@ -296,17 +295,21 @@ impl RepositoryPage {
                         cx.listener(move |page, _, _, cx| page.toggle_featured_release(id, cx)),
                     ),
                 );
-            let header = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .child(disclosure)
-                .child(
-                    self.release_row(&release, true, cx)
-                        .border_color(gpui::transparent_black()),
-                );
+            let header =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .child(disclosure)
+                    .child(
+                        self.release_row(&release, cached.is_none(), cx)
+                            .border_color(gpui::transparent_black()),
+                    )
+                    .children(cached.map(|age| {
+                        compact_status::cached("release-featured-cached", Some(age), cx)
+                    }));
             let mut card = release_card(cx)
                 .id("release-featured")
                 .debug_selector(|| "release-featured".into())
@@ -602,6 +605,7 @@ impl RepositoryPage {
         (self.live_latest(cx) == Some(*id))
             .then(|| self.releases.featured_release(*id))
             .flatten()
+            .map(|(release, _)| release)
     }
 
     fn release_reader(
