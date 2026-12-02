@@ -94,6 +94,14 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn assets(&self) -> impl Iterator<Item = ReleaseAsset<'_>> {
+        self.raw["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|asset| serde::Deserialize::deserialize(asset).ok())
+    }
+
     pub(crate) fn from_json(raw: serde_json::Value) -> Result<Self, RepositoryExtrasError> {
         #[derive(serde::Deserialize)]
         struct Fields {
@@ -127,6 +135,23 @@ impl Release {
             raw,
         })
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ReleaseAsset<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub size: u64,
+    pub state: &'a str,
+    pub browser_download_url: Option<&'a str>,
+}
+
+/// One list page and GitHub's validated next page number, if available.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReleasePage {
+    pub releases: Vec<Release>,
+    pub completeness: ExtrasCompleteness,
+    pub next: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

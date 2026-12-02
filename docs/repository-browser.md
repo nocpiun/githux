@@ -1,6 +1,6 @@
 # 仓库浏览页面（repository-browser）
 
-更新：2026-11-30（分支选择器成为页内 Tabs 的尾部配件、移除独立选择器行，且实际按钮本体停在页头尾部留白而不是保留空槽位；Tabs 改由共享 `ui::content_tabs` 绘制；此前的可反复浏览示例、行式文件树、页内 Tabs、分层错误见下文）。R3 的可独立验证切片，位于 `src/ui/repository/**`、开发 fixture `src/bin_support/repository_fixture.rs`、独立预览 `examples/repository.rs`、测试入口 `tests/repository.rs`。它把已合并的 `data::RepositorySession` 与 `ui::reader::ReaderView` 串成一张可复用、真实数据的仓库阅读页。**尚未接入 `src/ui/mod.rs` / `src/app` / 正式 Shell**；接线是后续集成任务。
+更新于 2026-12-02。本页记录仓库浏览从 R3 独立预览到正式 Shell 的接入，以及当前页内阅读行为。`RepositoryPage` 通过 `data::RepositorySession` 和 `ui::reader::ReaderView` 读取仓库。开发预览和回归使用同一套按请求应答的 fixture。[正式 Shell 接入](shell-page-integration.md) · [预览](../examples/repository.rs) · [回归](../src/ui/repository/tests.rs)
 
 ## 统一页面与 overview 服务组合
 
@@ -10,13 +10,13 @@
 
 `extras.rs` 独立管理仓库作用域取消源、每端点请求代次和结果队列；发布前再次验证服务 context、活动页面、仓库 binding 与端点代次。成功、Partial、latest 404 与失败分别保留；一项失败只影响该组。Languages/Contributors Retry 只读取该组，Releases Retry 重读该组的 list/latest，不改变分支/文件/展开目录/reader。没有 render 请求或自动重试。
 
-分支切换只取消 Code 读取，**不清除或重取同仓库的 overview**。deactivate、重绑、账户/凭据失效、释放页面会取消 extras，旧成功/失败及动作一律拒绝。`PageAction::Overview(OverviewAction)` 向宿主保留 binding、release id/tag 或 contributor login/canonical URL；页面在转发前核对当前显示目标，回调延后执行并复核上下文。预览仅报告，不自动打开 URL。版本/关联头像支持单次鼠标及 Enter/Space 激活；匿名头像不可导航。头像保留宿主 decoded-image hook，未提供时诚实使用首字母，无另一路图片网络。
+分支切换只取消 Code 读取，**不清除或重取同仓库的 overview**。deactivate、重绑、账户/凭据失效、释放页面会取消 extras，旧成功/失败及动作一律拒绝。RepositoryPage 验证摘要版本的 binding、ID、tag 与 URL，随后在页内打开版本详情。Contributor 动作通过 `PageAction::Overview` 交给宿主。版本和关联头像支持鼠标及 Enter/Space，匿名头像不可导航。头像保留宿主 decoded-image hook，未提供时显示首字母。
 
 联合场景通过同一个有界场景选择器：Overview loading（2 秒）、partial、单组 error（Languages 失败一次，内部 scoped Retry 可恢复，无常驻文案入口）、zero、long、latest unavailable（list 非空但 latest404）。共享 request-routed fixture 为同一 `octo/ledger` 提供全部真实 service 管线端点。
 
 ## 页面结构
 
-沿用已确认的仓库页面结构：仓库摘要 → 横向页内内容 Tabs → Code 区域的左文件树/右阅读器，或 Issues 列表。页内 Tabs 与应用级 workspace 标签各自保存状态。Pull requests、Releases、Settings 的内容区留空。Releases/Contributors/Languages 由内嵌的独立 overview 组件渲染；内部仍可复用，不复制其摘要实现。
+仓库摘要下方是横向页内 Tabs。Code 显示左侧文件树和右侧阅读器，Issues 与 Pull requests 显示各自的列表，Releases 显示可继续加载的版本列表和页内详情。Settings 内容区留空。页内 Tabs 与应用级 workspace 标签各自保存状态。Releases、Contributors 和 Languages 摘要由独立的 overview 组件渲染。[Pull requests 阅读](repository-pull-requests.md) · [Releases 阅读](#releases-阅读)
 
 切出 Code 不再绘制树与正文，但保留 Code 导航意图（分支/选中路径/展开目录）；切回时若当前授权仍有效则恢复，失效则先重新验证，绝不恢复旧授权。
 
@@ -45,7 +45,7 @@ Issues 默认选中 Open，单击 Closed 筛选关闭的问题。列表使用 Gi
 
 ## 正式 Shell 接入（2026-10-29）
 
-`app::pages::repository_page` 已把 `RepositoryPage` 挂到正式 workspace 的仓库路由：同一账户 `AccountService`/`BackgroundExecutor`、真实会话、既有 overview/Code/README/分支/底条均保留。普通标签切换调用新增 `suspend`，只结束滚动/阅读器手势并保留已验证内容；关闭只释放该页 host；账户或授权变化保留分支/路径/展开的导航意图，丢弃内容/固定提交/上下文后由新会话重读。Star/Fork 没有写回调，不宣称成功；contributor/release typed action 由 host 复核后进入统一导航。接入与验证边界见 [Shell 页面接入](shell-page-integration.md)。
+`app::pages::repository_page` 已把 `RepositoryPage` 挂到正式 workspace 的仓库路由：同一账户 `AccountService`/`BackgroundExecutor`、真实会话、既有 overview/Code/README/分支/底条均保留。普通标签切换调用新增 `suspend`，只结束滚动/阅读器手势并保留已验证内容；关闭只释放该页 host；账户或授权变化保留分支/路径/展开的导航意图，丢弃内容/固定提交/上下文后由新会话重读。Star/Fork 没有写回调，不宣称成功；contributor 动作由 host 复核后进入统一导航，摘要版本由仓库页打开。接入与验证边界见 [Shell 页面接入](shell-page-integration.md)。
 
 ## 紧凑状态呈现（2026-10-29 第二轮反馈）
 
@@ -118,6 +118,16 @@ let page = cx.new(|cx| {
 404 只说“该资源不存在或当前账户无法访问”，不断言一定是权限问题。401/403/SSO/限流/超时/网络/解析/截断保持各自区别。所有重试都是用户点按的单次、针对一个资源的操作，不会重新登录、重载整页或互相重置；不存在自动重试循环。
 
 已经显示中的文档不会因为无关目录加载完成而被重新请求：`resolve_selection` 在“正在显示同一路径”时直接保留，读者滚动与选区因此不会丢失。反过来，若选中的祖先目录在已加载的父目录中根本不存在（或该条目是文件），页面立即给出终态而不是无限 Loading，目录加载失败也会终止等待该目录的选中状态。
+
+## Releases 阅读
+
+Releases Tab 首次只读取当前账户可见的第一页，每页请求 10 条。点击 **Load more releases** 按验证后的 GitHub 续页链接追加记录，保留已有行和滚动位置。续页失败可以单独重试。响应字节或已加载记录数达到读取上限时提示列表不完整。列表保持服务端顺序，分别显示名称、tag、发布日期和 Draft / Prerelease。`Latest` 取自同仓库当前通过验证的 GraphQL `latestRelease`。摘要继续使用独立的小型 GraphQL 查询。列表或详情来自历史快照时隐藏 Latest。
+
+点击列表行或概览的版本可在同一仓库页阅读详情。已读的行直接提供正文和附件。摘要版本未出现在已加载的页面时，按该版本的 REST ID 读取。返回保留列表滚动位置和触发控件焦点。切换到 Code 再回来保留详情和滚动，仓库分支独立于 Releases。
+
+详情复用原生 Markdown Reader 和共享滚动。相对正文链接以已发布的 tag 或草稿的 `target_commitish` 为基准，通过浏览器打开。正文图片读取和发布管理延后。附件显示名称和字节数。已上传且属于当前仓库的 GitHub HTTPS 下载链接支持主动外部打开，浏览器使用自己的登录会话。
+
+确认空列表、分页不全、SSO／权限拒绝、请求错误和离线无缓存各自呈现。已有授权快照可在离线时阅读并标记 Cached。离线时从同一首屏代次加载已保存的续页，缺页时保留已显示行并提示。仓库刷新重新验证已打开过的 Releases 首屏和独立摘要，随后从新的首屏开始继续浏览。取消、关闭、仓库身份改变或账户授权失效后，旧响应无法发布。缓存使用账户及仓库作用域，并复用既有完整／部分记录策略。[发布元数据读取](repository-extras-service.md) · [缓存策略](cache-strategy.md)
 
 ## 开发预览与 fixture
 

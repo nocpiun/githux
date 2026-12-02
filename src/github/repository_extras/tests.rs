@@ -60,6 +60,67 @@ fn next(page: u32) -> (String, String) {
 }
 
 #[tokio::test]
+async fn release_browser_reads_one_verified_page_without_an_aggregate_cap() {
+    let limits = RepositoryExtrasLimits {
+        per_page: 10,
+        ..Default::default()
+    };
+    let mock = Arc::new(MockTransport::new());
+    let github = client(mock.clone());
+    for target in [
+        "https://api.github.com/repositories/42/releases?per_page=10&page=11",
+        "https://api.github.com/repositories/43/releases?per_page=10&page=11",
+        "https://somebody@api.github.com/repositories/42/releases?page=11",
+        "https://api.github.com/repositories/42/releases?page=11&page=12",
+        "https://api.github.com/repositories/42/releases?per_page=11&page=11",
+        "https://api.github.com/repositories/42/releases?page=10",
+    ] {
+        mock.enqueue(Ok(HttpResponse {
+            headers: vec![("link".into(), format!(r#"<{target}>; rel="next""#))],
+            ..response(200, &format!("[{}]", release(120, false, false)))
+        }))
+        .await;
+        let page = fetch_release_page(
+            &github,
+            &token(),
+            &repository(),
+            10,
+            &limits,
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap();
+        let valid = target.ends_with("?per_page=10&page=11") && target.contains("/42/");
+        assert_eq!(page.next, valid.then_some(11), "{target}");
+        assert_eq!(
+            page.completeness == ExtrasCompleteness::Complete,
+            valid,
+            "{target}"
+        );
+        assert_eq!(page.releases[0].id, 120);
+    }
+    mock.enqueue(Ok(response(200, "[]"))).await;
+    let page = fetch_release_page(
+        &github,
+        &token(),
+        &repository(),
+        11,
+        &limits,
+        CancellationToken::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.next, None);
+    let requests = mock.recorded().await;
+    assert_eq!(requests.len(), 7);
+    assert!(
+        requests[6]
+            .0
+            .ends_with("/repositories/42/releases?per_page=10&page=11")
+    );
+}
+
+#[tokio::test]
 async fn releases_preserve_draft_prerelease_assets_and_unknown_fields() {
     let mock = Arc::new(MockTransport::new());
     mock.enqueue(Ok(response(

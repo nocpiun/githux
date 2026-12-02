@@ -14,7 +14,7 @@ fn overview_ready(page: &RepositoryPage, cx: &gpui::App) -> bool {
             && !view.languages().is_loading()
     })
 }
-fn ready(
+pub(in super::super) fn ready(
     cx: &mut TestAppContext,
     scene: Scene,
 ) -> (
@@ -336,7 +336,7 @@ fn releases_warning_mark_retries_only_that_group_and_disappears(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn typed_actions_emit_once_and_old_binding_is_inert(cx: &mut TestAppContext) {
+fn summary_release_opens_in_page_and_old_binding_is_inert(cx: &mut TestAppContext) {
     let (_fixture, page, cx) = ready(cx, Scene::Normal);
     let received = Arc::new(Mutex::new(Vec::new()));
     let sink = received.clone();
@@ -347,8 +347,11 @@ fn typed_actions_emit_once_and_old_binding_is_inert(cx: &mut TestAppContext) {
     });
     let version = cx.debug_bounds("overview-release-version").unwrap();
     cx.simulate_click(version.center(), Modifiers::none());
-    frames(cx);
-    assert_eq!(received.lock().unwrap().len(), 1);
+    settle(&page, cx, |p| {
+        p.tab() == RepositoryTab::Releases && !p.is_refreshing()
+    });
+    assert!(cx.debug_bounds("release-detail-title").is_some());
+    assert!(received.lock().unwrap().is_empty());
     let binding = page.read_with(cx, |p, cx| p.overview().unwrap().read(cx).binding().clone());
     page.update(cx, |p, cx| p.deactivate(cx));
     page.update_in(cx, |p, w, cx| {
@@ -373,7 +376,7 @@ fn typed_actions_emit_once_and_old_binding_is_inert(cx: &mut TestAppContext) {
             cx,
         )
     });
-    assert_eq!(received.lock().unwrap().len(), 1);
+    assert!(received.lock().unwrap().is_empty());
     assert!(page.read_with(cx, |p, _| p.overview().is_none()));
 }
 #[gpui::test]

@@ -92,11 +92,11 @@ Githux 通过紧凑、清晰、顺畅的桌面界面访问 GitHub。Rust + GPUI 
 | Global Settings | 借鉴 Magpie 的分类与行式设置组织，具体分类布局与首批选项待定 |
 | Repository Settings | 首轮提供简单设置，风格与全局 Settings 一致，具体选项待定 |
 | Issue/PR 列表与详情 | 全局个人列表、仓库 Issues/PR 列表、Issue 详情、PR Conversation 与 Files changed 均已接入 main（#105–#112），并由 #124–#157 完成分页、标签身份、时间线、排版与右侧栏导航。Issue 的 Open/Active/Closed 读取、状态筛选与已授权状态写操作见[Issue 状态](#issue-状态与写操作)。试用清单见[路线图](roadmap.md#windows-日常试用issuepr-阅读清单)。发表普通评论排在试用后，提交评审与合并另定。 |
-| 仓库其他未设计 Tabs | 除单独规划的 Issues、PR 与 Settings 外，未设计的内容区仍留空，不添加“未实现”卡片 |
+| 仓库其他未设计 Tabs | 已接入 Issues、PR 和 Releases。未设计的内容区留空。 |
 
 留空要求不能扩展成所有页面都无需设计，也不能用留空掩盖已实现页面的加载失败或空数据。Profile 其他 Tabs 已排除出首版，不套用仓库的留空约定补出额外内容页；用户仓库列表（Repositories）是已单列的后续路线，具体呈现位置另定，不恢复其他 Tabs。
 
-正式 Shell 已挂载 Home/Feed、Profile、Repository、Notifications、全局 Issues/PR 与账户设置。仓库 Star 和符合权限的 Issue 状态可写。右栏与仓库发现更新已合入，原生外观由负责人在集成版验收。Fork 按钮处于禁用状态。全局 Settings 提供 Accounts 分类。仓库 Releases 与 Settings 页内内容仍待实现。后续页面包括 Releases 详情、Profile Repositories 和 Packages。[页面接入](shell-page-integration.md) · [路线图](roadmap.md#下一批发布物与仓库发现)
+正式 Shell 已挂载 Home/Feed、Profile、Repository、Notifications、全局 Issues/PR 与账户设置。仓库 Star 和符合权限的 Issue 状态可写。右栏与仓库发现更新已合入，原生外观由负责人在集成版验收。Fork 按钮处于禁用状态。全局 Settings 提供 Accounts 分类。仓库 Releases 页内提供分页列表、版本说明和由用户打开的附件链接。仓库 Settings 页内内容待实现。后续页面包括 Profile Repositories 和 Packages。[Releases 阅读](repository-browser.md#releases-阅读) · [页面接入](shell-page-integration.md) · [路线图](roadmap.md#下一批发布物与仓库发现)
 
 ### 搜索与打开任意仓库
 
