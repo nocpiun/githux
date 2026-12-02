@@ -17,6 +17,7 @@ fn login(
     });
 }
 
+#[track_caller]
 fn wait_for(
     shell: &Entity<Shell>,
     controller: &Entity<Accounts>,
@@ -45,6 +46,50 @@ fn search_time(cx: &mut VisualTestContext, millis: u64) {
     cx.run_until_parked();
 }
 
+fn retry_search_with_keyboard(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn notifications_search_overlay_pauses_inbox_continuation_until_visible(cx: &mut TestAppContext) {
+    let transport = Arc::new(NavTransport::default());
+    let (shell, controller, cx) = open_shell(cx, transport.clone());
+    login(
+        &shell,
+        &controller,
+        cx,
+        "synthetic-palette-first-account",
+        1,
+    );
+    click(&shell, &controller, cx, "account-notifications");
+    let inbox_tab = shell.read_with(cx, |shell, _| shell.active_tab_id());
+    type_search(cx, "notifications");
+    assert!(shell.read_with(cx, |shell, _| shell.palette_open()));
+    transport.release_notifications.notify_one();
+    wait_for_bounds(&shell, &controller, cx, "notification-row-0");
+    assert_eq!(transport.seen("/notifications?"), 1);
+    cx.simulate_keystrokes("escape");
+    wait_for_bounds(&shell, &controller, cx, "notification-row-1");
+    assert_eq!(transport.seen("/notifications?"), 2);
+
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(Route::Home, window, cx)
+    });
+    type_search(cx, "notifications");
+    cx.simulate_keystrokes("enter");
+    wait_for_bounds(&shell, &controller, cx, "notification-row-1");
+    assert_eq!(
+        shell.read_with(cx, |shell, _| shell.active_tab_id()),
+        inbox_tab
+    );
+    assert_eq!(transport.seen("/notifications?"), 2);
+}
+
 #[gpui::test]
 fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut TestAppContext) {
     let transport = Arc::new(NavTransport::default());
@@ -70,21 +115,32 @@ fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut Test
     assert_eq!(transport.seen("/search/repositories"), 0);
     search_time(cx, 200);
     wait_for(&shell, &controller, cx, |cx| {
-        shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)) == 2
+        shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)) == 20
     });
     assert_eq!(transport.seen("q=palette-page&per_page=20&page=1"), 1);
     assert_eq!(transport.seen("/search/repositories"), 1);
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_keystrokes("down ".repeat(19).trim_end());
     cx.run_until_parked();
-    wait_for(&shell, &controller, cx, |_| {
-        transport.seen("q=palette-page&per_page=20&page=2") == 1
+    wait_for(&shell, &controller, cx, |cx| {
+        cx.debug_bounds("palette-search-retry").is_some()
     });
+    assert_eq!(transport.seen("q=palette-page&per_page=20&page=2"), 1);
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+        20
+    );
+    assert_eq!(shell.read_with(cx, |shell, _| shell.palette_cursor()), 19);
+    retry_search_with_keyboard(cx);
     wait_for(&shell, &controller, cx, |cx| {
         shell.read_with(cx, |shell, cx| {
             shell.palette_has_result_for_test("alice/other", cx)
         })
     });
-    cx.simulate_keystrokes("enter");
+    assert_eq!(transport.seen("q=palette-page&per_page=20&page=2"), 2);
+    assert_eq!(transport.seen("q=palette-page&per_page=20&page=3"), 0);
+    assert_eq!(shell.read_with(cx, |shell, _| shell.palette_cursor()), 19);
+    assert!(shell.read_with(cx, |shell, _| shell.palette_scroll_offset().y) < gpui::px(0.0));
+    cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     let expected = Route::Repository {
         namespace: "alice".into(),
@@ -102,9 +158,41 @@ fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut Test
     assert_eq!(shell.read_with(cx, |shell, _| shell.active_tab_id()), tab);
     assert_eq!(
         transport.seen("/search/repositories"),
-        2,
+        3,
         "direct open uses the native repository reader"
     );
+}
+
+#[gpui::test]
+fn github_palette_continues_an_empty_page_without_moving_input_focus(cx: &mut TestAppContext) {
+    let transport = Arc::new(NavTransport::default());
+    let (shell, controller, cx) = open_shell(cx, transport.clone());
+    login(
+        &shell,
+        &controller,
+        cx,
+        "synthetic-palette-first-account",
+        1,
+    );
+    type_search(cx, "palette-empty-page");
+    cx.simulate_keystrokes("alt-2");
+    cx.run_until_parked();
+    search_time(cx, 500);
+    wait_for(&shell, &controller, cx, |cx| {
+        shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)) == 1
+    });
+    assert_eq!(transport.seen("q=palette-empty-page&per_page=20&page=2"), 1);
+    assert_eq!(transport.seen("q=palette-empty-page&per_page=20&page=3"), 0);
+    cx.simulate_input("-changed");
+    cx.run_until_parked();
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+        0
+    );
+    search_time(cx, 500);
+    wait_for(&shell, &controller, cx, |_| {
+        transport.seen("q=palette-empty-page-changed&per_page=20&page=1") == 1
+    });
 }
 
 #[gpui::test]
@@ -207,14 +295,13 @@ fn github_palette_reports_empty_permission_and_retriable_failures(cx: &mut TestA
                 shell.palette_search_status_for_test() == Some(message)
             })
         });
+        assert_eq!(cx.debug_bounds("palette-search-retry").is_some(), can_retry);
         assert_eq!(
-            shell.read_with(cx, |shell, cx| shell
-                .palette_has_result_for_test("Retry GitHub search", cx)),
-            can_retry
+            shell.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+            0
         );
         if query == "palette-status-rate" {
-            cx.simulate_keystrokes("enter");
-            cx.run_until_parked();
+            retry_search_with_keyboard(cx);
             assert_eq!(
                 transport.seen("q=palette-status-rate&"),
                 1,

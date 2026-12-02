@@ -72,17 +72,24 @@ impl Search {
         self.failure = None;
     }
 
-    pub fn page_action(&self) -> Option<(u32, &'static str)> {
-        if !self.authorized() {
+    pub fn next_page(&self) -> Option<u32> {
+        if self.pending.is_some() || self.failure.is_some() || !self.authorized() {
             return None;
         }
-        if let Some(pending) = &self.pending {
-            return (pending.page > 1).then_some((pending.page, "Loading more results…"));
+        self.next
+    }
+
+    pub fn retry_page(&self) -> Option<u32> {
+        if !self.authorized() || self.pending.is_some() {
+            return None;
         }
-        if let Some((page, _)) = self.failure {
-            return page.map(|page| (page, "Retry GitHub search"));
-        }
-        self.next.map(|page| (page, "Load more results"))
+        self.failure.as_ref().and_then(|(page, _)| *page)
+    }
+
+    pub fn appending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.page > 1)
     }
 
     pub fn status(&self, query: &str) -> Option<&str> {
@@ -93,8 +100,12 @@ impl Search {
         if query.trim().is_empty() {
             return Some("Enter a GitHub search query.");
         }
-        if let Some(pending) = &self.pending {
-            return (pending.page == 1).then_some("Searching GitHub…");
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.page == 1)
+        {
+            return Some("Searching GitHub…");
         }
         if let Some((_, message)) = &self.failure {
             return Some(message);
@@ -103,6 +114,7 @@ impl Search {
             (_, true, true) => Some("GitHub results are incomplete. Up to 1,000 can be loaded."),
             (_, true, false) => Some("GitHub results are incomplete."),
             (_, false, true) => Some("GitHub returns the first 1,000 results."),
+            (true, false, false) if self.next.is_some() => None,
             (true, false, false) if category == Category::Code => {
                 Some("No results in GitHub’s code index.")
             }
