@@ -31,9 +31,46 @@ use std::rc::Rc;
 
 use ely_core::theme::ActiveTheme;
 use gpui::{
-    AnyElement, App, Axis, EmptyView, EntityId, Hsla, IntoElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
+    AnyElement, App, Axis, EmptyView, EntityId, Hsla, IntoElement, Pixels, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::*, px,
 };
+
+/// A host can pause automatic continuation while a mounted viewport is covered.
+pub(crate) type ContinuationGuard = Rc<dyn Fn(&App) -> bool>;
+
+/// Run a continuation after its scroll viewport has prepainted and measured the rows.
+/// This layer has no layout or input of its own. The caller rechecks request state
+/// in the deferred callback, where updating the owner is safe.
+pub(crate) fn on_viewport_end(
+    end_reached: impl Fn(Pixels) -> bool + 'static,
+    read_more: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if window.is_visible() && !visible.is_empty() && end_reached(visible.bottom()) {
+                let read_more = read_more.clone();
+                window.defer(cx, move |window, cx| {
+                    if window.is_visible() {
+                        read_more(window, cx);
+                    }
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The last data row can be fully revealed by keyboard before reaching the trailing padding.
+pub(crate) fn last_scroll_row_visible(scroll: &ScrollHandle, count: usize, bottom: Pixels) -> bool {
+    count.checked_sub(1).is_none_or(|last| {
+        scroll
+            .bounds_for_item(last)
+            .is_some_and(|row| row.bottom() + scroll.offset().y <= bottom + px(1.0))
+    })
+}
 
 /// Visible thickness of the line, in logical pixels.
 pub const THICKNESS: f32 = 3.0;

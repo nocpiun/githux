@@ -109,6 +109,16 @@ impl NotificationsPage {
         this
     }
 
+    pub(crate) fn set_continuation_guard(
+        &mut self,
+        allow: crate::ui::scroll::ContinuationGuard,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = &self.view {
+            view.update(cx, |view, _| view.continuation_guard = Some(allow));
+        }
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if let Some(view) = &self.view {
             view.update(cx, |view, cx| view.set_active(active, cx));

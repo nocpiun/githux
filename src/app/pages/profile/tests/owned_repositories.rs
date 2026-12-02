@@ -23,7 +23,13 @@ impl ProfileFixtureTransport {
             return json(200, serde_json::json!([]));
         }
         if url.contains("/users/bob/repos?") {
-            return json(
+            if url.ends_with("&page=2") {
+                return json(
+                    200,
+                    serde_json::json!([row(83, "public-next".into(), 2, "bob", "public")]),
+                );
+            }
+            let mut response = json(
                 200,
                 serde_json::json!([
                     row(80, "public-project".into(), 2, "bob", "public"),
@@ -31,16 +37,34 @@ impl ProfileFixtureTransport {
                     row(82, "member-project".into(), 3, "studio", "public"),
                 ]),
             );
+            response
+                .headers
+                .push(("link".into(), format!("<{url}&page=2>; rel=\"next\"")));
+            return response;
+        }
+        if url.ends_with("&page=3") {
+            return json(
+                200,
+                serde_json::json!(
+                    (0..20)
+                        .map(|i| row(300 + i, format!("needle-{i:02}"), 1, "alice", "public"))
+                        .collect::<Vec<_>>()
+                ),
+            );
         }
         if url.ends_with("&page=2") {
             if self.owned_next_fails.load(Ordering::SeqCst) {
                 return json(503, serde_json::json!({}));
             }
-            let mut rows = vec![row(100, "alpha-00".into(), 1, "alice", "public")];
-            rows.extend(
-                (0..20).map(|i| row(200 + i, format!("needle-{i:02}"), 1, "alice", "public")),
+            let mut response = json(
+                200,
+                serde_json::json!([row(100, "alpha-00".into(), 1, "alice", "public")]),
             );
-            return json(200, serde_json::json!(rows));
+            response.headers.push((
+                "link".into(),
+                format!("<https://api.github.com/user/repos?{OWNED_QUERY}&page=3>; rel=\"next\""),
+            ));
+            return response;
         }
         assert!(
             url.ends_with(OWNED_QUERY),
@@ -118,28 +142,44 @@ fn owned_repositories_filter_loaded_rows_retry_the_same_page_and_preserve_positi
                 .iter()
                 .any(|row| row.name == "secret-project" && row.is_private == Some(true))
     }));
-    click_owned_control(cx, "profile-owned-filter");
-    cx.simulate_input("NEEDLE");
-    pump_page(&harness, cx);
-    assert!(cx.debug_bounds("profile-owned-empty").is_some());
-    assert!(cx.debug_bounds("profile-owned-repository-0").is_none());
-
+    assert!(cx.debug_bounds("profile-owned-load-more").is_none());
+    assert!(
+        harness
+            .transport
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|url| { !url.ends_with(&format!("{OWNED_QUERY}&page=2")) })
+    );
     harness
         .transport
         .owned_next_fails
         .store(true, Ordering::SeqCst);
-    click_owned_control(cx, "profile-owned-load-more");
+    let viewport = cx.debug_bounds("profile-owned-scroll").unwrap();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: Default::default(),
+        source: gpui::ScrollSource::Pointer,
+    });
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| content.append_failed)
     });
     assert!(owned_content_is(&harness, cx, |content| content.rows.len()
         == 21
         && content.has_more));
+    click_owned_control(cx, "profile-owned-filter");
+    cx.simulate_input("NEEDLE");
+    pump_page(&harness, cx);
+    assert!(cx.debug_bounds("profile-owned-empty").is_some());
+    assert!(cx.debug_bounds("profile-owned-repository-0").is_none());
     harness
         .transport
         .owned_next_fails
         .store(false, Ordering::SeqCst);
-    click_owned_control(cx, "profile-owned-load-more");
+    click_owned_control(cx, "profile-owned-retry");
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| content.rows.len() == 41)
     });
@@ -147,6 +187,18 @@ fn owned_repositories_filter_loaded_rows_retry_the_same_page_and_preserve_positi
         && !content.loading
         && content.error.is_none()));
     assert!(cx.debug_bounds("profile-owned-empty").is_none());
+    {
+        let reads = harness.transport.reads.lock().unwrap();
+        for (page, count) in [(2, 2), (3, 1), (4, 0)] {
+            assert_eq!(
+                reads
+                    .iter()
+                    .filter(|url| url.ends_with(&format!("{OWNED_QUERY}&page={page}")))
+                    .count(),
+                count
+            );
+        }
+    }
 
     let handle = harness.page.read_with(cx, |page, cx| {
         page.view
@@ -221,12 +273,16 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| content.ready && !content.loading)
     });
-    harness
-        .page
-        .update(cx, |page, cx| page.start_owned_repositories(true, cx));
-    wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| content.rows.len() == 41)
-    });
+    for (rows, has_more) in [(21, true), (41, false)] {
+        harness
+            .page
+            .update(cx, |page, cx| page.start_owned_repositories(true, cx));
+        wait_for_profile(&harness, cx, |cx| {
+            owned_content_is(&harness, cx, |content| {
+                content.rows.len() == rows && content.has_more == has_more && !content.loading
+            })
+        });
+    }
     harness.transport.hold(true);
     harness.transport.set_offline(true);
     harness
@@ -253,12 +309,17 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
                 && content.error == Some(PresentationError::Offline)
         })
     });
-    harness
-        .page
-        .update(cx, |page, cx| page.start_owned_repositories(true, cx));
+    let viewport = cx.debug_bounds("profile-owned-scroll").unwrap();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-5000.0))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: Default::default(),
+        source: gpui::ScrollSource::Pointer,
+    });
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| {
-            content.rows.len() == 41 && content.historical && !content.has_more
+            content.rows.len() == 41 && content.historical && !content.has_more && !content.loading
         })
     });
     let session = harness.accounts.page_session().unwrap();
@@ -284,10 +345,16 @@ fn owned_repositories_on_another_profile_only_include_public_owned_rows(cx: &mut
     });
     click_owned_control(cx, "profile-owned-tab");
     wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| content.ready && !content.loading)
+        owned_content_is(&harness, cx, |content| {
+            content.ready && !content.loading && !content.has_more
+        })
     });
     assert!(owned_content_is(&harness, cx, |content| {
-        content.rows.len() == 1 && content.rows[0].name == "public-project" && !content.has_more
+        content
+            .rows
+            .iter()
+            .map(|row| row.name.as_str())
+            .eq(["public-project", "public-next"])
     }));
     {
         let reads = harness.transport.reads.lock().unwrap();
