@@ -21,7 +21,7 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         matches!(
             page.commit_summary(),
             CommitSummary::Tip {
-                count: 31,
+                count: Some(31),
                 cached: false,
                 ..
             }
@@ -59,7 +59,14 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
         assert_eq!(body.top(), cx.debug_bounds(neighbor_body).unwrap().top());
     }
     assert!(cx.debug_bounds("overview-commits-count").is_some());
-    assert!(page.read_with(cx, |page, _| matches!(page.commit_summary(), CommitSummary::Tip { count: 31, subject, short_sha, cached: false } if subject == "Maintain ledger" && short_sha == "c0ffee0")));
+    assert!(page.read_with(cx, |page, _| matches!(page.commit_summary(), CommitSummary::Tip { count: Some(31), subject, cached: false } if subject == "Maintain ledger")));
+    cx.simulate_mouse_move(tip.center(), None, Modifiers::none());
+    frames(cx);
+    cx.update(|window, _| {
+        assert!(!window.painted_quads().iter().any(|quad| {
+            quad.bounds == card.scale(window.scale_factor()) && !quad.background.is_transparent()
+        }));
+    });
     cx.simulate_resize(gpui::size(px(380.0), px(720.0)));
     frames(cx);
     let compact_card = cx.debug_bounds("overview-commits").unwrap();
@@ -160,7 +167,10 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
     settle(&page, cx, |page| {
         page.history.first.is_some()
             && !page.history.busy()
-            && matches!(page.commit_summary(), CommitSummary::Tip { count: 2, .. })
+            && matches!(
+                page.commit_summary(),
+                CommitSummary::Tip { count: Some(2), .. }
+            )
     });
     assert_eq!(
         fixture
@@ -188,12 +198,27 @@ fn commit_history_card_opens_pages_details_and_returns_to_the_existing_repositor
 }
 
 #[gpui::test]
-fn commit_history_refresh_moves_from_confirmed_empty_to_current_ref(cx: &mut TestAppContext) {
+fn confirmed_empty_commits_leave_no_overview_card_or_gap_until_repopulated(
+    cx: &mut TestAppContext,
+) {
     let (fixture, page, cx) = normal(cx);
     settle(&page, cx, |page| {
-        matches!(page.commit_summary(), CommitSummary::Tip { count: 31, .. })
+        matches!(
+            page.commit_summary(),
+            CommitSummary::Tip {
+                count: Some(31),
+                ..
+            }
+        )
     });
     fixture.switch_scene(Scene::EmptyRepository);
+    click(cx, "overview-commits");
+    settle(&page, cx, |page| {
+        page.history.first.is_some() && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-empty").is_some());
+    assert!(cx.debug_bounds("commit-history-error").is_none());
+
     page.update(cx, |page, cx| page.sync_commit_summary(true, cx));
     settle(&page, cx, |page| {
         matches!(
@@ -201,22 +226,31 @@ fn commit_history_refresh_moves_from_confirmed_empty_to_current_ref(cx: &mut Tes
             CommitSummary::Empty { cached: false }
         )
     });
-    assert!(cx.debug_bounds("overview-commits-empty").is_some());
-    assert!(cx.debug_bounds("overview-commits-count").is_some());
-    click(cx, "overview-commits");
-    settle(&page, cx, |page| {
-        page.history.first.is_some() && !page.history.busy()
-    });
-    assert!(cx.debug_bounds("commit-history-empty").is_some());
-    assert!(cx.debug_bounds("commit-history-error").is_none());
+    click(cx, "commit-history-back");
+    for selector in [
+        "overview-commits",
+        "overview-commits-heading",
+        "overview-commits-count",
+        "overview-commits-body",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+    let strip = cx.debug_bounds("repository-overview").unwrap();
+    let releases = cx.debug_bounds("overview-releases").unwrap();
+    assert_eq!(strip.left(), releases.left());
     assert_eq!(fixture.transport.count("/repositories/42/commits?"), 2);
+
     fixture.switch_scene(Scene::Normal);
     page.update(cx, |page, cx| page.refresh_repository(cx));
     settle(&page, cx, |page| {
-        !page.history.busy()
-            && matches!(page.commit_summary(), CommitSummary::Tip { count: 31, .. })
+        matches!(
+            page.commit_summary(),
+            CommitSummary::Tip {
+                count: Some(31),
+                ..
+            }
+        )
     });
-    assert!(cx.debug_bounds("commit-history-row").is_some());
-    assert!(cx.debug_bounds("commit-history-empty").is_none());
-    assert_eq!(fixture.transport.count("/repositories/42/commits?"), 2);
+    assert!(cx.debug_bounds("overview-commits-tip").is_some());
+    assert!(cx.debug_bounds("overview-commits-count").is_some());
 }

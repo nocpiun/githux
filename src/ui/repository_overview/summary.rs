@@ -2,8 +2,7 @@
 use super::language_colors::linguist_color;
 use super::*;
 use crate::domain::repository_extras::{
-    Contributor, ContributorKind, ContributorsState as DomainContributorsState, ExtrasCompleteness,
-    LanguagesOutcome, Release, ReleaseSummary,
+    Contributor, ContributorKind, ExtrasCompleteness, LanguagesOutcome, Release, ReleaseSummary,
 };
 use crate::ui::tooltip::ui_tooltip;
 use crate::ui::{badge::Badge, compact_status};
@@ -25,8 +24,21 @@ impl Render for RepositoryOverview {
         // whole Releases block (heading, zero badge, row and the gap it would reserve) is omitted
         // instead of being drawn empty. Unknown, loading, failed, partial and retained historical
         // observations keep the block with their existing loading/retry/freshness chrome.
+        let commits = self
+            .commits
+            .as_ref()
+            .and_then(|summary| self.commits_card(summary, cx));
         let releases = (!self.releases_confirmed_empty()).then(|| self.release_summary(cx));
         let contributors = self.contributor_summary(cx);
+        let groups: Vec<_> = commits
+            .into_iter()
+            .chain(releases)
+            .chain(contributors)
+            .chain(self.additional_groups.iter().flat_map(|render| render(cx)))
+            .collect();
+        if groups.is_empty() {
+            return div().flex_none().into_any_element();
+        }
         div()
             .id("repository-overview")
             .debug_selector(|| "repository-overview".into())
@@ -39,14 +51,8 @@ impl Render for RepositoryOverview {
             .py_3()
             .text_color(cx.theme().colors.fg)
             .text_size(cx.theme().text_size(TextSize::Base))
-            .children(
-                self.commits
-                    .as_ref()
-                    .map(|summary| self.commits_card(summary, cx)),
-            )
-            .children(releases)
-            .child(contributors)
-            .children(self.additional_groups.iter().flat_map(|render| render(cx)))
+            .children(groups)
+            .into_any_element()
     }
 }
 impl RepositoryOverview {
@@ -163,31 +169,25 @@ impl<'a> From<&'a ReleaseSummary> for ReleaseLine<'a> {
 }
 
 impl RepositoryOverview {
-    fn commits_card(&self, summary: &CommitSummary, cx: &mut Context<Self>) -> AnyElement {
+    fn commits_card(&self, summary: &CommitSummary, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
         let muted = theme.colors.fg_muted;
-        let hover = theme.colors.hover;
-        let focus = theme.colors.focus.opacity(0.16);
         let body = match summary {
             CommitSummary::Loading => {
                 compact_status::loading("overview-commits-loading", "Loading commit count…", cx)
             }
-            CommitSummary::Empty { cached } => div()
-                .debug_selector(|| "overview-commits-empty".into())
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(text("No commits", cx))
-                .when(*cached, |row| {
-                    row.child(compact_status::cached("overview-commits-cached", None, cx))
-                })
-                .into_any_element(),
-            CommitSummary::Unavailable => text("Commit count unavailable", cx),
+            CommitSummary::Empty { .. } => return None,
+            CommitSummary::Unknown => text("Commit count unavailable", cx),
+            CommitSummary::Failed => compact_status::failed(
+                "overview-commits-failed",
+                "Could not load commits",
+                "Open commit history to read the current ref.",
+                None::<fn(&mut Window, &mut App)>,
+                Some("overview-commits-failed"),
+                cx,
+            ),
             CommitSummary::Tip {
-                subject,
-                short_sha,
-                cached,
-                ..
+                subject, cached, ..
             } => div()
                 .id("overview-commits-tip")
                 .debug_selector(|| "overview-commits-tip".into())
@@ -195,7 +195,7 @@ impl RepositoryOverview {
                 .items_center()
                 .gap_2()
                 .min_w_0()
-                .tooltip(ui_tooltip(format!("{subject} · {short_sha}")))
+                .tooltip(ui_tooltip(subject.clone()))
                 .child(
                     div().flex_none().child(
                         Icon::new(IconName::GitCommitHorizontal)
@@ -204,13 +204,6 @@ impl RepositoryOverview {
                     ),
                 )
                 .child(div().min_w_0().child(Ellipsis::new(subject.clone())))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(muted)
-                        .font_family(theme.mono_family.clone())
-                        .child(short_sha.clone()),
-                )
                 .when(*cached, |row| {
                     row.child(compact_status::cached("overview-commits-cached", None, cx))
                 })
@@ -219,34 +212,35 @@ impl RepositoryOverview {
         let click_binding = self.binding.clone();
         let key_binding = click_binding.clone();
         let count = summary.count();
-        group_shell(
-            "overview-commits",
-            "Commits".into(),
-            count.map(|count| count.to_string()),
-            body,
-            cx,
+        Some(
+            group_shell(
+                "overview-commits",
+                "Commits".into(),
+                count.map(|count| count.to_string()),
+                body,
+                cx,
+            )
+            .role(gpui::Role::Link)
+            .aria_label("Commits")
+            .when_some(count, |card, count| {
+                card.aria_description(format!("{count} commits"))
+            })
+            .track_focus(&self.commits_focus)
+            .cursor_pointer()
+            .focus_visible(|style| style.underline())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.open_commits(&click_binding, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                    if activation_key(event) {
+                        cx.stop_propagation();
+                        view.open_commits(&key_binding, window, cx);
+                    }
+                }),
+            )
+            .into_any_element(),
         )
-        .role(gpui::Role::Link)
-        .aria_label("Commits")
-        .when_some(count, |card, count| {
-            card.aria_description(format!("{count} commits"))
-        })
-        .track_focus(&self.commits_focus)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .focus_visible(move |style| style.bg(focus))
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.open_commits(&click_binding, window, cx);
-        }))
-        .on_key_down(
-            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                if activation_key(event) {
-                    cx.stop_propagation();
-                    view.open_commits(&key_binding, window, cx);
-                }
-            }),
-        )
-        .into_any_element()
     }
 
     fn open_commits(
@@ -644,15 +638,19 @@ impl RepositoryOverview {
             cx,
         )
     }
-    fn contributor_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn contributor_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mut row = div().flex().items_center().gap_1().min_w_0();
         if let Some(outcome) = self.contributors.value() {
-            if outcome.state == DomainContributorsState::EmptyRepository {
-                row = row.child(text("Empty repository", cx));
-            } else if outcome.contributors.is_empty() {
-                row = row.child(text("None returned", cx));
+            const VISIBLE_AVATARS: usize = 5;
+            if outcome.contributors.is_empty() {
+                return None;
             }
-            for (index, contributor) in outcome.contributors.iter().take(5).enumerate() {
+            for (index, contributor) in outcome
+                .contributors
+                .iter()
+                .take(VISIBLE_AVATARS)
+                .enumerate()
+            {
                 let name = contributor_display(contributor);
                 let linked = contributor.kind() == ContributorKind::GitHubUser
                     && contributor.html_url.is_some();
@@ -708,13 +706,13 @@ impl RepositoryOverview {
                     avatar.into_any_element()
                 });
             }
-            if outcome.contributors.len() > 5 {
-                row = row.child(text(format!("+{}", outcome.contributors.len() - 5), cx));
-            }
-            if self.contributors.is_partial()
-                || matches!(outcome.completeness, ExtrasCompleteness::Partial { .. })
-            {
-                row = row.child(text("Partial", cx));
+            if outcome.contributors.len() > VISIBLE_AVATARS {
+                let omitted = outcome.contributors.len() - VISIBLE_AVATARS;
+                row = row.child(
+                    div()
+                        .debug_selector(move || format!("overview-contributors-overflow-{omitted}"))
+                        .child(text(format!("+{omitted}"), cx)),
+                );
             }
         } else if let Some(error) = self.contributors.failure() {
             row = row.child(self.failure_mark(
@@ -732,7 +730,7 @@ impl RepositoryOverview {
                 cx,
             ));
         } else {
-            row = row.child(text("Not loaded", cx));
+            return None;
         }
         let feedback = (self.failures[2] && self.contributors.value().is_some()).then(|| {
             div()
@@ -749,7 +747,7 @@ impl RepositoryOverview {
                 }))
                 .child(self.retry(OverviewSection::Contributors, "Contributors refresh failed"))
         });
-        group(
+        Some(group(
             "overview-contributors",
             "Contributors".into(),
             div()
@@ -760,7 +758,7 @@ impl RepositoryOverview {
                 .children(feedback)
                 .into_any_element(),
             cx,
-        )
+        ))
     }
     /// Uses the same languages state as the repository service composition.
     /// The host places this at the page bottom; no title, legend or text row.
