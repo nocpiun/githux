@@ -14,10 +14,10 @@
     1. 同类 underline tabs 不涂 hover 底色（正例 `src/ui/content_tabs.rs:137`、`src/ui/settings/layout.rs:213`；现存反例 `src/ui/profile/render.rs:447`）；
     2. PR 列表去冗余状态（正例仓库 Issues `StateMetadata::IssueType`；现存反例 `src/ui/repository/pulls/view.rs:416` 等仍传 `StateMetadata::Label`）；
     3. 分页按场景二选一（连续阅读/动态流用**滚底追加**，需跨页定位/技术边界如仓库和全局 Issue/PR、`Files changed` 保留**页码分页**，不采用手动 `Load more` 混合模式，并明确滚底追加不是重载已读内容）；
-    4. 久远日期用月/年（核实 `src/ui/relative_time.rs` 当前仅算到 `day`，列出格式选项待拍板）；
-    5. 附件按单位展示（核实 `src/ui/repository/releases/view.rs:533` 当前直接输出 `{} B`，列出进制选项待拍板）；
-    6. Releases 的 `latest` 默认展开（核实 `src/ui/repository/releases/view.rs` 当前全折叠，列出无正式 latest 边界与交互形态待拍板）。
-  - **自查清单与待拍板汇总（§14）**：集中汇总 7 项待审细则，方便负责人一次性审阅。
+    4. 远期日期用 `months / years`（核实 `src/ui/relative_time.rs` 当前仅算到 `day`，明确升级为相对月/年并保留精确时间戳 tooltip）；
+    5. 附件按 1024 进制单位展示（核实 `src/ui/repository/releases/view.rs:533` 当前直接输出 `{} B`，按 OPanel 2.2.12 实测 `61,464,560 bytes → 58.6 MB` 确认 1024 进制 `B/KB/MB/GB`）；
+    6. Releases 的 `latest` 默认展开（核实 `src/ui/repository/releases/view.rs` 当前全折叠，列无正式 latest 边界与展开形态待拍板）。
+  - **精炼结构与待审清单（§14）**：消除与主题文档重复的长段落，提供核心规则、正反例与导航索引，文末仅保留 5 项尚未拍板的开放细则（不把已定意见列回待裁决）。
 - 在 [`docs/README.md`](../README.md) 阅读路径与根目录 [`AGENTS.md`](../../AGENTS.md) 加入简短入口引用，明确标注为 Draft / 待负责人审阅。
 
 ## 验证
