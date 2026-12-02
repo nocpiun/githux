@@ -1,12 +1,13 @@
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::PasswordInput,
+    overlays::Dialog,
     theme::{ActiveTheme, AvatarSize, ControlSize, Radius, TextSize},
     typography::Ellipsis,
 };
 use gpui::{
-    AnyElement, App, Entity, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, prelude::*,
-    px,
+    AnyElement, App, Entity, Focusable, FontWeight, Hsla, IntoElement, ParentElement, Styled, div,
+    prelude::*, px,
 };
 
 use super::{
@@ -194,6 +195,30 @@ fn unavailable_submit(label: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// One operation message: under the list while idle, inside the open dialog while it acts.
+/// Suppress only the controller's informational startup line until this page has done something.
+/// Errors and warnings are real state (an automatic read may already have failed) and must never
+/// be hidden merely because the user has not acted yet.
+fn status_message(binding: &Entity<SettingsBinding>, cx: &App) -> Option<AnyElement> {
+    let activity = binding.read(cx).activity;
+    let controller = binding.read(cx).controller.clone();
+    let snapshot = controller.read(cx).snapshot();
+    let status = snapshot.status.as_ref()?;
+    if !activity && status.tone == StatusTone::Info {
+        return None;
+    }
+    Some(
+        div()
+            .id("settings-status")
+            .debug_selector(|| "settings-status".into())
+            .role(gpui::Role::Status)
+            .text_size(px(12.0))
+            .text_color(tone_color(status.tone, cx))
+            .child(status.text.clone())
+            .into_any_element(),
+    )
+}
+
 pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElement {
     let controller = binding.read(cx).controller.clone();
     let snapshot = controller.read(cx).snapshot().clone();
@@ -204,7 +229,6 @@ pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElem
     });
     let add_focus = binding.read(cx).add_focus.clone();
     let muted = cx.theme().colors.fg_muted;
-    let danger = cx.theme().colors.danger;
     let header = div()
         .flex()
         .flex_col()
@@ -225,11 +249,16 @@ pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElem
                     ),
                 )
                 .child(
-                    Button::new("settings-add", "Add account")
-                        .focus_handle(&add_focus)
-                        .disabled(busy)
-                        .primary()
-                        .on_click(move |_, window, cx| add(window, cx)),
+                    div()
+                        .debug_selector(|| "settings-add-account".into())
+                        .flex_none()
+                        .child(
+                            Button::new("settings-add", "Add account")
+                                .focus_handle(&add_focus)
+                                .disabled(busy)
+                                .primary()
+                                .on_click(move |_, window, cx| add(window, cx)),
+                        ),
                 ),
         )
         .child(
@@ -357,27 +386,6 @@ pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElem
                 ),
         );
     }
-    // The one operation message lives next to the form when one is open, otherwise below the list.
-    // Suppress only the controller's informational startup line until this page has done something.
-    // Errors and warnings are real state (an automatic read may already have failed) and must never
-    // be hidden merely because the user has not acted yet.
-    let status = |cx: &App| {
-        let activity = binding.read(cx).activity;
-        snapshot.status.as_ref().and_then(|status| {
-            if !activity && status.tone == StatusTone::Info {
-                return None;
-            }
-            Some(
-                div()
-                    .id("settings-status")
-                    .debug_selector(|| "settings-status".into())
-                    .role(gpui::Role::Status)
-                    .text_size(px(12.0))
-                    .text_color(tone_color(status.tone, cx))
-                    .child(status.text.clone()),
-            )
-        })
-    };
     let mut body = div()
         .w_full()
         .min_w_0()
@@ -385,182 +393,10 @@ pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElem
         .flex_col()
         .gap_4()
         .child(list);
-    // One operation message only. The list shows it when no form is open; an open form shows it
-    // below the input. It is rendered once and moved between those locations, never duplicated.
-    if let Some(mode) = mode {
-        let replacing = matches!(mode, FormMode::Replace(_));
-        let input = binding.read(cx).input.clone();
-        if input.read(cx).is_disabled() != busy {
-            input.update(cx, |input, cx| input.set_disabled(busy, cx));
-        }
-        let has_value = !input.read(cx).text().trim().is_empty();
-        let help = binding.read(cx).help;
-        let help_focus = binding.read(cx).help_focus.clone();
-        let help_binding = binding.clone();
-        let cancel =
-            SettingsBinding::action(binding.clone(), |this, window, cx| this.close(window, cx));
-        let submit =
-            SettingsBinding::action(binding.clone(), |this, window, cx| this.submit(window, cx));
-        let help_controller = controller.clone();
-        let mut form = div()
-            .id("settings-pat-form")
-            .debug_selector(|| "settings-pat-form".into())
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .min_w_0()
-            .w_full()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if replacing {
-                "Replace personal access token"
-            } else {
-                "Add account"
-            }));
-        if let FormMode::Replace(key) = &mode
-            && let Some(target) = snapshot
-                .accounts
-                .iter()
-                .find(|summary| &summary.identity.key == key)
-        {
-            form = form.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(identity(target, false, None, cx))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(muted)
-                            .child("Replacing this account only."),
-                    ),
-            );
-        }
-        form = form
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(muted)
-                            .child("Classic personal access token"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-token-field")
-                            .debug_selector(|| "settings-token-field".into())
-                            .w_full()
-                            .min_w_0()
-                            .child(PasswordInput::new(&input)),
-                    )
-                    .when_some(binding.read(cx).field_error, |form, error| {
-                        form.child(
-                            div()
-                                .debug_selector(|| "settings-field-error".into())
-                                .text_size(px(12.0))
-                                .text_color(danger)
-                                .child(error),
-                        )
-                    })
-                    .children(status(cx)),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(muted)
-                    .child("Verified before it is saved. The token stays masked and is not written to logs."),
-            )
-            // A link is only as wide as its label, so it lines up with the form's left edge
-            // instead of being stretched and centred by a column layout.
-            .child(
-                div().flex().w_full().child(
-                    div()
-                        .debug_selector(|| "settings-help-link".into())
-                        .flex()
-                        .flex_none()
-                        .child(
-                            Button::new("settings-help", "About Classic PAT and permissions")
-                                .variant(ButtonVariant::Link)
-                                .focus_handle(&help_focus)
-                                .on_click(move |_, _, cx| {
-                                    help_binding.update(cx, |this, cx| {
-                                        this.help = !this.help;
-                                        cx.notify();
-                                    })
-                                }),
-                        ),
-                ),
-            )
-            .when(help, |form| {
-                form.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_size(px(12.0))
-                        .text_color(muted)
-                        .child("Public repositories need no extra scope. Private repositories need repo, which also grants write access. Notifications and organization SSO may require additional authorization.")
-                        .child(
-                            div().flex().w_full().child(
-                                div()
-                                    .debug_selector(|| "settings-create-pat-link".into())
-                                    .flex()
-                                    .flex_none()
-                                    .child(
-                                        Button::new(
-                                            "settings-create-pat",
-                                            "Create a Classic PAT on GitHub",
-                                        )
-                                        .variant(ButtonVariant::Link)
-                                        .on_click(move |_, _, cx| {
-                                            help_controller
-                                                .update(cx, |this, cx| this.open_pat_help(cx))
-                                        }),
-                                    ),
-                            ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("settings-cancel", if replacing {
-                            "Cancel replacement"
-                        } else {
-                            "Cancel"
-                        })
-                        .on_click(move |_, window, cx| cancel(window, cx)),
-                    )
-                    .child(submit_control(
-                        if busy {
-                            "Verifying…"
-                        } else if replacing {
-                            "Verify and replace"
-                        } else {
-                            "Verify and add"
-                        },
-                        has_value,
-                        busy,
-                        submit,
-                        cx,
-                    )),
-            );
-        // Exactly one separator between the saved-account list and its form.
-        body = body
-            .child(divider(|| "settings-form-rule".into(), cx))
-            .child(form);
-    } else {
-        body = body.children(status(cx));
+    // The operation message belongs to the open dialog. With no dialog it stays under the list,
+    // because an automatic read may already have failed before the user acted.
+    if mode.is_none() {
+        body = body.children(status_message(&binding, cx));
     }
     div()
         .id("settings-accounts-content")
@@ -574,6 +410,184 @@ pub(super) fn content(binding: Entity<SettingsBinding>, cx: &mut App) -> AnyElem
         .child(header)
         .child(body)
         .into_any_element()
+}
+
+/// The token dialog. It is an application modal: Ely's `Dialog` paints a full-window scrim, traps
+/// Tab, owns Escape and hands focus back. The saved-account list stays exactly where it was; no
+/// part of the token form is laid out inline.
+pub(super) fn dialog(binding: Entity<SettingsBinding>, cx: &mut App) -> Option<AnyElement> {
+    let mode = binding.read(cx).mode.clone()?;
+    let controller = binding.read(cx).controller.clone();
+    let snapshot = controller.read(cx).snapshot().clone();
+    let busy = controller.read(cx).busy();
+    let replacing = matches!(mode, FormMode::Replace(_));
+    let input = binding.read(cx).input.clone();
+    if input.read(cx).is_disabled() != busy {
+        input.update(cx, |input, cx| input.set_disabled(busy, cx));
+    }
+    let has_value = !input.read(cx).text().trim().is_empty();
+    let help = binding.read(cx).help;
+    let help_focus = binding.read(cx).help_focus.clone();
+    let help_binding = binding.clone();
+    let submit =
+        SettingsBinding::action(binding.clone(), |this, window, cx| this.submit(window, cx));
+    let help_controller = controller.clone();
+    let mut form = div()
+        .id("settings-pat-form")
+        .debug_selector(|| "settings-pat-form".into())
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .min_w_0()
+        .w_full();
+    if let FormMode::Replace(key) = &mode
+        && let Some(target) = snapshot
+            .accounts
+            .iter()
+            .find(|summary| &summary.identity.key == key)
+    {
+        form = form.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(identity(target, false, None, cx))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(cx.theme().colors.fg_muted)
+                        .child("Replacing this account only."),
+                ),
+        );
+    }
+    form = form
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(cx.theme().colors.fg_muted)
+                        .child("Classic personal access token"),
+                )
+                .child(
+                    div()
+                        .id("settings-token-field")
+                        .debug_selector(|| "settings-token-field".into())
+                        .w_full()
+                        .min_w_0()
+                        .child(PasswordInput::new(&input)),
+                )
+                .when_some(binding.read(cx).field_error, |form, error| {
+                    form.child(
+                        div()
+                            .debug_selector(|| "settings-field-error".into())
+                            .text_size(px(12.0))
+                            .text_color(cx.theme().colors.danger)
+                            .child(error),
+                    )
+                })
+                .children(status_message(&binding, cx)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(cx.theme().colors.fg_muted)
+                .child("Verified before it is saved. The token stays masked and is not written to logs."),
+        )
+        // A link is only as wide as its label, so it lines up with the form's left edge instead of
+        // being stretched and centred by a column layout.
+        .child(
+            div().flex().w_full().child(
+                div()
+                    .debug_selector(|| "settings-help-link".into())
+                    .flex()
+                    .flex_none()
+                    .child(
+                        Button::new("settings-help", "About Classic PAT and permissions")
+                            .variant(ButtonVariant::Link)
+                            .focus_handle(&help_focus)
+                            .on_click(move |_, _, cx| {
+                                help_binding.update(cx, |this, cx| {
+                                    this.help = !this.help;
+                                    cx.notify();
+                                })
+                            }),
+                    ),
+            ),
+        )
+        .when(help, |form| {
+            form.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_size(px(12.0))
+                    .text_color(cx.theme().colors.fg_muted)
+                    .child("Public repositories need no extra scope. Private repositories need repo, which also grants write access. Notifications and organization SSO may require additional authorization.")
+                    .child(
+                        div().flex().w_full().child(
+                            div()
+                                .debug_selector(|| "settings-create-pat-link".into())
+                                .flex()
+                                .flex_none()
+                                .child(
+                                    Button::new("settings-create-pat", "Create a Classic PAT on GitHub")
+                                        .variant(ButtonVariant::Link)
+                                        .on_click(move |_, _, cx| {
+                                            help_controller
+                                                .update(cx, |this, cx| this.open_pat_help(cx))
+                                        }),
+                                ),
+                        ),
+                    ),
+            )
+        });
+    let title = if replacing {
+        "Replace personal access token"
+    } else {
+        "Add account"
+    };
+    let cancel_label = if replacing {
+        "Cancel replacement"
+    } else {
+        "Cancel"
+    };
+    let submit_label = if busy {
+        "Verifying…"
+    } else if replacing {
+        "Verify and replace"
+    } else {
+        "Verify and add"
+    };
+    let submit_control = submit_control(submit_label, has_value, busy, submit, cx);
+    let on_close =
+        SettingsBinding::action(binding.clone(), |this, window, cx| this.close(window, cx));
+    Some(
+        Dialog::new("settings-account-dialog", title, move |window, cx| {
+            on_close(window, cx)
+        })
+        .focus_first(input.read(cx).focus_handle(cx))
+        .child(form)
+        .action(move |close| {
+            div()
+                .debug_selector(|| "settings-cancel".into())
+                .flex()
+                .flex_none()
+                .child(
+                    Button::new("settings-cancel", cancel_label)
+                        .on_click(move |_, window, cx| close(window, cx)),
+                )
+        })
+        .action(move |_| submit_control)
+        .into_any_element(),
+    )
 }
 
 /// The form's submit control. Only a pressable submit keeps the primary fill; a busy or not-yet-

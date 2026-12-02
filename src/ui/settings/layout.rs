@@ -29,7 +29,6 @@ pub(crate) struct SettingsView {
     pub category: Category,
     pub fixtures: usize,
     width: f32,
-    last_form: Option<super::binding::FormMode>,
     scroll: ScrollHandle,
     motion: Motion<ScrollHandle>,
     bars: Bars,
@@ -67,7 +66,6 @@ impl SettingsView {
             category: Category::Accounts,
             fixtures: 0,
             width: 0.0,
-            last_form: None,
             motion: Motion::new(scroll.clone()),
             scroll,
             bars: Bars::new(),
@@ -429,15 +427,6 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.binding.update(cx, |this, cx| this.settle(window, cx));
-        let form = self.binding.read(cx).mode.clone();
-        if self.last_form != form {
-            self.last_form = form.clone();
-            if form.is_some() {
-                let scroll = self.scroll.clone();
-                self.motion.cancel();
-                window.defer(cx, move |_, _| scroll.scroll_to_bottom());
-            }
-        }
         let width = if self.width > 0.0 {
             self.width
         } else {
@@ -459,6 +448,9 @@ impl Render for SettingsView {
                 )
                 .into_any_element(),
         };
+        // The token form is an application modal, not an inline expansion: it is raised over the
+        // page with a full-window scrim, so opening it never reflows or scrolls this content.
+        let dialog = accounts::dialog(self.binding.clone(), cx);
         let body = div()
             .w_full()
             .min_w_0()
@@ -567,6 +559,7 @@ impl Render for SettingsView {
                 Instant::now,
             ))
             .child(bar)
+            .children(dialog)
     }
 }
 

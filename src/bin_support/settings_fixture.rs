@@ -23,6 +23,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Normal,
+    Empty,
     Expired,
     Missing,
     Pending,
@@ -31,8 +32,9 @@ pub enum Scenario {
     Slow,
 }
 impl Scenario {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Normal,
+        Self::Empty,
         Self::Expired,
         Self::Missing,
         Self::Pending,
@@ -43,6 +45,7 @@ impl Scenario {
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
+            Self::Empty => "Empty (first account)",
             Self::Expired => "Expired",
             Self::Missing => "Missing credential",
             Self::Pending => "Restored",
@@ -141,29 +144,31 @@ impl Fixture {
         let config = AccountDatabaseConfig::at(directory.join("accounts.sqlite3"));
         let store = Arc::new(InMemoryCredentialStore::new());
         let mut saved = Directory::default();
-        for (id, login, display, token) in [
-            (1, "alex-demo", "Alex Morgan", "preview-alex"),
-            (2, "sam-demo", "Sam Lee", "preview-sam"),
-        ] {
-            let key = AccountKey::new(id, HostId::github());
-            let reference = CredentialRef::new(HostId::github(), id);
-            if scenario != Scenario::Missing || id != 1 {
-                store
-                    .save(&reference, &Pat::from_str(token))
-                    .expect("fixture credential");
+        if scenario != Scenario::Empty {
+            for (id, login, display, token) in [
+                (1, "alex-demo", "Alex Morgan", "preview-alex"),
+                (2, "sam-demo", "Sam Lee", "preview-sam"),
+            ] {
+                let key = AccountKey::new(id, HostId::github());
+                let reference = CredentialRef::new(HostId::github(), id);
+                if scenario != Scenario::Missing || id != 1 {
+                    store
+                        .save(&reference, &Pat::from_str(token))
+                        .expect("fixture credential");
+                }
+                saved.accounts.push(SavedAccount {
+                    identity: AccountIdentity {
+                        key,
+                        login: login.into(),
+                        display_name: Some(display.into()),
+                        avatar_url: None,
+                        html_url: None,
+                    },
+                    credential: reference,
+                });
             }
-            saved.accounts.push(SavedAccount {
-                identity: AccountIdentity {
-                    key,
-                    login: login.into(),
-                    display_name: Some(display.into()),
-                    avatar_url: None,
-                    html_url: None,
-                },
-                credential: reference,
-            });
+            saved.active = Some(AccountKey::new(1, HostId::github()));
         }
-        saved.active = Some(AccountKey::new(1, HostId::github()));
         let mut database = AccountDatabase::open(config.clone()).expect("fixture schema");
         database.commit(&saved, None, None).expect("fixture seed");
         database.close();
@@ -188,7 +193,7 @@ impl Fixture {
                 executor.clone(),
             ))
             .expect("fixture account service");
-        if scenario != Scenario::Pending {
+        if !matches!(scenario, Scenario::Pending | Scenario::Empty) {
             for id in 1..=2 {
                 let _ = host.block_on(accounts.revalidate(AccountKey::new(id, HostId::github())));
             }
