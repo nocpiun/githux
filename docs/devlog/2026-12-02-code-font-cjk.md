@@ -1,6 +1,6 @@
 # Code/Mono Font CJK Routing (Noto Sans SC via Bundled Githux UI)
 
-- Date: 2026-12-03
+- Date: 2026-12-02
 - Task: `code-font-cjk` (#15)
 - Branch: `fix/code-font-cjk`
 
