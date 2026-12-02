@@ -17,8 +17,9 @@
 - `selected_repository_keeps_sidebar_avatars_under_contributor_pressure` 扩展：正式 Shell 混合归属下每个 owner 组都有计数。
 - runner `3ab253ea-b022-4f6e-9824-943b882e0f42`：`cargo test --locked --bins --tests` 通过 1863 项、9 项忽略；`e02f445a` clippy（`--all-targets -D warnings`）、`77971acf` `cargo build --locked`、`e53e9453` fmt 与 `d4cb03f6` fmt --check 均通过。构建槽等待单独记录在各 runner 记录中。
 - 合并当前 `main`（`68f2e55`，含 #182 shell 几何）后在新基线上重跑：`9279f33c` tests 1885 项通过、9 项忽略；`ad066293` clippy、`386f4081` build、`b642d9b0` fmt 均通过。合并无冲突，`src/ui/mod.rs` 的冲突点只涉及 #182 的 island 边框颜色，与本改动无关。
+- 再同步 `main` `4a97966`（含 #184 的 fixture 修复）后的组合验证：`5e72fbf4` 定向运行分组标题、侧栏、固定项、侧栏头像及 `uncached_offline_and_online_recovery_work_without_masking_errors_as_absent_readme` 共 68 项全部通过；`d2c39886` `cargo test --locked --bins --tests` 1894 项通过、9 项忽略；`79f7e3f0` clippy、`4c443361` build、`ef551135` fmt 均通过。此前 #183 上的 CI 红项就是该 Profile fixture，在 #184 合入的基线上已不会复现。
 - 中间失败：首版断言直接量外层 `repo-owner-heading` 的左缘（含自身 `pl` 前的盒边），拿到 0px；改为量标签子节点 `repo-group-label-*`。fixture 原先未设置 `repositories.account`，会走匿名单组路径，已补上与 `sync_accounts` 相同的账户作用域。
 
 ## 后续
 
-原生 Windows 窗口观感（分组标题 inset、计数宽度、滚动中的标题与行关系）待集成 `main` 后由负责人验收；本轮没有新的原生截图证据。
+原生 Windows 窗口观感（分组标题 inset、计数宽度、滚动中的标题与行关系）待集成 `main` 后由负责人验收；本轮没有新的原生截图证据。集成后完整 Windows 全量测试由协调者统一负责。
