@@ -1,9 +1,8 @@
-use super::{Failure, FailureKind, RepositoryPage, Request};
+mod assets;
+
+use super::{DefaultRelease, Failure, FailureKind, RepositoryPage, Request};
 use crate::content::PreparedBody;
-use crate::domain::repository::RepositoryLocator;
-use crate::domain::repository_extras::{
-    ExtrasCompleteness, ExtrasIncompleteReason, Release, ReleaseAsset,
-};
+use crate::domain::repository_extras::{ExtrasCompleteness, ExtrasIncompleteReason, Release};
 use crate::ui::{
     badge::Badge,
     compact_status,
@@ -14,8 +13,10 @@ use crate::ui::{
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
 };
 use ely_core::{
+    buttons::IconButton,
     data_display::Tone,
-    theme::{ActiveTheme, Radius, TextSize},
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
     typography::Ellipsis,
 };
 use gpui::{
@@ -155,14 +156,18 @@ impl RepositoryPage {
                 Some(self.release_back(id, window, cx)),
                 self.render_release_detail(id, window, cx),
             ),
-            None => (None, self.render_release_list(cx)),
+            None => (None, self.render_release_list(window, cx)),
         };
+        let continuation = self
+            .automatic_release_page()
+            .map(|page| continuation_probe(page, self.releases.list_viewport.handle.clone(), cx));
         let now = self.now_ms();
         let detail = selection.is_some();
         let viewport = self
             .release_viewport(detail)
             .render(content, detail, now, window, cx);
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -170,10 +175,25 @@ impl RepositoryPage {
             .w_full()
             .children(back)
             .child(viewport)
+            .children(continuation)
             .into_any_element()
     }
 
-    fn render_release_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn automatic_release_page(&self) -> Option<u32> {
+        let state = &self.releases;
+        if self.tab != RepositoryTab::Releases
+            || state.selection.is_some()
+            || state.busy()
+            || state.awaiting_repository
+            || state.list_error.is_some()
+            || state.continuation_error.is_some()
+        {
+            return None;
+        }
+        state.list.as_ref()?.value.next
+    }
+
+    fn render_release_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut content = column().debug_selector(|| "repository-releases".into());
         if let Some(error) = &self.releases.list_error {
             content = content.child(self.release_failure(error, Request::List(1), cx));
@@ -202,6 +222,7 @@ impl RepositoryPage {
                 cx,
             ));
         }
+        let latest = self.live_latest(cx);
         match &list.value.completeness {
             ExtrasCompleteness::Partial { reasons } => {
                 let message = if reasons
@@ -226,6 +247,7 @@ impl RepositoryPage {
             ExtrasCompleteness::Complete
                 if list.value.releases.is_empty()
                     && list.value.next.is_none()
+                    && latest.is_none()
                     && self.releases.list_error.is_none() =>
             {
                 content = content.child(status_text(
@@ -240,103 +262,197 @@ impl RepositoryPage {
             }
             ExtrasCompleteness::Complete => {}
         }
-        let latest = list
-            .cached
-            .is_none()
-            .then(|| self.verified_latest(cx))
-            .flatten();
-        let colors = cx.theme().colors.clone();
-        let radius = cx.theme().radius(Radius::Sm);
-        for release in &list.value.releases {
-            let id = release.id;
-            let focus = self
+        let featured = match &self.releases.default_release {
+            DefaultRelease::Featured { id, expanded, .. } if latest == Some(*id) => self
                 .releases
-                .row_focus
-                .entry(id)
-                .or_insert_with(|| cx.focus_handle())
-                .clone();
-            let selector: SharedString = format!("release-row-{id}").into();
-            let title = title(release).to_string();
-            let tag = release.tag_name.clone();
-            let show_latest = latest == Some(id);
-            let key_focus = focus.clone();
-            let pointer_focus = focus.clone();
-            content = content.child(
+                .featured_release(*id)
+                .map(|(release, cached)| (release.clone(), cached.map(str::to_owned), *expanded)),
+            _ => None,
+        };
+        let featured_id = featured.as_ref().map(|(release, _, _)| release.id);
+        if let Some((release, cached, expanded)) = featured {
+            let id = release.id;
+            let toggle_label = if expanded {
+                "Collapse release"
+            } else {
+                "Expand release"
+            };
+            let disclosure = div()
+                .debug_selector(|| "release-latest-toggle".into())
+                .flex_none()
+                .child(
+                    IconButton::new(
+                        "release-latest-toggle",
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                    )
+                    .size(ControlSize::Sm)
+                    .tooltip(toggle_label)
+                    .on_click(
+                        cx.listener(move |page, _, _, cx| page.toggle_featured_release(id, cx)),
+                    ),
+                );
+            let header =
                 div()
-                    .id(selector.clone())
-                    .debug_selector(move || selector.to_string())
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("Open release {tag}"))
-                    .tab_index(0)
-                    .track_focus(&focus)
-                    .w_full()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .px_3()
                     .py_2()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .hover(move |style| style.bg(colors.hover))
-                    .focus_visible(move |style| style.border_color(colors.focus))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        window.focus(&pointer_focus, cx)
-                    })
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        page.open_release(id, false, Some(focus.clone()), cx)
-                    }))
-                    .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
-                        if activation_key(event) {
-                            cx.stop_propagation();
-                            page.open_release(id, false, Some(key_focus.clone()), cx);
-                        }
-                    }))
+                    .child(disclosure)
                     .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(Ellipsis::new(title)),
+                        self.release_row(&release, cached.is_none(), cx)
+                            .border_color(gpui::transparent_black()),
                     )
-                    .child(metadata(release, show_latest, cx)),
+                    .children(cached.map(|age| {
+                        compact_status::cached("release-featured-cached", Some(age), cx)
+                    }));
+            let mut card = release_card(cx)
+                .id("release-featured")
+                .debug_selector(|| "release-featured".into())
+                .child(header);
+            if expanded {
+                card = card.child(
+                    div()
+                        .min_w_0()
+                        .px_3()
+                        .pb_3()
+                        .child(self.render_release_contents(&release, window, cx)),
+                );
+            }
+            content = content.child(card);
+        } else if let DefaultRelease::Featured {
+            id,
+            detail: Some(Err(error)),
+            ..
+        } = &self.releases.default_release
+            && latest == Some(*id)
+        {
+            content = content.child(self.release_failure(error, Request::Featured(*id), cx));
+        }
+        let Some(list) = &self.releases.list else {
+            return content.into_any_element();
+        };
+        // Clone Arc handles before rendering rows, which installs their focus handles.
+        let rows = list
+            .value
+            .releases
+            .iter()
+            .filter(|release| featured_id != Some(release.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        for release in rows {
+            content = content.child(
+                self.release_row(&release, latest == Some(release.id), cx)
+                    .px_3()
+                    .py_2(),
             );
         }
-        if let Some(page) = list.value.next {
-            let mut footer = div()
-                .min_h(px(28.0))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2();
-            if self.releases.busy() || self.releases.awaiting_repository {
-                footer = footer.child(loading(cx));
-            } else if let Some(error) = &self.releases.continuation_error {
+        if let Some(page) = self.releases.list.as_ref().and_then(|list| list.value.next) {
+            let footer = if let Some(error) = &self.releases.continuation_error {
                 let message = if error.kind == FailureKind::Offline {
                     "The next page is unavailable offline."
                 } else {
                     &error.message
                 };
-                footer = footer.child(status_text(
-                    "releases-continuation-error",
-                    message.to_string(),
-                    cx,
-                ));
-                if error.kind == FailureKind::Retryable {
-                    footer = footer.child(retry(Request::List(page), cx));
-                }
-            } else if self.releases.list_error.is_none() {
-                footer = footer.child(read_command(
-                    Request::List(page),
-                    "releases-load-more",
-                    "Load more releases",
-                    cx,
-                ));
-            }
-            content = content.child(footer);
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(status_text(
+                            "releases-continuation-error",
+                            message.to_string(),
+                            cx,
+                        ))
+                        .children(
+                            (error.kind == FailureKind::Retryable && !self.releases.busy())
+                                .then(|| retry(Request::List(page), cx)),
+                        )
+                        .into_any_element(),
+                )
+            } else if matches!(self.releases.work, Some((Request::List(next), _)) if next == page) {
+                Some(loading(cx))
+            } else {
+                None
+            };
+            content = content.child(div().min_h(px(28.0)).children(footer));
         }
         content.into_any_element()
+    }
+
+    fn toggle_featured_release(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.tab == RepositoryTab::Releases
+            && self.releases.selection.is_none()
+            && self.live_latest(cx) == Some(id)
+            && let DefaultRelease::Featured {
+                id: current,
+                expanded,
+                ..
+            } = &mut self.releases.default_release
+            && *current == id
+        {
+            *expanded = !*expanded;
+            if !*expanded && let Some((_, reader)) = &self.releases.reader {
+                reader.update(cx, |reader, cx| reader.cancel_interactions(cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn release_row(
+        &mut self,
+        release: &Release,
+        latest: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = release.id;
+        let focus = self
+            .releases
+            .row_focus
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        let pointer_focus = focus.clone();
+        let key_focus = focus.clone();
+        let selector: SharedString = format!("release-row-{id}").into();
+        let colors = cx.theme().colors.clone();
+        release_card(cx)
+            .id(selector.clone())
+            .debug_selector(move || selector.to_string())
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open release {}", release.tag_name))
+            .tab_index(0)
+            .track_focus(&focus)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .hover(move |style| style.bg(colors.hover))
+            .focus_visible(move |style| style.border_color(colors.focus))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&pointer_focus, cx)
+            })
+            .on_click(cx.listener(move |page, _, _, cx| {
+                page.open_release(id, false, Some(focus.clone()), cx)
+            }))
+            .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
+                if activation_key(event) {
+                    cx.stop_propagation();
+                    page.open_release(id, false, Some(key_focus.clone()), cx);
+                }
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(Ellipsis::new(title(release).to_string())),
+            )
+            .child(metadata(release, latest, cx))
     }
 
     fn release_back(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -364,7 +480,9 @@ impl RepositoryPage {
             });
         }
         column()
+            .debug_selector(|| "release-back-row".into())
             .flex_none()
+            .justify_center()
             .py_2()
             .child(back_button(focus, cx))
             .into_any_element()
@@ -416,36 +534,35 @@ impl RepositoryPage {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title(&unit).to_string()),
             )
-            .child(metadata(&unit, verified, cx));
-        if let Some(reader) = self.release_reader(&unit, window, cx) {
-            content = content.child(
-                div()
-                    .debug_selector(|| "release-notes".into())
-                    .min_w_0()
-                    .w_full()
-                    .child(reader),
-            );
-        } else {
-            content = content.child(status_text("release-no-notes", "No release notes", cx));
-        }
-        let rows = unit
-            .assets()
-            .map(|asset| self.asset_row(asset, unit.id, cx))
-            .collect::<Vec<_>>();
-        if !rows.is_empty() {
-            content = content.child(
-                div()
-                    .debug_selector(|| "release-assets".into())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .min_w_0()
-                    .pt_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Assets"))
-                    .children(rows),
-            );
-        }
+            .child(metadata(&unit, verified, cx))
+            .child(self.render_release_contents(&unit, window, cx));
         content.into_any_element()
+    }
+
+    fn render_release_contents(
+        &mut self,
+        release: &Arc<Release>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let notes = if let Some(reader) = self.release_reader(release, window, cx) {
+            div()
+                .debug_selector(|| "release-notes".into())
+                .min_w_0()
+                .w_full()
+                .child(reader)
+                .into_any_element()
+        } else {
+            status_text("release-no-notes", "No release notes", cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_3()
+            .child(notes)
+            .children(self.release_assets(release, cx))
+            .into_any_element()
     }
 
     fn release_failure(
@@ -472,106 +589,23 @@ impl RepositoryPage {
             .into_any_element()
     }
 
-    fn verified_latest(&self, cx: &Context<Self>) -> Option<u64> {
-        // Use the independently verified GitHub selection. Retained or failed
-        // observations never add a current badge to the reading surface.
-        self.overview()?.read(cx).verified_latest_summary_id()
-    }
-
-    fn asset_row(
-        &self,
-        asset: ReleaseAsset<'_>,
-        release_id: u64,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let asset_id = asset.id;
-        let colors = cx.theme().colors.clone();
-        let selector = format!("release-asset-{asset_id}");
-        let owner = cx.weak_entity();
-        let name = asset.name.to_string();
-        let enabled = self
-            .details
-            .as_ref()
-            .is_some_and(|details| asset_url(&asset, details.identity.locator()).is_some());
-        let asset_name = if enabled {
-            render_text_link(
-                selector.clone(),
-                selector,
-                name.clone(),
-                format!("Open asset {name} in browser"),
-                colors.link,
-                colors.link,
-                FontWeight::NORMAL,
-                Rc::new(move |window, cx| {
-                    let _ = owner.update(cx, |page, cx| {
-                        page.open_release_asset(release_id, asset_id, window, cx)
-                    });
-                }),
-                cx,
-            )
-        } else {
-            div()
-                .debug_selector(move || selector.clone())
-                .child(name)
-                .into_any_element()
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .border_t_1()
-            .border_color(colors.border)
-            .py_2()
-            .min_w_0()
-            .child(div().min_w_0().child(asset_name))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(colors.fg_muted)
-                    .child(format!("{} B", asset.size)),
-            )
-            .children((!enabled).then(|| {
-                div()
-                    .flex_none()
-                    .text_color(colors.fg_subtle)
-                    .child("Unavailable")
-            }))
-            .into_any_element()
-    }
-
-    fn open_release_asset(
-        &mut self,
-        release_id: u64,
-        asset_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn visible_release(&self, cx: &Context<Self>) -> Option<&Arc<Release>> {
         if self.tab != RepositoryTab::Releases || !self.can_refresh() || !self.cache_allowed() {
-            return;
+            return None;
         }
-        let Some((release, _)) = self
-            .releases
-            .selected_release()
-            .filter(|(release, _)| release.id == release_id)
-        else {
-            return;
-        };
-        let Some(locator) = self
-            .details
-            .as_ref()
-            .map(|details| details.identity.locator())
-        else {
-            return;
-        };
-        let url = release
-            .assets()
-            .find(|asset| asset.id == asset_id)
-            .and_then(|asset| asset_url(&asset, locator));
-        if let Some(url) = url {
-            self.emit(PageAction::OpenExternal(url), window, cx);
+        if self.releases.selection.is_some() {
+            return self.releases.selected_release().map(|(release, _)| release);
         }
+        let DefaultRelease::Featured {
+            id, expanded: true, ..
+        } = &self.releases.default_release
+        else {
+            return None;
+        };
+        (self.live_latest(cx) == Some(*id))
+            .then(|| self.releases.featured_release(*id))
+            .flatten()
+            .map(|(release, _)| release)
     }
 
     fn release_reader(
@@ -618,9 +652,9 @@ impl RepositoryPage {
                                 .as_ref()
                                 .is_some_and(|(shown, reader)| {
                                     reader.entity_id() == reader_id
-                                        && page.releases.selected_release().is_some_and(
-                                            |(selected, _)| same_notes(shown, selected),
-                                        )
+                                        && page
+                                            .visible_release(cx)
+                                            .is_some_and(|visible| same_notes(shown, visible))
                                 });
                         if page.tab == RepositoryTab::Releases
                             && page.can_refresh()
@@ -639,6 +673,35 @@ impl RepositoryPage {
         self.releases.reader = Some((release.clone(), reader.clone()));
         Some(reader)
     }
+}
+
+fn release_card(cx: &Context<RepositoryPage>) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(cx.theme().radius(Radius::Sm))
+        .border_1()
+        .border_color(cx.theme().colors.border)
+}
+
+fn continuation_probe(page: u32, handle: ScrollHandle, cx: &Context<RepositoryPage>) -> AnyElement {
+    let owner = cx.weak_entity();
+    let measured = handle.clone();
+    scroll::on_viewport_end(
+        move |bottom| at_list_end(&measured) && measured.bounds().bottom() <= bottom + px(0.5),
+        move |_, cx| {
+            let _ = owner.update(cx, |view, cx| {
+                if view.automatic_release_page() == Some(page) && at_list_end(&handle) {
+                    view.request_releases(Request::List(page), false, false, cx);
+                }
+            });
+        },
+    )
+    .into_any_element()
+}
+
+fn at_list_end(handle: &ScrollHandle) -> bool {
+    handle.bounds().size.height > px(0.0) && handle.offset().y + handle.max_offset().y <= px(0.5)
 }
 
 fn column() -> gpui::Div {
@@ -666,9 +729,15 @@ fn back_button(focus: FocusHandle, cx: &mut Context<RepositoryPage>) -> AnyEleme
         .id("release-back")
         .debug_selector(|| "release-back".into())
         .role(gpui::Role::Button)
+        .aria_label("Back to Releases")
         .tab_index(0)
         .track_focus(&focus)
         .self_start()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(28.0))
+        .px_1()
         .cursor_pointer()
         .text_color(colors.link)
         .rounded(cx.theme().radius(Radius::Sm))
@@ -676,7 +745,27 @@ fn back_button(focus: FocusHandle, cx: &mut Context<RepositoryPage>) -> AnyEleme
         .border_color(gpui::transparent_black())
         .focus_visible(move |style| style.border_color(colors.focus))
         .hover(|style| style.underline())
-        .child("← Back to Releases")
+        .child(
+            div()
+                .debug_selector(|| "release-back-arrow".into())
+                .flex_none()
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::ArrowLeft)
+                        .size(IconSize::Sm)
+                        .color(colors.link),
+                ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "release-back-label".into())
+                .line_height(px(20.0))
+                .whitespace_nowrap()
+                .child("Back to Releases"),
+        )
         .on_click(cx.listener(|page, _, window, cx| page.back_to_releases(window, cx)))
         .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
             if activation_key(event) {
@@ -704,26 +793,13 @@ fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
 }
 
 fn retry(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
-    read_command(request, "releases-retry", "Retry", cx)
-}
-
-fn read_command(
-    request: Request,
-    selector: &'static str,
-    label: &'static str,
-    cx: &Context<RepositoryPage>,
-) -> AnyElement {
     let owner = cx.weak_entity();
     let link = cx.theme().colors.link;
     render_text_link(
-        selector,
-        selector,
-        label,
-        if label == "Retry" {
-            "Retry reading releases"
-        } else {
-            label
-        },
+        "releases-retry",
+        "releases-retry",
+        "Retry",
+        "Retry reading releases",
         link,
         link,
         FontWeight::NORMAL,
@@ -848,30 +924,4 @@ fn web_url(raw: &str) -> Option<reqwest::Url> {
         && url.username().is_empty()
         && url.password().is_none())
     .then_some(url)
-}
-
-fn asset_url(asset: &ReleaseAsset<'_>, locator: &RepositoryLocator) -> Option<String> {
-    if asset.state != "uploaded" {
-        return None;
-    }
-    let url = web_url(asset.browser_download_url?)?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("github.com")
-        || url.port().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
-    let mut path = url.path_segments()?;
-    if !path.next()?.eq_ignore_ascii_case(locator.owner())
-        || !path.next()?.eq_ignore_ascii_case(locator.name())
-        || path.next()? != "releases"
-        || path.next()? != "download"
-        || path.next()?.is_empty()
-        || path.next()?.is_empty()
-    {
-        return None;
-    }
-    Some(url.to_string())
 }

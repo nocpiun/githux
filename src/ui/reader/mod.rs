@@ -775,19 +775,6 @@ fn status_panel(icon: IconName, title: &str, detail: Option<String>, cx: &App) -
         .into_any_element()
 }
 
-fn human_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    let bytes = bytes as f64;
-    if bytes >= MIB {
-        format!("{:.1} MiB", bytes / MIB)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes / KIB)
-    } else {
-        format!("{} bytes", bytes as u64)
-    }
-}
-
 impl ReaderView {
     /// Starts a new picture generation: old pictures, old failures, queued
     /// requests and in-flight loads all belong to the previous document.
@@ -1096,8 +1083,8 @@ impl Render for ReaderView {
                 "This file is too large to show.",
                 Some(format!(
                     "{} exceeds the {} read limit.",
-                    human_size(*size),
-                    human_size(*limit as u64)
+                    crate::content::human_size(*size),
+                    crate::content::human_size(*limit as u64)
                 )),
                 cx,
             ),
