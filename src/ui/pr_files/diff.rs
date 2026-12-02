@@ -545,11 +545,9 @@ impl FilesView {
                     .whitespace_nowrap()
             });
         if !code {
-            let body = div()
-                .px_3()
-                .min_w_0()
-                .text_color(accent)
-                .child(super::visible_text(&row.text));
+            let body = div().px_3().min_w_0().text_color(accent).child(
+                crate::ui::script_runs::styled_code(super::visible_text(&row.text), []),
+            );
             return base
                 .child(self.observe_width(index, metrics, px(24.), body, cx))
                 .into_any_element();

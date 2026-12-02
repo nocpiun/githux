@@ -436,7 +436,7 @@ impl ProfileView {
                             .font_family(cx.theme().mono_family.clone())
                             .text_size(cx.theme().text_size(TextSize::Xs))
                             .text_color(cx.theme().colors.fg_muted)
-                            .child(identity)
+                            .child(crate::ui::script_runs::styled_code(identity, []))
                     }))
                     .children(readme_badges)
                     .into_any_element(),
