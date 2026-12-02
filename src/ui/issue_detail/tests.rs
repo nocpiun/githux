@@ -890,7 +890,14 @@ fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut Test
     );
 
     let (view, cx) = harness.mount(locator.clone(), cx);
-    harness.settle(cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        view.read_with(cx, |view, _| {
+            view.controller
+                .status_capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.can_edit())
+        }) && cx.debug_bounds("issue-detail-state").is_some()
+    });
 
     // Seed an open repository-issues cache entry so we can verify invalidation on status write.
     let repo_keys = crate::data::page_cache::repository_issues::repository_issues_first_page_keys(
@@ -951,7 +958,11 @@ fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut Test
         .debug_bounds("issue-detail-status-option-in-progress")
         .expect("in-progress option");
     cx.simulate_click(in_progress.center(), gpui::Modifiers::none());
-    harness.settle(cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        view.read_with(cx, |view, _| {
+            !view.controller.status_mutation_busy && !view.status_menu_open
+        })
+    });
 
     view.read_with(cx, |view, _| {
         let issue = view.controller.issue.as_ref().expect("issue");
