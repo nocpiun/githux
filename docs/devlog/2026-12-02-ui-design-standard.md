@@ -1,23 +1,20 @@
 # 提炼 Githux 中文 UI 设计规范
 
 - 日期：2026-12-02；任务 ID：`ui-design-standard`；执行者：基层 Agent（`magpie` / `macmini/agy-tools/gemini-4-neon`）。
-- PR 链接：创建 Draft PR 后记录于 GitHub PR 与本地私有交付状态（不为补写自身 PR 链接制造未检查提交）。
-- 目标与状态：**待负责人审阅（Draft + `pending`）**——以当前 `main`（`d47fc32`）正式 Githux Windows 应用为样本，提炼可供后续设计、实现与评审使用的中文 UI 设计规范，独立交付 Draft PR 等待负责人亲自 review，全程不合并、不移除 `pending`。
+- PR 链接：[PR #186](https://github.com/nocpiun/githux/pull/186)（Draft + `pending`，Milestone #1）。
+- 目标与状态：**待负责人审阅（Draft + `pending`）**——以正式 Githux Windows 应用（同步至 `main@3931e4a`）为样本提炼中文 UI 设计规范，独立交付 Draft PR 等待负责人亲自审阅批准，全程不合并、不移除 `pending`。
 
 ## 改动与决定
 
 - 新增 [`docs/ui-design.md`](../ui-design.md)，全文按「**已实现事实** / **负责人刚确认方向** / **待审规则**」三档标注，避免把提案或未落齐方向冒充已验收事实，也避免伪造未核实的像素或色值：
   - **规范定位、冲突处理与语汇转译（§0）**：明确新需求与已批准规范冲突时的三步上交流程（冲突条款、理由证据、可选方案，负责人最新指令优先）；将 GitHub 网页常见元素转译为 Githux 桌面原生语汇。
-  - **共享控件单一权属总表（§1）**：盘点 24 个核心 UI 共享模块与禁止复制约束，从源头约束跨页风格分叉（对应 L017）。
-  - **窗口与外壳、层级与投影、间距与光学对齐、双主题与语义色、字体与代码 CJK 回退、控件/Tab 交互态、列表/分组与数据呈现、分页与续读、导航与返回、异步/缓存/错误、图标/头像/动效、键盘/IME/多 DPI/紧凑宽度（§2–§13）**：全部基于当前源码常量、theme tokens、现有文档与 LESSONS 证据编写，逐节列出可按路径复查的正例与反例。
-  - **纳入负责人近期六项反馈与最新分页澄清**：
-    1. 同类 underline tabs 不涂 hover 底色（正例 `src/ui/content_tabs.rs:137`、`src/ui/settings/layout.rs:213`；现存反例 `src/ui/profile/render.rs:447`）；
-    2. PR 列表去冗余状态（正例仓库 Issues `StateMetadata::IssueType`；现存反例 `src/ui/repository/pulls/view.rs:416` 等仍传 `StateMetadata::Label`）；
-    3. 分页按场景二选一（连续阅读/动态流用**滚底追加**，需跨页定位/技术边界如仓库和全局 Issue/PR、`Files changed` 保留**页码分页**，不采用手动 `Load more` 混合模式，并明确滚底追加不是重载已读内容）；
-    4. 远期日期用 `months / years`（核实 `src/ui/relative_time.rs` 当前仅算到 `day`，明确升级为相对月/年并保留精确时间戳 tooltip）；
-    5. 附件按 1024 进制单位展示（核实 `src/ui/repository/releases/view.rs:533` 当前直接输出 `{} B`，按 OPanel 2.2.12 实测 `61,464,560 bytes → 58.6 MB` 确认 1024 进制 `B/KB/MB/GB`）；
-    6. Releases 的 `latest` 默认展开（核实 `src/ui/repository/releases/view.rs` 当前全折叠，列无正式 latest 边界与展开形态待拍板）。
-  - **精炼结构与待审清单（§14）**：消除与主题文档重复的长段落，提供核心规则、正反例与导航索引，文末仅保留 5 项尚未拍板的开放细则（不把已定意见列回待裁决）。
+  - **共享控件单一权属总表（§1）**：盘点 23 个核心 UI 共享模块与禁止复制约束，从源头约束跨页风格分叉（对应 L017）。
+  - **窗口与外壳、层级与投影、间距与光学对齐、双主题与语义色、字体与代码 CJK 回退、控件/Tab 交互态、列表/分组与数据呈现、分页与续读、导航与返回、异步/缓存/错误、图标/头像/动效、键盘/IME/多 DPI/紧凑宽度（§2–§13）**：基于源码常量、theme tokens、现有文档与 LESSONS 证据编写，统一改用稳定共享模块/页面路径（并将收口前的历史写法明确标为旧基线反例）。
+  - **最终事实同步（同步 `main@3931e4a` 与在途产品 PR）**：
+    - 已合入 `main` 升级为【已实现事实】：#188（`src/ui/relative_time.rs` 30 天进月、上限 11、365 天进年与紧凑缓存格式）、#190（Profile Repositories / Notifications / Command Palette 远端六类搜索触底续读）、#191（Commit History 日分组卡片与 `ListState::splice` 触底续读）。
+    - 已选定方向（在途 PR，不再列回待裁决）：#187（Issue/PR 评论活动流触底续读）、#189（Releases 仅对权威 `latestRelease` 默认就地展开、无权威 Latest 不冒认首条、1024 进制附件单位与前 10 项+全部源码归档本地展开/收起、列表触底续读）、#192（Profile Tabs 收口至共享 `src/ui/content_tabs.rs` 去 hover 底色、仓库 PR 行通过 `StateMetadata::Omitted` 去冗余状态）。
+    - 保留页码分页：仓库与全局 Issues/PR 列表（`src/ui/work_list_pager.rs`）与 `PR Files changed`（`src/ui/pr_files/`），明确无普通手动 `Load more` 混合模式，触底续读不是重载已读内容。
+  - **两层审阅边界（§14）**：区分「已实际落地的产品交互选择」与「负责人批准整份规范」，不再把已选定交互列回待裁决。
 - 在 [`docs/README.md`](../README.md) 阅读路径与根目录 [`AGENTS.md`](../../AGENTS.md) 加入简短入口引用，明确标注为 Draft / 待负责人审阅。
 
 ## 验证
