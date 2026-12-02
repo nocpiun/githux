@@ -157,10 +157,15 @@ impl Element for RoundedClip {
         }
         // The erasers covered the part of the ring inside those squares; repaint the border
         // with the same outer radius so the island keeps one continuous 1px outline.
+        //
+        // Use a zero-alpha copy of `border_color` (never `transparent_black`) as the quad's
+        // background: GPUI 0.3.10's quad fragment shader linearly interpolates RGBA from
+        // `background_color` to `border_color` across the inner anti-aliased edge, so a black
+        // zero-alpha background darkens light-theme rounded corner pixels into a visible seam.
         window.paint_quad(gpui::quad(
             bounds,
             self.radius,
-            gpui::transparent_black(),
+            self.border_color.opacity(0.0),
             self.border,
             self.border_color,
             gpui::BorderStyle::Solid,
@@ -263,5 +268,72 @@ mod tests {
         assert!(corner_slivers(flat, px(ISLAND_RADIUS)).is_empty());
         let empty = Bounds::new(point(px(0.0), px(0.0)), size(Pixels::ZERO, Pixels::ZERO));
         assert!(corner_slivers(empty, px(ISLAND_RADIUS)).is_empty());
+    }
+
+    /// The repainted rounded border quad must use a zero-alpha copy of `border_color` (never
+    /// `transparent_black`) as its background so GPUI's straight-alpha `lerp(bg, border, t)`
+    /// does not pull anti-aliased light-theme corner pixels toward black.
+    #[gpui::test]
+    fn rounded_island_border_quad_uses_border_rgb_at_zero_alpha(cx: &mut gpui::TestAppContext) {
+        use ely_core::theme::Palette;
+        use gpui::{Context, Render, Styled, div, prelude::*};
+
+        struct Probe {
+            outside: Hsla,
+            surface: Hsla,
+            border: Hsla,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let frame = div()
+                    .size_full()
+                    .rounded(px(ISLAND_RADIUS))
+                    .border_1()
+                    .border_color(self.surface)
+                    .bg(self.surface);
+                rounded_island(frame.into_any_element(), self.outside, self.border)
+            }
+        }
+
+        for palette in [Palette::light(false), Palette::dark(false)] {
+            let outside = palette.bg;
+            let surface = palette.surface;
+            let border = palette.border;
+            let (_view, cx) = cx.add_window_view(|_, _| Probe {
+                outside,
+                surface,
+                border,
+            });
+            cx.run_until_parked();
+            for scale in [1.0_f32, 1.25, 1.5] {
+                cx.simulate_scale_factor_change(scale);
+                cx.run_until_parked();
+                let quads = cx.update(|window, _| window.painted_quads());
+                let border_quads = quads
+                    .iter()
+                    .filter(|quad| quad.border_color == border && quad.border_widths.top.0 > 0.0)
+                    .collect::<Vec<_>>();
+                // GPUI splits a single transparent-interior border quad into 4 edge strips
+                // (`Window::paint_quad`). If `frame` also painted `border_color(border)`, there
+                // would be 5 quads; if two border rings were painted, there would be 8.
+                assert_eq!(
+                    border_quads.len(),
+                    4,
+                    "island border must be painted as one single border-only quad (4 split strips) at {scale}x"
+                );
+                for quad in &border_quads {
+                    assert_eq!(
+                        quad.background,
+                        Background::from(border.opacity(0.0)),
+                        "transparent border quad background must match border RGB at zero alpha ({scale}x)"
+                    );
+                    assert_ne!(
+                        quad.background,
+                        Background::from(gpui::transparent_black()),
+                        "transparent_black darkens light-theme rounded corner anti-aliasing ({scale}x)"
+                    );
+                }
+            }
+        }
     }
 }
