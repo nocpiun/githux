@@ -39,6 +39,8 @@ pub mod repository;
 pub mod repository_overview;
 #[path = "../ui/repository_pulls.rs"]
 pub mod repository_pulls;
+#[path = "../ui/script_runs.rs"]
+pub(crate) mod script_runs;
 #[path = "../ui/scroll/mod.rs"]
 pub mod scroll;
 #[path = "../ui/tab_underline.rs"]

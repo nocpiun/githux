@@ -1,7 +1,7 @@
 use super::{FilesView, append_visible_char};
 use ely_core::theme::ActiveTheme;
 use gpui::{
-    Context, CursorStyle, HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent, StyledText,
+    Context, CursorStyle, HighlightStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
     combine_highlights, div, prelude::*,
 };
 use std::{ops::Range, rc::Rc};
@@ -94,14 +94,15 @@ impl FilesView {
         } else {
             styles
         };
-        let text = StyledText::new(display.text.clone()).with_highlights(styles.into_iter().map(
-            |(range, style)| {
+        let text = crate::ui::script_runs::styled_code(
+            display.text.clone(),
+            styles.into_iter().map(|(range, style)| {
                 (
                     display.display_index(range.start)..display.display_index(range.end),
                     style,
                 )
-            },
-        ));
+            }),
+        );
         let press_layout = text.layout().clone();
         let drag_layout = text.layout().clone();
         let press_text = display.clone();
