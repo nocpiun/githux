@@ -283,16 +283,14 @@ impl State {
     }
 
     fn featured_release(&self, id: u64) -> Option<(&Arc<Release>, Option<&str>)> {
-        let (release, cached) =
-            self.release_in_list(id)
-                .or_else(|| match &self.default_release {
-                    DefaultRelease::Featured {
-                        id: featured,
-                        detail: Some(Ok(detail)),
-                        ..
-                    } if *featured == id => Some((&detail.value, detail.cached.as_deref())),
-                    _ => None,
-                })?;
+        let (release, cached) = self.release_in_list(id).or(match &self.default_release {
+            DefaultRelease::Featured {
+                id: featured,
+                detail: Some(Ok(detail)),
+                ..
+            } if *featured == id => Some((&detail.value, detail.cached.as_deref())),
+            _ => None,
+        })?;
         (!release.draft && !release.prerelease).then_some((release, cached))
     }
 

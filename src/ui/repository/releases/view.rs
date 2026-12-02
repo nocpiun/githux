@@ -684,26 +684,19 @@ fn release_card(cx: &Context<RepositoryPage>) -> gpui::Div {
         .border_color(cx.theme().colors.border)
 }
 
-// The probe follows the native scroll element in prepaint, when the entire
-// non-virtual list has been measured and the offset has been clamped.
 fn continuation_probe(page: u32, handle: ScrollHandle, cx: &Context<RepositoryPage>) -> AnyElement {
     let owner = cx.weak_entity();
-    gpui::canvas(
-        move |_, window, cx| {
-            if at_list_end(&handle) {
-                window.defer(cx, move |_, cx| {
-                    let _ = owner.update(cx, |view, cx| {
-                        if view.automatic_release_page() == Some(page) && at_list_end(&handle) {
-                            view.request_releases(Request::List(page), false, false, cx);
-                        }
-                    });
-                });
-            }
+    let measured = handle.clone();
+    scroll::on_viewport_end(
+        move |bottom| at_list_end(&measured) && measured.bounds().bottom() <= bottom + px(0.5),
+        move |_, cx| {
+            let _ = owner.update(cx, |view, cx| {
+                if view.automatic_release_page() == Some(page) && at_list_end(&handle) {
+                    view.request_releases(Request::List(page), false, false, cx);
+                }
+            });
         },
-        |_, _, _, _| {},
     )
-    .absolute()
-    .size_0()
     .into_any_element()
 }
 
