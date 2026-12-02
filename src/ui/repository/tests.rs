@@ -13,7 +13,7 @@
 //! acceptance items recorded in the task devlog.
 
 #[path = "extras_tests.rs"]
-mod extras_tests;
+pub(super) mod extras_tests;
 #[path = "header_tests.rs"]
 mod header_tests;
 #[path = "offline_tests.rs"]

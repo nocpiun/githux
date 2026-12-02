@@ -48,7 +48,18 @@ PR #180 的首轮 CI 在旧基线上有一项失败：`app::pages::profile::test
 | `cargo test --locked --example settings settings::` | `a309d781` | 25 passed, 0 failed |
 | `cargo test --locked --bins --tests` | `66c0d846` | 1883 passed, 0 failed, 9 ignored |
 
-旧 CI 的 Profile 失败在当前 main 组合上未复现，未修改任何 Profile 或生产代码。新的 head 仍需按工作流重新触发 current-head CI/review。
+旧 CI 的 Profile 失败在当前 main 组合上未复现，未修改任何 Profile 或生产代码。
+
+main 继续前进时按同一规则重验实际组合，而不是把旧 head 的通过结果当成新基线：
+
+| main 基线 | 检查 | run | 结果 |
+| --- | --- | --- | --- |
+| `68f2e55`（#182 shell geometry） | `cargo test --locked --bins --tests` | `84c0e054` | 1887 passed, 0 failed, 9 ignored |
+| `68f2e55` | `cargo fmt --all -- --check` | `5481f292` | exit 0 |
+| `6b384cd`（#178 releases browser） | `cargo test --locked --bins --tests` | `3a917128` | 1893 passed, 0 failed, 9 ignored |
+| `6b384cd` | `cargo test --locked --example settings settings::` | `23e55ba6` | 25 passed, 0 failed |
+
+main 快速前进期间，等待器分别因 base_changed 返回；每次都在合并当前 ref 后重跑上述组合，并重新请求 current-head 审查。合并只使用最终 waiter 返回的 current-base `checks_ready`，不使用旧 head 的 clean 或旧基线的合成 CI。
 
 ## 未覆盖与边界
 
