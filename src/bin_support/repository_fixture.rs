@@ -1475,30 +1475,51 @@ impl FixtureTransport {
         {
             return self.mismatch(url);
         }
-        let release = serde_json::json!({
+        let mut release = serde_json::json!({
             "id": 501, "tag_name": if scene == Scene::OverviewLong { "v1.0.0-ledger-preview-with-a-long-version-label" } else { "v1.0.0" },
             "name":"Ledger 1.0", "body":if scene == Scene::OverviewLong { "# Ledger release\n\n".to_string() + &"A paragraph about the updated ledger.\n\n".repeat(45) } else { "# Ledger release\n\n**Updated** the ledger.".to_string() }, "draft":false, "prerelease":false,
             "assets":[
-                {"id":801,"name":"ledger.zip","state":"uploaded","size":4096,"browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/ledger.zip")},
-                {"id":802,"name":"unavailable.txt","state":"uploaded","size":12,"browser_download_url":"file:///private.txt"}
+                {"id":801,"name":"ledger.zip","state":"uploaded","size":61_464_560,"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","download_count":7,"created_at":"2026-11-29T08:56:09Z","updated_at":"2026-11-29T08:56:14Z","browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/ledger.zip")},
+                {"id":802,"name":"unavailable.txt","state":"uploaded","size":12,"browser_download_url":"file:///private.txt"},
+                {"id":803,"name":"legacy-ledger-export.tar.gz","browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/ledger-transaction-export.tar.gz")},
+                {"id":804,"name":"ledger-transaction-export-with-a-compatibility-bundle-for-older-installations-and-testing.tar.gz","state":"uploaded","size":1_610_612_736,"download_count":27,"created_at":"2026-11-29T08:55:09Z","digest":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/compatibility-bundle.tar.gz")}
             ],
+            "zipball_url":format!("https://api.github.com/repos/{OWNER}/{NAME}/zipball/v1.0.0"),
+            "tarball_url":format!("https://api.github.com/repos/{OWNER}/{NAME}/tarball/v1.0.0"),
             "html_url":format!("https://github.com/{OWNER}/{NAME}/releases/tag/v1.0.0"),
             "created_at":"2026-10-20T10:00:00Z", "published_at":"2026-10-20T10:00:00Z"
         });
+        if scene == Scene::OverviewLong {
+            release["assets"].as_array_mut().unwrap().extend((805..840).map(|id| serde_json::json!({
+                "id": id, "name": format!("ledger-{id}.zip"), "size": 4096, "state": "uploaded",
+                "browser_download_url": format!("https://github.com/{OWNER}/{NAME}/releases/download/v1.0.0/ledger-{id}.zip")
+            })));
+        }
         let body = match resource {
             "/releases/latest" if matches!(scene, Scene::LatestUnavailable | Scene::OverviewZero) => return json_response(404,"{}"),
             "/releases/latest" | "/releases/501" => release,
             "/releases" if scene == Scene::OverviewZero => serde_json::json!([]),
             "/releases" if browser && continuation => serde_json::json!([
+                {"id":511,"tag_name":"v0.511","draft":false,"prerelease":false},
                 {"id":601,"tag_name":"v0.9-preview","name":"Preview","body":null,"draft":false,"prerelease":true,"published_at":"2026-10-10T10:00:00Z"},
                 {"id":602,"tag_name":"v2.0-draft","name":null,"draft":true,"prerelease":false,"published_at":null}
             ]),
-            "/releases" if browser && matches!(scene, Scene::LatestUnavailable | Scene::OverviewPartial) => serde_json::json!([
+            "/releases" if browser && scene == Scene::LatestUnavailable => serde_json::json!([
+                {"id":502,"tag_name":"v0.8","draft":false,"prerelease":false},
+                {"id":601,"tag_name":"v0.9-preview","name":"Preview","draft":false,"prerelease":true},
+                {"id":602,"tag_name":"v2.0-draft","draft":true,"prerelease":false}
+            ]),
+            "/releases" if browser && scene == Scene::OverviewPartial => serde_json::json!([
                 {"id":601,"tag_name":"v0.9-preview","name":"Preview","body":null,"draft":false,"prerelease":true,"published_at":"2026-10-10T10:00:00Z"}
             ]),
             "/releases" if browser && scene == Scene::OverviewLong => {
-                let older = (510..519).map(|id| serde_json::json!({"id":id,"tag_name":format!("v0.{id}"),"draft":false,"prerelease":false}));
-                serde_json::Value::Array(std::iter::once(release).chain(older).collect())
+                let first = serde_json::json!({
+                    "id":510,"tag_name":"v0.510","draft":false,"prerelease":false,
+                    "assets":[{"id":910,"name":"ledger-archive.zip","size":512,"state":"uploaded",
+                        "browser_download_url":format!("https://github.com/{OWNER}/{NAME}/releases/download/v0.510/ledger-archive.zip")}]
+                });
+                let older = (511..519).map(|id| serde_json::json!({"id":id,"tag_name":format!("v0.{id}"),"draft":false,"prerelease":false}));
+                serde_json::Value::Array([first, release].into_iter().chain(older).collect())
             }
             "/releases" => serde_json::json!([release]),
             "/contributors" => serde_json::Value::Array((0..if scene == Scene::OverviewZero {0} else if scene == Scene::OverviewLong {35} else {4})

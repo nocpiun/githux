@@ -35,6 +35,7 @@ fn list_limits() -> RepositoryExtrasLimits {
 enum Request {
     List(u32),
     Detail(u64),
+    Featured(u64),
 }
 
 struct Observation<T> {
@@ -201,8 +202,21 @@ struct Selection {
     return_focus: Option<FocusHandle>,
 }
 
+#[derive(Default)]
+enum DefaultRelease {
+    #[default]
+    Pending,
+    Skipped,
+    Featured {
+        id: u64,
+        expanded: bool,
+        detail: Option<Result<Observation<Arc<Release>>, Failure>>,
+    },
+}
+
 enum ResultValue {
     List(Result<Observation<Listing>, Failure>),
+    ListPreview(Observation<Listing>),
     Detail(Result<Observation<Arc<Release>>, Failure>),
 }
 
@@ -226,6 +240,8 @@ pub(super) struct State {
     list_error: Option<Failure>,
     continuation_error: Option<Failure>,
     selection: Option<Selection>,
+    default_release: DefaultRelease,
+    expanded_assets: std::collections::HashSet<u64>,
     detail: Option<Observation<Arc<Release>>>,
     detail_error: Option<Failure>,
     reader: Option<(Arc<Release>, gpui::Entity<crate::ui::reader::ReaderView>)>,
@@ -263,6 +279,21 @@ impl State {
             .iter()
             .find(|release| release.id == id)?;
         Some((release, list.cached.as_deref()))
+    }
+
+    fn featured_release(&self, id: u64) -> Option<&Arc<Release>> {
+        let release = self
+            .release_in_list(id)
+            .map(|(release, _)| release)
+            .or_else(|| match &self.default_release {
+                DefaultRelease::Featured {
+                    id: featured,
+                    detail: Some(Ok(detail)),
+                    ..
+                } if *featured == id && detail.cached.is_none() => Some(&detail.value),
+                _ => None,
+            })?;
+        (!release.draft && !release.prerelease).then_some(release)
     }
 
     fn cancel_read(&mut self) {
@@ -339,6 +370,13 @@ impl RepositoryPage {
         if !self.can_refresh() || !self.cache_allowed() {
             return;
         }
+        if let Request::Featured(id) = request
+            && (self.tab != RepositoryTab::Releases
+                || self.releases.selection.is_some()
+                || self.live_latest(cx) != Some(id))
+        {
+            return;
+        }
         let Some(repository) = self
             .details
             .as_ref()
@@ -383,6 +421,7 @@ impl RepositoryPage {
             self.releases.authorization = self.current_authorization(repository.id());
         }
         let state = &mut self.releases;
+        let preview = matches!(request, Request::List(1)) && !offline && state.list.is_none();
         state.cancel_read();
         state.requested = true;
         match request {
@@ -392,6 +431,17 @@ impl RepositoryPage {
             }
             Request::List(_) => state.continuation_error = None,
             Request::Detail(_) => state.detail_error = None,
+            Request::Featured(id) => {
+                if let DefaultRelease::Featured {
+                    id: current,
+                    detail,
+                    ..
+                } = &mut state.default_release
+                    && *current == id
+                {
+                    *detail = None;
+                }
+            }
         }
         let work = Work::new();
         let cancel = work.token();
@@ -403,6 +453,27 @@ impl RepositoryPage {
             .executor
             .handle()
             .spawn(async move {
+                if preview
+                    && let Some(cached) = &cached
+                    && let Ok(value) = read_list(
+                        &session,
+                        Some(cached),
+                        &repository,
+                        1,
+                        None,
+                        true,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    inbox.lock().expect("release inbox").push(Reply {
+                        serial,
+                        context: context.clone(),
+                        repository: repository.clone(),
+                        preliminary: true,
+                        result: ResultValue::ListPreview(value),
+                    });
+                }
                 let result = match request {
                     Request::List(page) => ResultValue::List(
                         read_list(
@@ -416,7 +487,7 @@ impl RepositoryPage {
                         )
                         .await,
                     ),
-                    Request::Detail(id) => ResultValue::Detail(
+                    Request::Detail(id) | Request::Featured(id) => ResultValue::Detail(
                         read_detail(&session, cached.as_ref(), &repository, id, offline, cancel)
                             .await,
                     ),
@@ -437,6 +508,11 @@ impl RepositoryPage {
                 Request::List(1) => state.list_error = Some(error),
                 Request::List(_) => state.continuation_error = Some(error),
                 Request::Detail(_) => state.detail_error = Some(error),
+                Request::Featured(_) => {
+                    if let DefaultRelease::Featured { detail, .. } = &mut state.default_release {
+                        *detail = Some(Err(error));
+                    }
+                }
             }
         }
         cx.notify();
@@ -456,10 +532,18 @@ impl RepositoryPage {
             {
                 continue;
             }
+            if let ResultValue::ListPreview(value) = reply.result {
+                if self.releases.list.is_none() {
+                    self.releases.list = Some(value);
+                    cx.notify();
+                }
+                continue;
+            }
             let Some((request, _)) = self.releases.work.take() else {
                 continue;
             };
             match reply.result {
+                ResultValue::ListPreview(_) => unreachable!(),
                 ResultValue::List(result) if matches!(request, Request::List(page) if page > 1) => {
                     self.apply_release_continuation(result);
                     self.ensure_release_detail(cx);
@@ -480,8 +564,13 @@ impl RepositoryPage {
                     match result {
                         Ok(value) => {
                             self.releases.continuation_error = None;
+                            let featured_id = match self.releases.default_release {
+                                DefaultRelease::Featured { id, .. } => Some(id),
+                                _ => None,
+                            };
                             self.releases.row_focus.retain(|id, _| {
-                                value.value.releases.iter().any(|release| release.id == *id)
+                                featured_id == Some(*id)
+                                    || value.value.releases.iter().any(|release| release.id == *id)
                             });
                             self.releases.list = Some(value);
                         }
@@ -493,6 +582,7 @@ impl RepositoryPage {
                             }
                             if error.kind == FailureKind::Denied {
                                 self.releases.detail = None;
+                                self.releases.default_release = DefaultRelease::Skipped;
                             }
                             self.releases.list_error = Some(error);
                         }
@@ -508,6 +598,16 @@ impl RepositoryPage {
                     }
                     self.ensure_release_detail(cx);
                 }
+                ResultValue::Detail(result) if matches!(request, Request::Featured(_)) => {
+                    if self.releases.list_viewport.handle.offset().y < gpui::px(-1.0) {
+                        // A late lookup must not insert content above the reader's position.
+                        self.releases.default_release = DefaultRelease::Skipped;
+                    } else if let DefaultRelease::Featured { detail, .. } =
+                        &mut self.releases.default_release
+                    {
+                        *detail = Some(result);
+                    }
+                }
                 ResultValue::Detail(result) => match result {
                     Ok(value) => self.releases.detail = Some(value),
                     Err(error) => {
@@ -518,10 +618,62 @@ impl RepositoryPage {
                     }
                 },
             }
-            if self.releases.selected_release().is_none() {
+            if self.releases.selected_release().is_none()
+                && !matches!(
+                    self.releases.default_release,
+                    DefaultRelease::Featured { expanded: true, .. }
+                )
+            {
                 self.releases.reader = None;
             }
             cx.notify();
+        }
+        self.ensure_inline_latest(cx);
+    }
+
+    fn verified_latest(&self, cx: &Context<Self>) -> Option<u64> {
+        self.repository_binding()?;
+        self.overview()?.read(cx).verified_latest_summary_id()
+    }
+
+    fn live_latest(&self, cx: &Context<Self>) -> Option<u64> {
+        let list = self.releases.list.as_ref()?;
+        if list.cached.is_some() || self.release_offline() {
+            return None;
+        }
+        self.verified_latest(cx)
+    }
+
+    fn ensure_inline_latest(&mut self, cx: &mut Context<Self>) {
+        if self.tab != RepositoryTab::Releases
+            || self.releases.selection.is_some()
+            || self.releases.busy()
+            || self.releases.awaiting_repository
+            || !self.can_refresh()
+            || !self.cache_allowed()
+        {
+            return;
+        }
+        let Some(latest) = self.live_latest(cx) else {
+            return;
+        };
+        if matches!(self.releases.default_release, DefaultRelease::Pending) {
+            if self.releases.list_viewport.handle.offset().y < gpui::px(-1.0) {
+                self.releases.default_release = DefaultRelease::Skipped;
+                return;
+            }
+            self.releases.default_release = DefaultRelease::Featured {
+                id: latest,
+                expanded: true,
+                detail: None,
+            };
+            cx.notify();
+        }
+        if matches!(&self.releases.default_release,
+            DefaultRelease::Featured { id, expanded: true, detail: None } if *id == latest)
+            && self.releases.release_in_list(latest).is_none()
+        {
+            self.request_releases(Request::Featured(latest), false, false, cx);
         }
     }
 
@@ -539,6 +691,7 @@ impl RepositoryPage {
             Err(error) if error.kind == FailureKind::Denied => {
                 self.releases.list = None;
                 self.releases.detail = None;
+                self.releases.default_release = DefaultRelease::Skipped;
                 self.releases.list_error = Some(error);
             }
             Err(error) => self.releases.continuation_error = Some(error),
@@ -558,6 +711,11 @@ impl RepositoryPage {
         }
         if let Some(selection) = &self.releases.selection
             && self.releases.release_in_list(selection.id).is_none()
+            && !self
+                .releases
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.cached.is_none())
         {
             self.request_releases(Request::Detail(selection.id), false, false, cx);
         }
@@ -577,13 +735,12 @@ impl RepositoryPage {
         if !self.can_refresh() || !self.cache_allowed() {
             return;
         }
+        let featured = (self.live_latest(cx) == Some(id))
+            .then(|| self.releases.featured_release(id).cloned())
+            .flatten();
         if !summary
             && (self.tab != RepositoryTab::Releases
-                || !self
-                    .releases
-                    .list
-                    .as_ref()
-                    .is_some_and(|list| list.value.releases.iter().any(|release| release.id == id)))
+                || self.releases.release_in_list(id).is_none() && featured.is_none())
         {
             return;
         }
@@ -596,12 +753,25 @@ impl RepositoryPage {
             self.select_tab(RepositoryTab::Releases, cx);
             return;
         }
-        if matches!(self.releases.work, Some((Request::Detail(_), _))) {
+        if matches!(self.releases.default_release, DefaultRelease::Pending)
+            || matches!(self.releases.work, Some((Request::Featured(_), _)))
+        {
+            self.releases.default_release = DefaultRelease::Skipped;
+        }
+        if matches!(
+            self.releases.work,
+            Some((Request::Detail(_) | Request::Featured(_), _))
+        ) {
             self.releases.cancel_read();
         }
         self.releases.list_viewport.cancel();
         self.releases.detail_viewport = view::Viewport::default();
-        self.releases.detail = None;
+        self.releases.detail = featured
+            .filter(|_| self.releases.release_in_list(id).is_none())
+            .map(|value| Observation {
+                value,
+                cached: None,
+            });
         self.releases.detail_error = None;
         self.releases.reader = None;
         self.releases.selection = Some(Selection { id, return_focus });
@@ -625,9 +795,11 @@ impl RepositoryPage {
                 .position(|tab| *tab == RepositoryTab::Releases)
                 .unwrap()]
             .clone();
-            let origin = selection
-                .return_focus
-                .filter(|_| self.releases.release_in_list(selection.id).is_some());
+            let origin = selection.return_focus.filter(|_| {
+                self.releases.release_in_list(selection.id).is_some()
+                    || self.live_latest(cx) == Some(selection.id)
+                        && self.releases.featured_release(selection.id).is_some()
+            });
             window.focus(&origin.unwrap_or(tab), cx);
         }
         cx.notify();
