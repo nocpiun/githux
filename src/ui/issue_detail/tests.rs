@@ -1089,7 +1089,7 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
                 "state": "open",
                 "state_reason": null,
                 "user": { "id": 10, "login": "octocat", "avatar_url": null },
-                "body": "Body",
+                "body": "Scrollable issue description.\n\n".repeat(32),
                 "comments": 0,
                 "labels": [],
                 "created_at": "2024-01-01T10:00:00Z",
@@ -1183,11 +1183,23 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
     cx.run_until_parked();
     assert!(cx.debug_bounds("issue-detail-duplicate-form").is_some());
 
-    // Self-duplicate must be rejected locally without sending any mutation.
-    view.update(cx, |view, cx| {
-        let input = view.duplicate_prompt.as_ref().unwrap().input.clone();
-        input.update(cx, |field, cx| field.set_text("#42", cx));
+    // Home and End move the caret in the duplicate target while a scroll range exists.
+    let input = view.read_with(cx, |view, _| {
+        assert!(view.scroll.max_offset().y > px(0.0));
+        view.duplicate_prompt.as_ref().unwrap().input.clone()
     });
+    input.update(cx, |field, cx| field.set_text("#4", cx));
+    cx.update(|window, cx| assert!(input.read(cx).focus_handle(cx).is_focused(window)));
+    let offset = view.read_with(cx, |view, _| view.scroll.offset());
+    cx.simulate_keystrokes("home end");
+    cx.simulate_input("2");
+    assert_eq!(
+        input.read_with(cx, |field, _| field.text().to_string()),
+        "#42"
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.scroll.offset()), offset);
+
+    // Self-duplicate must be rejected locally without sending any mutation.
     cx.run_until_parked();
     let submit = cx
         .debug_bounds("issue-detail-duplicate-submit")

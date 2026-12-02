@@ -849,7 +849,7 @@ impl Render for ConversationView {
             .child(bar)
             .child(lease)
             .on_key_down(cx.listener(|view, event, window, cx| {
-                handle_scroll_key(event, &view.focus, &view.scroll, &view.motion, window, cx);
+                handle_scroll_key(event, &view.scroll, &view.motion, window, cx);
             }))
             .on_hover(cx.listener(|view, hovered, _, cx| {
                 if view.bars.hover(

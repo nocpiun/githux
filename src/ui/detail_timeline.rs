@@ -12,9 +12,9 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, Axis, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, Modifiers, ParentElement, Pixels, Rems, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, font, prelude::*, px, rems,
+    AnyElement, App, Axis, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    Modifiers, ParentElement, Pixels, Rems, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, font, prelude::*, px, rems,
 };
 
 use crate::app::{avatar::AvatarKey, pages::PageAvatars};
@@ -64,13 +64,12 @@ pub(super) fn continue_at_end(
 
 pub(super) fn handle_scroll_key(
     event: &KeyDownEvent,
-    focus: &FocusHandle,
     scroll: &ScrollHandle,
     motion: &Motion<ScrollHandle>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !focus.is_focused(window) || event.keystroke.modifiers != Modifiers::none() {
+    if event.keystroke.modifiers != Modifiers::none() {
         return;
     }
     let offset = scroll.offset().y;

@@ -10,8 +10,9 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
-    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div, prelude::*, px,
+    AnyElement, Context, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    Modifiers, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::*, px,
 };
 
 use crate::domain::error::GitHubError;
@@ -188,7 +189,16 @@ impl IssueDetailView {
             .child(bar)
             .child(lease)
             .on_key_down(cx.listener(|view, event, window, cx| {
-                handle_scroll_key(event, &view.focus, &view.scroll, &view.motion, window, cx);
+                let editing_duplicate = view.duplicate_prompt.as_ref().is_some_and(|prompt| {
+                    prompt
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                });
+                if !editing_duplicate {
+                    handle_scroll_key(event, &view.scroll, &view.motion, window, cx);
+                }
             }))
             .on_hover(cx.listener(|view, hovered, _, cx| {
                 if view.bars.hover(

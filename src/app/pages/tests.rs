@@ -1978,16 +1978,19 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
         cx.opened_url().as_deref(),
         Some("https://github.com/alice/demo/blob/HEAD/docs/design.md#decisions")
     );
-    // Let the focused reading viewport reach the bottom through its keyboard handler.
+    // Clicking the description focuses its Markdown. Scrolling keys still reach the viewport.
     let conversation = shell
         .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
         .unwrap();
+    let paragraph = cx.debug_bounds("markdown-paragraph-1").unwrap();
+    cx.simulate_click(paragraph.center(), gpui::Modifiers::none());
     cx.update(|window, cx| {
-        window.focus(
-            &gpui::Focusable::focus_handle(conversation.read(cx), cx),
-            cx,
-        );
+        let viewport_focus = gpui::Focusable::focus_handle(conversation.read(cx), cx);
+        assert!(viewport_focus.contains_focused(window, cx));
+        assert!(!viewport_focus.is_focused(window));
     });
+    cx.simulate_keystrokes("down");
+    assert!(conversation.read_with(cx, |view, _| view.scroll_offset().y) < gpui::px(0.0));
     transport
         .pr_append_status
         .store(503, std::sync::atomic::Ordering::Relaxed);
@@ -3011,8 +3014,17 @@ fn cold_start_async_account_restore_opens_visible_issue_detail_once_paginates_re
     wait_for_bounds(cx, "issue-detail-body");
     wait_for_bounds(cx, "issue-comment-301");
 
-    // Switch away while the reopened detail is loading page two.
-    scroll_detail(cx, "issue-detail-viewport", -10_000.0);
+    // Focus the reopened Issue's Markdown, start the next page, then switch targets.
+    let body = view.read_with(cx, |shell, cx| {
+        shell
+            .issue_detail_for_test(cx)
+            .unwrap()
+            .read(cx)
+            .body_first_block_bounds(cx)
+            .unwrap()
+    });
+    cx.simulate_click(body.center(), gpui::Modifiers::none());
+    cx.simulate_keystrokes("end");
     wait_for_bounds(cx, "compact-loading-Loading more activity");
 
     // 5. Missing (404) and permission denied (403) render distinct error states in Shell.
