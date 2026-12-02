@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{CacheError, Result};
@@ -21,14 +21,14 @@ impl CacheScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ObjectKind {
     Commit,
     Tree,
     Blob,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 enum Identity {
     Mutable { resource: String, request: String },
     Fixed { kind: ObjectKind, sha: String },
@@ -36,7 +36,7 @@ enum Identity {
 
 /// A repository is mandatory for private bytes. Account aggregates must use a
 /// separate private scope and explicitly revalidate that scope after auth changes.
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CacheKey {
     pub(super) repository: Option<u64>,
     pub(super) private: bool,
@@ -120,6 +120,10 @@ impl CacheKey {
     }
     pub(super) fn encoded(&self) -> Result<String> {
         serde_json::to_string(self).map_err(|_| CacheError::InvalidInput)
+    }
+    pub(super) fn is_repository_resource(&self, repository: u64, resources: &[&str]) -> bool {
+        self.repository == Some(repository)
+            && matches!(&self.identity, Identity::Mutable { resource, .. } if resources.contains(&resource.as_str()))
     }
     pub(super) fn repository_key(&self) -> String {
         repository_key(self.repository)

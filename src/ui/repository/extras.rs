@@ -166,6 +166,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_releases(preliminary, cx);
         // The page can be painted twice for one generation now: first from the persisted snapshot,
         // then from the network. Re-creating the overview for the same repository and generation
         // would throw away the cached release/contributor/language values that are already on
@@ -676,7 +677,12 @@ impl RepositoryPage {
                     _ => false,
                 };
                 if valid {
-                    self.emit(PageAction::Overview(action), window, cx);
+                    match action {
+                        OverviewAction::OpenRelease { release_id, .. } => {
+                            self.open_summary_release(release_id, cx);
+                        }
+                        action => self.emit(PageAction::Overview(action), window, cx),
+                    }
                 }
             }
         }

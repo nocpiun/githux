@@ -331,6 +331,84 @@ impl CachedPageReadSession {
         )
         .await
     }
+    /// Read or replay one release page tied to its first-page generation.
+    pub async fn release_page(
+        &self,
+        mode: PageReadMode,
+        repository: &RepositoryIdentity,
+        page: u32,
+        limits: &RepositoryExtrasLimits,
+        collection: Option<CollectionGeneration>,
+        cancel: CancellationToken,
+    ) -> Result<
+        Scoped<PageValue<crate::domain::repository_extras::ReleasePage>>,
+        PageCacheError<RepositoryExtrasError>,
+    > {
+        let continuation = (page > 1)
+            .then_some(collection)
+            .flatten()
+            .map(CollectionGeneration::suffix);
+        let parameters = serde_json::json!([
+            format!("{repository:?}"),
+            limits.per_page,
+            limits.max_response_bytes,
+            page,
+            continuation
+        ]);
+        let request_cancel = cancel.clone();
+        self.read(
+            mode,
+            Some(repository.id()),
+            "repository-release-page",
+            parameters,
+            cancel,
+            |session| async move {
+                session
+                    .release_page(repository, page, limits, request_cancel)
+                    .await
+            },
+            |value| {
+                partial(
+                    value.completeness == ExtrasCompleteness::Complete,
+                    "Release page incomplete",
+                )
+            },
+            collection,
+        )
+        .await
+    }
+
+    /// Cache a specific release separately from its bounded list observation.
+    pub async fn release(
+        &self,
+        mode: PageReadMode,
+        repository: &RepositoryIdentity,
+        id: u64,
+        limits: &RepositoryExtrasLimits,
+        cancel: CancellationToken,
+    ) -> Result<
+        Scoped<PageValue<crate::domain::repository_extras::Release>>,
+        PageCacheError<RepositoryExtrasError>,
+    > {
+        let parameters = serde_json::json!([format!("{repository:?}"), id, format!("{limits:?}")]);
+        let request_cancel = cancel.clone();
+        self.read(
+            mode,
+            Some(repository.id()),
+            "repository-release-detail",
+            parameters,
+            cancel,
+            |session| async move {
+                session
+                    .release(repository, id, limits, request_cancel)
+                    .await
+            },
+            |_| CacheCompleteness::Complete,
+            None,
+        )
+        .await
+    }
+
     /// Bounded metadata-only release summary. Its own snapshot key keeps a
     /// full-body release failure from discarding the count/latest observation,
     /// and lets an offline replay answer the overview from that same summary.

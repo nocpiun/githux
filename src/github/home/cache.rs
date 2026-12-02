@@ -138,6 +138,31 @@ impl PageTransport {
     pub fn no_store(&self) -> bool {
         self.no_store.load(std::sync::atomic::Ordering::Acquire)
     }
+    /// A refused release read supersedes earlier readable snapshots of that resource.
+    pub fn release_access_limited(&self) -> bool {
+        use crate::domain::error::GitHubError;
+        self.exchanges.lock().unwrap().iter().any(|exchange| {
+            let Some(response) = &exchange.response else {
+                return false;
+            };
+            match response.status {
+                403 => matches!(
+                    crate::github::error::classify_status(&HttpResponse {
+                        status: response.status,
+                        headers: response.headers.clone(),
+                        body: String::new(),
+                    }),
+                    Some(GitHubError::Forbidden | GitHubError::SsoRequired { .. })
+                ),
+                404 => true,
+                200 => response.headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("x-github-sso")
+                        && crate::github::headers::parse_sso_header(Some(value)).is_some()
+                }),
+                _ => false,
+            }
+        })
+    }
     async fn run(
         &self,
         request: HttpRequest,

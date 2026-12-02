@@ -260,10 +260,6 @@ pub fn repository_page(
                     cx,
                 );
             }
-            PageAction::Overview(crate::ui::repository_overview::OverviewAction::OpenRelease {
-                html_url: Some(url),
-                ..
-            }) => navigation(PageNavigation::External(url), window, cx),
             PageAction::OpenWorkItemAuthor { context, login } => {
                 if repositories.is_current(&context) {
                     navigation(

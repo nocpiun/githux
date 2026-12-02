@@ -47,6 +47,7 @@ mod navigation;
 mod page_tabs;
 mod pulls;
 mod refresh;
+mod releases;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -178,7 +179,7 @@ pub enum PageAction {
     ForkRequested {
         binding: crate::ui::repository_overview::OverviewBinding,
     },
-    /// Validated repository-scoped release or contributor navigation.
+    /// Validated repository-scoped contributor navigation.
     Overview(crate::ui::repository_overview::OverviewAction),
     /// Open a numbered issue using the verified repository and account.
     OpenIssue {
@@ -496,6 +497,7 @@ impl Role {
 pub struct RepositoryPage {
     services: RepositoryPageServices,
     extras: extras::Extras,
+    releases: releases::State,
     locator: RepositoryLocator,
     generation: u64,
     session: Option<RepositorySession>,
@@ -616,6 +618,7 @@ impl RepositoryPage {
         let mut page = Self {
             services,
             extras: extras::Extras::default(),
+            releases: releases::State::default(),
             locator,
             generation: 0,
             session: None,
@@ -844,6 +847,7 @@ impl RepositoryPage {
     /// invalidation and does not force a network re-read on reactivation.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         self.suspend_pulls();
+        self.releases.cancel_interactions(cx);
         self.issues.cancel_seek();
         self.cancel_scroll(cx);
         self.cancel_reader_interactions(cx);
@@ -940,6 +944,7 @@ impl RepositoryPage {
     pub fn is_refreshing(&self) -> bool {
         self.work.as_ref().is_some_and(Work::has_in_flight)
             || self.extras.has_in_flight()
+            || self.releases.busy()
             || self.issues.busy()
             || self.pulls.busy()
             || self.history.busy()
@@ -977,6 +982,7 @@ impl RepositoryPage {
         self.request_pulls(true, cx);
         self.stop_star();
         self.extras.cancel_reads();
+        self.invalidate_release_refresh();
         if let Some(view) = &self.extras.view {
             view.update(cx, |view, cx| view.clear_refresh_failures(cx));
         }
@@ -1071,7 +1077,9 @@ impl RepositoryPage {
         self.issues.cancel_scroll();
         self.issues.cancel_seek();
         self.pulls.cancel_scroll();
+        self.releases.cancel_interactions(cx);
         self.tab = tab;
+        self.enter_releases(cx);
         self.sync_issues(cx);
         self.sync_pulls(cx);
         if tab != RepositoryTab::Code {
@@ -1666,6 +1674,7 @@ impl RepositoryPage {
         self.branches_loading = false;
         self.snapshot_preliminary = false;
         self.interrupt_overview_refresh(cx);
+        self.resume_interrupted_release_refresh(cx);
         self.work = Some(Work::new());
         self.pending_content = None;
         self.selection_request = self.selection_request.wrapping_add(1);
@@ -1749,6 +1758,7 @@ impl RepositoryPage {
         // overview keeps its own token; it is checked here too because the page
         // renders its release/contributor/language states.
         self.extras.authorization_current()
+            && self.releases.current()
             && self.issues.current()
             && self.pulls.current()
             && self.history.current()
@@ -1772,6 +1782,7 @@ impl RepositoryPage {
         self.issues.clear();
         self.pulls.clear();
         self.history.clear();
+        self.releases.clear();
         self.commit_overview = Default::default();
         self.cache_failures = [false; 3];
         self.displayed_authorizations = Default::default();
@@ -1894,6 +1905,7 @@ impl RepositoryPage {
         }
         self.drain_commit_summary(cx);
         self.drain_overview(cx);
+        self.drain_releases(cx);
         self.drain_star(cx);
         self.drain_issues(cx);
         self.drain_pulls(cx);
@@ -2193,6 +2205,7 @@ impl RepositoryPage {
                 // No branch reply will arrive to release the manual-refresh loading gate.
                 self.cache_failures[0] = true;
                 self.branches_loading = false;
+                self.settle_releases_after_repository_error(&error);
                 self.settle_after_refresh_error(&error, cx);
                 self.error = Some(error);
             }
@@ -4250,6 +4263,7 @@ impl Drop for RepositoryPage {
         // discarded with this closed page rather than replayed on reopening.
         self.stop_star();
         self.alive.send_replace(false);
+        self.releases.clear();
         if let Some(work) = self.work.take() {
             work.source.cancel();
         }

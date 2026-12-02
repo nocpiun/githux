@@ -4,8 +4,7 @@
 //! then horizontal content tabs, then the Code area — and they are deliberately
 //! separate from the application-level workspace tab strip in `ui::tabs`.
 //!
-//! Code, Issues and Pull requests have their own content areas. The other tabs reuse the
-//! confirmed repository names and keep their content areas empty.
+//! Code, Issues, Pull requests and Releases have content areas. Settings keeps an empty area.
 
 /// One in-page content tab of a repository.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +60,6 @@ impl RepositoryTab {
 
     /// Whether this tab has a content view.
     pub fn has_content(self) -> bool {
-        matches!(self, Self::Code | Self::Issues | Self::PullRequests)
+        !matches!(self, Self::Settings)
     }
 }
