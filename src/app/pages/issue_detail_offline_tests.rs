@@ -11,8 +11,10 @@ struct IssueTransport {
     offline: AtomicBool,
     refreshed: AtomicBool,
     hold_body: AtomicBool,
+    hold_timeline: AtomicBool,
     page_three_attempts: AtomicUsize,
     release: Semaphore,
+    release_timeline: Semaphore,
 }
 
 impl IssueTransport {
@@ -22,8 +24,10 @@ impl IssueTransport {
             offline: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
             hold_body: AtomicBool::new(false),
+            hold_timeline: AtomicBool::new(false),
             page_three_attempts: AtomicUsize::new(0),
             release: Semaphore::new(0),
+            release_timeline: Semaphore::new(0),
         }
     }
 }
@@ -67,6 +71,30 @@ impl Transport for IssueTransport {
                 return Err(TransportError::Network {
                     message: "synthetic offline".into(),
                 });
+            }
+            if url.ends_with("/graphql")
+                && request
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.contains("query IssueStatusMetadata"))
+            {
+                let status = serde_json::json!({ "id": "IS_todo", "name": "Todo", "category": { "key": "planned" } });
+                return Ok(json(
+                    200,
+                    serde_json::json!({"data":{"repository":{
+                        "planningStatuses": { "nodes": [status] },
+                        "issue": { "id": "I_issue_21", "number": 21, "status": status,
+                            "viewerCanSetStatus": true, "viewerCanClose": false, "viewerCanReopen": false }
+                    }}}),
+                ));
+            }
+            if url.contains("/demo/issues/21/timeline")
+                && self.hold_timeline.load(Ordering::Acquire)
+            {
+                tokio::select! {
+                    permit = self.release_timeline.acquire() => permit.unwrap().forget(),
+                    _ = cancel.clone().cancelled() => return Err(TransportError::Cancelled),
+                }
             }
             if self.refreshed.load(Ordering::Acquire) && url.contains("/demo/issues/21/timeline") {
                 assert!(url.ends_with("&page=1"));
@@ -185,6 +213,24 @@ fn assert_page_order(view: &mut VisualTestContext) {
     );
 }
 
+fn assert_activity_loader(view: &mut VisualTestContext, last: &'static str, loader: &'static str) {
+    wait_for_bounds(view, loader);
+    let spinner = view.debug_bounds(loader).unwrap();
+    let last = view.debug_bounds(last).unwrap();
+    assert!(
+        spinner.top() > last.bottom(),
+        "{spinner:?} must follow {last:?}"
+    );
+    let divider = view.debug_bounds("detail-timeline-separator").unwrap();
+    let rail = view
+        .debug_bounds("issue-event-labeled-labeled:311-rail-top")
+        .unwrap();
+    assert!(
+        (rail.top() - divider.bottom()).abs() <= gpui::px(1.),
+        "{rail:?} must attach to {divider:?}"
+    );
+}
+
 #[gpui::test]
 fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAppContext) {
     setup(cx);
@@ -220,12 +266,37 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
                 .login(Pat::from_str("synthetic-issue-reader")),
         )
         .unwrap();
+    transport.hold_timeline.store(true, Ordering::Release);
     let (shell, view) = mount(cx, online.clone());
     view.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(420.)));
-    wait_for_bounds(view, "issue-detail-body");
+    wait_for_bounds(view, "compact-loading-Loading activity");
+    assert!(view.debug_bounds("issue-comment-301").is_none());
+    assert!(view.debug_bounds("issue-detail-empty-comments").is_none());
+
+    view.update(|window, _| window.activate_window());
+    wait_for_bounds(view, "issue-detail-status-trigger");
+    let trigger = view.debug_bounds("issue-detail-state").unwrap();
+    view.simulate_click(trigger.center(), gpui::Modifiers::none());
+    wait_for_bounds(view, "issue-detail-status-menu");
+    view.simulate_keystrokes("secondary-k");
+    view.run_until_parked();
+    assert!(shell.read_with(view, |shell, _| shell.palette_open()));
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    assert!(!shell.read_with(view, |shell, _| shell.palette_open()));
+    assert!(view.debug_bounds("issue-detail-status-menu").is_none());
+
+    transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-301");
     scroll_detail(view, "issue-detail-viewport", -10_000.0);
+    assert_activity_loader(
+        view,
+        "issue-event-cross-referenced-page-1-2",
+        "compact-loading-Loading more activity",
+    );
+    transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-302");
+    transport.hold_timeline.store(false, Ordering::Release);
     assert_page_order(view);
     view.update_window_entity(&shell, |_, window, _| window.remove_window());
     clock.block_on(online.accounts.close()).unwrap();
@@ -259,6 +330,7 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
 
     assert_eq!(transport.page_three_attempts.load(Ordering::Relaxed), 0);
     transport.refreshed.store(true, Ordering::Release);
+    transport.hold_timeline.store(true, Ordering::Release);
     transport.offline.store(false, Ordering::Release);
     let retry = view.debug_bounds("issue-detail-cache-retry").unwrap();
     view.simulate_click(retry.center(), gpui::Modifiers::none());
@@ -268,7 +340,19 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     assert!(view.debug_bounds("issue-detail-comments-cached").is_none());
     assert!(view.debug_bounds("issue-detail-cached-badge").is_none());
     transport.release.add_permits(1);
+    assert_activity_loader(
+        view,
+        "issue-comment-302",
+        "compact-loading-Loading activity",
+    );
+    assert!(view.debug_bounds("issue-detail-refreshing").is_none());
+    transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-401");
+    transport.hold_timeline.store(false, Ordering::Release);
+    assert!(
+        view.debug_bounds("compact-loading-Loading activity")
+            .is_none()
+    );
     assert!(view.debug_bounds("issue-comment-301").is_none());
     assert!(view.debug_bounds("issue-comment-302").is_none());
     assert!(
