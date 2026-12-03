@@ -282,10 +282,18 @@ test('active change requests belong to each reviewer and survive comments and re
   const pending = await inspectReview(opts, fixture({ ...settings, reviews: [request, review(later), approval()] }).api);
   assert.equal(pending.status, 'review_arrived');
   assert.equal(pending.review.active_change_requests[0].user.login, 'maintainer');
-  for (const state of ['APPROVED', 'DISMISSED']) {
-    const passed = await inspectReview(opts, fixture({ ...settings, reviews: [request, review({ ...later, state })] }).api);
+  for (const decision of [review({ ...later, state: 'APPROVED' }), { ...request, state: 'DISMISSED' }]) {
+    const reviews = decision.id === request.id ? [decision] : [request, decision];
+    const passed = await inspectReview(opts, fixture({ ...settings, reviews }).api);
     assert.equal(passed.review_passed, true);
     assert.deepEqual(passed.review.active_change_requests, []);
+  }
+  for (const active of [request, { ...request, commit_id: B }]) {
+    const otherDismissal = review({ ...later, state: 'DISMISSED' });
+    const blocked = await inspectReview(opts, fixture({ ...settings, reviews: [active, otherDismissal] }).api);
+    assert.equal(blocked.review_passed, false);
+    assert.deepEqual(blocked.review.active_change_requests.map(item => item.id), [active.id]);
+    assert.equal(blocked.review.active_change_requests[0].commit_id, active.commit_id);
   }
 });
 

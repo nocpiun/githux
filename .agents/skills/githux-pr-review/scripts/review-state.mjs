@@ -231,16 +231,17 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const all = await list(endpoint + '/reviews');
   if (!Array.isArray(all)) throw new Error('Invalid formal reviews');
   const bySubmission = (a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id;
-  const submitted = all.filter(r => r.commit_id?.toLowerCase() === options.head &&
-    Number.isSafeInteger(r.id) && Number.isFinite(Date.parse(r.submitted_at))).sort(bySubmission);
+  const submitted = all.filter(r => Number.isSafeInteger(r.id) && Number.isFinite(Date.parse(r.submitted_at))).sort(bySubmission);
+  // GitHub dismisses an individual review in place. An active request can survive a head push.
   const decisions = new Map();
   for (const r of submitted) {
     const login = r.user?.login?.toLowerCase();
     if (login && !decisions.has(login) && (r.user.type !== 'Bot' || isReviewer(r)) &&
-        ['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(r.state)) decisions.set(login, r);
+        ['CHANGES_REQUESTED', 'APPROVED'].includes(r.state)) decisions.set(login, r);
   }
   const activeRequests = [...decisions.values()].filter(r => r.state === 'CHANGES_REQUESTED');
-  const reviews = submitted.filter(r => isReviewer(r) && recent(r, r.submitted_at, options.afterReviewId) &&
+  const currentReviews = submitted.filter(r => r.commit_id?.toLowerCase() === options.head);
+  const reviews = currentReviews.filter(r => isReviewer(r) && recent(r, r.submitted_at, options.afterReviewId) &&
     ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state));
   const latestByAuthor = new Map();
   for (const r of reviews) {
@@ -267,7 +268,7 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     unscoped_messages: arrival ? [] : messages.map(commentEvidence),
   };
   const bodyFeedback = r => r.state === 'COMMENTED' && Boolean(r.body?.trim());
-  const contradicts = summary && submitted.some(r => isReviewer(r) && bodyFeedback(r) &&
+  const contradicts = summary && currentReviews.some(r => isReviewer(r) && bodyFeedback(r) &&
     Date.parse(r.submitted_at) >= Date.parse(summary.created_at));
   if (currentInline.length || activeRequests.length || contradicts || summary?.classification === 'blocking' ||
       (!summary && latest.some(bodyFeedback))) {
