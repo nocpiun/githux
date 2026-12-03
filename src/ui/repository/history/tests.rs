@@ -80,7 +80,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
         let pending = page.history.pending.take().unwrap();
         page.apply_history(
             &second_query,
-            pending.revalidating_loaded_page,
+            pending.kind,
             Err(RepositoryError::LimitExceeded {
                 resource: "commit history",
                 limit: 100,
@@ -138,6 +138,57 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             [1]
         );
     });
+}
+
+#[gpui::test]
+fn cached_history_group_renders_permanent_failures_as_readable_page_details(
+    cx: &mut TestAppContext,
+) {
+    let (_, page, cx) = normal(cx);
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+    page.update(cx, |page, _| {
+        let history = &mut page.history;
+        let first = history.entries[0].clone();
+        for page in [2, 3] {
+            let mut entry = first.clone();
+            entry.sha = format!("{page:040x}");
+            history.apply_page(LoadedPage {
+                query: history.continuation(page).unwrap(),
+                page: CommitPage {
+                    entries: vec![entry],
+                    has_next: page == 2,
+                    total_count: None,
+                },
+                cached_at: Some(1_700_000_000_000),
+                revalidation_error: Some(PageError::from_repository(
+                    &RepositoryError::LimitExceeded {
+                        resource: "commit history",
+                        limit: 100,
+                    },
+                )),
+            });
+        }
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("commit-history-cached-pages").is_some());
+    page.update_in(cx, |page, window, cx| {
+        window.focus(page.history.back_focus.as_ref().unwrap(), cx);
+        window.focus_next(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("cached-history-page-detail-2").is_some());
+    assert!(cx.debug_bounds("cached-history-page-detail-3").is_some());
+    assert!(
+        cx.debug_bounds("commit-history-retry-cached-page")
+            .is_none()
+    );
 }
 
 #[gpui::test]
@@ -685,7 +736,7 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
         });
         page.apply_history(
             &page2_query,
-            false,
+            CommitReadKind::Read,
             Err(CommitHistoryFailure::from(RepositoryCacheError::Storage)),
             cx,
         );

@@ -265,34 +265,32 @@ impl RepositoryPage {
                 match pages.as_slice() {
                     [] => {}
                     [(query, error)] => {
-                        left = left.child(cached_page_feedback(
-                            query.clone(),
-                            error.clone(),
-                            owner,
-                            cx,
-                        ));
+                        left =
+                            left.child(cached_page_feedback(query.clone(), error.clone(), owner));
                     }
                     _ => {
+                        let collection = Popover::new(
+                            "commit-history-cached-pages",
+                            "Cached pages",
+                            move |_, cx| {
+                                let rows = pages.into_iter().map(|(query, error)| {
+                                    cached_page_row(query, error, owner.clone(), cx)
+                                });
+                                div()
+                                    .max_w(px(320.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap_2()
+                                    .children(rows)
+                            },
+                        )
+                        .size(ControlSize::Sm);
                         left = left.child(
-                            Popover::new(
-                                "commit-history-cached-pages",
-                                "Cached pages",
-                                move |_, cx| {
-                                    div().flex().flex_col().items_start().gap_2().children(
-                                        pages.into_iter().map(|(query, error)| {
-                                            div()
-                                                .id(("cached-history-page", query.page() as usize))
-                                                .child(cached_page_feedback(
-                                                    query,
-                                                    error,
-                                                    owner.clone(),
-                                                    cx,
-                                                ))
-                                        }),
-                                    )
-                                },
-                            )
-                            .size(ControlSize::Sm),
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "commit-history-cached-pages".into())
+                                .child(collection),
                         );
                     }
                 }
@@ -1830,11 +1828,32 @@ impl RepositoryPage {
     }
 }
 
-fn cached_page_feedback(
+fn cached_page_row(
     query: CommitQuery,
     error: PageError,
     owner: gpui::WeakEntity<RepositoryPage>,
     cx: &App,
+) -> impl IntoElement {
+    let page = query.page();
+    let row = div().id(("cached-history-page", page as usize));
+    if error.retryable {
+        row.child(cached_page_feedback(query, error, owner))
+    } else {
+        row.debug_selector(move || format!("cached-history-page-detail-{page}"))
+            .child(format!("Commit page {page} · {}", error.title))
+            .children(error.detail.map(|detail| {
+                div()
+                    .text_size(cx.theme().text_size(TextSize::Xs))
+                    .text_color(cx.theme().colors.fg_muted)
+                    .child(detail)
+            }))
+    }
+}
+
+fn cached_page_feedback(
+    query: CommitQuery,
+    error: PageError,
+    owner: gpui::WeakEntity<RepositoryPage>,
 ) -> AnyElement {
     let scope = format!("commit page {}", query.page());
     let reason = error.detail.unwrap_or(error.title);
@@ -1849,13 +1868,12 @@ fn cached_page_feedback(
             },
         )
     } else {
-        compact_status::failed(
+        compact_status::explanation(
+            ("commit-history-cached-page-error", query.page() as usize),
             "commit-history-cached-page-error",
             format!("Could not refresh {scope}"),
             reason,
-            None::<fn(&mut Window, &mut App)>,
-            Some("commit-history-cached-page-error"),
-            cx,
+            None,
         )
     }
 }

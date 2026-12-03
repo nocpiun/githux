@@ -100,9 +100,16 @@ enum Update {
     Finished(Reply),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitReadKind {
+    Read,
+    RetryAppend,
+    RefreshCachedPage,
+}
+
 struct Pending {
     query: CommitQuery,
-    revalidating_loaded_page: bool,
+    kind: CommitReadKind,
     receiver: Receiver<Update>,
     source: CancellationTokenSource,
 }
@@ -734,13 +741,15 @@ impl RepositoryPage {
         }
         let display_cached =
             !self.history.loaded || query.page() as usize > self.history.pages.len();
-        let revalidating_loaded_page = query.page() > 1 && !display_cached && !retrying_append;
-        self.history.pending = self.spawn_commit_read(
-            repository.clone(),
-            query,
-            display_cached,
-            revalidating_loaded_page,
-        );
+        let kind = if retrying_append {
+            CommitReadKind::RetryAppend
+        } else if query.page() > 1 && !display_cached {
+            CommitReadKind::RefreshCachedPage
+        } else {
+            CommitReadKind::Read
+        };
+        self.history.pending =
+            self.spawn_commit_read(repository.clone(), query, display_cached, kind);
         cx.notify();
     }
 
@@ -749,7 +758,7 @@ impl RepositoryPage {
         repository: RepositoryIdentity,
         query: CommitQuery,
         display_cached: bool,
-        revalidating_loaded_page: bool,
+        kind: CommitReadKind,
     ) -> Option<Pending> {
         let session = self.session.clone()?;
         let (cancel, source) = CancellationToken::new();
@@ -801,7 +810,7 @@ impl RepositoryPage {
         });
         Some(Pending {
             query,
-            revalidating_loaded_page,
+            kind,
             receiver,
             source,
         })
@@ -813,13 +822,13 @@ impl RepositoryPage {
             return;
         };
         let query = pending.query.clone();
-        let revalidating_loaded_page = pending.revalidating_loaded_page;
+        let kind = pending.kind;
         let next = pending.drain(|update| {
             let result = match update {
                 Update::Cached(read) => Ok(read),
                 Update::Finished(result) => result,
             };
-            self.apply_history(&query, revalidating_loaded_page, result, cx);
+            self.apply_history(&query, kind, result, cx);
         });
         self.history.pending = next;
     }
@@ -827,7 +836,7 @@ impl RepositoryPage {
     fn apply_history(
         &mut self,
         query: &CommitQuery,
-        revalidating_loaded_page: bool,
+        kind: CommitReadKind,
         result: Reply,
         cx: &mut Context<Self>,
     ) {
@@ -857,12 +866,23 @@ impl RepositoryPage {
                         return;
                     }
                 }
+                let failed_append = revalidation_error
+                    .as_ref()
+                    .filter(|_| kind == CommitReadKind::RetryAppend)
+                    .map(|error| AppendError {
+                        query: query.clone(),
+                        error: error.clone(),
+                        offline_missing: false,
+                    });
                 self.history.apply_page(LoadedPage {
                     query: query.clone(),
                     page,
                     cached_at,
                     revalidation_error,
                 });
+                if let Some(failed_append) = failed_append {
+                    self.history.append_error = Some(failed_append);
+                }
             }
             Ok(_) => return,
             Err(failure) => {
@@ -915,7 +935,7 @@ impl RepositoryPage {
                     };
                     // Refreshing an already displayed page has its own outcome. An append that
                     // painted a preliminary snapshot still reports its failure at the list tail.
-                    if (!revalidating_loaded_page || !retained)
+                    if (kind != CommitReadKind::RefreshCachedPage || !retained)
                         && self.history.append_error.is_none()
                     {
                         let offline_missing = matches!(

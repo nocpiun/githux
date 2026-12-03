@@ -91,6 +91,7 @@ pub(super) struct OfflineTransport {
     tree_release: tokio::sync::watch::Sender<bool>,
     failed_path: Mutex<Option<String>>,
     failed_status: std::sync::atomic::AtomicU16,
+    commit_page_two_has_successor: std::sync::atomic::AtomicBool,
     /// Test-only: answer the release-summary query with HTTP 200 and a GraphQL
     /// FORBIDDEN error, the shape a server-level refusal takes after transport.
     forbidden_summary: std::sync::atomic::AtomicBool,
@@ -114,6 +115,7 @@ impl OfflineTransport {
             tree_release: tokio::sync::watch::channel(false).0,
             failed_path: Mutex::new(None),
             failed_status: std::sync::atomic::AtomicU16::new(500),
+            commit_page_two_has_successor: std::sync::atomic::AtomicBool::new(false),
             forbidden_summary: std::sync::atomic::AtomicBool::new(false),
             remove_main: std::sync::atomic::AtomicBool::new(false),
             moved_readme: std::sync::atomic::AtomicBool::new(false),
@@ -408,7 +410,20 @@ impl Transport for OfflineTransport {
                 && request
                     .url
                     .ends_with("/git/trees/a000000000000000000000000000000000000013");
-            let response = self.inner.execute(request, cancel).await?;
+            let next_commit_page = (self
+                .commit_page_two_has_successor
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && request.url.contains("/commits?")
+                && request.url.contains("&page=2"))
+            .then(|| request.url.replace("&page=2", "&page=3"));
+            let mut response = self.inner.execute(request, cancel).await?;
+            if response.status == 200
+                && let Some(next) = next_commit_page
+            {
+                response
+                    .headers
+                    .push(("link".into(), format!("<{next}>; rel=\"next\"")));
+            }
             if new_readme || new_root || new_docs {
                 let mut value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
                 if new_readme {
@@ -2876,6 +2891,98 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
         cx.debug_bounds("commit-history-retry-cached-page")
             .is_none()
     );
+    release_page(&host, cx);
+}
+
+#[gpui::test]
+fn commit_history_retries_a_persisted_continuation_without_advancing_on_fallback(
+    cx: &mut TestAppContext,
+) {
+    use crate::data::RepositoryCacheMode;
+
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    fixture
+        .transport
+        .commit_page_two_has_successor
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 30 && !page.history.busy()
+    });
+    let (cached, repository, page_two) = page.read_with(cx, |page, _| {
+        (
+            page.cached_session.clone().unwrap(),
+            page.details().unwrap().identity.clone(),
+            page.history.next_continuation().unwrap(),
+        )
+    });
+    let focus_tail = |cx: &mut VisualTestContext| {
+        page.update_in(cx, |page, window, cx| {
+            window.focus(page.history.list_focus.as_ref().unwrap(), cx);
+        });
+        frames(cx);
+        cx.simulate_keystrokes("end");
+    };
+    let fail_page_two = |fail: bool| {
+        *fixture.transport.failed_path.lock().unwrap() = fail.then(|| "&page=2".into());
+        fixture
+            .transport
+            .failed_status
+            .store(503, std::sync::atomic::Ordering::SeqCst);
+    };
+    fail_page_two(true);
+    focus_tail(cx);
+    settle(&page, cx, |page| {
+        page.history.append_error.is_some() && !page.history.busy()
+    });
+    assert_eq!(page.read_with(cx, |page, _| page.history.entries.len()), 30);
+    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
+
+    let read = |mode| {
+        fixture
+            .runtime
+            .block_on(cached.commit_history(
+                &repository,
+                &page_two,
+                &crate::github::RepositoryLimits::default(),
+                mode,
+                CancellationToken::default(),
+            ))
+            .unwrap()
+            .value
+    };
+    // Another authorized read saves page two while the mounted History keeps its failed footer.
+    fail_page_two(false);
+    assert!(read(RepositoryCacheMode::OnlinePreferred).value.has_next);
+    fail_page_two(true);
+    let fallback = read(RepositoryCacheMode::OnlinePreferred);
+    assert_eq!(fallback.provenance.origin, RepositoryCacheOrigin::Snapshot);
+    assert!(fallback.provenance.revalidation_failed && fallback.value.has_next);
+
+    let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-cached").is_some());
+    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
+    assert!(page.read_with(cx, |page, _| {
+        page.history
+            .append_error
+            .as_ref()
+            .is_some_and(|error| error.query == page_two)
+    }));
+    focus_tail(cx);
+    page.update_in(cx, |page, window, cx| page.drain(window, cx));
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| !page.history.busy()));
+    assert_eq!(fixture.transport.inner.count("&page=3"), 0);
+    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
     release_page(&host, cx);
 }
 

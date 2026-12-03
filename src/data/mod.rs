@@ -330,7 +330,13 @@ impl RepoService {
             })
             .await;
         if matches!(value, Err(GitHubError::Unauthorized)) {
-            self.credential_rejected(&context).await?;
+            match self.credential_rejected(&context).await {
+                Ok(()) => {}
+                Err(GitHubError::StaleContext) => return Err(GitHubError::StaleContext),
+                Err(error) => {
+                    eprintln!("Could not persist the repository-list credential rejection: {error}")
+                }
+            }
         }
         value
     }
