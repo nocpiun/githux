@@ -17,13 +17,13 @@ flowchart TD
 
 ## 审查与线程
 
-GitHub 讨论区保留 Proval 最终总结和正文式发现。负责人确认，在当前 head 到达以后由真实 Proval App 创建的最终无阻塞总结，可以作为本轮通过依据。等待器用 GitHub [仓库 Activity](https://docs.github.com/en/rest/repos/repos#list-repository-activities) 的源分支最新 ref 记录与 PR `created_at` 取较晚边界。Activity 的 `after` 必须匹配当前完整 head。评论的 `created_at` 必须严格晚于边界。首开、push 和恢复使用同一规则，结果不依赖本地游标、Git 提交日期或评论编辑时间。
+GitHub 讨论区保留 Proval 最终总结和正文式发现。负责人确认，在当前 head 到达以后由真实 Proval App 创建的最终无阻塞总结，可以作为本轮通过依据。等待器用 GitHub [仓库 Activity](https://docs.github.com/en/rest/repos/repos#list-repository-activities) 的源分支最新 ref 记录与 PR `created_at` 取较晚边界。Activity 的 `after` 必须匹配当前完整 head。评论的 `created_at` 必须严格晚于边界。首开、push 和恢复使用同一规则，结果不依赖本地游标、Git 提交日期或评论编辑时间。负责人裁决将这条顺序作为归属依据。仅靠公开时间无法区分上一轮延迟发布的总结。
 
 行内发现以 GitHub 记录的原始提交为准。收到一条行内意见时可以开始复核，其余同轮输出可能仍在发布。过时（outdated）的线程仍须处理。GraphQL 分页获取 resolved/outdated，REST 分页保留正文和人类回复。执行者查看所有当前、历史和人工线程，核实已解决且无争议后才逐条收尾。只有线程状态改变时，用原 head 重新只读核验。
 
 ### 正文语义分诊
 
-读取 `review.summary` 中最新的真实 Proval 评论，确认它确实总结了本轮工作，并通读评论、当前 review、行内意见与回复。清晰的无阻塞总结可通过，含阻塞发现、混合结论、普通回复或结论不明确的正文继续分诊。后续 Proval 正文、手动请求、相冲突的正式 review 或未解决线程都须纳入复核。
+读取 `review.summary` 中最新的真实 Proval 评论，确认它确实总结了本轮工作，并通读评论、当前 review、行内意见与回复。清晰的无阻塞总结可通过，含阻塞发现、混合结论、普通回复或结论不明确的正文继续分诊。后续 Proval 正文、手动请求、仍生效的正式变更请求或未解决线程都须纳入复核。正式变更请求按每位审查者的最新有效决定处理。普通评论不撤销变更请求。
 
 自动规则没有识别自由格式或其他语言的清晰结论时，执行者可以根据上述公开证据做语义核验。记录核验者、完整 head、摘要链接与结论。再以同一 head 和 `--clean-summary-digest` 加 `review.summary.digest` 重新只读读取。摘要必须仍是当前最新候选，正文、GitHub ref 活动和 head 必须匹配。已识别的阻塞意见和未解决线程仍会阻止放行。正式批准、私有运行记录或正文中的 SHA 无须作为通过凭据。
 

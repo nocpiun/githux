@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ghApi } from './github-api.mjs';
-import { inspectCI } from './ci-evidence.mjs';
+import { ciRunStillCurrent, inspectCI } from './ci-evidence.mjs';
 export const PROVAL = { login: 'nocpiun-proval[bot]', userId: 364227731, appId: 6035246, mention: '@nocpiun-proval' };
 const SHA = /^[a-f0-9]{40}$/i;
 function event(options, status, extra = {}) {
@@ -82,12 +82,12 @@ function assessSummary(comment, arrival, options) {
     options.repo.toLowerCase(), options.pr, options.head, arrival.repo, arrival.ref, arrival.id, comment.id, body,
   ])).digest('hex');
   const blocking = /^\s*(?:[-*]\s+)?(?:🚨|⚫|\[(?:critical|problem)\])/im.test(body) ||
-    /\b(?:(?:do|must|should) not merge|must not be merged|not ready to merge|must be fixed before merging|recommend (?:fixing|addressing) .+ before merging)\b/i.test(body);
-  // Recognize the observed final-summary format conservatively. Other prose can be assessed as a whole.
+    /\b(?:(?:do|must|should) not merge|must not be merged|not ready to merge|must be fixed before merging|needs? (?:a fix|to be fixed) before (?:merging|shipping)|recommend (?:fixing|addressing) .+ before merging)\b/i.test(body);
   const parts = body.trim().split(/^## Main Issues[ \t]*\r?$/im);
+  const headings = [...parts[0].matchAll(/^## (\S[^\r\n]*)/gm)].map(match => match[1].trim());
   const noBlockers = /^No (?:new )?blocking (?:findings|issues)(?: (?:in|for) this push)?\.?(?:\s+I recommend merging once the current head meets the repository[’']s merge requirements\.)?$/i;
-  const clean = noBlockers.test(body.trim()) || (parts.length === 2 && noBlockers.test(parts[1].trim()) &&
-    !/```|~~~|\b(?:blocking|blockers?)\b/i.test(parts[0]));
+  const clean = parts.length === 2 && headings.length === 1 && headings[0] === 'Overview' && noBlockers.test(parts[1].trim()) &&
+    !/```|~~~|\b(?:blocking|blockers?|data loss|los[et] .{0,35}data|needs? (?:a )?fix|requires? (?:a )?fix)\b/i.test(parts[0]);
   const assessment = blocking ? null : clean ? 'automatic' : options.cleanSummaryDigest === digest ? 'semantic' : null;
   return { ...commentEvidence(comment), digest, assessment,
     classification: blocking ? 'blocking' : assessment ? 'clean' : 'needs_triage' };
@@ -230,9 +230,18 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const newMessageIds = new Set(newMessages.map(c => c.id));
   const all = await list(endpoint + '/reviews');
   if (!Array.isArray(all)) throw new Error('Invalid formal reviews');
-  const reviews = all.filter(r => isReviewer(r) && r.commit_id?.toLowerCase() === options.head &&
-    recent(r, r.submitted_at, options.afterReviewId) && ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state))
-    .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id);
+  const bySubmission = (a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id;
+  const submitted = all.filter(r => r.commit_id?.toLowerCase() === options.head &&
+    Number.isSafeInteger(r.id) && Number.isFinite(Date.parse(r.submitted_at))).sort(bySubmission);
+  const decisions = new Map();
+  for (const r of submitted) {
+    const login = r.user?.login?.toLowerCase();
+    if (login && !decisions.has(login) && (r.user.type !== 'Bot' || isReviewer(r)) &&
+        ['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(r.state)) decisions.set(login, r);
+  }
+  const activeRequests = [...decisions.values()].filter(r => r.state === 'CHANGES_REQUESTED');
+  const reviews = submitted.filter(r => isReviewer(r) && recent(r, r.submitted_at, options.afterReviewId) &&
+    ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state));
   const latestByAuthor = new Map();
   for (const r of reviews) {
     const login = r.user.login.toLowerCase();
@@ -250,17 +259,18 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const review = {
     state: 'pending', reason: null, head_arrival: arrival, summary,
     latest: latest.map(commentEvidence),
+    active_change_requests: activeRequests.map(commentEvidence),
     reviews: reviews.map(r => ({ ...commentEvidence(r), comments: r.comments.map(commentEvidence) })),
     inline: currentInline.map(commentEvidence),
     messages: newMessages.map(commentEvidence),
     historical_messages: arrival ? messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence) : [],
     unscoped_messages: arrival ? [] : messages.map(commentEvidence),
   };
-  const formalFeedback = r => r.state === 'CHANGES_REQUESTED' || (r.state === 'COMMENTED' && Boolean(r.body?.trim()));
-  const contradicts = summary && all.some(r => r.commit_id?.toLowerCase() === options.head &&
-    Date.parse(r.submitted_at) >= Date.parse(summary.created_at) &&
-    (r.state === 'CHANGES_REQUESTED' || (isReviewer(r) && formalFeedback(r))));
-  if (currentInline.length || contradicts || summary?.classification === 'blocking' || (!summary && latest.some(formalFeedback))) {
+  const bodyFeedback = r => r.state === 'COMMENTED' && Boolean(r.body?.trim());
+  const contradicts = summary && submitted.some(r => isReviewer(r) && bodyFeedback(r) &&
+    Date.parse(r.submitted_at) >= Date.parse(summary.created_at));
+  if (currentInline.length || activeRequests.length || contradicts || summary?.classification === 'blocking' ||
+      (!summary && latest.some(bodyFeedback))) {
     review.state = 'feedback';
   } else if (summary?.classification === 'clean') {
     review.state = 'clean';
@@ -301,6 +311,8 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
           (await readThreads(options, inline, reviews, since, api, signal)).state !== 'clear') {
         review.state = 'incomplete';
         review.reason = 'GitHub head arrival or review evidence changed during verification';
+      } else if (snapshot.ci.state === 'success' && !await ciRunStillCurrent(options, pr, snapshot.ci.run, api, signal)) {
+        snapshot.ci = { state: 'pending', reason: 'CI run/attempt changed during final review verification' };
       }
     }
     last = await get(endpoint);

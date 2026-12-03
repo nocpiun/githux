@@ -273,6 +273,45 @@ test('later prose, blocking summaries, formal changes, and unresolved threads ve
   }
 });
 
+test('active change requests belong to each reviewer and survive comments and review cursors', async () => {
+  const maintainer = { login: 'maintainer', type: 'User', id: 27 };
+  const request = review({ user: maintainer, state: 'CHANGES_REQUESTED', submitted_at: since });
+  const opts = options({ afterReviewId: 99 });
+  const settings = { comments: [summary()] };
+  const later = { id: 15, user: maintainer };
+  const pending = await inspectReview(opts, fixture({ ...settings, reviews: [request, review(later), approval()] }).api);
+  assert.equal(pending.status, 'review_arrived');
+  assert.equal(pending.review.active_change_requests[0].user.login, 'maintainer');
+  for (const state of ['APPROVED', 'DISMISSED']) {
+    const passed = await inspectReview(opts, fixture({ ...settings, reviews: [request, review({ ...later, state })] }).api);
+    assert.equal(passed.review_passed, true);
+    assert.deepEqual(passed.review.active_change_requests, []);
+  }
+});
+
+test('a clean heading alongside conflicting overview text or a bare bot reply cannot pass automatically', async () => {
+  const bodies = ['No new blocking findings in this push.',
+    summary().body.replace('The waiter applies the owner’s review policy.', 'This can lead to data loss.')];
+  for (const body of bodies) {
+    const r = await inspectReview(options(), fixture({ comments: [message({ body })] }).api);
+    assert.equal(r.status, 'unverified_bot_message');
+    assert.equal(r.review_passed, null);
+  }
+  const blocking = summary({ body: summary().body.replace('The waiter applies the owner’s review policy.',
+    'This can lose saved data and needs a fix before shipping.') });
+  const r = await inspectReview(options(), fixture({ comments: [blocking] }).api);
+  assert.equal(r.review_passed, false);
+});
+
+test('a CI rerun started during final review reads supersedes the earlier attempt', async t => {
+  const h = await harness(t, { waitCi: true, timeoutMs: 0 });
+  const f = fixture({ comments: [summary()], runPages: [[run()], [run()], [run({ run_attempt: 2, status: 'in_progress' })]] });
+  const r = await waitForReview(h.opts, { ...h.deps, api: f.api });
+  assert.equal(r.status, 'timeout');
+  assert.equal(r.review_passed, true);
+  assert.equal(r.ci.state, 'pending');
+});
+
 test('semantic triage uses the latest trusted body and server activity, with no requirement for English', async () => {
   const comments = [message({ body: '已审完本轮变更，没有阻塞问题，可以合入。' })];
   const needs = await inspectReview(options(), fixture({ comments }).api);
