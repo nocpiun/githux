@@ -17,9 +17,11 @@ pub struct RepositoryOverview {
     releases: ReleasesState,
     latest: Option<LatestReleaseState>,
     contributors: ContributorsState,
+    contributors_refreshing: bool,
     languages: LanguagesState,
     on_action: Option<OnAction>,
     commits: Option<CommitSummary>,
+    commit_cache_failed: bool,
     commits_focus: gpui::FocusHandle,
     pub(super) additional_groups: Option<AdditionalGroups>,
     last_action: Option<OverviewAction>,
@@ -35,9 +37,11 @@ impl RepositoryOverview {
             releases: SectionState::Idle,
             latest: None,
             contributors: SectionState::Idle,
+            contributors_refreshing: false,
             languages: SectionState::Idle,
             on_action: None,
             commits: None,
+            commit_cache_failed: false,
             commits_focus: cx.focus_handle().tab_stop(true),
             additional_groups: None,
             last_action: None,
@@ -70,9 +74,15 @@ impl RepositoryOverview {
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
     }
-    pub(crate) fn set_commit_summary(&mut self, summary: CommitSummary, cx: &mut Context<Self>) {
-        if self.commits.as_ref() != Some(&summary) {
+    pub(crate) fn set_commit_summary(
+        &mut self,
+        summary: CommitSummary,
+        cache_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commits.as_ref() != Some(&summary) || self.commit_cache_failed != cache_failed {
             self.commits = Some(summary);
+            self.commit_cache_failed = cache_failed;
             cx.notify();
         }
     }
@@ -140,10 +150,12 @@ impl RepositoryOverview {
         }
         self.binding = binding;
         self.commits = self.commits.as_ref().map(|_| CommitSummary::Loading);
+        self.commit_cache_failed = false;
         self.failures = [false; 4];
         self.releases = SectionState::Idle;
         self.latest = None;
         self.contributors = SectionState::Idle;
+        self.contributors_refreshing = false;
         self.languages = SectionState::Idle;
         self.last_action = None;
         self.avatar_images.clear();
@@ -242,11 +254,15 @@ impl RepositoryOverview {
     ) {
         if &self.binding == binding {
             self.failures[update.index()] = false;
+            if matches!(update, OverviewUpdate::Contributors(_)) {
+                self.contributors_refreshing = true;
+            }
             cx.notify();
         }
     }
     pub fn clear_refresh_failures(&mut self, cx: &mut Context<Self>) {
         self.failures = [false; 4];
+        self.contributors_refreshing = false;
         cx.notify();
     }
     /// A failed request retains its usable authorized value. Disk previews alone are quiet.
@@ -261,6 +277,10 @@ impl RepositoryOverview {
             return false;
         }
         let index = update.index();
+        if matches!(&update, OverviewUpdate::Contributors(_)) && self.contributors_refreshing {
+            self.contributors_refreshing = false;
+            cx.notify();
+        }
         let error = update.has_error();
         let has_value = match index {
             0 => self.releases.value().is_some(),

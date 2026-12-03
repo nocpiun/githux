@@ -1,6 +1,6 @@
 //! Interaction and measured layout coverage for the resizable sidebar.
 use super::{Shell, geometry::*, sidebar_state::SidebarState};
-use crate::domain::repo::RepoOwnerKind;
+use crate::domain::repo::{PartialReason, RepoOwnerKind, ReposOutcome, ReposReadiness};
 use crate::domain::{
     AccountIdentity, AccountKey, AccountSummary, AuthEpoch, HostId, RepoOwner, RepoSummary,
     RepoVisibility,
@@ -13,6 +13,24 @@ use gpui::{
     point, px, size,
 };
 use std::time::{Duration, Instant};
+
+#[test]
+fn a_failed_repository_page_with_no_rows_has_distinct_empty_feedback() {
+    let mut outcome = ReposOutcome {
+        repositories: Vec::new(),
+        readiness: ReposReadiness::Partial {
+            reason: PartialReason::PageFailed {
+                message: "fixture request failed".into(),
+            },
+        },
+    };
+    assert_eq!(
+        super::sidebar::partial_status(&outcome),
+        Some((true, "No repositories could be loaded.".into())),
+    );
+    outcome.readiness = ReposReadiness::Complete;
+    assert!(super::sidebar::partial_status(&outcome).is_none());
+}
 
 fn shell(cx: &mut TestAppContext) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
     cx.update(|cx| {

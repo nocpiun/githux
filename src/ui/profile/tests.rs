@@ -224,7 +224,7 @@ fn real_empty_partial_denied_and_truncated_are_not_complete_empty() {
         repository_presentation(&partial)
             .note
             .unwrap()
-            .contains("Partial data")
+            .contains("GitHub could not load parts of this showcase")
     );
 
     let truncated = ProfilePinned {

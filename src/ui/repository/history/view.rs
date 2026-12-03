@@ -4,6 +4,7 @@ use std::time::{Instant, SystemTime};
 use ely_core::{
     buttons::IconButton,
     data_display::Tone,
+    overlays::Popover,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
@@ -17,9 +18,7 @@ use crate::domain::repository_commits::CommitEntry;
 use crate::ui::{
     avatar::{AvatarShape, AvatarSlot, AvatarView, avatar},
     badge::Badge,
-    compact_status, interaction, page_layout, relative_time,
-    repository_overview::CommitSummary,
-    script_runs, scroll,
+    compact_status, interaction, page_layout, relative_time, script_runs, scroll,
     tooltip::ui_tooltip,
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
 };
@@ -93,14 +92,7 @@ impl RepositoryPage {
             .map(str::to_owned);
 
         let total_count = (!in_detail)
-            .then(|| match self.commit_summary() {
-                CommitSummary::Tip {
-                    count: Some(count),
-                    cached: false,
-                    ..
-                } => Some(count),
-                _ => None,
-            })
+            .then(|| self.commit_summary().verified_count())
             .flatten();
 
         let back_focus = if in_detail {
@@ -249,12 +241,60 @@ impl RepositoryPage {
             );
         }
 
-        if let Some(time) = self.history.cached_at() {
+        if !busy && let Some((_, time, _)) = self.history.cached_fallbacks().next() {
             left = left.child(compact_status::cached(
                 "commit-history-cached",
                 Some(super::super::format_sync_age(time)),
                 cx,
             ));
+            if self.can_refresh() {
+                let pages: Vec<_> = self
+                    .history
+                    .cached_fallbacks()
+                    .filter(|(query, _, _)| {
+                        query.page() > 1
+                            && self
+                                .history
+                                .append_error
+                                .as_ref()
+                                .is_none_or(|failure| &failure.query != *query)
+                    })
+                    .map(|(query, _, error)| (query.clone(), error.clone()))
+                    .collect();
+                let owner = cx.weak_entity();
+                match pages.as_slice() {
+                    [] => {}
+                    [(query, error)] => {
+                        left =
+                            left.child(cached_page_feedback(query.clone(), error.clone(), owner));
+                    }
+                    _ => {
+                        let collection = Popover::new(
+                            "commit-history-cached-pages",
+                            "Cached pages",
+                            move |_, cx| {
+                                let rows = pages.into_iter().map(|(query, error)| {
+                                    cached_page_row(query, error, owner.clone(), cx)
+                                });
+                                div()
+                                    .max_w(px(320.0))
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap_2()
+                                    .children(rows)
+                            },
+                        )
+                        .size(ControlSize::Sm);
+                        left = left.child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "commit-history-cached-pages".into())
+                                .child(collection),
+                        );
+                    }
+                }
+            }
         }
 
         let mut right = div().flex_none().flex().items_center().gap_2();
@@ -435,7 +475,6 @@ impl RepositoryPage {
                         "Loading commits…",
                         cx,
                     ))
-                    .child("Loading commits…")
                     .into_any_element(),
             );
         }
@@ -1088,7 +1127,7 @@ impl RepositoryPage {
                                 "Loading more commits…",
                                 cx,
                             ))
-                            .child("Loading more commits…"),
+                            .into_any_element(),
                     )
                     .into_any_element(),
             );
@@ -1103,10 +1142,13 @@ impl RepositoryPage {
             };
             let message = if append_error.offline_missing {
                 "Next page is unavailable offline.".to_string()
-            } else {
+            } else if append_error.error.retryable {
                 append_error.error.title.clone()
+            } else {
+                commit_page_failure_message(&append_error.query, &append_error.error)
             };
             let show_retry = (append_error.error.retryable || append_error.offline_missing)
+                && !self.history.busy()
                 && self.can_refresh();
             return Some(
                 div()
@@ -1144,7 +1186,12 @@ impl RepositoryPage {
                                     },
                                 ),
                             )
-                            .child(message)
+                            .child(
+                                div()
+                                    .debug_selector(|| "commit-history-append-error-message".into())
+                                    .min_w_0()
+                                    .child(message),
+                            )
                             .when(show_retry, |row| {
                                 row.child(render_text_link(
                                     "commit-history-append-retry",
@@ -1651,7 +1698,6 @@ impl RepositoryPage {
             self.history.open = false;
             self.history.pending = None;
             self.history.error = None;
-            self.history.append_error = None;
             self.history.cancel_interactions();
         }
         cx.notify();
@@ -1787,6 +1833,60 @@ impl RepositoryPage {
             self.emit(PageAction::OpenExternal(url.to_string()), window, cx);
         }
     }
+}
+
+fn cached_page_row(
+    query: CommitQuery,
+    error: PageError,
+    owner: gpui::WeakEntity<RepositoryPage>,
+    cx: &App,
+) -> impl IntoElement {
+    let page = query.page();
+    let row = div().id(("cached-history-page", page as usize));
+    if error.retryable {
+        row.child(cached_page_feedback(query, error, owner))
+    } else {
+        row.debug_selector(move || format!("cached-history-page-detail-{page}"))
+            .text_size(cx.theme().text_size(TextSize::Sm))
+            .child(commit_page_failure_message(&query, &error))
+    }
+}
+
+fn cached_page_feedback(
+    query: CommitQuery,
+    error: PageError,
+    owner: gpui::WeakEntity<RepositoryPage>,
+) -> AnyElement {
+    let scope = format!("commit page {}", query.page());
+    if error.retryable {
+        let reason = error.detail.unwrap_or(error.title);
+        compact_status::retry(
+            "commit-history-retry-cached-page",
+            &scope,
+            reason,
+            false,
+            move |_, cx| {
+                let _ = owner.update(cx, |page, cx| page.request_history(query.clone(), cx));
+            },
+        )
+    } else {
+        compact_status::explanation(
+            ("commit-history-cached-page-error", query.page() as usize),
+            "commit-history-cached-page-error",
+            "Cached page refresh failed",
+            commit_page_failure_message(&query, &error),
+            None,
+        )
+    }
+}
+
+pub(super) fn commit_page_failure_message(query: &CommitQuery, error: &PageError) -> String {
+    let mut message = format!("Commit page {}. {}", query.page(), error.title);
+    if let Some(detail) = &error.detail {
+        message.push(' ');
+        message.push_str(detail);
+    }
+    message
 }
 
 fn status_banner(

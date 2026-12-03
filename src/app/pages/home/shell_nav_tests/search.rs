@@ -46,7 +46,7 @@ fn search_time(cx: &mut VisualTestContext, millis: u64) {
     cx.run_until_parked();
 }
 
-fn retry_search_with_keyboard(cx: &mut VisualTestContext) {
+fn activate_first_palette_button_with_keyboard(cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("tab");
     cx.simulate_keystrokes("enter");
     cx.simulate_event(gpui::KeyUpEvent {
@@ -91,6 +91,66 @@ fn notifications_search_overlay_pauses_inbox_continuation_until_visible(cx: &mut
 }
 
 #[gpui::test]
+fn github_palette_continues_through_duplicate_search_results_with_coverage(
+    cx: &mut TestAppContext,
+) {
+    let transport = Arc::new(NavTransport::default());
+    let (shell, controller, cx) = open_shell(cx, transport.clone());
+    login(
+        &shell,
+        &controller,
+        cx,
+        "synthetic-palette-first-account",
+        1,
+    );
+    type_search(cx, "palette-duplicate-page");
+    cx.simulate_keystrokes("alt-2");
+    cx.run_until_parked();
+    search_time(cx, 500);
+    wait_for(&shell, &controller, cx, |cx| {
+        cx.debug_bounds("palette-coverage").is_some()
+    });
+    let viewport = cx.debug_bounds("palette-list-region").unwrap();
+    let query = shell.read_with(cx, |shell, _| shell.palette_input());
+    let query_focus = cx.update(|_, cx| gpui::Focusable::focus_handle(query.read(cx), cx));
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| query_focus.is_focused(window)));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-5000.0))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.run_until_parked();
+    wait_for(&shell, &controller, cx, |_| {
+        transport.seen("q=palette-duplicate-page&per_page=20&page=2") == 1
+    });
+    let during = cx.debug_bounds("palette-list-region").unwrap();
+    let has_coverage_while_pending = cx.debug_bounds("palette-coverage").is_some();
+    let query_focused_while_pending = cx.update(|window, _| query_focus.is_focused(window));
+    transport.release_search.notify_one();
+    assert_eq!(during, viewport);
+    assert!(!has_coverage_while_pending);
+    assert!(query_focused_while_pending);
+    wait_for(&shell, &controller, cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            shell.palette_has_result_for_test("alice/other", cx)
+        })
+    });
+    assert_eq!(
+        transport.seen("q=palette-duplicate-page&per_page=20&page=3"),
+        1
+    );
+    assert_eq!(cx.debug_bounds("palette-list-region"), Some(viewport));
+    assert!(cx.debug_bounds("palette-coverage").is_some());
+    activate_first_palette_button_with_keyboard(cx);
+    wait_for_bounds(&shell, &controller, cx, "palette-coverage-explanation");
+    assert_eq!(cx.debug_bounds("palette-list-region"), Some(viewport));
+}
+
+#[gpui::test]
 fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut TestAppContext) {
     let transport = Arc::new(NavTransport::default());
     let (shell, controller, cx) = open_shell(cx, transport.clone());
@@ -130,7 +190,7 @@ fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut Test
         20
     );
     assert_eq!(shell.read_with(cx, |shell, _| shell.palette_cursor()), 19);
-    retry_search_with_keyboard(cx);
+    activate_first_palette_button_with_keyboard(cx);
     wait_for(&shell, &controller, cx, |cx| {
         shell.read_with(cx, |shell, cx| {
             shell.palette_has_result_for_test("alice/other", cx)
@@ -301,7 +361,7 @@ fn github_palette_reports_empty_permission_and_retriable_failures(cx: &mut TestA
             0
         );
         if query == "palette-status-rate" {
-            retry_search_with_keyboard(cx);
+            activate_first_palette_button_with_keyboard(cx);
             assert_eq!(
                 transport.seen("q=palette-status-rate&"),
                 1,

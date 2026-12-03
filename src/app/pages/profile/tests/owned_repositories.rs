@@ -1,4 +1,5 @@
 use super::*;
+use ely_core::theme::ActiveTheme;
 
 const OWNED_QUERY: &str =
     "affiliation=owner&visibility=all&sort=full_name&direction=asc&per_page=30";
@@ -179,7 +180,22 @@ fn owned_repositories_filter_loaded_rows_retry_the_same_page_and_preserve_positi
         .transport
         .owned_next_fails
         .store(false, Ordering::SeqCst);
-    click_owned_control(cx, "profile-owned-retry");
+    // This page harness has no Shell focus scope. Drive its backward focus traversal directly
+    // after setting keyboard input modality.
+    cx.simulate_keystrokes("f6");
+    cx.update(|window, cx| window.focus_prev(cx));
+    pump_page(&harness, cx);
+    let retry = cx.debug_bounds("profile-owned-retry").unwrap();
+    assert!(
+        cx.update(|window, cx| {
+            let focus = cx.theme().colors.focus;
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds == retry.scale(window.scale_factor()) && quad.border_color == focus
+            })
+        }),
+        "keyboard focus paints a local ring around Retry"
+    );
+    cx.simulate_keystrokes("enter");
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| content.rows.len() == 41)
     });
@@ -293,22 +309,35 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
     });
     assert!(cx.debug_bounds("profile-overview").is_some());
     click_owned_control(cx, "profile-owned-tab");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut preview_visible = false;
     wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| {
+        preview_visible = owned_content_is(&harness, cx, |content| {
             content.rows.len() == 21
                 && content.historical
                 && content.loading
                 && content.error.is_none()
-        })
+        }) && cx.debug_bounds("profile-owned-append-status").is_some();
+        preview_visible || std::time::Instant::now() >= deadline
     });
+    let cached_while_pending = cx.debug_bounds("profile-owned-cached").is_some();
+    let retry_while_pending = cx.debug_bounds("profile-owned-retry").is_some();
     harness.transport.release_all();
+    assert!(
+        preview_visible,
+        "the held read must paint warm rows and a spinner"
+    );
+    assert!(!cached_while_pending);
+    assert!(!retry_while_pending);
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| {
             content.rows.len() == 21
                 && content.historical
                 && content.error == Some(PresentationError::Offline)
-        })
+        }) && cx.debug_bounds("profile-owned-cached").is_some()
     });
+    assert!(cx.debug_bounds("profile-owned-retry").is_some());
+    assert!(cx.debug_bounds("profile-owned-append-status").is_none());
     let viewport = cx.debug_bounds("profile-owned-scroll").unwrap();
     cx.simulate_event(gpui::ScrollEvent {
         position: viewport.center(),
@@ -317,10 +346,23 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
         touch_phase: Default::default(),
         source: gpui::ScrollSource::Pointer,
     });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| {
+        let advanced = owned_content_is(&harness, cx, |content| {
             content.rows.len() == 41 && content.historical && !content.has_more && !content.loading
-        })
+        });
+        if !advanced && std::time::Instant::now() >= deadline {
+            harness.page.read_with(cx, |page, cx| {
+                let view = page.view.as_ref().unwrap().read(cx);
+                let (content, scroll) = view.owned_repositories_for_test();
+                panic!(
+                    "offline continuation stalled: rows={} more={} busy={} error={:?} scroll={:?}/{:?}",
+                    content.rows.len(), content.has_more, content.loading, content.error,
+                    scroll.offset(), scroll.max_offset(),
+                );
+            });
+        }
+        advanced
     });
     let session = harness.accounts.page_session().unwrap();
     let cache = harness

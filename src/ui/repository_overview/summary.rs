@@ -204,14 +204,14 @@ impl RepositoryOverview {
                     ),
                 )
                 .child(div().min_w_0().child(Ellipsis::new(subject.clone())))
-                .when(*cached, |row| {
+                .when(*cached && self.commit_cache_failed, |row| {
                     row.child(compact_status::cached("overview-commits-cached", None, cx))
                 })
                 .into_any_element(),
         };
         let click_binding = self.binding.clone();
         let key_binding = click_binding.clone();
-        let count = summary.count();
+        let count = summary.verified_count();
         Some(
             group_shell(
                 "overview-commits",
@@ -586,9 +586,19 @@ impl RepositoryOverview {
             ));
         }
         if summary.is_none()
+            && !loading_row
+            && list_failed.is_none()
+            && latest_failed.is_none()
             && (list_partial || self.latest.as_ref().is_some_and(SectionState::is_partial))
         {
-            row = row.child(text("Partial", cx));
+            row = row.child(compact_status::failed(
+                "overview-releases-coverage",
+                "Some releases may be missing",
+                "Open Releases to check the available versions.",
+                None::<fn(&mut Window, &mut App)>,
+                Some("overview-releases-coverage"),
+                cx,
+            ));
         }
         let feedback = (retained_list || retained_latest).then(|| {
             let cached_latest = retained_latest
@@ -639,10 +649,13 @@ impl RepositoryOverview {
         )
     }
     fn contributor_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let loading = self.contributors_refreshing || self.contributors.is_loading();
         let mut row = div().flex().items_center().gap_1().min_w_0();
         if let Some(outcome) = self.contributors.value() {
             const VISIBLE_AVATARS: usize = 5;
-            if outcome.contributors.is_empty() {
+            let incomplete = self.contributors.is_partial()
+                || matches!(outcome.completeness, ExtrasCompleteness::Partial { .. });
+            if outcome.contributors.is_empty() && !incomplete && !loading {
                 return None;
             }
             for (index, contributor) in outcome
@@ -714,39 +727,49 @@ impl RepositoryOverview {
                         .child(text(format!("+{omitted}"), cx)),
                 );
             }
-        } else if let Some(error) = self.contributors.failure() {
+            if incomplete && !loading {
+                row = row.child(compact_status::failed(
+                    "overview-contributors-coverage",
+                    "Some contributors may be missing",
+                    "Check the repository’s contributors on GitHub for additional results.",
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("overview-contributors-coverage"),
+                    cx,
+                ));
+            }
+        } else if !loading {
             row = row.child(self.failure_mark(
                 OverviewSection::Contributors,
-                error,
+                self.contributors.failure()?,
                 self.contributors.is_unavailable(),
                 self.contributors.is_denied(),
                 "overview-contributors",
                 cx,
             ));
-        } else if self.contributors.is_loading() {
-            row = row.child(crate::ui::compact_status::loading(
+        }
+        if loading {
+            row = row.child(compact_status::loading(
                 "overview-contributors-loading",
                 "Loading contributors…",
                 cx,
             ));
-        } else {
-            return None;
         }
-        let feedback = (self.failures[2] && self.contributors.value().is_some()).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .children(self.contributors.is_historical().then(|| {
-                    compact_status::cached(
-                        "overview-contributors-cached",
-                        self.contributors.sync_label().map(str::to_owned),
-                        cx,
-                    )
-                }))
-                .child(self.retry(OverviewSection::Contributors, "Contributors refresh failed"))
-        });
+        let feedback =
+            (!loading && self.failures[2] && self.contributors.value().is_some()).then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .children(self.contributors.is_historical().then(|| {
+                        compact_status::cached(
+                            "overview-contributors-cached",
+                            self.contributors.sync_label().map(str::to_owned),
+                            cx,
+                        )
+                    }))
+                    .child(self.retry(OverviewSection::Contributors, "Contributors refresh failed"))
+            });
         Some(group(
             "overview-contributors",
             "Contributors".into(),

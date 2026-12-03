@@ -1,5 +1,5 @@
 //! Flat profile identity header. Public metadata is secondary to the person.
-use super::{ProfileActionKind, ProfileView, SectionState};
+use super::{ProfileActionKind, ProfileSection, ProfileView, SectionState};
 use crate::ui::tooltip::ui_tooltip;
 use ely_core::{
     primitives::{Icon, IconName},
@@ -113,7 +113,8 @@ impl ProfileView {
         let provenance_badges = self.provenance_badges(
             "profile-basic",
             self.basic_provenance.as_ref(),
-            ProfileActionKind::RetryBasic,
+            ProfileSection::Basic,
+            None,
             cx,
         );
         div()

@@ -340,12 +340,21 @@ fn render_repositories(
             );
         }
         RepositoryPreview::Ready(outcome) => {
-            let completeness = match &outcome.readiness {
-                ReposReadiness::Complete => "Complete".to_string(),
+            let count = outcome.repositories.len();
+            let status = match &outcome.readiness {
+                ReposReadiness::Complete if count == 0 => {
+                    "No repositories are visible to this account.".to_string()
+                }
+                ReposReadiness::Complete => format!("{count} repositories"),
                 ReposReadiness::Partial { reason } => match reason {
-                    PartialReason::PageFailed { .. } => "Partial · a later page failed".to_string(),
+                    PartialReason::PageFailed { .. } if count == 0 => {
+                        "No repositories could be loaded.".to_string()
+                    }
+                    PartialReason::PageFailed { .. } => {
+                        format!("{count} loaded · Could not load more repositories")
+                    }
                     PartialReason::SsoPartial { organizations } => format!(
-                        "Partial · organization SSO authorization required: {}",
+                        "Authorize your token for {} on GitHub, then refresh",
                         organizations.join(", ")
                     ),
                 },
@@ -359,24 +368,9 @@ fn render_repositories(
                     } else {
                         colors.warning
                     })
-                    .child(format!(
-                        "{} repositories · {completeness}",
-                        outcome.repositories.len()
-                    ))
+                    .child(status)
                     .into_any_element(),
             );
-            if outcome.repositories.is_empty() {
-                body.push(
-                    div()
-                        .text_color(colors.fg_subtle)
-                        .child(if outcome.readiness == ReposReadiness::Complete {
-                            "The current token returned a complete empty repository set."
-                        } else {
-                            "No repositories were returned in the available partial result; this is not a complete empty set."
-                        })
-                        .into_any_element(),
-                );
-            }
             body.extend(
                 outcome
                     .repositories

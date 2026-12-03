@@ -337,6 +337,9 @@ impl ProfilePage {
         }
         view.update(cx, |view, cx| {
             let content = view.owned_repositories_content();
+            if !append {
+                content.revalidation_failed = content.historical && !denied;
+            }
             if denied {
                 *content = OwnedRepositoriesContent::default();
             }

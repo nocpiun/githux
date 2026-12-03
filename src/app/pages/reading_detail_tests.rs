@@ -1622,6 +1622,8 @@ fn pr_cached_refresh_failure_surfaces_above_body_and_replays_timeline_references
             failure.bottom() <= body.top(),
             "cached refresh failure ({failure:?}) must appear near the top above body ({body:?})"
         );
+        // Activity revalidation settles separately and adds feedback above the event links.
+        wait_for_bounds(cx, "pr-comments-cached");
         wait_for_bounds(cx, "pr-event-cross-referenced-page-1-1-title");
         assert_state_chip_paints_one_solid_fill(
             cx,

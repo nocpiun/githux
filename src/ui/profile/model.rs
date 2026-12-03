@@ -333,13 +333,7 @@ pub fn repository_presentation(pinned: &ProfilePinned) -> RepositoryPresentation
 }
 
 fn partial_note(errors: &[crate::domain::ProfileGraphqlError]) -> Option<String> {
-    (!errors.is_empty()).then(|| {
-        format!(
-            "Partial data: {} field error{} accompanied the usable results.",
-            errors.len(),
-            if errors.len() == 1 { "" } else { "s" }
-        )
-    })
+    (!errors.is_empty()).then(|| "GitHub could not load parts of this showcase.".into())
 }
 
 impl fmt::Display for ProfileTarget {

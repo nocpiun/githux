@@ -463,7 +463,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         assert_pr_timeline_order(cx);
         assert_eq!(body(&shell, cx).as_deref(), Some("Original PR body"));
         assert!(cx.debug_bounds("pr-comment-501").is_some());
-        assert!(cx.debug_bounds("pr-comments-partial").is_some());
+        assert!(cx.debug_bounds("pr-comments-partial").is_none());
         assert!(cx.debug_bounds("pr-comments-empty").is_none());
         scroll_detail(cx, "pr-conversation-viewport", -10_000.0);
         assert!(
@@ -475,6 +475,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         harness.transport.release_body.add_permits(1);
         wait_for_bounds(cx, "compact-failed-Cached · Pull request refresh failed");
         wait_for_bounds(cx, "pr-comments-retry");
+        assert!(cx.debug_bounds("pr-comments-partial").is_some());
         assert!(cx.debug_bounds("pr-comment-502").is_some());
         assert_eq!(
             harness.transport.page_four_attempts.load(Ordering::Relaxed),

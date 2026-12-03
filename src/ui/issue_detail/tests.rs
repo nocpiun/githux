@@ -27,6 +27,7 @@ struct FixtureTransport {
     graphql: Mutex<HashMap<String, Vec<HttpResponse>>>,
     recorded_graphql: Mutex<Vec<serde_json::Value>>,
     recorded_routes: Mutex<Vec<String>>,
+    held_route: Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>,
 }
 
 impl FixtureTransport {
@@ -36,6 +37,7 @@ impl FixtureTransport {
             graphql: Mutex::new(HashMap::new()),
             recorded_graphql: Mutex::new(Vec::new()),
             recorded_routes: Mutex::new(Vec::new()),
+            held_route: Mutex::new(None),
         })
     }
 
@@ -51,6 +53,12 @@ impl FixtureTransport {
             .lock()
             .unwrap()
             .insert(operation.to_string(), responses);
+    }
+
+    fn hold_response(&self, path: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        *self.held_route.lock().unwrap() = Some((path.to_string(), receiver));
+        release
     }
 
     fn requests(&self, path: &str) -> usize {
@@ -71,7 +79,7 @@ impl Transport for FixtureTransport {
     fn execute<'a>(
         &'a self,
         request: HttpRequest,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>> {
         Box::pin(async move {
             let url = reqwest::Url::parse(&request.url).unwrap();
@@ -118,6 +126,20 @@ impl Transport for FixtureTransport {
                 _ => url.path().to_string(),
             };
             self.recorded_routes.lock().unwrap().push(key.clone());
+            let gate = {
+                let mut held_route = self.held_route.lock().unwrap();
+                if held_route.as_ref().is_some_and(|(path, _)| path == &key) {
+                    held_route.take().map(|(_, receiver)| receiver)
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = gate {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    _ = gate => {}
+                }
+            }
             let mut map = self.routes.lock().unwrap();
             if let Some(queue) = map.get_mut(&key) {
                 if queue.len() > 1 {
@@ -310,8 +332,10 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
     first_page.extend((510..522).map(
         |id| json!({"event":"labeled","id":id,"actor":{"login":"alice"},"label":{"name":"bug"}}),
     ));
+    let first_timeline = "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1";
+    let release_first_timeline = harness.transport.hold_response(first_timeline);
     harness.transport.set(
-        "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1",
+        first_timeline,
         vec![response(
             200,
             &json!(first_page).to_string(),
@@ -345,6 +369,13 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
     let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
     let (view, cx) = harness.mount(locator, cx);
     cx.simulate_resize(size(px(960.0), px(240.0)));
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-viewport")
+            .is_some_and(|viewport| viewport.size.height <= px(240.0))
+    });
+    // The wide mount can legitimately prefetch after the first page. Release it only after the
+    // intended narrow viewport has painted, so the scrollbar drag is what reaches the tail.
+    release_first_timeline.send(()).unwrap();
     harness.settle_until(&view, cx, |cx, _| {
         cx.debug_bounds("issue-comment-501").is_some()
     });
@@ -392,6 +423,7 @@ fn renders_issue_body_and_paginates_comments_and_recovers_from_append_error(
         cx.debug_bounds("issue-detail-comments-append-error")
             .is_some()
     });
+    assert_eq!(harness.transport.requests(page_two), 1);
 
     assert!(
         cx.debug_bounds("issue-detail-body").is_some(),

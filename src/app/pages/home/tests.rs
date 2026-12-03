@@ -1979,9 +1979,16 @@ fn cached_home_and_feed_paint_before_the_network_read_finishes_then_are_replaced
     });
     assert!(cx.debug_bounds("home-historical").is_none());
     assert!(cx.debug_bounds("feed-historical").is_none());
+    assert!(cx.debug_bounds("home-refresh-spinner").is_some());
+    assert!(cx.debug_bounds("feed-refresh-spinner").is_some());
+    assert!(cx.debug_bounds("feed-append-loading").is_none());
     page.read_with(cx, |page, cx| {
-        assert!(page.view.read(cx).provenance(Column::Home).is_some());
-        assert!(page.view.read(cx).provenance(Column::Feed).is_some());
+        let view = page.view.read(cx);
+        assert!(view.provenance(Column::Home).is_some());
+        assert!(view.provenance(Column::Feed).is_some());
+        assert!(page.feed_next_page.is_some());
+        assert!(!view.feed_can_load_more());
+        assert_eq!(view.feed_append_state(), &FeedAppendState::Idle);
         assert!(
             page.work[0].is_some() && page.work[1].is_some(),
             "the online reads still own their columns"
@@ -1991,6 +1998,8 @@ fn cached_home_and_feed_paint_before_the_network_read_finishes_then_are_replaced
     // Release the network: the fresh result replaces the snapshot in both columns.
     fixture.gate.release_columns();
     settle(&page, cx);
+    assert!(cx.debug_bounds("home-refresh-spinner").is_none());
+    assert!(cx.debug_bounds("feed-refresh-spinner").is_none());
     assert_eq!(
         home_title(&page, cx).as_deref(),
         Some("online only"),

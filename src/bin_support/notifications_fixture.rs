@@ -21,6 +21,7 @@ pub enum Scene {
     AppendFailure,
     FirstFailure,
     SsoPartial,
+    SsoDuplicatePage,
     Unknown,
     Targets,
     Delayed,
@@ -55,6 +56,7 @@ impl Scene {
             Self::AppendFailure => "Page error",
             Self::FirstFailure => "Load error",
             Self::SsoPartial => "SSO partial",
+            Self::SsoDuplicatePage => "SSO duplicate page",
             Self::Unknown => "Unknown",
             Self::Targets => "Subject targets",
             Self::Delayed => "Delayed",
@@ -76,6 +78,7 @@ struct State {
     requests: Vec<HttpRequest>,
     /// When set, the subscription PUT parks until the returned receiver fires.
     gate_subscription: Option<tokio::sync::oneshot::Receiver<()>>,
+    gate_duplicate_page: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 pub struct Fixture {
     state: Mutex<State>,
@@ -92,6 +95,7 @@ impl Fixture {
                 failed: false,
                 requests: vec![],
                 gate_subscription: None,
+                gate_duplicate_page: None,
             }),
         }
     }
@@ -110,6 +114,12 @@ impl Fixture {
         self.state.lock().unwrap().gate_subscription = Some(rx);
         tx
     }
+    pub fn gate_duplicate_page(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().gate_duplicate_page = Some(rx);
+        tx
+    }
+
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.state.lock().unwrap().requests.clone()
     }
@@ -253,8 +263,11 @@ impl Fixture {
             );
         }
         let long = scene == Scene::Long;
+        let duplicate_page = scene == Scene::SsoDuplicatePage && page == 2;
         let pages = if long {
             20
+        } else if scene == Scene::SsoDuplicatePage {
+            3
         } else if scene == Scene::Targets {
             1
         } else {
@@ -268,7 +281,7 @@ impl Fixture {
             ((page - 1) * 50..page * 50)
                 .map(|index| timed_thread(index, state.now))
                 .collect()
-        } else if page == 1 {
+        } else if page == 1 || duplicate_page {
             (0..8).map(|index| timed_thread(index, state.now)).collect()
         } else {
             (7..14)
@@ -294,7 +307,7 @@ impl Fixture {
         if page < pages && scene != Scene::Empty {
             response.headers.push(("link".into(), format!("<https://api.github.com/notifications?all=false&participating=false&per_page=50&page={}>; rel=\"next\"", page + 1)));
         }
-        if scene == Scene::SsoPartial {
+        if matches!(scene, Scene::SsoPartial | Scene::SsoDuplicatePage) {
             response.headers.push((
                 "x-github-sso".into(),
                 "partial-results; organizations=123".into(),
@@ -321,8 +334,13 @@ impl Transport for Fixture {
             let mut state = self.state.lock().unwrap();
             let is_subscription =
                 request.method == HttpMethod::Put && request.url.ends_with("/subscription");
+            let is_duplicate_page = state.scene == Scene::SsoDuplicatePage
+                && request.method == HttpMethod::Get
+                && request.url.ends_with("&page=2");
             if is_subscription {
                 state.gate_subscription.take()
+            } else if is_duplicate_page {
+                state.gate_duplicate_page.take()
             } else {
                 None
             }

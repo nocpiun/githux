@@ -144,15 +144,18 @@ impl ConversationView {
         let theme = cx.theme();
         let text_sm = theme.text_size(TextSize::Sm);
         let subtle = theme.colors.fg_subtle;
-        if self.cached_comments_partial == Some(true) {
-            status.push(
-                div()
-                    .debug_selector(|| "pr-comments-partial".into())
-                    .text_size(text_sm)
-                    .text_color(subtle)
-                    .child("Previously read activity")
-                    .into_any_element(),
-            );
+        if self.cached_comments_partial == Some(true)
+            && self.pending.is_none()
+            && self.comments.comments_busy.is_none()
+        {
+            status.push(compact_status::failed(
+                "pr-comments-coverage",
+                "Some activity may be missing",
+                "Only previously loaded activity is available. Refresh while online to see more.",
+                None::<fn(&mut Window, &mut gpui::App)>,
+                Some("pr-comments-partial"),
+                cx,
+            ));
         }
         let retry = if self.pending.is_none()
             && let Some(error) = &self.comments.comments_error

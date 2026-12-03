@@ -334,6 +334,10 @@ impl Accounts {
         &self.snapshot
     }
 
+    pub(crate) fn repositories_loading(&self) -> bool {
+        self.operation.is_some() && self.current_operation == Some(Operation::Repositories)
+    }
+
     pub fn repository_pins(&self) -> HashSet<u64> {
         match (&self.runtime, &self.snapshot.active) {
             (Some(runtime), Some(account)) => runtime.accounts.repository_pins(account),
@@ -957,41 +961,30 @@ impl Accounts {
 
     /// Includes online and historical copies; atomic token checks never perform disk I/O.
     fn clear_revoked_repositories(&mut self, cx: &mut Context<Self>) {
-        // Only clear a *displayed* list from the drain. While a read is in flight its reply is
-        // validated against the same token/context in `apply`, which also owns replacing the
-        // pending list; clearing here would overwrite that reply's own failure (e.g. a classified
-        // 401) and reset the auto-load marker into a retry loop.
-        //
-        // A cache-first list is the exception: it is displayed while the online read is still
-        // pending, so a revocation during that window must retire the visible rows immediately
-        // instead of waiting for the request to settle. It does not end the operation.
-        let preliminary_displayed = matches!(
-            self.snapshot.repositories.origin,
-            RepositoryListOrigin::Historical { .. }
-        ) && matches!(
-            self.snapshot.repositories.preview,
-            RepositoryPreview::Ready(_)
-        );
-        if self.operation.is_some() && !preliminary_displayed {
+        // Retire visible rows immediately, including a warm list or a cache-first snapshot under
+        // revalidation. For an unpublished read, its reply owns the final state and error.
+        if self.operation.is_some()
+            && !matches!(
+                self.snapshot.repositories.preview,
+                RepositoryPreview::Ready(_)
+            )
+        {
             return;
         }
         let invalid = self
             .repository_authorization
             .as_ref()
             .is_some_and(|a| !a.is_current())
-            || self.repository_context.as_ref().is_some_and(|context| {
-                self.runtime
-                    .as_ref()
-                    .is_none_or(|r| !r.accounts.repo_service().is_current(context))
-            });
+            || self
+                .repository_context
+                .as_ref()
+                .is_some_and(|context| !self.repository_list_context_is_current(context));
         if invalid {
             self.repository_authorization = None;
             self.repository_context = None;
             self.previous_repositories = None;
             // While the read is still running its reply owns the final presentation, including a
-            // classified credential rejection. Retire the visible cache-first rows to a neutral
-            // loading state instead of publishing a competing failure message the reply would then
-            // have to overwrite.
+            // classified credential rejection. Retire visible rows to a neutral loading state.
             let in_flight = self.operation.is_some();
             self.snapshot.repositories = Repositories {
                 account: self.snapshot.active.clone(),
@@ -1072,6 +1065,13 @@ impl Accounts {
             self.loaded = None;
             self.autoload_if_needed(cx);
             cx.notify();
+            return;
+        }
+        if reply.operation == Operation::Repositories
+            && reply.result.is_ok()
+            && !self.repository_rows_are_authorized()
+        {
+            self.clear_revoked_repositories(cx);
             return;
         }
         if let (Some(expected), Some(actual)) = (&reply.for_account, &self.snapshot.active)
@@ -1213,7 +1213,12 @@ impl Accounts {
         else {
             return;
         };
-        if reply.for_account != self.snapshot.active {
+        if reply.for_account != self.snapshot.active
+            || !reply
+                .publication
+                .as_ref()
+                .is_some_and(|context| self.repository_list_context_is_current(context))
+        {
             return;
         }
         if reply
@@ -1241,6 +1246,34 @@ impl Accounts {
         cx.notify();
     }
 
+    fn repository_list_context_is_current(&self, context: &RepositoryReadContext) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .accounts
+                .repo_service()
+                .can_publish_repository_list(context)
+        })
+    }
+
+    fn repository_rows_are_authorized(&self) -> bool {
+        self.repository_context
+            .as_ref()
+            .is_some_and(|context| self.repository_list_context_is_current(context))
+            && self
+                .repository_authorization
+                .as_ref()
+                .is_none_or(CacheAuthorization::is_current)
+    }
+
+    fn can_restore_repositories(&self, previous: &Repositories) -> bool {
+        previous.account == self.snapshot.active
+            && match &previous.preview {
+                RepositoryPreview::Ready(_) => self.repository_rows_are_authorized(),
+                RepositoryPreview::Failed(_) => true,
+                _ => false,
+            }
+    }
+
     /// The repository list to show after a non-repository mutation settled and the authorization
     /// did not change (for example revalidating a different account, or a rejected PAT).
     ///
@@ -1250,15 +1283,7 @@ impl Accounts {
     /// here would strand the sidebar with no recovery action.
     fn restored_or_idle(&mut self) -> Repositories {
         match self.previous_repositories.take() {
-            Some(previous)
-                if previous.account == self.snapshot.active
-                    && matches!(
-                        previous.preview,
-                        RepositoryPreview::Ready(_) | RepositoryPreview::Failed(_)
-                    ) =>
-            {
-                previous
-            }
+            Some(previous) if self.can_restore_repositories(&previous) => previous,
             _ => Repositories::idle(
                 self.snapshot.active.clone(),
                 "The current account changed; its repositories will load automatically.",
@@ -1305,12 +1330,19 @@ impl Accounts {
         let for_account = self.snapshot.active.clone();
         let publication = if operation == Operation::Repositories {
             if self.snapshot.repositories.account == for_account
-                && let RepositoryListOrigin::Historical {
+                && matches!(
+                    self.snapshot.repositories.preview,
+                    RepositoryPreview::Ready(_)
+                )
+                && self.repository_rows_are_authorized()
+            {
+                if let RepositoryListOrigin::Historical {
                     revalidation_failed,
                     ..
                 } = &mut self.snapshot.repositories.origin
-            {
-                *revalidation_failed = false;
+                {
+                    *revalidation_failed = false;
+                }
             } else {
                 self.snapshot.repositories = Repositories {
                     account: for_account.clone(),
@@ -1592,15 +1624,7 @@ impl Accounts {
         // read again; the failed state below also keeps a scoped Retry visible meanwhile.
         self.loaded = None;
         self.snapshot.repositories = match self.previous_repositories.take() {
-            Some(previous)
-                if previous.account == self.snapshot.active
-                    && matches!(
-                        previous.preview,
-                        RepositoryPreview::Ready(_) | RepositoryPreview::Failed(_)
-                    ) =>
-            {
-                previous
-            }
+            Some(previous) if self.can_restore_repositories(&previous) => previous,
             _ => Repositories {
                 account: self.snapshot.active.clone(),
                 preview: RepositoryPreview::Failed(

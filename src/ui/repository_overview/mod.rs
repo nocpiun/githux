@@ -36,9 +36,13 @@ pub(crate) enum CommitSummary {
 }
 
 impl CommitSummary {
-    fn count(&self) -> Option<u32> {
+    pub(crate) fn verified_count(&self) -> Option<u32> {
         match self {
-            Self::Tip { count, .. } => *count,
+            Self::Tip {
+                count,
+                cached: false,
+                ..
+            } => *count,
             _ => None,
         }
     }

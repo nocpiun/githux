@@ -23,7 +23,7 @@ pub type OnProfileAction = Rc<dyn Fn(super::ProfileAction, &mut Window, &mut App
 
 use super::{
     ProfileAction, ProfileActionKind, ProfileBinding, ProfileProvenance, ProfileRequest,
-    ProfileTarget, SectionState, heatmap::HeatmapPresentation,
+    ProfileSection, ProfileTarget, SectionState, heatmap::HeatmapPresentation,
 };
 
 pub struct ProfileView {
@@ -35,6 +35,7 @@ pub struct ProfileView {
     pub(super) repositories: SectionState<ProfilePinned>,
     pub(super) contributions: SectionState<ContributionCalendar>,
     pub(super) readme: SectionState<()>,
+    pending_sections: [bool; 4],
     pub(super) basic_provenance: Option<ProfileProvenance>,
     pub(super) repositories_provenance: Option<ProfileProvenance>,
     pub(super) contributions_provenance: Option<ProfileProvenance>,
@@ -102,6 +103,7 @@ impl ProfileView {
             repositories: SectionState::Loading,
             contributions: SectionState::Loading,
             readme: SectionState::Loading,
+            pending_sections: [false; 4],
             basic_provenance: None,
             repositories_provenance: None,
             contributions_provenance: None,
@@ -158,6 +160,7 @@ impl ProfileView {
         self.repositories = SectionState::Loading;
         self.contributions = SectionState::Loading;
         self.readme = SectionState::Loading;
+        self.pending_sections = [false; 4];
         self.basic_provenance = None;
         self.repositories_provenance = None;
         self.contributions_provenance = None;
@@ -227,21 +230,37 @@ impl ProfileView {
         &self.contributions
     }
 
+    pub(super) fn section_pending(&self, section: ProfileSection) -> bool {
+        self.pending_sections[section.index()]
+    }
+
+    pub(crate) fn set_section_pending(
+        &mut self,
+        section: ProfileSection,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = &mut self.pending_sections[section.index()];
+        if *current != pending {
+            *current = pending;
+            cx.notify();
+        }
+    }
+
     pub fn readme_state(&self) -> &SectionState<()> {
         &self.readme
     }
 
     pub(crate) fn begin_cached_retry(
         &mut self,
-        action: ProfileActionKind,
+        section: ProfileSection,
         cx: &mut Context<Self>,
     ) -> bool {
-        let provenance = match action {
-            ProfileActionKind::RetryBasic => &mut self.basic_provenance,
-            ProfileActionKind::RetryRepositories => &mut self.repositories_provenance,
-            ProfileActionKind::RetryContributions => &mut self.contributions_provenance,
-            ProfileActionKind::RetryReadme => &mut self.readme_provenance,
-            _ => return false,
+        let provenance = match section {
+            ProfileSection::Basic => &mut self.basic_provenance,
+            ProfileSection::Repositories => &mut self.repositories_provenance,
+            ProfileSection::Contributions => &mut self.contributions_provenance,
+            ProfileSection::Readme => &mut self.readme_provenance,
         };
         if let Some(provenance) = provenance
             && provenance.revalidation_failed

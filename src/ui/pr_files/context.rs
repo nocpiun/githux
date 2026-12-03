@@ -184,8 +184,16 @@ impl FilesView {
                     }),
             );
         }
-        row.child(div().min_w_0().px_2().truncate().child(status))
-            .into_any_element()
+        row.child(div().min_w_0().px_2().truncate().child(if loading {
+            crate::ui::compact_status::loading(
+                ("pr-context-loading", gap.id),
+                "Loading unchanged context",
+                cx,
+            )
+        } else {
+            status.into_any_element()
+        }))
+        .into_any_element()
     }
 
     fn expand_context(&mut self, reveal: Reveal, cx: &mut Context<Self>) {

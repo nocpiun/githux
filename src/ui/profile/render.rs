@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    PresentationError, ProfileActionKind, ProfileProvenance, ProfileView, RepositoryTarget,
-    SectionState, model::repository_presentation,
+    PresentationError, ProfileActionKind, ProfileProvenance, ProfileSection, ProfileView,
+    RepositoryTarget, SectionState, model::repository_presentation,
 };
 
 const CELL: f32 = 12.0;
@@ -34,26 +34,26 @@ impl ProfileView {
         &self,
         id_prefix: &'static str,
         provenance: Option<&ProfileProvenance>,
-        retry_action: ProfileActionKind,
+        section: ProfileSection,
+        coverage_note: Option<&str>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(prov) = provenance else {
+        if self.section_pending(section) {
             return Vec::new();
-        };
+        }
         let mut badges = Vec::new();
-        if prov.revalidation_failed {
+        if let Some(prov) = provenance.filter(|p| p.revalidation_failed) {
             badges.push(crate::ui::compact_status::cached(
                 format!("{id_prefix}-provenance-historical"),
                 prov.relative_time(self.now),
                 cx,
             ));
             if self.on_action.is_some() {
-                let scope = match retry_action {
-                    ProfileActionKind::RetryBasic => "profile summary",
-                    ProfileActionKind::RetryRepositories => "repositories",
-                    ProfileActionKind::RetryContributions => "contributions",
-                    ProfileActionKind::RetryReadme => "profile README",
-                    _ => "profile section",
+                let scope = match section {
+                    ProfileSection::Basic => "profile summary",
+                    ProfileSection::Repositories => "repositories",
+                    ProfileSection::Contributions => "contributions",
+                    ProfileSection::Readme => "profile README",
                 };
                 let request = self.request();
                 let weak = cx.weak_entity();
@@ -65,27 +65,27 @@ impl ProfileView {
                     move |window, cx| {
                         let _ = weak.update(cx, |view, cx| {
                             if view.accepts(&request) {
-                                view.emit(retry_action.clone(), window, cx);
+                                view.emit(section.retry_action(), window, cx);
                             }
                         });
                     },
                 ));
             }
         }
-        if let Some(reason) = prov.partial_reason() {
-            let reason = reason.to_string();
+        let partial_reason = provenance.and_then(ProfileProvenance::partial_reason);
+        let reason = match (coverage_note, partial_reason) {
+            (Some(note), Some(reason)) if note != reason => Some(format!("{note} {reason}")),
+            (note, reason) => note.or(reason).map(str::to_owned),
+        };
+        if let Some(reason) = reason {
             let selector = format!("{id_prefix}-provenance-partial");
-            badges.push(
-                div()
-                    .id(gpui::ElementId::Name(selector.clone().into()))
-                    .debug_selector(move || selector.clone())
-                    .tooltip(ui_tooltip(reason))
-                    .child(
-                        crate::ui::badge::Badge::new("Partial")
-                            .tone(ely_core::data_display::Tone::Warning),
-                    )
-                    .into_any_element(),
-            );
+            badges.push(crate::ui::compact_status::explanation(
+                format!("{id_prefix}-provenance-coverage"),
+                selector,
+                "Some information may be missing",
+                reason,
+                None,
+            ));
         }
         badges
     }
@@ -196,7 +196,6 @@ pub(super) fn loading(label: &'static str, cx: &App) -> AnyElement {
             label,
             cx,
         ))
-        .child(label)
         .into_any_element()
 }
 
@@ -464,6 +463,9 @@ impl ProfileView {
             // `SectionState`.
             SectionState::Unavailable(_) => return None,
             SectionState::Loading => loading("Loading profile README…", cx),
+            SectionState::Error(_) if self.section_pending(ProfileSection::Readme) => {
+                loading("Refreshing profile README", cx)
+            }
             // A real failure keeps one compact warning mark with its reason in the tooltip and
             // accessible name. Retry is offered when the host registered an action handler.
             SectionState::Error(error) => {
@@ -478,14 +480,18 @@ impl ProfileView {
                         });
                     }
                 });
-                crate::ui::compact_status::failed(
-                    "profile-readme-error",
-                    "Profile README could not be loaded",
-                    error.message(),
-                    retry,
-                    Some("profile-readme-error"),
-                    cx,
-                )
+                div()
+                    .flex()
+                    .items_center()
+                    .child(crate::ui::compact_status::failed(
+                        "profile-readme-error",
+                        "Profile README could not be loaded",
+                        error.message(),
+                        retry,
+                        Some("profile-readme-error"),
+                        cx,
+                    ))
+                    .into_any_element()
             }
             SectionState::Ready(()) => div()
                 .debug_selector(|| "profile-readme-reader".to_string())
@@ -505,7 +511,8 @@ impl ProfileView {
         let readme_badges = self.provenance_badges(
             "profile-readme",
             self.readme_provenance.as_ref(),
-            ProfileActionKind::RetryReadme,
+            ProfileSection::Readme,
+            None,
             cx,
         );
         let header_row = if identity.is_some() || !readme_badges.is_empty() {
@@ -550,6 +557,9 @@ impl ProfileView {
         let SectionState::Ready(pinned) = self.repositories.clone() else {
             let body = match &self.repositories {
                 SectionState::Loading => loading("Loading repository pins…", cx),
+                SectionState::Error(_) if self.section_pending(ProfileSection::Repositories) => {
+                    loading("Refreshing repository pins", cx)
+                }
                 SectionState::Error(error) => {
                     let retry = self.on_action.is_some().then(|| {
                         let request = self.request();
@@ -582,7 +592,8 @@ impl ProfileView {
         let repo_badges = self.provenance_badges(
             "profile-repositories",
             self.repositories_provenance.as_ref(),
-            ProfileActionKind::RetryRepositories,
+            ProfileSection::Repositories,
+            presentation.note.as_deref(),
             cx,
         );
         self.selected_repository = self.selected_repository.min(count.saturating_sub(1));
@@ -636,13 +647,6 @@ impl ProfileView {
                 repo_badges,
                 cx,
             ))
-            .children(presentation.note.map(|note| {
-                div()
-                    .debug_selector(|| "profile-repository-note".to_string())
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(cx.theme().colors.fg_subtle)
-                    .child(note)
-            }))
             .child(body)
             .into_any_element()
     }
@@ -869,9 +873,11 @@ impl ProfileView {
 
     fn render_contributions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let range = format!("{} → {}", self.range.from(), self.range.to());
+        let contributions_pending = self.section_pending(ProfileSection::Contributions);
         let SectionState::Ready(calendar) = self.contributions.clone() else {
             let body = match &self.contributions {
                 SectionState::Loading => loading("Loading contributions…", cx),
+                _ if contributions_pending => loading("Refreshing contributions", cx),
                 SectionState::Error(error) => {
                     let retry = self.on_action.is_some().then(|| {
                         let request = self.request();
@@ -902,12 +908,21 @@ impl ProfileView {
                 .child(panel(body, cx))
                 .into_any_element();
         };
-        let contrib_badges = self.provenance_badges(
-            "profile-contributions",
-            self.contributions_provenance.as_ref(),
-            ProfileActionKind::RetryContributions,
-            cx,
-        );
+        let contrib_badges = if contributions_pending {
+            vec![crate::ui::compact_status::loading(
+                "profile-contributions-loading",
+                "Refreshing contributions",
+                cx,
+            )]
+        } else {
+            self.provenance_badges(
+                "profile-contributions",
+                self.contributions_provenance.as_ref(),
+                ProfileSection::Contributions,
+                None,
+                cx,
+            )
+        };
         let model = super::heatmap::heatmap_presentation(&self.range, &calendar);
         let flat_count = model
             .weeks
@@ -937,7 +952,7 @@ impl ProfileView {
             ));
         }
         if model.has_field_errors {
-            notes.push("Partial data: field errors accompanied the usable calendar.".into());
+            notes.push("GitHub could not return the entire contribution calendar.".into());
         }
         let days = model
             .weeks
@@ -1125,15 +1140,17 @@ impl ProfileView {
                             .text_color(cx.theme().colors.fg_muted)
                             .child(range),
                     )
-                    .children(contrib_badges),
+                    .children(contrib_badges)
+                    .children((!contributions_pending && !notes.is_empty()).then(|| {
+                        crate::ui::compact_status::explanation(
+                            "profile-heatmap-coverage",
+                            "profile-heatmap-partial",
+                            "Some contribution data may be missing",
+                            notes.join(" "),
+                            None,
+                        )
+                    })),
             )
-            .children((!notes.is_empty()).then(|| {
-                div()
-                    .debug_selector(|| "profile-heatmap-partial".into())
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child(notes.join(" "))
-            }))
             .child(
                 div()
                     .w_full()

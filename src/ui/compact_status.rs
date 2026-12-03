@@ -2,11 +2,13 @@
 //!
 //! These helpers only render host-supplied state. They do not read services, schedule retries or
 //! invent empty results. A failure is a warning mark with its readable reason in a tooltip; a busy
-//! state uses Ely's own animated spinner; true empty and partial outcomes keep their own wording.
+//! state uses Ely's own animated spinner. Hosts keep absence and coverage distinct and supply
+//! a specific reason when a warning is needed.
 
 use ely_core::{
-    buttons::Button,
+    buttons::{Button, IconButton},
     motion::Spinner,
+    overlays::Popover,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
@@ -85,6 +87,10 @@ pub fn failed(
         Some(retry) => {
             let key_retry = retry.clone();
             base.tab_index(0)
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .rounded(cx.theme().radius(ely_core::theme::Radius::Sm))
+                .focus_visible(|style| style.border_color(colors.focus))
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.8))
                 .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
@@ -111,6 +117,53 @@ pub fn failed(
         }
         None => base.into_any_element(),
     }
+}
+
+/// An explanation that keeps its place in the layout and can be opened with a pointer or keyboard.
+pub fn explanation(
+    id: impl Into<gpui::ElementId>,
+    selector: impl Into<String>,
+    label: impl Into<String>,
+    reason: impl Into<String>,
+    focus_group: Option<&gpui::FocusHandle>,
+) -> AnyElement {
+    let selector = selector.into();
+    let explanation_selector = format!("{selector}-explanation");
+    let reason = reason.into();
+    let tooltip = format!("{}: {reason}", label.into());
+    div()
+        .flex_none()
+        .when_some(focus_group, |group, focus| group.track_focus(focus))
+        .debug_selector(move || selector.clone())
+        .child(Popover::with_opener(
+            id,
+            move |toggle| {
+                IconButton::new("explanation", IconName::TriangleAlert)
+                    .size(ControlSize::Sm)
+                    .tooltip(tooltip)
+                    .on_click(move |_, window, cx| toggle(window, cx))
+            },
+            move |close, _, cx| {
+                div()
+                    .debug_selector(move || explanation_selector.clone())
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .max_w(px(250.0))
+                            .text_size(cx.theme().text_size(TextSize::Sm))
+                            .child(reason),
+                    )
+                    .child(
+                        IconButton::new("close-explanation", IconName::X)
+                            .size(ControlSize::Sm)
+                            .tooltip("Close explanation")
+                            .on_click(move |_, window, cx| close(window, cx)),
+                    )
+            },
+        ))
+        .into_any_element()
 }
 
 /// Shows the provenance of content kept after a failed revalidation.

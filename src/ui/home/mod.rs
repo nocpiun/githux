@@ -28,7 +28,7 @@ use ely_core::{
     buttons::IconButton,
     motion::Spinner,
     primitives::{Icon, IconName},
-    theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
+    theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, KeyDownEvent, ListAlignment, ListState,
@@ -211,10 +211,9 @@ pub enum PanelState<T> {
     },
 }
 
-fn begin_refresh<T>(state: &mut PanelState<T>) {
-    match state {
-        PanelState::Loading => {}
-        PanelState::Ready { refreshing, .. } => *refreshing = true,
+fn set_panel_refreshing<T>(state: &mut PanelState<T>, in_progress: bool) {
+    if let PanelState::Ready { refreshing, .. } = state {
+        *refreshing = in_progress;
     }
 }
 
@@ -806,10 +805,10 @@ impl HomeView {
         cx.notify();
     }
 
-    fn begin_refresh(&mut self, column: Column) {
+    fn mark_refreshing(&mut self, column: Column, in_progress: bool) {
         match column {
-            Column::Home => begin_refresh(&mut self.home.state),
-            Column::Feed => begin_refresh(&mut self.feed.state),
+            Column::Home => set_panel_refreshing(&mut self.home.state, in_progress),
+            Column::Feed => set_panel_refreshing(&mut self.feed.state, in_progress),
         }
     }
 
@@ -826,9 +825,14 @@ impl HomeView {
         if !self.accepts(binding, generation) {
             return false;
         }
-        self.begin_refresh(column);
+        self.mark_refreshing(column, true);
         cx.notify();
         true
+    }
+
+    pub(crate) fn finish_refresh(&mut self, column: Column, cx: &mut Context<Self>) {
+        self.mark_refreshing(column, false);
+        cx.notify();
     }
 
     /// Starts loading one column without disturbing the other. A host normally
@@ -1011,7 +1015,7 @@ impl HomeView {
         }
         self.feed.state = PanelState::Ready {
             content: PanelContent::Ready(outcome),
-            refreshing: false,
+            refreshing: self.feed.state.refreshing(),
         };
         self.feed_append = FeedAppendState::Idle;
         cx.notify();
@@ -1050,9 +1054,10 @@ impl HomeView {
         true
     }
 
-    /// Whether the host has more older pages to load and no append is in flight.
+    /// Whether a settled Feed has a next page and no append is in flight.
     pub fn feed_can_load_more(&self) -> bool {
-        matches!(self.feed_append, FeedAppendState::Idle)
+        !self.feed.state.is_busy()
+            && matches!(self.feed_append, FeedAppendState::Idle)
             && self
                 .feed
                 .state
@@ -1241,7 +1246,7 @@ impl HomeView {
         if !self.can_refresh(column) {
             return;
         }
-        self.begin_refresh(column);
+        self.mark_refreshing(column, true);
         self.emit(
             HomeAction::Refresh(RefreshRequest {
                 column,
@@ -1706,15 +1711,20 @@ fn render_panel_with<T: PanelRows + 'static>(
                         .child(title),
                 )
                 .children(historical)
-                .when(!shell_refresh, |header| {
-                    header.child(
-                        div()
-                            .debug_selector(move || format!("{}-refresh-slot", column_name(column)))
-                            .flex_none()
-                            .size(side)
-                            .child(control),
-                    )
-                })
+                .when(
+                    !shell_refresh || (busy && model.state.data().is_some()),
+                    |header| {
+                        header.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("{}-refresh-slot", column_name(column))
+                                })
+                                .flex_none()
+                                .size(side)
+                                .child(control),
+                        )
+                    },
+                )
                 .when(shell_refresh, |header| header.children(retry)),
         )
         .child(body)
@@ -1826,17 +1836,10 @@ fn panel_body_with<T: PanelRows + 'static>(
     append_generation: u64,
     cx: &mut Context<HomeView>,
 ) -> AnyElement {
-    let (colors, tiny, radius) = {
-        let theme = cx.theme();
-        (
-            theme.colors.clone(),
-            theme.text_size(TextSize::Xs),
-            theme.radius(Radius::Md),
-        )
-    };
-    // A hard failure is a compact warning with a readable reason in its tooltip. A first load
-    // or an empty/unavailable state stays a short written status: it is not an error mark, and a
-    // spinner alone would leave "no data" and "not signed in" indistinguishable.
+    let theme = cx.theme();
+    let colors = theme.colors.clone();
+    let tiny = theme.text_size(TextSize::Xs);
+    // A hard failure keeps its reason available without taking over the column.
     if let PanelState::Ready {
         content: PanelContent::Error(error),
         ..
@@ -1864,7 +1867,7 @@ fn panel_body_with<T: PanelRows + 'static>(
     }
     let status = match &model.state {
         PanelState::Loading => Some((
-            "Loading…",
+            None,
             colors.fg_subtle,
             None,
             crate::ui::compact_status::loading(
@@ -1877,7 +1880,7 @@ fn panel_body_with<T: PanelRows + 'static>(
             content: PanelContent::Unavailable { message },
             ..
         } => Some((
-            "No current data.",
+            Some("No current data."),
             colors.fg_subtle,
             Some(message.clone()),
             { crate::ui::compact_status::empty("No current data", cx) },
@@ -1904,7 +1907,7 @@ fn panel_body_with<T: PanelRows + 'static>(
             .p_5()
             .text_center()
             .child(mark)
-            .child(div().text_color(color).child(title))
+            .children(title.map(|title| div().text_color(color).child(title)))
             .children(detail.map(|detail| {
                 div()
                     .text_size(tiny)
@@ -1919,7 +1922,29 @@ fn panel_body_with<T: PanelRows + 'static>(
     };
     let empty = data.len() == 0;
     let summary = T::summary(data);
-    let partial = summary.notice;
+    let has_notice = summary.notice.is_some();
+    let active_read =
+        model.state.is_busy() || matches!(append_state, Some(FeedAppendState::Loading));
+    let notice = summary.notice.filter(|_| !active_read).map(|reason| {
+        let view = cx.weak_entity();
+        let retry = (summary.retry && model.refresh.available).then_some(
+            move |window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| view.refresh(column, window, cx));
+            },
+        );
+        let selector = format!("{}-partial", column_name(column));
+        crate::ui::compact_status::failed(
+            format!("{}-coverage", column_name(column)),
+            match column {
+                Column::Home => "Some matches may be missing",
+                Column::Feed => "Some activity may be missing",
+            },
+            reason,
+            retry,
+            Some(&selector),
+            cx,
+        )
+    });
     let list = list_rows::<T>(column, opacity, handles, data.len(), cx);
     let append_footer = if column == Column::Feed {
         let state = append_state.unwrap_or(&FeedAppendState::Idle);
@@ -1946,9 +1971,13 @@ fn panel_body_with<T: PanelRows + 'static>(
         .p_5()
         .text_center()
         .text_color(colors.fg_subtle)
-        .child(match column {
-            Column::Home => "No open Issues or pull requests matched this search.",
-            Column::Feed => "No activities from accounts you follow in this Feed snapshot.",
+        .child(match (has_notice, column) {
+            (true, Column::Home) => "No matches in the available results.",
+            (true, Column::Feed) => "No activity in the available results.",
+            (false, Column::Home) => "No open Issues or pull requests matched this search.",
+            (false, Column::Feed) => {
+                "No activities from accounts you follow in this Feed snapshot."
+            }
         })
         .into_any_element();
     div()
@@ -1957,19 +1986,7 @@ fn panel_body_with<T: PanelRows + 'static>(
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .children(partial.map(|text| {
-            div()
-                .debug_selector(move || format!("{}-partial", column_name(column)))
-                .flex_none()
-                .mx_3()
-                .mt_2()
-                .p_2()
-                .rounded(radius)
-                .bg(colors.warning_subtle)
-                .text_size(tiny)
-                .text_color(colors.warning)
-                .child(text)
-        }))
+        .children(notice.map(|mark| div().flex().flex_none().px_2().pt_2().child(mark)))
         .child(if empty {
             div()
                 .flex()

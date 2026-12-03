@@ -61,6 +61,8 @@ pub struct AccountRegistry {
     /// account. Part of [`AuthContext`] so that A → B → A still invalidates
     /// in-flight responses started before the first switch.
     selection_epoch: u64,
+    /// Advances on a confirmed rejection of the active credential, independent of cache health.
+    credential_rejection_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +112,15 @@ impl AccountRegistry {
     /// actually changes (switch, add-that-activates, remove-that-reactivates).
     fn bump_selection(&mut self) {
         self.selection_epoch = self.selection_epoch.saturating_add(1);
+    }
+
+    pub(crate) fn credential_rejection_generation(&self) -> u64 {
+        self.credential_rejection_generation
+    }
+
+    pub(crate) fn record_credential_rejection(&mut self) {
+        self.credential_rejection_generation =
+            self.credential_rejection_generation.saturating_add(1);
     }
 
     /// Register a freshly verified account, replacing any prior record with the

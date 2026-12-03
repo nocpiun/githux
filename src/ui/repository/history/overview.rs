@@ -24,15 +24,16 @@ impl CommitOverview {
 
     fn summary(&self) -> CommitSummary {
         if let Some((page, cached)) = &self.value {
+            let cached = *cached;
             if let Some(tip) = page.entries.first() {
                 return CommitSummary::Tip {
                     count: page.total_count.filter(|count| *count > 0),
                     subject: tip.subject().to_string(),
-                    cached: *cached,
+                    cached,
                 };
             }
             return if page.total_count == Some(0) {
-                CommitSummary::Empty { cached: *cached }
+                CommitSummary::Empty { cached }
             } else {
                 CommitSummary::Unknown
             };
@@ -59,6 +60,10 @@ impl RepositoryPage {
         } else {
             CommitSummary::Loading
         }
+    }
+
+    pub(in super::super) fn commit_summary_cache_failed(&self) -> bool {
+        self.commit_overview.failed && !self.commit_overview.busy()
     }
 
     pub(in super::super) fn sync_commit_summary(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -89,7 +94,8 @@ impl RepositoryPage {
         }
         let display_cached = self.commit_overview.value.is_none();
         self.commit_overview.failed = false;
-        self.commit_overview.pending = self.spawn_commit_read(repository, query, display_cached);
+        self.commit_overview.pending =
+            self.spawn_commit_read(repository, query, display_cached, CommitReadKind::Read);
         self.publish_commit_summary(cx);
         cx.notify();
     }
@@ -111,6 +117,9 @@ impl RepositoryPage {
             match result {
                 Ok(read) if self.context.as_ref() == Some(&read.context) => {
                     let (page, provenance) = read.value;
+                    self.commit_overview.failed = provenance
+                        .as_ref()
+                        .is_some_and(|value| value.revalidation_failed);
                     let cached = provenance
                         .is_some_and(|value| value.origin == RepositoryCacheOrigin::Snapshot);
                     self.commit_overview.value = Some((page, cached));
@@ -120,8 +129,6 @@ impl RepositoryPage {
                     self.commit_overview.failed = true;
                     if failure.discard_snapshot || !history_failure_can_retain(&failure.error) {
                         self.commit_overview.value = None;
-                    } else if let Some((_, cached)) = self.commit_overview.value.as_mut() {
-                        *cached = true;
                     }
                 }
             }
@@ -136,7 +143,10 @@ impl RepositoryPage {
     fn publish_commit_summary(&self, cx: &mut Context<Self>) {
         if let Some(overview) = self.overview().cloned() {
             let summary = self.commit_summary();
-            overview.update(cx, |overview, cx| overview.set_commit_summary(summary, cx));
+            let cache_failed = self.commit_summary_cache_failed();
+            overview.update(cx, |overview, cx| {
+                overview.set_commit_summary(summary, cache_failed, cx)
+            });
         }
     }
 }

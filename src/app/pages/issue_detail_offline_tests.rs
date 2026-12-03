@@ -311,12 +311,13 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     assert_page_order(view);
     assert!(view.debug_bounds("issue-comment-301").is_some());
     scroll_detail(view, "issue-detail-viewport", -10_000.0);
-    assert!(view.debug_bounds("issue-detail-comments-partial").is_some());
+    assert!(view.debug_bounds("issue-detail-comments-partial").is_none());
     assert!(view.debug_bounds("issue-detail-comments-cached").is_none());
     assert!(view.debug_bounds("issue-detail-cached-badge").is_none());
     transport.release.add_permits(1);
     wait_for_bounds(view, "issue-detail-cached-badge");
     wait_for_bounds(view, "issue-detail-comments-cached");
+    assert!(view.debug_bounds("issue-detail-comments-partial").is_some());
     assert!(view.debug_bounds("issue-comment-302").is_some());
 
     for width in [760.0, 1200.0] {

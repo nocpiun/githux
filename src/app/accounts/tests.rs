@@ -2043,19 +2043,18 @@ fn restoring_an_unchanged_account_keeps_ready_and_failed_lists(cx: &mut TestAppC
     let temp = tempfile::tempdir().unwrap();
     let mock = Arc::new(AutoReposTransport::new());
     mock.script_user(user(1, "alice"));
+    mock.serve_repos("synthetic", repos(1, "alice", &["alpha"]));
     let store = Arc::new(InMemoryCredentialStore::new());
     let (runtime, _) = open(&temp.path().join("accounts.sqlite3"), store, mock);
     let (_view, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    wait_idle(&controller, cx);
     let active = AccountKey::new(1, HostId::github());
-    // The helper only inspects the previous list and the active account, so drive it directly.
-    let ready = crate::app::accounts::Repositories {
-        account: Some(active.clone()),
-        preview: RepositoryPreview::Ready(crate::domain::repo::ReposOutcome {
-            repositories: Vec::new(),
-            readiness: crate::domain::repo::ReposReadiness::Complete,
-        }),
-        origin: RepositoryListOrigin::Network,
-    };
+    let ready = snapshot(&controller, cx).repositories;
     let failed = crate::app::accounts::Repositories {
         account: Some(active.clone()),
         preview: RepositoryPreview::Failed("boom".into()),
@@ -2571,12 +2570,9 @@ fn a_network_failure_falls_back_to_the_cached_list_as_history(cx: &mut TestAppCo
     );
 }
 
-/// Cache-first sidebar: a recorded list is published immediately while the online `/user/repos` read
-/// is still pending, and the live result then replaces it.
+/// A warm sidebar keeps its rendered list during refresh and replaces it with the live result.
 #[gpui::test]
-fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_replaced(
-    cx: &mut TestAppContext,
-) {
+fn the_warm_sidebar_keeps_its_rows_and_shows_a_spinner_during_refresh(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let cache = CacheStore::open(CacheConfig::at(temp.path().join("cache"))).unwrap();
     let mock = Arc::new(MockTransport::new());
@@ -2606,30 +2602,18 @@ fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_repla
     });
     wait_idle(&controller, cx);
 
-    // Hold the network and refresh: the recorded list must appear while the read is in flight.
+    // Hold the network and refresh: the existing rows remain available throughout the read.
     transport.hold(true);
     refresh(&controller, cx);
-    assert!(
-        beat_until(&controller, cx, |controller, cx| {
-            controller.read_with(cx, |accounts, _| {
-                accounts.busy()
-                    && matches!(
-                        accounts.snapshot().repositories.origin,
-                        RepositoryListOrigin::Historical { .. }
-                    )
-                    && accounts
-                        .snapshot()
-                        .repositories
-                        .historical_status()
-                        .is_none()
-                    && matches!(
-                        &accounts.snapshot().repositories.preview,
-                        RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 1
-                    )
-            })
-        }),
-        "the cached list must paint silently while the online read is still pending"
-    );
+    assert!(beat_until(&controller, cx, |controller, cx| {
+        controller.read_with(cx, |accounts, _| accounts.repositories_loading())
+            && cx.debug_bounds("repo-loading").is_some()
+    }));
+    let pending = snapshot(&controller, cx);
+    assert_eq!(pending.repositories.origin, RepositoryListOrigin::Network);
+    assert_eq!(pending.repositories.rows().len(), 1);
+    assert!(pending.repositories.historical_status().is_none());
+    assert!(cx.debug_bounds("repo-list-retry").is_none());
 
     // Releasing the network replaces it with the live, complete list.
     transport.hold(false);
@@ -2647,10 +2631,202 @@ fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_repla
     );
 }
 
-/// Regression (review finding): a cache-first list is displayed while the online read is still
-/// pending, so an explicit revocation in that window must retire the visible rows immediately.
 #[gpui::test]
-fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
+fn replacement_pat_clears_old_sidebar_rows_before_the_new_read_settles(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let transport = Arc::new(HeldRepositoryTransport::new(mock.clone()));
+    let mut private = repos(1, "alice", &["previous"]);
+    private.body = private.body.replace("\"public\"", "\"private\"");
+    host_runtime().block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(private)).await;
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["current"]))).await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        transport.clone(),
+    );
+    let (shell, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic-original");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    assert_eq!(
+        snapshot(&controller, cx).repositories.rows()[0].name,
+        "previous"
+    );
+
+    transport.hold(true);
+    controller.update(cx, |accounts, cx| {
+        accounts.replace(AccountKey::new(1, HostId::github()), cx);
+    });
+    put_token(&controller, cx, "synthetic-replacement");
+    submit(&controller, cx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let first_publish = loop {
+        let loading = controller.update(cx, |accounts, cx| {
+            accounts.drain(cx);
+            accounts
+                .repositories_loading()
+                .then(|| accounts.snapshot().repositories.rows().is_empty())
+        });
+        if loading.is_some() || std::time::Instant::now() >= deadline {
+            break loading;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    cx.run_until_parked();
+    let sidebar_empty = shell.read_with(cx, |shell, _| shell.repositories().is_empty());
+    transport.hold(false);
+    transport.release_all();
+    assert_eq!(first_publish, Some(true));
+    assert!(sidebar_empty);
+    wait_for(&controller, cx, |state| {
+        state
+            .repositories
+            .rows()
+            .first()
+            .is_some_and(|repo| repo.name == "current")
+    });
+}
+
+#[gpui::test]
+fn online_only_sidebar_retires_rows_after_notifications_rejects_the_credential(
+    cx: &mut TestAppContext,
+) {
+    use crate::data::notifications::RequestKind;
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = host_runtime();
+    let mock = Arc::new(MockTransport::new());
+    let transport = Arc::new(HeldRepositoryTransport::new(mock.clone()));
+    let mut private = repos(1, "alice", &["private-old"]);
+    private.body = private.body.replace("\"public\"", "\"private\"");
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(private)).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+        mock.enqueue(Ok(repos(1, "alice", &["verified"]))).await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        transport.clone(),
+    );
+    let service = runtime.accounts.clone();
+    let (shell, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    assert_eq!(
+        snapshot(&controller, cx).repositories.rows()[0].name,
+        "private-old"
+    );
+
+    let repos = service.repo_service();
+    let session = repos.session().unwrap();
+    assert!(repos.cache(session.context()).is_none());
+    let notifications = repos.notifications().unwrap();
+    host.block_on(async {
+        notifications
+            .execute(notifications.begin(RequestKind::First).unwrap().unwrap())
+            .await;
+    });
+    assert!(repos.is_current(session.context()));
+    assert!(!repos.can_publish_repository_list(session.context()));
+
+    transport.hold(true);
+    refresh(&controller, cx);
+    let pending = snapshot(&controller, cx);
+    cx.run_until_parked();
+    let sidebar_empty = shell.read_with(cx, |shell, _| shell.repositories().is_empty());
+    transport.hold(false);
+    transport.release_all();
+    assert!(matches!(
+        pending.repositories.preview,
+        RepositoryPreview::Loading
+    ));
+    assert!(sidebar_empty);
+    wait_for(&controller, cx, |state| {
+        state
+            .repositories
+            .rows()
+            .first()
+            .is_some_and(|repo| repo.name == "verified")
+    });
+}
+
+#[gpui::test]
+fn online_only_sidebar_discards_the_prefix_of_a_repository_read_rejected_on_page_two(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host_runtime();
+    let mock = Arc::new(MockTransport::new());
+    let mut first_page = repos(1, "alice", &["private-prefix"]);
+    first_page.body = first_page.body.replace("\"public\"", "\"private\"");
+    first_page.headers.push((
+        "link".into(),
+        r#"<https://api.github.com/user/repos?page=2>; rel="next""#.into(),
+    ));
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["previous"]))).await;
+        mock.enqueue(Ok(first_page)).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        mock.clone(),
+    );
+    let repos = runtime.accounts.repo_service();
+    let (shell, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    let previous = repos.session().unwrap();
+    assert!(repos.cache(previous.context()).is_none());
+
+    refresh(&controller, cx);
+    wait_idle(&controller, cx);
+    let settled = snapshot(&controller, cx);
+    assert!(matches!(
+        settled.repositories.preview,
+        RepositoryPreview::Failed(_)
+    ));
+    assert!(settled.repositories.rows().is_empty());
+    assert!(shell.read_with(cx, |shell, _| shell.repositories().is_empty()));
+    assert!(repos.is_current(previous.context()));
+    assert!(!repos.can_publish_repository_list(previous.context()));
+    assert!(
+        host.block_on(mock.recorded())
+            .iter()
+            .any(|request| request.0.ends_with("/user/repos?page=2"))
+    );
+}
+
+/// An explicit revocation during a cold cache-first read retires the sidebar rows immediately.
+#[gpui::test]
+fn a_revocation_retires_the_preliminary_list_while_the_online_read_is_pending(
     cx: &mut TestAppContext,
 ) {
     let temp = tempfile::tempdir().unwrap();
@@ -2661,42 +2837,45 @@ fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
     host.block_on(async {
         mock.enqueue(Ok(user(1, "alice"))).await;
         mock.enqueue(Ok(repos(1, "alice", &["alpha"]))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["updated"]))).await;
     });
+    let path = temp.path().join("accounts.sqlite3");
     let store = Arc::new(InMemoryCredentialStore::new());
-    let (runtime, _) = open_cached(
-        &temp.path().join("accounts.sqlite3"),
-        store,
-        transport.clone(),
-        cache.clone(),
-    );
-    let (view, controller, cx) = product_shell(cx, Some(runtime));
-    let _ = &view;
-    put_token(&controller, cx, "synthetic");
-    submit(&controller, cx);
-    wait_for(&controller, cx, |state| {
-        state.repositories.origin == RepositoryListOrigin::Network
-            && matches!(&state.repositories.preview, RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 1)
-    });
-    wait_idle(&controller, cx);
+    {
+        let (runtime, _) = open_cached(&path, store.clone(), transport.clone(), cache.clone());
+        let (_, controller, cx) = product_shell(cx, Some(runtime));
+        put_token(&controller, cx, "synthetic");
+        submit(&controller, cx);
+        wait_for(&controller, cx, |state| {
+            state.repositories.rows().len() == 1
+        });
+        wait_idle(&controller, cx);
+        let runtime = controller.update(cx, |accounts, _| accounts.runtime.take().unwrap());
+        host.block_on(runtime.accounts.close()).unwrap();
+        runtime.shutdown();
+        cx.update(|window, _| window.remove_window());
+    }
 
     transport.hold(true);
-    refresh(&controller, cx);
+    let (runtime, _) = open_cached(&path, store, transport.clone(), cache);
+    let (_, controller, cx) = product_shell(cx, Some(runtime));
     assert!(
         beat_until(&controller, cx, |controller, cx| {
             controller.read_with(cx, |accounts, _| {
-                accounts.busy()
+                accounts.repositories_loading()
                     && matches!(
                         accounts.snapshot().repositories.origin,
-                        RepositoryListOrigin::Historical { .. }
+                        RepositoryListOrigin::Historical {
+                            revalidation_failed: false,
+                            ..
+                        }
                     )
-                    && matches!(
-                        &accounts.snapshot().repositories.preview,
-                        RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 1
-                    )
-            })
+                    && accounts.snapshot().repositories.rows().len() == 1
+            }) && cx.debug_bounds("repo-loading").is_some()
         }),
-        "the cached list must be displayed while the online read is pending"
+        "the cold sidebar paints the cached list and loading glyph during revalidation"
     );
+    assert!(cx.debug_bounds("repo-list-retry").is_none());
 
     // An explicit revocation retires the displayed rows even though the read is in flight.
     let session = runtime_services(&controller, cx)
@@ -2720,7 +2899,7 @@ fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
                 )
             })
         }),
-        "a revoked preliminary list must not stay on screen while the read is pending"
+        "revoked rows must be cleared while the read is pending"
     );
     transport.hold(false);
     transport.release_all();

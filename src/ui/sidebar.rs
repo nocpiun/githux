@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::domain::RepoSummary;
-use crate::domain::repo::{PartialReason, ReposReadiness};
+use crate::domain::repo::{PartialReason, ReposOutcome, ReposReadiness};
 
 use super::{
     geometry::{
@@ -961,10 +961,11 @@ pub(super) fn repository_status(status: &RepositoryStatus, cx: &App) -> Option<A
                     div()
                         .debug_selector(|| "repo-loading".to_string())
                         .flex_none()
-                        .size(px(10.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(colors.fg_subtle),
+                        .child(crate::ui::compact_status::loading(
+                            "sidebar-repositories-loading",
+                            "Loading repositories",
+                            cx,
+                        )),
                 )
             })
             .when_some(retry, |row, retry| {
@@ -987,17 +988,18 @@ pub(super) fn repository_status(status: &RepositoryStatus, cx: &App) -> Option<A
 /// Maps a partial read to the one line worth showing. A complete list returns `None`: a successful
 /// non-empty screen must not narrate completeness, and a successful empty list has its own concise
 /// empty state elsewhere.
-pub(super) fn partial_status(readiness: &ReposReadiness) -> Option<(bool, String)> {
-    match readiness {
+pub(super) fn partial_status(outcome: &ReposOutcome) -> Option<(bool, String)> {
+    match &outcome.readiness {
         ReposReadiness::Complete => None,
         ReposReadiness::Partial { reason } => Some((
             true,
             match reason {
-                PartialReason::PageFailed { .. } => {
-                    "Partial list: a later page failed. Shown rows are still usable.".to_string()
+                PartialReason::PageFailed { .. } if outcome.repositories.is_empty() => {
+                    "No repositories could be loaded.".to_string()
                 }
+                PartialReason::PageFailed { .. } => "Could not load more repositories.".to_string(),
                 PartialReason::SsoPartial { organizations } => format!(
-                    "Partial list: organization SSO authorization is required for {}.",
+                    "Authorize your token for {} on GitHub, then retry.",
                     organizations.join(", ")
                 ),
             },

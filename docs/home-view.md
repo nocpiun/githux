@@ -14,7 +14,7 @@
 - Home 只使用 `involves:当前已认证登录 is:open`，无时间窗口，按 `updated` 降序。`is:open` 是实际请求的一部分，最终可见条目只能是 open 的 Issue/PR。
 - Feed 只保留三类产品活动：合并的 PR、星标仓库（`WatchEvent action=started`）、创建仓库（`CreateEvent ref_type=repository`）；保留源返回顺序与真实事件身份。Push、issue、评论、Release、Fork、成员、公开仓库、分支/标签创建删除、未知类型与非合并 PR 都不生成卡片、占位卡或回退句。
 - **每条卡片的主语必须是当前账户关注的人**（负责人 2026-10-30 补充）。合并 PR 卡片标题为 `<user> contributed to <owner>/<repo>`，`<user>` 是 PR 作者，不是点了 merge 的维护者 actor；星标/建库主语是事件 actor。合并证据为 `action=merged`，或旧形状的 `action=closed` + `pull_request.merged=true`；`closed` 单独不算合并。`action=merged` 的 payload 没有作者，作者来自 PR 详情读取；作者缺失、读取失败或详情未确认合并时整条不显示，并在 Partial 原因里报告。
-- **关注关系语义**：关注列表不完整/读取失败时，缺失的登录属于“未知”，既不当“已关注”也不当“未关注”，相关卡片扣留并显示 Partial；只有完整空列表才表示谁都没关注。策略在 host 里执行一次，视图不在 `apply_*` 里重算。
+- **关注关系语义**：关注列表不完整/读取失败时，缺失的登录属于“未知”，既不当“已关注”也不当“未关注”，相关卡片扣留并在紧凑提示中说明可能缺少部分关注者活动；只有完整空列表才表示谁都没关注。策略在 host 里执行一次，视图不在 `apply_*` 里重算。
 - **Follow 两类事件暂缓**（负责人 2026-10-30“先实现三类，关注两类暂缓”）：没有可靠事件来源前不实现、不占位、不伪造时间戳。暂缓的只是那两类事件卡片，**读取关注关系本身是已实现且必需的**；见 [Home 查询服务](home-query-service.md#35-follow-事件两类暂缓负责人-2026-10-30-确认)。
 - 不扩大 review-requested、不把结果解释为未读、不自动轮询；初始只提供手动刷新。
 - 搜索最多返回 1,000 条、Events 只覆盖最近 30 天且最多 300 条；页面不得把这些边界伪装成完整历史。筛选后为空是正常最小空态，不是 API 错误或不完整页；真实上游分页失败仍单独保留为 Partial。
@@ -77,7 +77,7 @@ host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签
 ## 呈现与失败语义
 
 - 两栏标题严格为 **Home** 与 **Feed**，各自拥有独立 header、状态区、虚拟化行、焦点、选择、滚动偏移、`Bars` 与 `Motion<ListState>`。
-- 单栏最多同时呈现 loading、empty、error、unavailable 或 Ready 中的一种；Partial 仍保留已取条目并显示原因提示。
+- 单栏最多同时呈现 loading、empty、error、unavailable 或 Ready 中的一种；Partial 仍保留已取条目，当前读取结束后用紧凑警告图标呈现具体原因。
 - Home 保持紧凑 work-item 列表；Issue/PR 图标和标题在同一 flex 行对齐，metadata 位于其下。与全局 Issues/PR 共用 `work_item_row`：56 logical px 行高、8px 水平内边距、两行间距 3px，metadata 的编号起点与标题文字左沿对齐。未选中事项带 `hover` 底色，选中事项保持 `active` 底色；选中行不再画任何左侧强调条，选中状态只由底色、键盘焦点环和独立的侧栏/标签指示器表达（此前 Home 独享的 2.5px `accent` 竖条已移除）。元信息文字使用 `fg_muted`，相对时间使用 `fg_subtle`。owner/name 无额外间隙并各自导航。仓库组合和作者使用受限宽度，文字链接和 tooltip 只覆盖实际显示区域；长标题/名称在可用宽度内原生截断。作者、普通评论数和标签来自同一 Search 响应。状态和元信息共用[工作条目组件](global-work-items.md#共享工作条目组件)。
 - Feed 是紧凑的活动卡片，页面背景使用 `surface::page`（`surface`），未选中卡片使用 `surface::raised`（`overlay`），卡内详情区使用 `surface::well`（`sunken`），选中卡片保持 `active` 底色并配 `border_strong` 边框；avatar、可点击的 credited 用户、动作句与相对时间组成 header，inset repository panel 放目标仓库及相关内容：
   - **星标仓库**：使用主题 `warning` 颜色的星标图标（其他 Feed 活动保留原有图标与颜色），在仓库链接下方展示与仓库文字左沿对齐（`pl_5`）的真实描述（通过 `set_repository_description` 异步丰富），最多换行三行，截断处显示 `…`；描述缺失或为空时直接静默，不画空占位、不保留额外边距，也绝不渲染“Unavailable / Retry”错误段落。
@@ -87,7 +87,7 @@ host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签
   - 没有 branch/ref/SHA/commit 数等技术噪声 prose，也不为被过滤事件补造正文。
 - 头像使用真实模型的名称首字母，忽略可选 `avatar_url`，没有网络图片路径。
 - 不再渲染 count/order 行，也不为它预留高度；metadata 仍保留在输入模型。`incomplete_results=true`、搜索超过 1,000 上限及 Partial 仍明确警示，不声称完整历史或未读列表。两列不画外框或 header/body 分割线，仅 Feed 卡片有细边框。
-- 双列模式使用约 32 logical px 的间距、等宽列；窗口较窄（小于 760 logical px）时上下堆叠，纵向间距保持约 16px。顶部/左右留白不变；标题到首内容 8px、Partial 提示前后各 8px、页面末尾 8px 均为必需间距。起点间距属于首项的滚动布局，末尾使用原生 content padding；数据 viewport/paint clip 覆盖固定 header/提示区下沿至所属面板底边，中间偏移不会被额外空白带遮挡。实际追加状态显示时保留其内部间距及页底 8px，数据区域截止于控件上沿。生命周期 canvas 仍为绝对定位零尺寸，不贡献 flex gap。
+- 双列模式使用约 32 logical px 的间距、等宽列；窗口较窄（小于 760 logical px）时上下堆叠，纵向间距保持约 16px。顶部/左右留白不变；第一条内容与标题之间保留 8px，页面末尾保留 8px；覆盖范围使用小图标与可访问提示。起点间距属于首项的滚动布局，末尾使用原生 content padding；数据 viewport/paint clip 覆盖固定 header/提示区下沿至所属面板底边，中间偏移不会被额外空白带遮挡。实际追加状态显示时保留其内部间距及页底 8px，数据区域截止于控件上沿。生命周期 canvas 仍为绝对定位零尺寸，不贡献 flex gap。
 - Feed 头像使用 `AvatarSize::Lg`（40 logical px），圆形且不收缩，与 actor/action + 相对时间组成的 header 整体居中；保留原 Profile 点击和键盘动作，无网络图片。
 
 ## 滚动与键盘
@@ -126,7 +126,7 @@ host 侧的延迟投递还有两道门：页面必须仍是当前显示的标签
 
 ## 2026-10-29 第二轮状态呈现
 
-列级硬失败改为共享 warning 标记 + tooltip 原因，不再用整段错误说明占据状态区；first load 仍显示 spinner 与 Loading 文案，Unavailable 仍显示中性圆点和文字。原因是登录/缺数据与硬失败不是同一语义，不能用 spinner 或 warning 互相冒充；刷新、Partial 和空结果行为不变。
+列级硬失败改为共享 warning 标记 + tooltip 原因，不再用整段错误说明占据状态区；first load 显示 spinner 并提供可访问名称，Unavailable 仍显示中性圆点和文字。原因是登录/缺数据与硬失败不是同一语义，不能用 spinner 或 warning 互相冒充；刷新、Partial 和空结果行为不变。
 
 ## host / data 待接职责
 

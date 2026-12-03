@@ -19,7 +19,9 @@ pub enum RepositoryError {
         resource: &'static str,
         limit: usize,
     },
-    #[error("SSO returned only partial results")]
+    #[error(
+        "Organization single sign-on limits access. Authorize your token on GitHub, then retry."
+    )]
     SsoPartial { organizations: Vec<String> },
 }
 

@@ -40,6 +40,44 @@ pub(super) async fn open(
 }
 
 #[tokio::test]
+async fn online_repository_list_keeps_the_401_when_the_rejection_journal_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let store = Arc::new(crate::auth::memory::InMemoryCredentialStore::new());
+    let service = open(
+        config(&temp),
+        store,
+        mock.clone(),
+        Arc::new(BackgroundExecutor::new(4)),
+    )
+    .await;
+    user(&mock, 1).await;
+    service.login(Pat::from_str("synthetic")).await.unwrap();
+    let repos = service.repo_service();
+    let session = repos.session().unwrap();
+    assert!(repos.cache(session.context()).is_none());
+    rusqlite::Connection::open(temp.path().join("accounts.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_journal_insert BEFORE INSERT ON cache_recovery
+         BEGIN SELECT RAISE(ABORT, 'synthetic journal failure'); END;",
+        )
+        .unwrap();
+    mock.enqueue(Ok(HttpResponse {
+        status: 401,
+        headers: Vec::new(),
+        body: r#"{"message":"Bad credentials"}"#.into(),
+    }))
+    .await;
+    assert!(matches!(
+        repos.list_repos().await,
+        Err(GitHubError::Unauthorized)
+    ));
+    assert!(repos.is_current(session.context()));
+    assert!(!repos.can_publish_repository_list(session.context()));
+}
+
+#[tokio::test]
 async fn restart_restores_directory_explicit_selection_and_removal_without_secret_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let cfg = config(&temp);

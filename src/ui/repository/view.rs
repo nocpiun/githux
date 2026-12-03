@@ -591,16 +591,6 @@ fn branch_accessory(
                         cx,
                     )
                 }))
-                .when(
-                    page.selected_branch().is_none() && page.branches_error().is_none(),
-                    |row| {
-                        row.child(crate::ui::compact_status::loading(
-                            "repository-branches-loading",
-                            "Loading branches…",
-                            cx,
-                        ))
-                    },
-                )
                 .into_any_element()
         }
         Some(branches) => {
@@ -622,7 +612,7 @@ fn branch_accessory(
                     .child(if branches.completeness == Completeness::Complete {
                         "No branches"
                     } else {
-                        "No branches in the partial result"
+                        "No branches could be loaded"
                     })
                     .into_any_element()
             } else {
@@ -659,34 +649,37 @@ fn branch_accessory(
                 .into_any_element()
         }
     };
-    let incomplete = page.branches().and_then(|branches| {
-        incompleteness_note(&branches.completeness).map(|reason| {
-            let label = format!(
-                "Incomplete branch list ({} shown): {reason}. This is not the full set.",
-                branches.branches.len()
-            );
-            div()
-                .id("repository-branches-incomplete")
-                .debug_selector(|| "repository-branches-incomplete".to_string())
-                .role(gpui::Role::Image)
-                .aria_label(label.clone())
-                .tooltip(ui_tooltip(label))
-                .flex_none()
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(IconSize::Xs)
-                        .color(colors.warning),
-                )
-                .into_any_element()
-        })
-    });
+    let incomplete = page
+        .branches()
+        .filter(|_| !page.branches_loading)
+        .and_then(|branches| {
+            incompleteness_note(&branches.completeness).map(|reason| {
+                let label = format!(
+                    "Incomplete branch list ({} shown): {reason}. This is not the full set.",
+                    branches.branches.len()
+                );
+                div()
+                    .id("repository-branches-incomplete")
+                    .debug_selector(|| "repository-branches-incomplete".to_string())
+                    .role(gpui::Role::Image)
+                    .aria_label(label.clone())
+                    .tooltip(ui_tooltip(label))
+                    .flex_none()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(IconSize::Xs)
+                            .color(colors.warning),
+                    )
+                    .into_any_element()
+            })
+        });
     // A retained snapshot is a mark, not a second control row. `cached_region` (used by the Code
     // columns) carries the age plus a full "Retry branches" button and wraps; beside the tabs that
     // would widen the accessory at narrow widths and could wrap it, lifting the tabs' underline off
     // the baseline. The strip therefore keeps the same information as one bounded, non-wrapping
     // line: the cached age (clipped, with the exact sentence in its aria label and tooltip) and the
     // shared compact retry mark, whose mouse/Enter/Space retries the branch list once.
-    let cached = page.cache_failures[1].then(|| {
+    let cached = (!page.branches_loading && page.cache_failures[1]).then(|| {
         let age = page
             .branches_provenance()
             .filter(|provenance| provenance.origin == RepositoryCacheOrigin::Snapshot)
@@ -702,19 +695,19 @@ fn branch_accessory(
             .gap_1()
             .flex_shrink(1.0)
             .min_w_0()
-            .child(
+            .children(age.map(|age| {
                 div()
                     .flex_shrink(1.0)
                     .min_w_0()
                     .max_w(px(104.0))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(crate::ui::compact_status::cached(
+                    .child(compact_status::cached(
                         "repository-branches-cached",
-                        age,
+                        Some(age),
                         cx,
-                    )),
-            )
+                    ))
+            }))
             .child(crate::ui::compact_status::failed(
                 "repository-refresh-branches",
                 "Branches refresh failed",
@@ -741,6 +734,13 @@ fn branch_accessory(
         // control and the strip's trailing inset: its right edge stays put in every state.
         .children(incomplete)
         .children(cached)
+        .when(page.branches_loading, |row| {
+            row.child(compact_status::loading(
+                "repository-branches-loading",
+                "Loading branches…",
+                cx,
+            ))
+        })
         .child(slot)
         .into_any_element()
 }

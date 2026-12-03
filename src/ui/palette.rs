@@ -391,6 +391,7 @@ pub(super) fn child_index(entries: &[Entry], cursor: usize) -> usize {
 pub(super) struct Session {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
+    pub coverage_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub smooth: scroll::Motion<ScrollHandle>,
     pub bars: scroll::Bars,
@@ -422,6 +423,7 @@ impl Session {
         Self {
             input,
             focus,
+            coverage_focus: cx.focus_handle(),
             scroll,
             smooth,
             bars: scroll::Bars::new(),
@@ -536,12 +538,15 @@ impl Session {
 pub(super) struct View {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
+    pub coverage_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub smooth: scroll::Motion<ScrollHandle>,
     pub cursor: usize,
     pub commands: Vec<Command>,
     pub category: Option<Category>,
     pub status: Option<String>,
+    pub coverage: Option<&'static str>,
+    pub searching: bool,
     pub appending: bool,
     pub bar: AnyElement,
     pub on_hover: Hover,
@@ -722,8 +727,31 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .py_3()
                 .border_b_1()
                 .border_color(border)
-                .child(Icon::new(IconName::Search).size(IconSize::Sm).color(subtle))
+                .child(
+                    div()
+                        .h(theme.control_height(ControlSize::Sm))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(Icon::new(IconName::Search).size(IconSize::Sm).color(subtle)),
+                )
                 .child(div().flex_1().min_w_0().child(view.input.clone()))
+                .when(view.searching, |header| {
+                    header.child(crate::ui::compact_status::loading(
+                        "palette-searching",
+                        "Searching GitHub",
+                        cx,
+                    ))
+                })
+                .children(view.coverage.map(|reason| {
+                    crate::ui::compact_status::explanation(
+                        ("palette-coverage", view.input.entity_id()),
+                        "palette-coverage",
+                        "Search coverage",
+                        reason,
+                        Some(&view.coverage_focus),
+                    )
+                }))
                 .child(
                     div()
                         .flex_none()

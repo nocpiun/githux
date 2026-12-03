@@ -611,15 +611,18 @@ impl IssueDetailView {
                 .into_any_element(),
             );
         }
-        if self.controller.cached_comments_partial == Some(true) {
-            status.push(
-                div()
-                    .debug_selector(|| "issue-detail-comments-partial".into())
-                    .text_size(text_sm)
-                    .text_color(colors.fg_subtle)
-                    .child("Previously read activity")
-                    .into_any_element(),
-            );
+        if self.controller.cached_comments_partial == Some(true)
+            && !self.controller.issue_busy
+            && self.controller.comments_busy.is_none()
+        {
+            status.push(compact_status::failed(
+                "issue-detail-comments-coverage",
+                "Some activity may be missing",
+                "Only previously loaded activity is available. Refresh while online to see more.",
+                None::<fn(&mut gpui::Window, &mut gpui::App)>,
+                Some("issue-detail-comments-partial"),
+                cx,
+            ));
         }
 
         let mut section = div()

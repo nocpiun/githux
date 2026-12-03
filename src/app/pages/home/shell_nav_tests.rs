@@ -210,6 +210,36 @@ impl Transport for NavTransport {
                 }
                 return Ok(response);
             }
+            if url.contains("/search/repositories?q=palette-duplicate-page&") {
+                let first = url.ends_with("&page=1");
+                let duplicate = url.ends_with("&page=2");
+                if duplicate {
+                    self.release_search.notified().await;
+                }
+                let items: Vec<_> = if first {
+                    (0..20)
+                        .map(|i| serde_json::json!({"full_name": format!("alice/result-{i:02}")}))
+                        .collect()
+                } else if duplicate {
+                    vec![serde_json::json!({"full_name": "alice/result-19"})]
+                } else {
+                    vec![serde_json::json!({"full_name": "alice/other"})]
+                };
+                let mut response = json(
+                    200,
+                    serde_json::json!({"total_count": 41, "incomplete_results": true, "items": items}),
+                );
+                if first || duplicate {
+                    let next = if first { 2 } else { 3 };
+                    response.headers.push((
+                        "link".into(),
+                        format!(
+                            "<https://api.github.com/search/repositories?page={next}>; rel=\"next\""
+                        ),
+                    ));
+                }
+                return Ok(response);
+            }
             if url.contains("/search/repositories?q=palette-") {
                 let first = url.ends_with("&page=1");
                 let paged = url.contains("q=palette-page&");

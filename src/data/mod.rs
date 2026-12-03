@@ -324,10 +324,21 @@ impl RepoService {
         cancel: CancellationToken,
     ) -> Result<ReposOutcome, GitHubError> {
         let context = self.capture_read_context()?;
-        self.read_authenticated(&context, cancel, async move |token, cancel| {
-            fetch_user_repos(&self.client, &token, cancel).await
-        })
-        .await
+        let value = self
+            .read_authenticated(&context, cancel, async move |token, cancel| {
+                fetch_user_repos(&self.client, &token, cancel).await
+            })
+            .await;
+        if matches!(value, Err(GitHubError::Unauthorized)) {
+            match self.credential_rejected(&context).await {
+                Ok(()) => {}
+                Err(GitHubError::StaleContext) => return Err(GitHubError::StaleContext),
+                Err(error) => {
+                    eprintln!("Could not persist the repository-list credential rejection: {error}")
+                }
+            }
+        }
+        value
     }
 
     /// Legacy synchronous selection for in-memory services. Persistent services
