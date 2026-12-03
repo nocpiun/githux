@@ -27,4 +27,6 @@ Windows 测试 `1ff5e9a1-db23-428b-b0b8-6e1e715d1be2` 有 1,912 项通过、9 �
 
 Windows 全量应用重跑 `c9fb4352-f713-4cd2-ba6d-21f10da3f676` 在账户文案补查前有 1,913 项通过、9 项忽略。补查后运行仓库相关用例 `277d4244-9c0c-4779-a85d-6b02060a8d2b`，473 项通过、2 项忽略，包含侧栏零行失败用例。排队 90 秒，命令运行 106 秒。
 
+首轮 GitHub `Code check` 在 `pr_files_changed` 独立示例中发现 `compact_status` 未接入薄模块装配。示例现使用与产品相同的状态控件和 tooltip。三方源码核对保留了一份共有的模块声明和 pager 分支独有的 `work_list_pager` 声明。`pr_files_changed` 和 `repository` 示例通过 `clippy -D warnings`，运行 ID `60b33b98-0f64-43fe-9640-36b64b3b510b`，排队 97 秒、命令运行 127 秒。[CI 作业](https://github.com/nocpiun/githux/actions/runs/47115917780/job/144286968920)
+
 Windows 原生视觉由负责人在集成后的 main 上验收。GPUI 合成窗口测试使用隔离的模拟传输和账户数据。
