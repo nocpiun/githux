@@ -1800,6 +1800,61 @@ fn cached_extras_report_a_historical_snapshot(cx: &mut TestAppContext) {
 /// revalidation is held, and not after it finishes. This is the reported defect — the group used
 /// to appear with `Cached`/spinner/warning chrome and then pop out of the layout once the refresh
 /// completed.
+
+#[gpui::test]
+fn a_hot_cached_release_detail_has_no_cached_mark_while_the_parent_refresh_is_held(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    // Warm the parent repository through the real online chain, then seed Releases separately so
+    // the cache-first paint has both while the following online refresh is held.
+    warm_up(cx, &fixture);
+    seed_legacy_release_snapshots(&fixture);
+
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(
+        page.read_with(cx, |page, _| page.is_refreshing()),
+        "the repository online refresh is still held"
+    );
+
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    for _ in 0..600 {
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        if cx.debug_bounds("release-row-501").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    // The cached preview is not a confirmed failed refresh.
+    assert!(cx.debug_bounds("releases-cached").is_none());
+
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+
+    // Let the parent finish online and observe that success keeps both marks absent.
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+}
+
 #[gpui::test]
 fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut TestAppContext) {
     use crate::data::page_cache::{CachedPageReadSession, PageReadMode, PageValue};
@@ -1859,10 +1914,17 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     // after observing the hold, even if the worker arrived between frames.
     page.update_in(cx, |page, window, cx| page.drain(window, cx));
     frames(cx);
-    assert!(cx.debug_bounds("releases-cached").is_some());
+    // The online first page is still held: a cache preview is not a confirmed failed refresh,
+    // so it must not claim Cached. It shows the current request's loading mark instead.
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the held current request keeps a loading mark"
+    );
     assert!(cx.debug_bounds("release-row-501").is_some());
     assert!(cx.debug_bounds("release-latest").is_none());
-    assert!(cx.debug_bounds("release-notes").is_none());
+    assert!(cx.debug_bounds("release-notes-501").is_none());
     fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("release-row-501").is_some());
@@ -1891,7 +1953,7 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     assert!(cx.debug_bounds("release-row-501").is_some());
     assert!(cx.debug_bounds("releases-empty").is_none());
     *fixture.transport.failed_path.lock().unwrap() = None;
-    let retry = cx.debug_bounds("releases-retry").unwrap();
+    let retry = cx.debug_bounds("releases-retry-page-2").unwrap();
     cx.simulate_click(retry.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("release-row-602").is_some());
@@ -1904,6 +1966,36 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
             .count(),
         first_reads
     );
+
+    // A confirmed first-page failure keeps the saved first page and its continuation identity,
+    // so the already saved next page remains reachable.
+    let position = cx.debug_bounds("release-list-viewport").unwrap().center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(10_000.0))),
+        source: gpui::ScrollSource::Touch,
+        ..Default::default()
+    });
+    frames(cx);
+    *fixture.transport.failed_path.lock().unwrap() = Some("/repos/octo/ledger/releases?".into());
+    fixture
+        .transport
+        .failed_status
+        .store(503, std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases.busy()
+    });
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+    assert!(cx.debug_bounds("release-row-602").is_none());
+    scroll_to_end(cx);
+    settle(&page, cx, |page| !page.releases.busy());
+    assert!(
+        cx.debug_bounds("release-row-602").is_some(),
+        "a failed first page must not block the saved next page"
+    );
+    *fixture.transport.failed_path.lock().unwrap() = None;
 
     fixture.transport.set_offline(true);
     page.update(cx, |page, cx| page.activate(cx));
@@ -1923,11 +2015,11 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
         ..Default::default()
     });
     frames(cx);
-    let latest = cx.debug_bounds("release-row-501").unwrap();
+    let latest = cx.debug_bounds("release-title-501").unwrap();
     cx.simulate_click(latest.center(), gpui::Modifiers::none());
     frames(cx);
     assert!(cx.debug_bounds("release-detail-cached").is_some());
-    assert!(cx.debug_bounds("release-notes").is_some());
+    assert!(cx.debug_bounds("release-notes-501").is_some());
     assert!(cx.debug_bounds("release-asset-803").is_some());
     assert!(cx.debug_bounds("release-asset-meta-803").is_none());
 
@@ -1940,7 +2032,7 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     page.update(cx, |page, cx| page.refresh_repository(cx));
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("releases-access-denied").is_some());
-    assert!(cx.debug_bounds("release-notes").is_none());
+    assert!(cx.debug_bounds("release-notes-501").is_none());
     assert!(cx.debug_bounds("releases-empty").is_none());
     assert!(matches!(
         exact_release(PageReadMode::Offline),

@@ -85,6 +85,10 @@ pub struct PageError {
     /// Whether trying the same request again could help. Never drives an
     /// automatic retry; the page only offers a button.
     pub retryable: bool,
+    /// An authoritative refusal (401/403/SSO/404). Content behind it must be
+    /// replaced, not retained as a cache fallback; SSO may still be retryable
+    /// after the token is authorized.
+    pub denied: bool,
 }
 
 impl PageError {
@@ -93,6 +97,16 @@ impl PageError {
             title: title.into(),
             detail,
             retryable,
+            denied: false,
+        }
+    }
+
+    fn denied(title: impl Into<String>, detail: Option<String>, retryable: bool) -> Self {
+        Self {
+            title: title.into(),
+            detail,
+            retryable,
+            denied: true,
         }
     }
 
@@ -156,7 +170,7 @@ impl PageError {
                 ),
                 true,
             ),
-            RepositoryError::SsoPartial { organizations } => Self::new(
+            RepositoryError::SsoPartial { organizations } => Self::denied(
                 "Organization SSO authorization is required.",
                 Some(format!(
                     "GitHub could only return part of this response until the token is authorized for: {}.",
@@ -195,7 +209,7 @@ impl PageError {
 
     fn from_github(error: &GitHubError) -> Self {
         match error {
-            GitHubError::Unauthorized => Self::new(
+            GitHubError::Unauthorized => Self::denied(
                 "GitHub rejected this credential.",
                 Some(
                     "The saved token is invalid or revoked (401). Replace or revalidate it; the account was not removed."
@@ -215,7 +229,7 @@ impl PageError {
                 )),
                 true,
             ),
-            GitHubError::SsoRequired { authorization_url } => Self::new(
+            GitHubError::SsoRequired { authorization_url } => Self::denied(
                 "Organization SSO authorization is required.",
                 Some(format!(
                     "Authorize this token for the organization on GitHub{}.",
@@ -226,7 +240,7 @@ impl PageError {
                 )),
                 true,
             ),
-            GitHubError::Forbidden => Self::new(
+            GitHubError::Forbidden => Self::denied(
                 "GitHub denied access to this resource.",
                 Some(
                     "The token scope or an organization policy denied the read (403); no empty result is inferred."
@@ -236,7 +250,7 @@ impl PageError {
             ),
             // A 404 is per-resource and ambiguous by contract: absent, or not
             // visible to this token. It never asserts which.
-            GitHubError::NotFound => Self::new(
+            GitHubError::NotFound => Self::denied(
                 "This resource was not found.",
                 Some(
                     "GitHub answered 404: the file or repository does not exist, or this account cannot access it."

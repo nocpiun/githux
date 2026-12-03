@@ -13,10 +13,9 @@ use crate::ui::{
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
 };
 use ely_core::{
-    buttons::IconButton,
     data_display::Tone,
     primitives::{Icon, IconName},
-    theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
+    theme::{ActiveTheme, IconSize, Radius, TextSize},
     typography::Ellipsis,
 };
 use gpui::{
@@ -185,7 +184,6 @@ impl RepositoryPage {
             || state.selection.is_some()
             || state.busy()
             || state.awaiting_repository
-            || state.list_error.is_some()
             || state.continuation_error.is_some()
         {
             return None;
@@ -195,41 +193,58 @@ impl RepositoryPage {
 
     fn render_release_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut content = column().debug_selector(|| "repository-releases".into());
-        if let Some(error) = &self.releases.list_error {
+        let busy = self.releases.busy();
+        let pending_first_page = matches!(self.releases.work, Some((Request::List(1), _)));
+        // While the repository itself is refreshing, the previous failure feedback must not keep
+        // claiming `Cached`/Retry with no Releases child request behind it.
+        let parent_pending = self.releases.awaiting_repository;
+        // `settled` only means "no Releases child and no parent read is in flight". It never
+        // implies a failure: a cache-first preview or a successful refresh is settled too.
+        let settled =
+            !self.releases.list_failure_provisional && !pending_first_page && !parent_pending;
+        // A settled, real error is shown as-is even when nothing was cached to fall back to.
+        if settled && let Some(error) = &self.releases.list_error {
             content = content.child(self.release_failure(error, Request::List(1), cx));
         }
-        if self.releases.busy() && self.releases.list.is_none() {
+        if pending_first_page || parent_pending {
             content = content.child(loading(cx));
         }
         let Some(list) = &self.releases.list else {
-            if self.releases.list_error.is_none() && !self.releases.busy() {
+            if settled && self.releases.list_error.is_none() && !busy {
                 content = if let Some(error) = self.error() {
-                    content.child(status_text(
-                        "releases-repository-unavailable",
-                        error.title.clone(),
-                        cx,
-                    ))
+                    // A repository-level failure still offers a Releases-local retry that
+                    // refreshes the repository, not a disabled placeholder.
+                    content
+                        .child(status_text(
+                            "releases-repository-unavailable",
+                            error.title.clone(),
+                            cx,
+                        ))
+                        .child(retry_repository(cx))
                 } else {
                     content.child(loading(cx))
                 };
             }
             return content.into_any_element();
         };
-        if let Some(age) = &list.cached {
-            content = content.child(compact_status::cached(
-                "releases-cached",
-                Some(age.clone()),
-                cx,
-            ));
+        // A cached list only earns its badge after a confirmed failed refresh. While the
+        // current request is pending (or once it succeeds) nothing is marked Cached.
+        let cached = (settled && self.releases.list_failure_confirmed && !busy)
+            .then(|| list.cached.clone())
+            .flatten();
+        if let Some(age) = cached.clone() {
+            content = content.child(compact_status::cached("releases-cached", Some(age), cx));
         }
         let latest = self.live_latest(cx);
         match &list.value.completeness {
-            ExtrasCompleteness::Partial { reasons } => {
+            ExtrasCompleteness::Partial { reasons } if settled && !busy => {
+                // The overview already carries the partial/limit state. Keep at most the concrete
+                // limitation here instead of repeating a "Partial result" label.
                 let message = if reasons
                     .iter()
                     .any(|reason| matches!(reason, ExtrasIncompleteReason::SsoPartial { .. }))
                 {
-                    "Partial release list. Organization single sign-on limits what this account can see."
+                    "Organization single sign-on hides some releases."
                 } else if reasons.iter().any(|reason| {
                     matches!(
                         reason,
@@ -238,9 +253,9 @@ impl RepositoryPage {
                             | ExtrasIncompleteReason::ResponseLimit { .. }
                     )
                 }) {
-                    "Partial release list. The read limit was reached. More versions may be available on GitHub."
+                    "More versions may be available on GitHub."
                 } else {
-                    "Partial release list. Some release pages could not be read."
+                    "Some release pages could not be read."
                 };
                 content = content.child(status_text("releases-partial", message, cx));
             }
@@ -260,60 +275,56 @@ impl RepositoryPage {
                     cx,
                 ));
             }
-            ExtrasCompleteness::Complete => {}
+            _ => {}
         }
         let featured = match &self.releases.default_release {
-            DefaultRelease::Featured { id, expanded, .. } if latest == Some(*id) => self
-                .releases
-                .featured_release(*id)
-                .map(|(release, cached)| (release.clone(), cached.map(str::to_owned), *expanded)),
+            DefaultRelease::Featured {
+                id,
+                failure,
+                detail,
+                ..
+            } if latest == Some(*id) => {
+                self.releases
+                    .featured_release(*id)
+                    .map(|(release, cached)| {
+                        // A by-ID refresh can fail while the stable list still supplies the row. The
+                        // by-ID observation then owns the truthful cache age.
+                        let cached = match detail {
+                            Some(Ok(observation)) if observation.value.id == *id => {
+                                observation.cached.clone()
+                            }
+                            _ => cached.map(str::to_owned),
+                        };
+                        (release.clone(), cached, failure.clone())
+                    })
+            }
             _ => None,
         };
         let featured_id = featured.as_ref().map(|(release, _, _)| release.id);
-        if let Some((release, cached, expanded)) = featured {
+        if let Some((release, featured_cached, failure)) = featured {
             let id = release.id;
-            let toggle_label = if expanded {
-                "Collapse release"
-            } else {
-                "Expand release"
-            };
-            let disclosure = div()
-                .debug_selector(|| "release-latest-toggle".into())
-                .flex_none()
-                .child(
-                    IconButton::new(
-                        "release-latest-toggle",
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                    )
-                    .size(ControlSize::Sm)
-                    .tooltip(toggle_label)
-                    .on_click(
-                        cx.listener(move |page, _, _, cx| page.toggle_featured_release(id, cx)),
-                    ),
-                );
-            let header =
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .child(disclosure)
-                    .child(
-                        self.release_row(&release, cached.is_none(), cx)
-                            .border_color(gpui::transparent_black()),
-                    )
-                    .children(cached.map(|age| {
-                        compact_status::cached("release-featured-cached", Some(age), cx)
-                    }));
+            let expanded = self.releases.expanded(id);
+            // `Cached` means "the latest refresh failed and this is the retained value". It is
+            // never inferred from a pending read, and the successful reply replaces the value.
+            let cache_mark = (!busy && cached.is_none() && failure.is_some())
+                .then(|| compact_status::cached("release-featured-cached", featured_cached, cx));
+            let header = self
+                .release_header(&release, latest == Some(id), expanded, cx)
+                .children(cache_mark);
             let mut card = release_card(cx)
                 .id("release-featured")
                 .debug_selector(|| "release-featured".into())
                 .child(header);
+            if matches!(self.releases.work, Some((Request::Featured(work), _)) if work == id) {
+                card = card.child(div().min_w_0().px_3().pb_2().child(loading(cx)));
+            }
+            if let Some(error) = failure.filter(|_| !busy) {
+                card = card.child(div().min_w_0().px_3().pb_2().child(self.release_failure(
+                    &error,
+                    Request::Featured(id),
+                    cx,
+                )));
+            }
             if expanded {
                 card = card.child(
                     div()
@@ -330,13 +341,23 @@ impl RepositoryPage {
             ..
         } = &self.releases.default_release
             && latest == Some(*id)
+            && !busy
         {
-            content = content.child(self.release_failure(error, Request::Featured(*id), cx));
+            let id = *id;
+            let error = error.clone();
+            content = content.child(self.release_failure(&error, Request::Featured(id), cx));
+        } else if let DefaultRelease::Featured {
+            id, detail: None, ..
+        } = &self.releases.default_release
+            && latest == Some(*id)
+            && matches!(self.releases.work, Some((Request::Featured(work), _)) if work == *id)
+        {
+            content = content.child(loading(cx));
         }
         let Some(list) = &self.releases.list else {
             return content.into_any_element();
         };
-        // Clone Arc handles before rendering rows, which installs their focus handles.
+        // Clone the handles before rendering rows: rendering installs their focus handles.
         let rows = list
             .value
             .releases
@@ -345,11 +366,22 @@ impl RepositoryPage {
             .cloned()
             .collect::<Vec<_>>();
         for release in rows {
-            content = content.child(
-                self.release_row(&release, latest == Some(release.id), cx)
-                    .px_3()
-                    .py_2(),
-            );
+            let id = release.id;
+            let expanded = self.releases.expanded(id);
+            let header = self.release_header(&release, latest == Some(id), expanded, cx);
+            let mut card = release_card(cx)
+                .debug_selector(move || format!("release-card-{id}"))
+                .child(header);
+            if expanded {
+                card = card.child(
+                    div()
+                        .min_w_0()
+                        .px_3()
+                        .pb_3()
+                        .child(self.render_release_contents(&release, window, cx)),
+                );
+            }
+            content = content.child(card);
         }
         if let Some(page) = self.releases.list.as_ref().and_then(|list| list.value.next) {
             let footer = if let Some(error) = &self.releases.continuation_error {
@@ -385,29 +417,13 @@ impl RepositoryPage {
         content.into_any_element()
     }
 
-    fn toggle_featured_release(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.tab == RepositoryTab::Releases
-            && self.releases.selection.is_none()
-            && self.live_latest(cx) == Some(id)
-            && let DefaultRelease::Featured {
-                id: current,
-                expanded,
-                ..
-            } = &mut self.releases.default_release
-            && *current == id
-        {
-            *expanded = !*expanded;
-            if !*expanded && let Some((_, reader)) = &self.releases.reader {
-                reader.update(cx, |reader, cx| reader.cancel_interactions(cx));
-            }
-            cx.notify();
-        }
-    }
-
-    fn release_row(
+    /// The whole card header is one disclosure hit target. It owns the hover fill so the chevron,
+    /// title block and metadata all respond together instead of an inset text-only rectangle.
+    fn release_header(
         &mut self,
         release: &Release,
         latest: bool,
+        expanded: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let id = release.id;
@@ -418,41 +434,64 @@ impl RepositoryPage {
             .or_insert_with(|| cx.focus_handle())
             .clone();
         let pointer_focus = focus.clone();
-        let key_focus = focus.clone();
+        let title_focus = self
+            .releases
+            .title_focus
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        let return_focus = title_focus.clone();
         let selector: SharedString = format!("release-row-{id}").into();
         let colors = cx.theme().colors.clone();
-        release_card(cx)
+        let radius = cx.theme().radius(Radius::Sm);
+        let tag = release.tag_name.clone();
+        div()
             .id(selector.clone())
             .debug_selector(move || selector.to_string())
             .role(gpui::Role::Button)
-            .aria_label(format!("Open release {}", release.tag_name))
+            .aria_label(if expanded {
+                format!("Collapse release {tag}")
+            } else {
+                format!("Expand release {tag}")
+            })
             .tab_index(0)
             .track_focus(&focus)
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(radius)
+            .border_1()
+            .border_color(gpui::transparent_black())
             .hover(move |style| style.bg(colors.hover))
             .focus_visible(move |style| style.border_color(colors.focus))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                window.focus(&pointer_focus, cx)
+                // The nested title link focuses itself and keeps that focus, so Back can return
+                // there. Anywhere else on the header moves focus to the disclosure itself.
+                if !window.default_prevented() {
+                    window.focus(&pointer_focus, cx);
+                }
             })
-            .on_click(cx.listener(move |page, _, _, cx| {
-                page.open_release(id, false, Some(focus.clone()), cx)
-            }))
+            .on_click(cx.listener(move |page, _, _, cx| page.toggle_release(id, cx)))
             .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
                 if activation_key(event) {
                     cx.stop_propagation();
-                    page.open_release(id, false, Some(key_focus.clone()), cx);
+                    page.toggle_release(id, cx);
                 }
             }))
+            .child(disclosure(id, expanded, cx))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
                     .min_w_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(Ellipsis::new(title(release).to_string())),
+                    .gap_1()
+                    .child(release_title(release, title_focus, return_focus, cx))
+                    .child(metadata(release, latest, cx)),
             )
-            .child(metadata(release, latest, cx))
     }
 
     fn release_back(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -500,7 +539,7 @@ impl RepositoryPage {
                 self.release_failure(error, Request::Detail(id), cx)
             } else if let Some(error) = &self.releases.list_error {
                 self.release_failure(error, Request::List(1), cx)
-            } else if self.releases.busy() {
+            } else if self.releases.busy() || self.releases.awaiting_repository {
                 loading(cx)
             } else {
                 status_text(
@@ -513,17 +552,51 @@ impl RepositoryPage {
         };
         let verified = cached.is_none() && self.verified_latest(cx) == Some(release.id);
         let unit = release.clone();
-        if let Some(age) = cached {
+        // `busy()` is exactly `work.is_some()`, so bind the spinner to the matching foreground
+        // request rather than to the absence of work; retained content stays readable meanwhile.
+        let pending_detail =
+            matches!(self.releases.work, Some((Request::Detail(work), _)) if work == id);
+        let pending_list = matches!(self.releases.work, Some((Request::List(1), _)));
+        let refreshing = pending_detail || pending_list || self.releases.awaiting_repository;
+        if refreshing {
+            content = content.child(loading(cx));
+        }
+        // Attribute feedback to the observation that supplied this release: a fresh by-ID detail
+        // must not inherit an unrelated list request's Cached mark or Retry.
+        let from_detail = self
+            .releases
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.value.id == id);
+        let failure = if from_detail {
+            self.releases.detail_error.as_ref()
+        } else {
+            self.releases.list_error.as_ref()
+        };
+        let failure_confirmed = if from_detail {
+            self.releases.detail_failure_confirmed
+        } else {
+            self.releases.list_failure_confirmed
+        };
+        // Only a confirmed failed refresh with retained data answers `Cached`. A cache-first
+        // preview, a pending parent read or a fresh by-ID read keeps no mark.
+        if !refreshing && failure_confirmed && cached.is_some() {
             content = content.child(compact_status::cached(
                 "release-detail-cached",
-                Some(age.to_string()),
+                cached.map(str::to_owned),
                 cx,
             ));
         }
-        if let Some(error) = &self.releases.detail_error {
-            content = content.child(self.release_failure(error, Request::Detail(id), cx));
-        } else if let Some(error) = &self.releases.list_error {
-            content = content.child(self.release_failure(error, Request::List(1), cx));
+        if !refreshing
+            && failure_confirmed
+            && let Some(error) = failure
+        {
+            let request = if from_detail {
+                Request::Detail(id)
+            } else {
+                Request::List(1)
+            };
+            content = content.child(self.release_failure(error, request, cx));
         }
         let text_xl = cx.theme().text_size(TextSize::Xl);
         content = content
@@ -545,15 +618,16 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = release.id;
         let notes = if let Some(reader) = self.release_reader(release, window, cx) {
             div()
-                .debug_selector(|| "release-notes".into())
+                .debug_selector(move || format!("release-notes-{id}"))
                 .min_w_0()
                 .w_full()
                 .child(reader)
                 .into_any_element()
         } else {
-            status_text("release-no-notes", "No release notes", cx)
+            status_text(format!("release-no-notes-{id}"), "No release notes", cx)
         };
         div()
             .flex()
@@ -589,21 +663,28 @@ impl RepositoryPage {
             .into_any_element()
     }
 
-    fn visible_release(&self, cx: &Context<Self>) -> Option<&Arc<Release>> {
+    /// Whether `id` is the release whose notes/assets are actually on screen. Actions captured
+    /// before a refresh re-check this identity before publishing a download or link.
+    fn visible_release(&self, id: u64, cx: &Context<Self>) -> Option<&Arc<Release>> {
         if self.tab != RepositoryTab::Releases || !self.can_refresh() || !self.cache_allowed() {
             return None;
         }
-        if self.releases.selection.is_some() {
-            return self.releases.selected_release().map(|(release, _)| release);
+        if let Some(selection) = &self.releases.selection {
+            return (selection.id == id)
+                .then(|| self.releases.selected_release())
+                .flatten()
+                .map(|(release, _)| release);
         }
-        let DefaultRelease::Featured {
-            id, expanded: true, ..
-        } = &self.releases.default_release
-        else {
+        if !self.releases.expanded(id) {
             return None;
-        };
-        (self.live_latest(cx) == Some(*id))
-            .then(|| self.releases.featured_release(*id))
+        }
+        if let Some((release, _)) = self.releases.release_in_list(id) {
+            return Some(release);
+        }
+        // A by-ID Latest outside the loaded pages is only actionable while its verified card is
+        // the rendered one, not after the card disappeared.
+        (self.live_latest(cx) == Some(id))
+            .then(|| self.releases.featured_release(id))
             .flatten()
             .map(|(release, _)| release)
     }
@@ -614,13 +695,14 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Entity<ReaderView>> {
-        if let Some((shown, reader)) = &mut self.releases.reader
+        let id = release.id;
+        if let Some((shown, reader)) = self.releases.readers.get(&id)
             && same_notes(shown, release)
         {
-            // Reuse the document when a refresh only changes metadata or assets.
+            // Reuse each document when a refresh only changes metadata or assets.
             return Some(reader.clone());
         }
-        self.releases.reader = None;
+        self.releases.readers.remove(&id);
         let notes = release
             .body
             .as_ref()
@@ -648,12 +730,12 @@ impl RepositoryPage {
                     let _ = owner.update(cx, |page, cx| {
                         let current =
                             page.releases
-                                .reader
-                                .as_ref()
+                                .readers
+                                .get(&id)
                                 .is_some_and(|(shown, reader)| {
                                     reader.entity_id() == reader_id
                                         && page
-                                            .visible_release(cx)
+                                            .visible_release(id, cx)
                                             .is_some_and(|visible| same_notes(shown, visible))
                                 });
                         if page.tab == RepositoryTab::Releases
@@ -670,9 +752,72 @@ impl RepositoryPage {
             }));
             reader
         });
-        self.releases.reader = Some((release.clone(), reader.clone()));
+        self.releases
+            .readers
+            .insert(id, (release.clone(), reader.clone()));
         Some(reader)
     }
+}
+
+fn disclosure(id: u64, expanded: bool, cx: &Context<RepositoryPage>) -> AnyElement {
+    let selector = format!("release-chevron-{id}");
+    div()
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(IconSize::Sm)
+            .color(cx.theme().colors.fg_muted),
+        )
+        .into_any_element()
+}
+
+/// The title is the one intentional navigation child inside the disclosure header. It keeps its
+/// own keyboard stop so opening the detail page never depends on a pointer-only gesture.
+fn release_title(
+    release: &Release,
+    focus: FocusHandle,
+    return_focus: FocusHandle,
+    cx: &mut Context<RepositoryPage>,
+) -> AnyElement {
+    let id = release.id;
+    let selector = format!("release-title-{id}");
+    let label = title(release).to_string();
+    let aria = format!("Open release {}", release.tag_name);
+    let key_focus = return_focus.clone();
+    div()
+        .id(gpui::SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .role(gpui::Role::Link)
+        .aria_label(aria)
+        .tab_index(0)
+        .track_focus(&focus)
+        .min_w_0()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|style| style.underline())
+        .focus_visible(|style| style.underline())
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(move |page, _, _, cx| {
+            cx.stop_propagation();
+            page.open_release(id, false, Some(return_focus.clone()), cx);
+        }))
+        .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
+            if activation_key(event) {
+                cx.stop_propagation();
+                page.open_release(id, false, Some(key_focus.clone()), cx);
+            }
+        }))
+        .child(Ellipsis::new(label))
+        .into_any_element()
 }
 
 fn release_card(cx: &Context<RepositoryPage>) -> gpui::Div {
@@ -777,12 +922,13 @@ fn back_button(focus: FocusHandle, cx: &mut Context<RepositoryPage>) -> AnyEleme
 }
 
 fn status_text(
-    selector: &'static str,
+    selector: impl Into<String>,
     text: impl Into<SharedString>,
     cx: &Context<RepositoryPage>,
 ) -> AnyElement {
+    let selector = selector.into();
     div()
-        .debug_selector(move || selector.into())
+        .debug_selector(move || selector.clone())
         .text_color(cx.theme().colors.fg_muted)
         .child(text.into())
         .into_any_element()
@@ -795,9 +941,14 @@ fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
 fn retry(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
     let owner = cx.weak_entity();
     let link = cx.theme().colors.link;
+    let selector = match request {
+        Request::List(1) => "releases-retry".to_string(),
+        Request::List(page) => format!("releases-retry-page-{page}"),
+        Request::Detail(id) | Request::Featured(id) => format!("release-retry-{id}"),
+    };
     render_text_link(
-        "releases-retry",
-        "releases-retry",
+        selector.clone(),
+        selector.clone(),
         "Retry",
         "Retry reading releases",
         link,
@@ -809,6 +960,24 @@ fn retry(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
                     page.request_releases(request, false, true, cx);
                 }
             });
+        }),
+        cx,
+    )
+}
+
+fn retry_repository(cx: &Context<RepositoryPage>) -> AnyElement {
+    let owner = cx.weak_entity();
+    let link = cx.theme().colors.link;
+    render_text_link(
+        "releases-repository-retry",
+        "releases-repository-retry",
+        "Retry",
+        "Retry loading the repository",
+        link,
+        link,
+        FontWeight::NORMAL,
+        Rc::new(move |_, cx| {
+            let _ = owner.update(cx, |page, cx| page.refresh_repository(cx));
         }),
         cx,
     )

@@ -434,6 +434,8 @@ fn locator_path() -> String {
 enum ArmedFailure {
     Languages,
     ReleasesSummary,
+    ReleasesPage,
+    ReleasesDetail,
     Branches,
     Root,
     Directory,
@@ -517,6 +519,17 @@ impl FixtureTransport {
 
     pub fn clear_recorded(&self) {
         self.requests.lock().unwrap().clear();
+    }
+
+    /// Makes the next first-page release list read fail once, so a test can observe a retained
+    /// cache only after the refresh is actually confirmed failed.
+    pub fn fail_next_release_page(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::ReleasesPage);
+    }
+
+    /// Makes the next by-ID latest release read fail once.
+    pub fn fail_next_release_detail(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::ReleasesDetail);
     }
 
     pub fn star_method_count(&self, method: crate::network::transport::HttpMethod) -> usize {
@@ -1630,6 +1643,14 @@ impl FixtureTransport {
             || (!list && !query.is_empty())
         {
             return self.mismatch(url);
+        }
+        if resource == "/releases" && self.take_armed(ArmedFailure::ReleasesPage) {
+            return json_response(503, "{}");
+        }
+        if matches!(resource, "/releases/latest" | "/releases/501")
+            && self.take_armed(ArmedFailure::ReleasesDetail)
+        {
+            return json_response(503, "{}");
         }
         let mut release = serde_json::json!({
             "id": 501, "tag_name": if scene == Scene::OverviewLong { "v1.0.0-ledger-preview-with-a-long-version-label" } else { "v1.0.0" },
