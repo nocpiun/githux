@@ -17,6 +17,7 @@ pub struct RepositoryOverview {
     releases: ReleasesState,
     latest: Option<LatestReleaseState>,
     contributors: ContributorsState,
+    contributors_refreshing: bool,
     languages: LanguagesState,
     on_action: Option<OnAction>,
     commits: Option<CommitSummary>,
@@ -35,6 +36,7 @@ impl RepositoryOverview {
             releases: SectionState::Idle,
             latest: None,
             contributors: SectionState::Idle,
+            contributors_refreshing: false,
             languages: SectionState::Idle,
             on_action: None,
             commits: None,
@@ -144,6 +146,7 @@ impl RepositoryOverview {
         self.releases = SectionState::Idle;
         self.latest = None;
         self.contributors = SectionState::Idle;
+        self.contributors_refreshing = false;
         self.languages = SectionState::Idle;
         self.last_action = None;
         self.avatar_images.clear();
@@ -242,11 +245,15 @@ impl RepositoryOverview {
     ) {
         if &self.binding == binding {
             self.failures[update.index()] = false;
+            if matches!(update, OverviewUpdate::Contributors(_)) {
+                self.contributors_refreshing = true;
+            }
             cx.notify();
         }
     }
     pub fn clear_refresh_failures(&mut self, cx: &mut Context<Self>) {
         self.failures = [false; 4];
+        self.contributors_refreshing = false;
         cx.notify();
     }
     /// A failed request retains its usable authorized value. Disk previews alone are quiet.
@@ -261,6 +268,10 @@ impl RepositoryOverview {
             return false;
         }
         let index = update.index();
+        if matches!(&update, OverviewUpdate::Contributors(_)) && self.contributors_refreshing {
+            self.contributors_refreshing = false;
+            cx.notify();
+        }
         let error = update.has_error();
         let has_value = match index {
             0 => self.releases.value().is_some(),

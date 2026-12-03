@@ -2772,7 +2772,7 @@ fn repository_revocation_clears_the_displayed_page_in_one_drain(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn commit_history_replays_cached_page_one_and_handles_missing_page_two_offline(
+fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
     cx: &mut TestAppContext,
 ) {
     let fixture = CachedFixture::new(Scene::Normal);
@@ -2825,5 +2825,102 @@ fn commit_history_replays_cached_page_one_and_handles_missing_page_two_offline(
         page.history.entries.len() == 33 && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-append-offline").is_none());
+    release_page(&host, cx);
+
+    // Reopen online so page one is current. Then a separate outage during continuation falls
+    // back to the now-persisted page two while retaining page one.
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 30 && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-cached").is_none());
+    fixture.transport.set_offline(true);
+    page.update_in(cx, |page, window, cx| {
+        let focus = page.history.list_focus.clone().expect("list focus handle");
+        window.focus(&focus, cx);
+    });
+    frames(cx);
+    cx.simulate_keystrokes("end");
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert!(cx.debug_bounds("commit-history-cached").is_some());
+    assert!(cx.debug_bounds("commit-history-append-loading").is_none());
+    assert!(cx.debug_bounds("commit-history-error").is_none());
+
+    // Retry the fallback page from the history header. Hold the online response to verify the
+    // cached badge is hidden while all the displayed commits stay available.
+    fixture.transport.set_offline(false);
+    *fixture.transport.held_path.lock().unwrap() = Some("/commits?".into());
+    let page_two_reads = fixture.transport.inner.count("page=2");
+    let retry = cx.debug_bounds("commit-history-retry-cached-page").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    let pending = page.read_with(cx, |page, _| {
+        page.history.busy() && page.history.entries.len() == 33
+    });
+    let cached_while_pending = cx.debug_bounds("commit-history-cached").is_some();
+    fixture.transport.tree_release.send_replace(true);
+    assert!(pending);
+    assert!(!cached_while_pending);
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 33 && !page.history.busy()
+    });
+    assert_eq!(fixture.transport.inner.count("page=2"), page_two_reads + 1);
+    assert!(cx.debug_bounds("commit-history-cached").is_none());
+    assert!(
+        cx.debug_bounds("commit-history-retry-cached-page")
+            .is_none()
+    );
+    release_page(&host, cx);
+}
+
+#[gpui::test]
+fn repository_contributors_replace_the_coverage_warning_during_a_warm_refresh(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::OverviewPartial);
+    fixture.login(1);
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("overview-avatar-0").is_some());
+    assert!(cx.debug_bounds("overview-contributors-coverage").is_some());
+    let loading = "compact-loading-Loading contributors…";
+    assert!(cx.debug_bounds(loading).is_none());
+
+    fixture.transport.inner.set_scene(Scene::Normal);
+    *fixture.transport.held_path.lock().unwrap() = Some("/contributors?".into());
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    settle(&page, cx, |_| {
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            || std::time::Instant::now() >= deadline
+    });
+    let held = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0;
+    let busy = cx.debug_bounds(loading).is_some();
+    let avatars = cx.debug_bounds("overview-avatar-0").is_some();
+    let coverage = cx.debug_bounds("overview-contributors-coverage").is_some();
+    fixture.transport.tree_release.send_replace(true);
+    assert!(held && busy && avatars);
+    assert!(!coverage);
+
+    settle(&page, cx, |page| !page.is_refreshing());
+    assert!(cx.debug_bounds("overview-avatar-0").is_some());
+    assert!(cx.debug_bounds(loading).is_none());
+    assert!(cx.debug_bounds("overview-contributors-coverage").is_none());
     release_page(&host, cx);
 }

@@ -29,4 +29,6 @@ Windows 全量应用重跑 `c9fb4352-f713-4cd2-ba6d-21f10da3f676` 在账户文�
 
 首轮 GitHub `Code check` 在 `pr_files_changed` 独立示例中发现 `compact_status` 未接入薄模块装配。示例现使用与产品相同的状态控件和 tooltip。三方源码核对保留了一份共有的模块声明和 pager 分支独有的 `work_list_pager` 声明。`pr_files_changed` 和 `repository` 示例通过 `clippy -D warnings`，运行 ID `60b33b98-0f64-43fe-9640-36b64b3b510b`，排队 97 秒、命令运行 127 秒。[CI 作业](https://github.com/nocpiun/githux/actions/runs/47115917780/job/144286968920)
 
+Proval 指出两条需要覆盖的路径。提交历史第二页可在第一页验证成功后回退缓存，缓存回退按实际页记录。重试读取同一页，刷新确认成功后收起标记，离线已保存的后续页仍可触底阅读。Contributors 在保留头像的同时按独立请求显示加载图标，当前请求结束后再绘制适用的覆盖提示和缓存恢复操作。提交历史和贡献者的定向回归 `4234e683-f75f-4352-8f6f-5179f8c08f19` 通过 11 项，排队 213 秒、命令运行 97 秒。[本轮审查](https://github.com/nocpiun/githux/pull/196#issuecomment-7380972606)
+
 Windows 原生视觉由负责人在集成后的 main 上验收。GPUI 合成窗口测试使用隔离的模拟传输和账户数据。

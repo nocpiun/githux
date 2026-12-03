@@ -566,8 +566,12 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
         total_count: None,
     };
     page.update(cx, |page, cx| {
-        page.history
-            .apply_page(page2_query.clone(), cached_page2, Some(1_700_000_000_000));
+        page.history.apply_page(LoadedPage {
+            query: page2_query.clone(),
+            page: cached_page2,
+            cached_at: Some(1_700_000_000_000),
+            revalidation_failed: false,
+        });
         page.apply_history(
             &page2_query,
             Err(CommitHistoryFailure::from(RepositoryCacheError::Storage)),

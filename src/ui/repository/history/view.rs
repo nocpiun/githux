@@ -249,15 +249,33 @@ impl RepositoryPage {
             );
         }
 
-        if !self.history.busy()
-            && self.history.error.is_some()
-            && let Some(time) = self.history.cached_at()
-        {
+        if !busy && let Some((query, time)) = self.history.cached_fallback() {
             left = left.child(compact_status::cached(
                 "commit-history-cached",
                 Some(super::super::format_sync_age(time)),
                 cx,
             ));
+            if query.page() > 1
+                && self.can_refresh()
+                && self
+                    .history
+                    .append_error
+                    .as_ref()
+                    .is_none_or(|failure| &failure.query != query)
+            {
+                let scope = format!("commit page {}", query.page());
+                let query = query.clone();
+                let weak = cx.weak_entity();
+                left = left.child(compact_status::retry(
+                    "commit-history-retry-cached-page",
+                    &scope,
+                    "Refresh failed. Showing cached commits.",
+                    false,
+                    move |_, cx| {
+                        let _ = weak.update(cx, |page, cx| page.request_history(query.clone(), cx));
+                    },
+                ));
+            }
         }
 
         let mut right = div().flex_none().flex().items_center().gap_2();

@@ -79,6 +79,7 @@ struct LoadedPage {
     query: CommitQuery,
     page: CommitPage,
     cached_at: Option<i64>,
+    revalidation_failed: bool,
 }
 
 pub(in super::super) struct AppendError {
@@ -252,8 +253,15 @@ impl History {
                 .is_some_and(|pending| pending.query.page() == 1)
     }
 
-    pub(super) fn cached_at(&self) -> Option<i64> {
-        self.pages.iter().filter_map(|page| page.cached_at).max()
+    fn has_cached_pages(&self) -> bool {
+        self.pages.iter().any(|page| page.cached_at.is_some())
+    }
+
+    fn cached_fallback(&self) -> Option<(&CommitQuery, i64)> {
+        self.pages
+            .iter()
+            .filter(|page| page.revalidation_failed)
+            .find_map(|page| page.cached_at.map(|time| (&page.query, time)))
     }
 
     pub(super) fn is_copied(&self, sha: &str) -> bool {
@@ -346,24 +354,20 @@ impl History {
         }
     }
 
-    fn apply_page(&mut self, query: CommitQuery, page: CommitPage, cached_at: Option<i64>) {
-        let page_num = query.page();
+    fn apply_page(&mut self, loaded: LoadedPage) {
+        let page_num = loaded.query.page();
+        let has_next = loaded.page.has_next;
         if page_num == 1 {
             if let Some(first) = self.pages.first_mut()
-                && first.query == query
-                && first.page == page
+                && first.query == loaded.query
+                && first.page == loaded.page
             {
-                first.cached_at = cached_at;
+                *first = loaded;
                 self.loaded = true;
                 return;
             }
-            let has_next = page.has_next;
             self.pages.clear();
-            self.pages.push(LoadedPage {
-                query,
-                page,
-                cached_at,
-            });
+            self.pages.push(loaded);
             self.loaded = true;
             self.has_next = has_next;
             self.append_error = None;
@@ -372,19 +376,13 @@ impl History {
         }
 
         let target_index = (page_num - 1) as usize;
-        if target_index < self.pages.len() {
-            // Revalidation or online update replacing an already-cached tail page.
-            if self.pages[target_index].query == query && self.pages[target_index].page == page {
-                self.pages[target_index].cached_at = cached_at;
+        if let Some(previous) = self.pages.get_mut(target_index) {
+            if previous.query == loaded.query && previous.page == loaded.page {
+                *previous = loaded;
                 return;
             }
-            let has_next = page.has_next;
             self.pages.truncate(target_index);
-            self.pages.push(LoadedPage {
-                query,
-                page,
-                cached_at,
-            });
+            self.pages.push(loaded);
             self.has_next = has_next;
             self.sync_items(true);
             return;
@@ -395,12 +393,7 @@ impl History {
         }
 
         let prev_entry_count = self.entries.len();
-        let has_next = page.has_next;
-        self.pages.push(LoadedPage {
-            query,
-            page,
-            cached_at,
-        });
+        self.pages.push(loaded);
         self.append_error = None;
         self.sync_items(true);
         // Guard against a malformed server repeating only duplicate SHAs with `has_next: true`.
@@ -691,16 +684,16 @@ impl RepositoryPage {
             CommitQuery::Summary(_) => false,
             CommitQuery::First(_) => &query == first,
             CommitQuery::Anchored { page, .. } => {
-                let page_usize = *page as usize;
-                let is_next = page_usize == self.history.pages.len() + 1;
-                let is_retained_tail = page_usize == self.history.pages.len()
-                    && self
-                        .history
-                        .pages
-                        .last()
-                        .is_some_and(|tail| tail.query == query);
-                *page > 1
-                    && (is_next || is_retained_tail)
+                if *page <= 1 {
+                    return;
+                }
+                let is_next = *page as usize == self.history.pages.len() + 1;
+                let is_retained = self
+                    .history
+                    .pages
+                    .get((*page - 1) as usize)
+                    .is_some_and(|loaded| loaded.query == query);
+                (is_next || is_retained)
                     && self.history.continuation(*page).as_ref() == Some(&query)
             }
         };
@@ -822,15 +815,31 @@ impl RepositoryPage {
                     if self.history.loaded {
                         if let Some(first) = self.history.pages.first_mut() {
                             first.cached_at = cached_at.or(first.cached_at);
+                            first.revalidation_failed = true;
                         }
                         cx.notify();
                         return;
                     }
                 }
-                self.history.apply_page(query.clone(), page, cached_at);
+                self.history.apply_page(LoadedPage {
+                    query: query.clone(),
+                    page,
+                    cached_at,
+                    revalidation_failed,
+                });
             }
             Ok(_) => return,
             Err(failure) => {
+                if !failure.discard_snapshot
+                    && history_failure_can_retain(&failure.error)
+                    && let Some(loaded) = self
+                        .history
+                        .pages
+                        .iter_mut()
+                        .find(|page| &page.query == query)
+                {
+                    loaded.revalidation_failed = true;
+                }
                 if failure.access_denied() {
                     self.history.discard_tail_page(&CommitQuery::First(None));
                     let retry = self
@@ -860,7 +869,7 @@ impl RepositoryPage {
                     let offline_missing = matches!(
                         failure.error,
                         RepositoryCacheError::Miss(CacheMiss::NotCached)
-                    ) || (self.history.cached_at().is_some()
+                    ) || (self.history.has_cached_pages()
                         && matches!(
                             failure.error,
                             RepositoryCacheError::Online(RepositoryError::GitHub(
