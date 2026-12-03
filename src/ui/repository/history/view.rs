@@ -17,9 +17,7 @@ use crate::domain::repository_commits::CommitEntry;
 use crate::ui::{
     avatar::{AvatarShape, AvatarSlot, AvatarView, avatar},
     badge::Badge,
-    compact_status, interaction, page_layout, relative_time,
-    repository_overview::CommitSummary,
-    script_runs, scroll,
+    compact_status, interaction, page_layout, relative_time, script_runs, scroll,
     tooltip::ui_tooltip,
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
 };
@@ -93,14 +91,7 @@ impl RepositoryPage {
             .map(str::to_owned);
 
         let total_count = (!in_detail)
-            .then(|| match self.commit_summary() {
-                CommitSummary::Tip {
-                    count: Some(count),
-                    cached: false,
-                    ..
-                } => Some(count),
-                _ => None,
-            })
+            .then(|| self.commit_summary().verified_count())
             .flatten();
 
         let back_focus = if in_detail {
@@ -249,7 +240,7 @@ impl RepositoryPage {
             );
         }
 
-        if !busy && let Some((query, time)) = self.history.cached_fallback() {
+        if !busy && let Some((query, time, error)) = self.history.cached_fallback() {
             left = left.child(compact_status::cached(
                 "commit-history-cached",
                 Some(super::super::format_sync_age(time)),
@@ -264,17 +255,31 @@ impl RepositoryPage {
                     .is_none_or(|failure| &failure.query != query)
             {
                 let scope = format!("commit page {}", query.page());
+                let reason = error.detail.as_deref().unwrap_or(&error.title);
                 let query = query.clone();
                 let weak = cx.weak_entity();
-                left = left.child(compact_status::retry(
-                    "commit-history-retry-cached-page",
-                    &scope,
-                    "Refresh failed. Showing cached commits.",
-                    false,
-                    move |_, cx| {
-                        let _ = weak.update(cx, |page, cx| page.request_history(query.clone(), cx));
-                    },
-                ));
+                let feedback = if error.retryable {
+                    compact_status::retry(
+                        "commit-history-retry-cached-page",
+                        &scope,
+                        reason,
+                        false,
+                        move |_, cx| {
+                            let _ =
+                                weak.update(cx, |page, cx| page.request_history(query.clone(), cx));
+                        },
+                    )
+                } else {
+                    compact_status::failed(
+                        "commit-history-cached-page-error",
+                        format!("Could not refresh {scope}"),
+                        reason,
+                        None::<fn(&mut Window, &mut App)>,
+                        Some("commit-history-cached-page-error"),
+                        cx,
+                    )
+                };
+                left = left.child(feedback);
             }
         }
 

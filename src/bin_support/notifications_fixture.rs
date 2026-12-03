@@ -78,6 +78,7 @@ struct State {
     requests: Vec<HttpRequest>,
     /// When set, the subscription PUT parks until the returned receiver fires.
     gate_subscription: Option<tokio::sync::oneshot::Receiver<()>>,
+    gate_duplicate_page: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 pub struct Fixture {
     state: Mutex<State>,
@@ -94,6 +95,7 @@ impl Fixture {
                 failed: false,
                 requests: vec![],
                 gate_subscription: None,
+                gate_duplicate_page: None,
             }),
         }
     }
@@ -112,6 +114,12 @@ impl Fixture {
         self.state.lock().unwrap().gate_subscription = Some(rx);
         tx
     }
+    pub fn gate_duplicate_page(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().gate_duplicate_page = Some(rx);
+        tx
+    }
+
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.state.lock().unwrap().requests.clone()
     }
@@ -305,7 +313,7 @@ impl Fixture {
                 "partial-results; organizations=123".into(),
             ));
         }
-        (response, scene == Scene::Delayed || duplicate_page)
+        (response, scene == Scene::Delayed)
     }
 }
 impl Transport for Fixture {
@@ -326,8 +334,13 @@ impl Transport for Fixture {
             let mut state = self.state.lock().unwrap();
             let is_subscription =
                 request.method == HttpMethod::Put && request.url.ends_with("/subscription");
+            let is_duplicate_page = state.scene == Scene::SsoDuplicatePage
+                && request.method == HttpMethod::Get
+                && request.url.ends_with("&page=2");
             if is_subscription {
                 state.gate_subscription.take()
+            } else if is_duplicate_page {
+                state.gate_duplicate_page.take()
             } else {
                 None
             }

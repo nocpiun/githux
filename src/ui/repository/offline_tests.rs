@@ -2880,7 +2880,7 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
 }
 
 #[gpui::test]
-fn commit_history_hides_an_unverified_cached_summary_count(cx: &mut TestAppContext) {
+fn overview_and_commit_history_hide_an_unverified_cached_summary_count(cx: &mut TestAppContext) {
     use crate::ui::repository_overview::CommitSummary;
 
     let fixture = CachedFixture::new(Scene::Normal);
@@ -2911,12 +2911,16 @@ fn commit_history_hides_an_unverified_cached_summary_count(cx: &mut TestAppConte
             }
         )
     });
+    let preview_subject = cx.debug_bounds("overview-commits-tip").is_some();
     let preview_badge = cx.debug_bounds("overview-commits-cached").is_some();
+    let preview_overview_count = cx.debug_bounds("overview-commits-count").is_some();
     page.update(cx, |page, cx| page.open_commit_history(cx));
     frames(cx);
     let preview_count = cx.debug_bounds("commit-history-count").is_some();
     fixture.transport.tree_release.send_replace(true);
+    assert!(preview_subject);
     assert!(!preview_badge);
+    assert!(!preview_overview_count);
     assert!(!preview_count);
     settle(&page, cx, |page| {
         page.history.entries.len() == 30 && !page.is_refreshing()

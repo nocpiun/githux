@@ -211,7 +211,7 @@ impl RepositoryOverview {
         };
         let click_binding = self.binding.clone();
         let key_binding = click_binding.clone();
-        let count = summary.count();
+        let count = summary.verified_count();
         Some(
             group_shell(
                 "overview-commits",

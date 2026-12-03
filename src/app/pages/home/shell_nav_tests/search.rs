@@ -46,7 +46,7 @@ fn search_time(cx: &mut VisualTestContext, millis: u64) {
     cx.run_until_parked();
 }
 
-fn retry_search_with_keyboard(cx: &mut VisualTestContext) {
+fn activate_first_palette_button_with_keyboard(cx: &mut VisualTestContext) {
     cx.simulate_keystrokes("tab");
     cx.simulate_keystrokes("enter");
     cx.simulate_event(gpui::KeyUpEvent {
@@ -132,6 +132,9 @@ fn github_palette_continues_through_duplicate_search_results_with_coverage(
     );
     assert_eq!(cx.debug_bounds("palette-list-region"), Some(viewport));
     assert!(cx.debug_bounds("palette-coverage").is_some());
+    activate_first_palette_button_with_keyboard(cx);
+    wait_for_bounds(&shell, &controller, cx, "palette-coverage-explanation");
+    assert_eq!(cx.debug_bounds("palette-list-region"), Some(viewport));
 }
 
 #[gpui::test]
@@ -174,7 +177,7 @@ fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut Test
         20
     );
     assert_eq!(shell.read_with(cx, |shell, _| shell.palette_cursor()), 19);
-    retry_search_with_keyboard(cx);
+    activate_first_palette_button_with_keyboard(cx);
     wait_for(&shell, &controller, cx, |cx| {
         shell.read_with(cx, |shell, cx| {
             shell.palette_has_result_for_test("alice/other", cx)
@@ -345,7 +348,7 @@ fn github_palette_reports_empty_permission_and_retriable_failures(cx: &mut TestA
             0
         );
         if query == "palette-status-rate" {
-            retry_search_with_keyboard(cx);
+            activate_first_palette_button_with_keyboard(cx);
             assert_eq!(
                 transport.seen("q=palette-status-rate&"),
                 1,

@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 pub struct RepositoryReadContext {
     auth: AuthContext,
     active_login: String,
+    // Used for list publication only. The read context still identifies the same credential
+    // after rejection so its classified error can settle the request.
+    credential_rejection_generation: u64,
     registry: Weak<Mutex<crate::auth::AccountRegistry>>,
 }
 
@@ -74,6 +77,7 @@ impl RepoService {
         Ok(RepositoryReadContext {
             auth,
             active_login,
+            credential_rejection_generation: registry.credential_rejection_generation(),
             registry: Arc::downgrade(&self.registry),
         })
     }
@@ -82,15 +86,26 @@ impl RepoService {
     /// success or an error. The UI must additionally verify TabId, selected
     /// resource and its own request generation.
     pub fn is_current(&self, context: &RepositoryReadContext) -> bool {
-        context.registry.ptr_eq(&Arc::downgrade(&self.registry))
-            && !self.closed.load(Ordering::Acquire)
-            && self
-                .registry
-                .lock()
-                .expect("registry lock")
-                .active_context()
-                .as_ref()
-                == Some(&context.auth)
+        self.context_matches(context, false)
+    }
+
+    /// A confirmed credential rejection retires lists from earlier reads, even without a cache.
+    /// New reads can still recover, and ordinary context checks can still deliver the 401 itself.
+    pub(crate) fn can_publish_repository_list(&self, context: &RepositoryReadContext) -> bool {
+        self.context_matches(context, true)
+    }
+
+    fn context_matches(&self, context: &RepositoryReadContext, check_rejections: bool) -> bool {
+        if !context.registry.ptr_eq(&Arc::downgrade(&self.registry))
+            || self.closed.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let registry = self.registry.lock().expect("registry lock");
+        registry.active_context().as_ref() == Some(&context.auth)
+            && (!check_rejections
+                || registry.credential_rejection_generation()
+                    == context.credential_rejection_generation)
     }
 
     /// Shared authentication path for list_repos and all snapshot adapters.

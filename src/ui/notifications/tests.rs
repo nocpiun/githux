@@ -543,6 +543,7 @@ fn notifications_continue_through_an_sso_duplicate_page_with_stable_viewport(
     cx.executor().allow_parking();
     let executor = Arc::new(BackgroundExecutor::new(2));
     let fixture = Arc::new(fixture::Fixture::new(fixture::Scene::SsoDuplicatePage));
+    let release_duplicate = fixture.gate_duplicate_page();
     let accounts = AccountService::new(
         Arc::new(InMemoryCredentialStore::new()),
         Arc::new(GitHubClient::new(GitHubConfig::default(), fixture.clone())),
@@ -584,6 +585,7 @@ fn notifications_continue_through_an_sso_duplicate_page_with_stable_viewport(
         Some(viewport)
     );
     assert!(cx.debug_bounds("notifications-partial").is_none());
+    release_duplicate.send(()).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

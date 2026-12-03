@@ -975,11 +975,10 @@ impl Accounts {
             .repository_authorization
             .as_ref()
             .is_some_and(|a| !a.is_current())
-            || self.repository_context.as_ref().is_some_and(|context| {
-                self.runtime
-                    .as_ref()
-                    .is_none_or(|r| !r.accounts.repo_service().is_current(context))
-            });
+            || self
+                .repository_context
+                .as_ref()
+                .is_some_and(|context| !self.repository_list_context_is_current(context));
         if invalid {
             self.repository_authorization = None;
             self.repository_context = None;
@@ -1066,6 +1065,13 @@ impl Accounts {
             self.loaded = None;
             self.autoload_if_needed(cx);
             cx.notify();
+            return;
+        }
+        if reply.operation == Operation::Repositories
+            && reply.result.is_ok()
+            && !self.repository_rows_are_authorized()
+        {
+            self.clear_revoked_repositories(cx);
             return;
         }
         if let (Some(expected), Some(actual)) = (&reply.for_account, &self.snapshot.active)
@@ -1207,7 +1213,12 @@ impl Accounts {
         else {
             return;
         };
-        if reply.for_account != self.snapshot.active {
+        if reply.for_account != self.snapshot.active
+            || !reply
+                .publication
+                .as_ref()
+                .is_some_and(|context| self.repository_list_context_is_current(context))
+        {
             return;
         }
         if reply
@@ -1235,15 +1246,23 @@ impl Accounts {
         cx.notify();
     }
 
+    fn repository_list_context_is_current(&self, context: &RepositoryReadContext) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .accounts
+                .repo_service()
+                .can_publish_repository_list(context)
+        })
+    }
+
     fn repository_rows_are_authorized(&self) -> bool {
-        self.repository_context.as_ref().is_some_and(|context| {
-            self.runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.accounts.repo_service().is_current(context))
-        }) && self
-            .repository_authorization
+        self.repository_context
             .as_ref()
-            .is_none_or(CacheAuthorization::is_current)
+            .is_some_and(|context| self.repository_list_context_is_current(context))
+            && self
+                .repository_authorization
+                .as_ref()
+                .is_none_or(CacheAuthorization::is_current)
     }
 
     fn can_restore_repositories(&self, previous: &Repositories) -> bool {

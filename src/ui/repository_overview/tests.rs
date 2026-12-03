@@ -632,7 +632,7 @@ fn empty_commit_observations_leave_no_strip_padding_but_unknown_and_failed_reads
     assert!(cx.debug_bounds("overview-commits-failed").is_some());
     assert!(cx.debug_bounds("overview-commits-count").is_none());
     let summary = CommitSummary::Tip {
-        count: None,
+        count: Some(33),
         subject: "Retained subject".to_owned(),
         cached: true,
     };
@@ -640,6 +640,7 @@ fn empty_commit_observations_leave_no_strip_padding_but_unknown_and_failed_reads
         view.set_commit_summary(summary.clone(), false, cx)
     });
     assert!(cx.debug_bounds("overview-commits-tip").is_some());
+    assert!(cx.debug_bounds("overview-commits-count").is_none());
     assert!(cx.debug_bounds("overview-commits-cached").is_none());
     view.update(cx, |view, cx| view.set_commit_summary(summary, true, cx));
     assert!(cx.debug_bounds("overview-commits-tip").is_some());

@@ -59,3 +59,31 @@ pub enum ProfileActionKind {
     RefreshOwnedRepositories,
     OpenOwnedRepository(RepositoryTarget),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSection {
+    Basic,
+    Repositories,
+    Contributions,
+    Readme,
+}
+
+impl ProfileSection {
+    pub(crate) fn retry_action(self) -> ProfileActionKind {
+        match self {
+            Self::Basic => ProfileActionKind::RetryBasic,
+            Self::Repositories => ProfileActionKind::RetryRepositories,
+            Self::Contributions => ProfileActionKind::RetryContributions,
+            Self::Readme => ProfileActionKind::RetryReadme,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Basic => 0,
+            Self::Repositories => 1,
+            Self::Contributions => 2,
+            Self::Readme => 3,
+        }
+    }
+}

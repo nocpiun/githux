@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    PresentationError, ProfileActionKind, ProfileProvenance, ProfileView, RepositoryTarget,
-    SectionState, model::repository_presentation,
+    PresentationError, ProfileActionKind, ProfileProvenance, ProfileSection, ProfileView,
+    RepositoryTarget, SectionState, model::repository_presentation,
 };
 
 const CELL: f32 = 12.0;
@@ -34,26 +34,26 @@ impl ProfileView {
         &self,
         id_prefix: &'static str,
         provenance: Option<&ProfileProvenance>,
-        retry_action: ProfileActionKind,
+        section: ProfileSection,
+        coverage_note: Option<&str>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(prov) = provenance else {
+        if self.section_pending(section) {
             return Vec::new();
-        };
+        }
         let mut badges = Vec::new();
-        if prov.revalidation_failed {
+        if let Some(prov) = provenance.filter(|p| p.revalidation_failed) {
             badges.push(crate::ui::compact_status::cached(
                 format!("{id_prefix}-provenance-historical"),
                 prov.relative_time(self.now),
                 cx,
             ));
             if self.on_action.is_some() {
-                let scope = match retry_action {
-                    ProfileActionKind::RetryBasic => "profile summary",
-                    ProfileActionKind::RetryRepositories => "repositories",
-                    ProfileActionKind::RetryContributions => "contributions",
-                    ProfileActionKind::RetryReadme => "profile README",
-                    _ => "profile section",
+                let scope = match section {
+                    ProfileSection::Basic => "profile summary",
+                    ProfileSection::Repositories => "repositories",
+                    ProfileSection::Contributions => "contributions",
+                    ProfileSection::Readme => "profile README",
                 };
                 let request = self.request();
                 let weak = cx.weak_entity();
@@ -65,14 +65,19 @@ impl ProfileView {
                     move |window, cx| {
                         let _ = weak.update(cx, |view, cx| {
                             if view.accepts(&request) {
-                                view.emit(retry_action.clone(), window, cx);
+                                view.emit(section.retry_action(), window, cx);
                             }
                         });
                     },
                 ));
             }
         }
-        if let Some(reason) = prov.partial_reason() {
+        let partial_reason = provenance.and_then(ProfileProvenance::partial_reason);
+        let reason = match (coverage_note, partial_reason) {
+            (Some(note), Some(reason)) if note != reason => Some(format!("{note} {reason}")),
+            (note, reason) => note.or(reason).map(str::to_owned),
+        };
+        if let Some(reason) = reason {
             let selector = format!("{id_prefix}-provenance-partial");
             badges.push(crate::ui::compact_status::failed(
                 format!("{id_prefix}-provenance-coverage"),
@@ -500,7 +505,8 @@ impl ProfileView {
         let readme_badges = self.provenance_badges(
             "profile-readme",
             self.readme_provenance.as_ref(),
-            ProfileActionKind::RetryReadme,
+            ProfileSection::Readme,
+            None,
             cx,
         );
         let header_row = if identity.is_some() || !readme_badges.is_empty() {
@@ -577,7 +583,8 @@ impl ProfileView {
         let repo_badges = self.provenance_badges(
             "profile-repositories",
             self.repositories_provenance.as_ref(),
-            ProfileActionKind::RetryRepositories,
+            ProfileSection::Repositories,
+            presentation.note.as_deref(),
             cx,
         );
         self.selected_repository = self.selected_repository.min(count.saturating_sub(1));
@@ -631,13 +638,6 @@ impl ProfileView {
                 repo_badges,
                 cx,
             ))
-            .children(presentation.note.map(|note| {
-                div()
-                    .debug_selector(|| "profile-repository-note".to_string())
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(cx.theme().colors.fg_subtle)
-                    .child(note)
-            }))
             .child(body)
             .into_any_element()
     }
@@ -897,12 +897,22 @@ impl ProfileView {
                 .child(panel(body, cx))
                 .into_any_element();
         };
-        let contrib_badges = self.provenance_badges(
-            "profile-contributions",
-            self.contributions_provenance.as_ref(),
-            ProfileActionKind::RetryContributions,
-            cx,
-        );
+        let contributions_pending = self.section_pending(ProfileSection::Contributions);
+        let contrib_badges = if contributions_pending {
+            vec![crate::ui::compact_status::loading(
+                "profile-contributions-loading",
+                "Refreshing contributions",
+                cx,
+            )]
+        } else {
+            self.provenance_badges(
+                "profile-contributions",
+                self.contributions_provenance.as_ref(),
+                ProfileSection::Contributions,
+                None,
+                cx,
+            )
+        };
         let model = super::heatmap::heatmap_presentation(&self.range, &calendar);
         let flat_count = model
             .weeks
@@ -1120,18 +1130,18 @@ impl ProfileView {
                             .text_color(cx.theme().colors.fg_muted)
                             .child(range),
                     )
-                    .children(contrib_badges),
+                    .children(contrib_badges)
+                    .children((!contributions_pending && !notes.is_empty()).then(|| {
+                        crate::ui::compact_status::failed(
+                            "profile-heatmap-coverage",
+                            "Some contribution data may be missing",
+                            notes.join(" "),
+                            None::<fn(&mut Window, &mut App)>,
+                            Some("profile-heatmap-partial"),
+                            cx,
+                        )
+                    })),
             )
-            .children((!notes.is_empty()).then(|| {
-                crate::ui::compact_status::failed(
-                    "profile-heatmap-coverage",
-                    "Some contribution data may be missing",
-                    notes.join(" "),
-                    None::<fn(&mut Window, &mut App)>,
-                    Some("profile-heatmap-partial"),
-                    cx,
-                )
-            }))
             .child(
                 div()
                     .w_full()

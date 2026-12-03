@@ -10,9 +10,10 @@
 use std::rc::Rc;
 
 use ely_core::{
-    buttons::Button,
+    buttons::{Button, IconButton},
     forms::TextInput,
     motion::Spinner,
+    overlays::Popover,
     primitives::{Backdrop, FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, Elevation, IconSize, Radius, TextSize},
 };
@@ -724,7 +725,14 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .py_3()
                 .border_b_1()
                 .border_color(border)
-                .child(Icon::new(IconName::Search).size(IconSize::Sm).color(subtle))
+                .child(
+                    div()
+                        .h(theme.control_height(ControlSize::Sm))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(Icon::new(IconName::Search).size(IconSize::Sm).color(subtle)),
+                )
                 .child(div().flex_1().min_w_0().child(view.input.clone()))
                 .when(view.searching, |header| {
                     header.child(crate::ui::compact_status::loading(
@@ -734,13 +742,23 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                     ))
                 })
                 .children(view.coverage.map(|reason| {
-                    crate::ui::compact_status::failed(
-                        "palette-coverage",
-                        "Search coverage",
-                        reason,
-                        None::<fn(&mut Window, &mut App)>,
-                        Some("palette-coverage"),
-                        cx,
+                    Popover::with_opener(
+                        ("palette-coverage", view.input.entity_id()),
+                        move |toggle| {
+                            div().debug_selector(|| "palette-coverage".into()).child(
+                                IconButton::new("search-coverage", IconName::TriangleAlert)
+                                    .size(ControlSize::Sm)
+                                    .tooltip(format!("Search coverage: {reason}"))
+                                    .on_click(move |_, window, cx| toggle(window, cx)),
+                            )
+                        },
+                        move |_, _, _| {
+                            div()
+                                .debug_selector(|| "palette-coverage-explanation".into())
+                                .max_w(px(250.0))
+                                .text_size(text)
+                                .child(reason)
+                        },
                     )
                 }))
                 .child(

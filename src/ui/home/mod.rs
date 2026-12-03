@@ -1054,9 +1054,10 @@ impl HomeView {
         true
     }
 
-    /// Whether the host has more older pages to load and no append is in flight.
+    /// Whether a settled Feed has a next page and no append is in flight.
     pub fn feed_can_load_more(&self) -> bool {
-        matches!(self.feed_append, FeedAppendState::Idle)
+        !self.feed.state.is_busy()
+            && matches!(self.feed_append, FeedAppendState::Idle)
             && self
                 .feed
                 .state

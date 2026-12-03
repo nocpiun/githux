@@ -86,6 +86,7 @@ pub fn failed(
         Some(retry) => {
             let key_retry = retry.clone();
             base.tab_index(0)
+                .self_start()
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .rounded(cx.theme().radius(ely_core::theme::Radius::Sm))

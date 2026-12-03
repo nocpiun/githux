@@ -29,7 +29,7 @@ use crate::network::reader_images::{ExternalImageBytes, ReqwestExternalImages};
 use crate::storage::cache::{CacheAuthorization, CacheError, CacheKey, CacheRead};
 use crate::ui::profile::{
     PresentationError, ProfileAction, ProfileActionKind, ProfileBinding, ProfileProvenance,
-    ProfileRequest, ProfileTarget, ProfileView, SectionState,
+    ProfileRequest, ProfileSection as Section, ProfileTarget, ProfileView, SectionState,
 };
 use crate::ui::reader::{ImageLimits, ImageProvider, LinkTarget, ReaderAction};
 use crate::workspace::{Route, TabId};
@@ -76,34 +76,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         year += 1;
     }
     (year, month, day)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
-    Basic,
-    Repositories,
-    Contributions,
-    Readme,
-}
-
-impl Section {
-    fn retry_action(self) -> ProfileActionKind {
-        match self {
-            Self::Basic => ProfileActionKind::RetryBasic,
-            Self::Repositories => ProfileActionKind::RetryRepositories,
-            Self::Contributions => ProfileActionKind::RetryContributions,
-            Self::Readme => ProfileActionKind::RetryReadme,
-        }
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Basic => 0,
-            Self::Repositories => 1,
-            Self::Contributions => 2,
-            Self::Readme => 3,
-        }
-    }
 }
 
 struct Work {
@@ -437,7 +409,7 @@ impl ProfilePage {
         self.unavailable = None;
         if let (Some(request), Some(view)) = (self.request.clone(), self.view.clone()) {
             view.update(cx, |view, cx| {
-                if !view.begin_cached_retry(Section::Basic.retry_action(), cx) {
+                if !view.begin_cached_retry(Section::Basic, cx) {
                     view.update_basic(&request, SectionState::Loading, cx);
                 }
             });
@@ -456,9 +428,7 @@ impl ProfilePage {
             }
             return;
         };
-        if view.update(cx, |view, cx| {
-            view.begin_cached_retry(section.retry_action(), cx)
-        }) {
+        if view.update(cx, |view, cx| view.begin_cached_retry(section, cx)) {
             self.start(section, cx);
             cx.notify();
             return;
@@ -852,7 +822,8 @@ impl ProfilePage {
             self.work[index] = None;
         } else if let Some(view) = &self.view {
             view.update(cx, |view, cx| {
-                view.begin_cached_retry(section.retry_action(), cx);
+                view.begin_cached_retry(section, cx);
+                view.set_section_pending(section, true, cx);
             });
         }
     }
@@ -1170,6 +1141,11 @@ impl ProfilePage {
         }
         if !reply.preliminary {
             self.work[reply.section.index()] = None;
+            if let Some(view) = &self.view {
+                view.update(cx, |view, cx| {
+                    view.set_section_pending(reply.section, false, cx)
+                });
+            }
         }
         if reply.preliminary && !self.accept_preliminary(&reply, cx) {
             return;
@@ -3260,6 +3236,57 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn profile_keeps_contributions_and_pins_visible_during_refresh(cx: &mut TestAppContext) {
+        let (harness, cx) = build_harness_configured(cx, false, "alice", |transport| {
+            transport.calendar_partial.store(true, Ordering::SeqCst);
+            transport.pinned_partial.store(true, Ordering::SeqCst);
+        });
+        wait_for_profile(&harness, cx, |cx| {
+            harness
+                .page
+                .read_with(cx, |page, _| page.refresh_state().is_ready())
+                && cx.debug_bounds("profile-heatmap-partial").is_some()
+        });
+        assert!(cx.debug_bounds("profile-contribution-day-0").is_some());
+        assert!(
+            cx.debug_bounds("profile-repositories-provenance-partial")
+                .is_some()
+        );
+
+        harness.transport.hold(true);
+        let started = harness.page.update(cx, |page, cx| page.refresh_all(cx));
+        pump_page(&harness, cx);
+        let calendar = cx.debug_bounds("profile-contribution-day-0");
+        let pins = cx.debug_bounds("profile-repository-list");
+        let coverage = cx.debug_bounds("profile-heatmap-partial");
+        let pins_coverage = cx.debug_bounds("profile-repositories-provenance-partial");
+        let spinner = cx.debug_bounds("compact-loading-Refreshing contributions");
+        harness.transport.hold(false);
+        harness.transport.release_all();
+        assert!(started);
+        assert!(calendar.is_some());
+        assert!(pins.is_some());
+        assert!(coverage.is_none());
+        assert!(pins_coverage.is_none());
+        assert!(spinner.is_some());
+
+        wait_for_profile(&harness, cx, |cx| {
+            harness
+                .page
+                .read_with(cx, |page, _| page.refresh_state().is_ready())
+        });
+        assert!(cx.debug_bounds("profile-heatmap-partial").is_some());
+        assert!(
+            cx.debug_bounds("profile-repositories-provenance-partial")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("compact-loading-Refreshing contributions")
+                .is_none()
+        );
+    }
+
     /// Cache-first Profile: every section that has a readable snapshot paints while the online reads
     /// are still held at the transport boundary, and the online results then replace them.
     #[gpui::test]
@@ -3823,6 +3850,10 @@ mod tests {
         // Now switch README to 404 (RepoNotFound) and click the README retry mark.
         harness.transport.set_readme_mode(ReadmeMode::RepoNotFound);
         let readme_retry = cx.debug_bounds("profile-readme-error").unwrap();
+        assert!(
+            readme_retry.size.width < px(64.0),
+            "the retry ring hugs the icon group"
+        );
         cx.simulate_click(readme_retry.center(), gpui::Modifiers::none());
 
         wait_for_profile(&harness, cx, |cx| {

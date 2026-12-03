@@ -38,12 +38,12 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
     settle(&page, cx, |page| {
         page.history.loaded && !page.history.busy()
     });
-    page.update(cx, |page, cx| {
+    let (second_query, mut second, first_len, failed_query) = page.update(cx, |page, cx| {
         let history = &mut page.history;
         let first_len = history.entries.len();
         let mut entry = history.entries.first().unwrap().clone();
         entry.sha = "2222222222222222222222222222222222222222".into();
-        let mut second = CommitPage {
+        let second = CommitPage {
             entries: vec![entry.clone()],
             has_next: true,
             total_count: None,
@@ -53,7 +53,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             query: second_query.clone(),
             page: second.clone(),
             cached_at: Some(1_700_000_000_000),
-            revalidation_failed: true,
+            revalidation_error: Some(PageError::new("Could not refresh commits.", None, true)),
         });
         entry.sha = "3333333333333333333333333333333333333333".into();
         history.apply_page(LoadedPage {
@@ -63,7 +63,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
                 ..second.clone()
             },
             cached_at: None,
-            revalidation_failed: false,
+            revalidation_error: None,
         });
         let failed_query = history.continuation(4).unwrap();
         history.append_error = Some(AppendError {
@@ -72,18 +72,44 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             offline_missing: false,
         });
         page.request_history(second_query.clone(), cx);
-        assert!(page.history.busy());
+        let pending = page.history.pending.take().unwrap();
+        page.apply_history(
+            &second_query,
+            pending.revalidating_loaded_page,
+            Err(RepositoryError::LimitExceeded {
+                resource: "commit history",
+                limit: 100,
+            }
+            .into()),
+            cx,
+        );
+        assert_eq!(page.history.entries.len(), first_len + 2);
+        let (query, _, error) = page.history.cached_fallback().unwrap();
+        assert_eq!(query, &second_query);
+        assert!(!error.retryable);
         assert_eq!(
             page.history.append_error.as_ref().unwrap().query,
             failed_query
         );
-        page.history.pending.take();
+        (second_query, second, first_len, failed_query)
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("commit-history-cached-page-error")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("commit-history-retry-cached-page")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
+    page.update(cx, |page, _| {
         second.entries[0].author = "Updated author details".into();
         page.history.apply_page(LoadedPage {
             query: second_query,
             page: second,
             cached_at: None,
-            revalidation_failed: false,
+            revalidation_error: None,
         });
         assert_eq!(page.history.entries.len(), first_len + 2);
         assert_eq!(
@@ -639,10 +665,11 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
             query: page2_query.clone(),
             page: cached_page2,
             cached_at: Some(1_700_000_000_000),
-            revalidation_failed: false,
+            revalidation_error: None,
         });
         page.apply_history(
             &page2_query,
+            false,
             Err(CommitHistoryFailure::from(RepositoryCacheError::Storage)),
             cx,
         );

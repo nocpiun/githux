@@ -2694,6 +2694,79 @@ fn replacement_pat_clears_old_sidebar_rows_before_the_new_read_settles(cx: &mut 
     });
 }
 
+#[gpui::test]
+fn online_only_sidebar_retires_rows_after_notifications_rejects_the_credential(
+    cx: &mut TestAppContext,
+) {
+    use crate::data::notifications::RequestKind;
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = host_runtime();
+    let mock = Arc::new(MockTransport::new());
+    let transport = Arc::new(HeldRepositoryTransport::new(mock.clone()));
+    let mut private = repos(1, "alice", &["private-old"]);
+    private.body = private.body.replace("\"public\"", "\"private\"");
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(private)).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+        mock.enqueue(Ok(repos(1, "alice", &["verified"]))).await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        transport.clone(),
+    );
+    let service = runtime.accounts.clone();
+    let (shell, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    assert_eq!(
+        snapshot(&controller, cx).repositories.rows()[0].name,
+        "private-old"
+    );
+
+    let repos = service.repo_service();
+    let session = repos.session().unwrap();
+    assert!(repos.cache(session.context()).is_none());
+    let notifications = repos.notifications().unwrap();
+    host.block_on(async {
+        notifications
+            .execute(notifications.begin(RequestKind::First).unwrap().unwrap())
+            .await;
+    });
+    assert!(repos.is_current(session.context()));
+    assert!(!repos.can_publish_repository_list(session.context()));
+
+    transport.hold(true);
+    refresh(&controller, cx);
+    let pending = snapshot(&controller, cx);
+    cx.run_until_parked();
+    let sidebar_empty = shell.read_with(cx, |shell, _| shell.repositories().is_empty());
+    transport.hold(false);
+    transport.release_all();
+    assert!(matches!(
+        pending.repositories.preview,
+        RepositoryPreview::Loading
+    ));
+    assert!(sidebar_empty);
+    wait_for(&controller, cx, |state| {
+        state
+            .repositories
+            .rows()
+            .first()
+            .is_some_and(|repo| repo.name == "verified")
+    });
+}
+
 /// An explicit revocation during a cold cache-first read retires the sidebar rows immediately.
 #[gpui::test]
 fn a_revocation_retires_the_preliminary_list_while_the_online_read_is_pending(

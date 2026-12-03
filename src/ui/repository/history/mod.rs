@@ -79,7 +79,7 @@ struct LoadedPage {
     query: CommitQuery,
     page: CommitPage,
     cached_at: Option<i64>,
-    revalidation_failed: bool,
+    revalidation_error: Option<PageError>,
 }
 
 pub(in super::super) struct AppendError {
@@ -102,6 +102,7 @@ enum Update {
 
 struct Pending {
     query: CommitQuery,
+    revalidating_loaded_page: bool,
     receiver: Receiver<Update>,
     source: CancellationTokenSource,
 }
@@ -257,11 +258,14 @@ impl History {
         self.pages.iter().any(|page| page.cached_at.is_some())
     }
 
-    fn cached_fallback(&self) -> Option<(&CommitQuery, i64)> {
-        self.pages
-            .iter()
-            .filter(|page| page.revalidation_failed)
-            .find_map(|page| page.cached_at.map(|time| (&page.query, time)))
+    fn cached_fallback(&self) -> Option<(&CommitQuery, i64, &PageError)> {
+        self.pages.iter().find_map(|page| {
+            Some((
+                &page.query,
+                page.cached_at?,
+                page.revalidation_error.as_ref()?,
+            ))
+        })
     }
 
     pub(super) fn is_copied(&self, sha: &str) -> bool {
@@ -791,6 +795,7 @@ impl RepositoryPage {
         });
         Some(Pending {
             query,
+            revalidating_loaded_page: !display_cached,
             receiver,
             source,
         })
@@ -802,17 +807,24 @@ impl RepositoryPage {
             return;
         };
         let query = pending.query.clone();
+        let revalidating_loaded_page = pending.revalidating_loaded_page;
         let next = pending.drain(|update| {
             let result = match update {
                 Update::Cached(read) => Ok(read),
                 Update::Finished(result) => result,
             };
-            self.apply_history(&query, result, cx);
+            self.apply_history(&query, revalidating_loaded_page, result, cx);
         });
         self.history.pending = next;
     }
 
-    fn apply_history(&mut self, query: &CommitQuery, result: Reply, cx: &mut Context<Self>) {
+    fn apply_history(
+        &mut self,
+        query: &CommitQuery,
+        revalidating_loaded_page: bool,
+        result: Reply,
+        cx: &mut Context<Self>,
+    ) {
         if !self.history.open || !self.can_refresh() || !self.cache_allowed() {
             return;
         }
@@ -823,16 +835,17 @@ impl RepositoryPage {
                     .as_ref()
                     .filter(|p| p.origin == RepositoryCacheOrigin::Snapshot)
                     .map(|p| p.verified_at_ms);
-                let revalidation_failed = provenance.is_some_and(|p| p.revalidation_failed);
-                if revalidation_failed && query.page() == 1 {
-                    self.history.error = Some((
-                        query.clone(),
-                        PageError::new("Could not refresh commits.", None, true),
-                    ));
+                let revalidation_error = provenance
+                    .is_some_and(|p| p.revalidation_failed)
+                    .then(|| PageError::new("Could not refresh commits.", None, true));
+                if query.page() == 1
+                    && let Some(error) = &revalidation_error
+                {
+                    self.history.error = Some((query.clone(), error.clone()));
                     if self.history.loaded {
                         if let Some(first) = self.history.pages.first_mut() {
                             first.cached_at = cached_at.or(first.cached_at);
-                            first.revalidation_failed = true;
+                            first.revalidation_error = revalidation_error;
                         }
                         cx.notify();
                         return;
@@ -842,21 +855,11 @@ impl RepositoryPage {
                     query: query.clone(),
                     page,
                     cached_at,
-                    revalidation_failed,
+                    revalidation_error,
                 });
             }
             Ok(_) => return,
             Err(failure) => {
-                if !failure.discard_snapshot
-                    && history_failure_can_retain(&failure.error)
-                    && let Some(loaded) = self
-                        .history
-                        .pages
-                        .iter_mut()
-                        .find(|page| &page.query == query)
-                {
-                    loaded.revalidation_failed = true;
-                }
                 if failure.access_denied() {
                     self.history.discard_tail_page(&CommitQuery::First(None));
                     let retry = self
@@ -867,8 +870,11 @@ impl RepositoryPage {
                         .unwrap_or_else(|| query.clone());
                     self.history.error = Some((retry, PageError::from(failure.error)));
                 } else if query.page() == 1 {
+                    let error = PageError::from_cache(&failure.error);
                     if failure.discard_snapshot || !history_failure_can_retain(&failure.error) {
                         self.history.discard_tail_page(query);
+                    } else if let Some(first) = self.history.pages.first_mut() {
+                        first.revalidation_error = Some(error.clone());
                     }
                     let retry = self
                         .history
@@ -876,11 +882,10 @@ impl RepositoryPage {
                         .as_ref()
                         .map(|(_, first)| first.clone())
                         .unwrap_or_else(|| query.clone());
-                    self.history.error = Some((retry, PageError::from(failure.error)));
+                    self.history.error = Some((retry, error));
                 } else {
-                    // Page > 1 continuation failure: keep all already-loaded pages intact so
-                    // reading is never interrupted. Stop automatic continuation until Retry.
-                    if failure.discard_snapshot {
+                    let error = PageError::from_cache(&failure.error);
+                    let retained = if failure.discard_snapshot {
                         self.history.discard_tail_page(query);
                         if self
                             .history
@@ -890,8 +895,23 @@ impl RepositoryPage {
                         {
                             self.history.append_error = None;
                         }
-                    }
-                    if self.history.append_error.is_none() {
+                        false
+                    } else if let Some(loaded) = self
+                        .history
+                        .pages
+                        .iter_mut()
+                        .find(|page| &page.query == query)
+                    {
+                        loaded.revalidation_error = Some(error.clone());
+                        true
+                    } else {
+                        false
+                    };
+                    // Refreshing an already displayed page has its own outcome. An append that
+                    // painted a preliminary snapshot still reports its failure at the list tail.
+                    if (!revalidating_loaded_page || !retained)
+                        && self.history.append_error.is_none()
+                    {
                         let offline_missing = matches!(
                             failure.error,
                             RepositoryCacheError::Miss(CacheMiss::NotCached)
@@ -904,7 +924,7 @@ impl RepositoryPage {
                             ));
                         self.history.append_error = Some(AppendError {
                             query: query.clone(),
-                            error: PageError::from(failure.error),
+                            error,
                             offline_missing,
                         });
                     }

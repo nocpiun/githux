@@ -465,15 +465,14 @@ impl RepoService {
                 probe.resume.recv().unwrap();
             }
             let _gate = gate.lock().expect("account commit lock");
-            if closed.load(std::sync::atomic::Ordering::Acquire)
-                || registry
-                    .lock()
-                    .expect("registry lock")
-                    .active_context()
-                    .as_ref()
-                    != Some(expected.auth())
             {
-                return Err(GitHubError::StaleContext);
+                let mut registry = registry.lock().expect("registry lock");
+                if closed.load(std::sync::atomic::Ordering::Acquire)
+                    || registry.active_context().as_ref() != Some(expected.auth())
+                {
+                    return Err(GitHubError::StaleContext);
+                }
+                registry.record_credential_rejection();
             }
             reject(&cache, &database, &account).map_err(|_| GitHubError::CredentialStore {
                 message: "private cache authorization update failed".into(),
