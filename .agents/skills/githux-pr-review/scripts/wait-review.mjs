@@ -82,7 +82,7 @@ export async function waitForReview(options, {
 } = {}) {
   const current = { ...options }, deadline = now() + options.timeoutMs;
   let errors = 0, attempts = 0, lastError, lastProgress = '', pending, lastObservation, partialObservation;
-  let nextQueryAt = 0, softResult, evidenceDeadline;
+  let nextQueryAt = 0, evidenceStatus, evidenceDeadline;
   const softStates = new Set(['evidence_incomplete', 'ci_unverified']);
   const finish = (status, extra = {}) => event(current, status, {
     ...pending, status, attempts, last_error: lastError ?? null,
@@ -104,48 +104,50 @@ export async function waitForReview(options, {
       });
       errors = 0; lastError = undefined; partialObservation = undefined; nextQueryAt = 0;
       if (found && softStates.has(found.status) && options.timeoutMs > 0 && options.evidenceGraceMs > 0) {
-        softResult = found;
-        evidenceDeadline ??= Math.min(deadline, now() + options.evidenceGraceMs);
-        return null;
+        if (evidenceStatus !== found.status) {
+          evidenceStatus = found.status;
+          evidenceDeadline = now() + options.evidenceGraceMs;
+        }
+        return now() >= evidenceDeadline ? { ...found, propagation_grace_expired: true } : null;
       }
-      softResult = undefined;
+      evidenceStatus = undefined;
       evidenceDeadline = undefined;
       return found;
     } catch (error) {
-      if (signal?.aborted || (!request.signal.aborted && !error.transient)) {
-        error.lastObservation = lastObservation;
-        throw error;
-      }
+      if (signal?.aborted || (!request.signal.aborted && !error.transient)) throw error;
       errors++;
       lastError = request.signal.aborted ? '查询达到等待时限' : error.message;
       nextQueryAt = Math.max(nextQueryAt, error.retryAt || 0);
       partialObservation = error.snapshot;
       pending = { waiting_on: 'api' };
-      softResult = undefined;
-      evidenceDeadline = undefined;
       return null;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', forwardAbort);
     }
   };
-  for (;;) {
-    signal?.throwIfAborted();
-    if (softResult && now() >= evidenceDeadline)
-      return finish(softResult.status, { ...softResult, propagation_grace_expired: true });
-    if (attempts && now() >= deadline) return finish('timeout');
-    attempts++;
-    const end = Math.min(deadline, softResult ? evidenceDeadline : Infinity);
-    const found = await query(options.timeoutMs === 0 ? 50000 : Math.max(1, end - now()));
-    if (found) return finish(found.status, found);
-    if (!options.timeoutMs) return finish('timeout');
-    const phase = [pending?.review?.state ?? 'unknown', pending?.threads?.state ?? 'unknown', pending?.ci?.state ?? 'unknown'];
-    const blocker = pending?.integration?.blockers?.includes('blocked_label') ? '；合并受 blocked 标签限制' : '';
-    const message = lastError ? '查询退避：' + lastError : '等待：审查=' + phase[0] + '；线程=' + phase[1] + '；CI=' + phase[2] + blocker;
-    if (message !== lastProgress) { progress(message); lastProgress = message; }
-    const interval = errors ? Math.max(options.intervalMs, Math.min(120000, options.intervalMs * 2 ** Math.min(errors, 3))) : options.intervalMs;
-    const remaining = Math.max(0, Math.min(deadline, softResult ? evidenceDeadline : Infinity) - now());
-    await sleep(Math.min(Math.max(interval, nextQueryAt - now()), remaining), signal);
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      if (attempts && now() >= deadline) return finish('timeout');
+      attempts++;
+      const found = await query(options.timeoutMs === 0 ? 50000 : Math.max(1, deadline - now()));
+      if (found) return finish(found.status, found);
+      if (!options.timeoutMs) return finish('timeout');
+      const phase = [pending?.review?.state ?? 'unknown', pending?.threads?.state ?? 'unknown', pending?.ci?.state ?? 'unknown'];
+      const blocker = pending?.integration?.blockers?.includes('blocked_label') ? '；合并受 blocked 标签限制' : '';
+      const message = lastError ? '查询退避：' + lastError : '等待：审查=' + phase[0] + '；线程=' + phase[1] + '；CI=' + phase[2] + blocker;
+      if (message !== lastProgress) { progress(message); lastProgress = message; }
+      const interval = errors ? Math.max(options.intervalMs, Math.min(120000, options.intervalMs * 2 ** Math.min(errors, 3))) : options.intervalMs;
+      const time = now();
+      const untilEvidence = !errors && evidenceDeadline !== undefined ? evidenceDeadline - time : Infinity;
+      const wait = Math.max(0, Math.min(interval, untilEvidence), nextQueryAt - time);
+      await sleep(Math.min(wait, Math.max(0, deadline - time)), signal);
+    }
+  } catch (error) {
+    error.snapshot ??= partialObservation;
+    error.lastObservation = lastObservation;
+    throw error;
   }
 }
 

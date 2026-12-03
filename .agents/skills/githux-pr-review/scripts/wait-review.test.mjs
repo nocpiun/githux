@@ -394,6 +394,24 @@ test('final PR read failure leaves successful CI in partial evidence, even durin
   }
 });
 
+test('transient errors retain evidence grace and the first fresh poll after Retry-After decides', async t => {
+  const h = await harness(t, { waitCi: true });
+  const start = Date.parse(since);
+  const f = fixture(() => ({ reviews: [review({ id: h.now() > start ? 31 : 12 })] }));
+  const api = async (...args) => {
+    if (h.now() === start + 1000)
+      throw Object.assign(new Error('HTTP 429'), { transient: true, retryAt: start + 4000 });
+    return f.api(...args);
+  };
+  const r = await waitForReview(h.opts, { ...h.deps, api });
+  assert.equal(r.status, 'evidence_incomplete');
+  assert.equal(r.propagation_grace_expired, true);
+  assert.deepEqual(h.sleeps, [1000, 3000]);
+  assert.equal(r.review.latest[0].id, 31);
+  assert.equal(r.ci.state, 'success');
+  assert.equal(r.partial_observation, undefined);
+});
+
 test('a changed head cannot inherit CI evidence from an earlier complete poll', async t => {
   const h = await harness(t, { waitCi: true });
   const f = fixture({ heads: [pr(), pr(), pr({ head: { sha: C } })] });
@@ -517,6 +535,32 @@ test('CLI invalid arguments and cancellation overwrite old result instead of lea
   } });
   assert.equal(cancelled.code, 130);
   assert.equal(JSON.parse(await readFile(out, 'utf8')).status, 'interrupted');
+});
+
+test('cancelling during API backoff persists partial and prior complete observations', async t => {
+  const h = await harness(t, { waitCi: true });
+  const controller = new AbortController();
+  const out = join(h.dir, 'cancelled.json');
+  const f = fixture();
+  const start = Date.parse(since);
+  const api = async (path, config) => {
+    if (h.now() > start && path.endsWith('/actions/workflows/ci.yml'))
+      throw Object.assign(new Error('HTTP 503'), { transient: true });
+    return f.api(path, config);
+  };
+  const sleep = async (ms, signal) => {
+    if (h.now() > start) controller.abort();
+    signal.throwIfAborted();
+    await h.deps.sleep(ms);
+  };
+  const r = await quietMain([...args, '--out', out], { signal: controller.signal,
+    wait: (_options, deps) => waitForReview(h.opts, { ...h.deps, signal: deps.signal, api, sleep }) });
+  assert.equal(r.code, 130);
+  const final = JSON.parse(await readFile(out, 'utf8'));
+  assert.equal(final.waiting_on, 'api');
+  assert.equal(final.ci, undefined);
+  assert.equal(final.last_observation.ci.state, 'success');
+  assert.equal(final.partial_observation.ci.state, 'unavailable');
 });
 
 test('CLI will not use the retry journal as result output, even on parse errors', async t => {
