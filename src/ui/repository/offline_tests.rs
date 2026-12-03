@@ -92,6 +92,7 @@ pub(super) struct OfflineTransport {
     failed_path: Mutex<Option<String>>,
     failed_status: std::sync::atomic::AtomicU16,
     commit_page_two_has_successor: std::sync::atomic::AtomicBool,
+    commit_page_two_exceeds_limit: std::sync::atomic::AtomicBool,
     /// Test-only: answer the release-summary query with HTTP 200 and a GraphQL
     /// FORBIDDEN error, the shape a server-level refusal takes after transport.
     forbidden_summary: std::sync::atomic::AtomicBool,
@@ -116,6 +117,7 @@ impl OfflineTransport {
             failed_path: Mutex::new(None),
             failed_status: std::sync::atomic::AtomicU16::new(500),
             commit_page_two_has_successor: std::sync::atomic::AtomicBool::new(false),
+            commit_page_two_exceeds_limit: std::sync::atomic::AtomicBool::new(false),
             forbidden_summary: std::sync::atomic::AtomicBool::new(false),
             remove_main: std::sync::atomic::AtomicBool::new(false),
             moved_readme: std::sync::atomic::AtomicBool::new(false),
@@ -463,6 +465,16 @@ impl Transport for OfflineTransport {
         max_body_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>> {
         Box::pin(async move {
+            if self
+                .commit_page_two_exceeds_limit
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && request.url.contains("/commits?")
+                && request.url.contains("&page=2")
+            {
+                return Err(TransportError::ResponseTooLarge {
+                    limit: max_body_bytes,
+                });
+            }
             let response = self.execute(request, cancel).await?;
             if response.body.len() > max_body_bytes {
                 return Err(TransportError::ResponseTooLarge {
@@ -2977,12 +2989,64 @@ fn commit_history_retries_a_persisted_continuation_without_advancing_on_fallback
             .as_ref()
             .is_some_and(|error| error.query == page_two)
     }));
-    focus_tail(cx);
-    page.update_in(cx, |page, window, cx| page.drain(window, cx));
+    let reopen_at_tail = |cx: &mut VisualTestContext| {
+        let back = cx.debug_bounds("commit-history-back").unwrap();
+        cx.simulate_click(back.center(), Modifiers::none());
+        frames(cx);
+        assert!(!page.read_with(cx, |page, _| page.history.open));
+        page.update(cx, |page, cx| page.open_commit_history(cx));
+        focus_tail(cx);
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        assert!(page.read_with(cx, |page, _| !page.history.busy()));
+        assert!(cx.debug_bounds("commit-history-append-retry").is_some());
+        assert_eq!(fixture.transport.inner.count("&page=3"), 0);
+    };
+    reopen_at_tail(cx);
+
+    // Back during the same retry cancels transport work but keeps the failure actionable.
+    *fixture.transport.held_path.lock().unwrap() = Some("&page=2".into());
+    let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
     frames(cx);
-    assert!(page.read_with(cx, |page, _| !page.history.busy()));
+    assert!(page.read_with(cx, |page, _| page.history.busy()));
+    reopen_at_tail(cx);
+    *fixture.transport.held_path.lock().unwrap() = None;
+    fixture.transport.tree_release.send_replace(true);
+
+    // The same footer owns a permanent failure and exposes the page and byte bound as body text.
+    fixture
+        .transport
+        .commit_page_two_exceeds_limit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.history.busy()
+            && page
+                .history
+                .append_error
+                .as_ref()
+                .is_some_and(|failure| !failure.error.retryable)
+    });
+    assert!(
+        cx.debug_bounds("commit-history-append-error-message")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("commit-history-append-retry").is_none());
+    let limit = crate::github::RepositoryLimits::default().response_bytes;
+    assert!(page.read_with(cx, |page, _| {
+        let failure = page.history.append_error.as_ref().unwrap();
+        failure.query == page_two
+            && failure
+                .error
+                .detail
+                .as_ref()
+                .is_some_and(|message| message.contains(&format!("{limit} bytes")))
+    }));
+    focus_tail(cx);
+    frames(cx);
     assert_eq!(fixture.transport.inner.count("&page=3"), 0);
-    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
     release_page(&host, cx);
 }
 

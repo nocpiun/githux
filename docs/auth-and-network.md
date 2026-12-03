@@ -124,7 +124,7 @@ host 判定使用**与 reqwest 相同的标准 URL 解析器**（`reqwest::Url`�
 | 第 2 页起传输失败（超时/断网） | `Partial { reason: PageFailed }`，保留已解析页 |
 | 第 2 页起 JSON 解析失败 | `Partial { reason: PageFailed }`，保留已解析页 |
 
-后续页的普通失败保留已解析数据并标注覆盖范围。按当前账户的读取代次记录 401 拒绝，在线列表仍会返回凭据拒绝。持久化记录失败单独记录诊断。
+后续页的普通失败保留已解析数据并标注覆盖范围。无缓存入口 `RepoService::list_repos_cancellable` 按当前账户的读取代次记录 401 拒绝。该入口在拒绝记录持久化失败时仍返回 `Unauthorized`，持久化失败另行输出诊断。
 
 **过期错误也按代次处理**：`RepoService` 在请求结束后对**成功和失败**都重新核对 `AuthContext`。旧 PAT 返回的 `Unauthorized` 会被转换成 `StaleContext`，不会被当成“新凭据失效”，从而不会误触发替换提示。
 

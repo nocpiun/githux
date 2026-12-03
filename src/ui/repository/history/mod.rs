@@ -574,7 +574,6 @@ impl RepositoryPage {
         if self.history.open
             && let Some((_, query)) = &self.history.scope
         {
-            self.history.append_error = None;
             self.request_history(query.clone(), cx);
         }
     }
@@ -729,6 +728,8 @@ impl RepositoryPage {
         if self.history.authorization.is_none() {
             self.history.authorization = authorization;
         }
+        // Keep the failed continuation until a final response settles its retry. Back can cancel
+        // the request while retaining the already displayed pages for this ref.
         let retrying_append = self
             .history
             .append_error
@@ -736,8 +737,6 @@ impl RepositoryPage {
             .is_some_and(|failure| failure.query == query);
         if query.page() == 1 {
             self.history.error = None;
-        } else if retrying_append {
-            self.history.append_error = None;
         }
         let display_cached =
             !self.history.loaded || query.page() as usize > self.history.pages.len();
@@ -823,13 +822,7 @@ impl RepositoryPage {
         };
         let query = pending.query.clone();
         let kind = pending.kind;
-        let next = pending.drain(|update| {
-            let result = match update {
-                Update::Cached(read) => Ok(read),
-                Update::Finished(result) => result,
-            };
-            self.apply_history(&query, kind, result, cx);
-        });
+        let next = pending.drain(|update| self.apply_history(&query, kind, update, cx));
         self.history.pending = next;
     }
 
@@ -837,12 +830,16 @@ impl RepositoryPage {
         &mut self,
         query: &CommitQuery,
         kind: CommitReadKind,
-        result: Reply,
+        update: Update,
         cx: &mut Context<Self>,
     ) {
         if !self.history.open || !self.can_refresh() || !self.cache_allowed() {
             return;
         }
+        let (result, preliminary) = match update {
+            Update::Cached(read) => (Ok(read), true),
+            Update::Finished(result) => (result, false),
+        };
         match result {
             Ok(read) if self.context.as_ref() == Some(&read.context) => {
                 let (page, provenance) = read.value;
@@ -866,23 +863,20 @@ impl RepositoryPage {
                         return;
                     }
                 }
-                let failed_append = revalidation_error
-                    .as_ref()
-                    .filter(|_| kind == CommitReadKind::RetryAppend)
-                    .map(|error| AppendError {
-                        query: query.clone(),
-                        error: error.clone(),
-                        offline_missing: false,
-                    });
+                if kind == CommitReadKind::RetryAppend && !preliminary {
+                    self.history.append_error =
+                        revalidation_error.clone().map(|error| AppendError {
+                            query: query.clone(),
+                            error,
+                            offline_missing: false,
+                        });
+                }
                 self.history.apply_page(LoadedPage {
                     query: query.clone(),
                     page,
                     cached_at,
                     revalidation_error,
                 });
-                if let Some(failed_append) = failed_append {
-                    self.history.append_error = Some(failed_append);
-                }
             }
             Ok(_) => return,
             Err(failure) => {
@@ -936,7 +930,11 @@ impl RepositoryPage {
                     // Refreshing an already displayed page has its own outcome. An append that
                     // painted a preliminary snapshot still reports its failure at the list tail.
                     if (kind != CommitReadKind::RefreshCachedPage || !retained)
-                        && self.history.append_error.is_none()
+                        && self
+                            .history
+                            .append_error
+                            .as_ref()
+                            .is_none_or(|failure| &failure.query == query)
                     {
                         let offline_missing = matches!(
                             failure.error,

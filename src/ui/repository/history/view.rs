@@ -1142,10 +1142,13 @@ impl RepositoryPage {
             };
             let message = if append_error.offline_missing {
                 "Next page is unavailable offline.".to_string()
-            } else {
+            } else if append_error.error.retryable {
                 append_error.error.title.clone()
+            } else {
+                commit_page_failure_message(&append_error.query, &append_error.error)
             };
             let show_retry = (append_error.error.retryable || append_error.offline_missing)
+                && !self.history.busy()
                 && self.can_refresh();
             return Some(
                 div()
@@ -1183,7 +1186,12 @@ impl RepositoryPage {
                                     },
                                 ),
                             )
-                            .child(message)
+                            .child(
+                                div()
+                                    .debug_selector(|| "commit-history-append-error-message".into())
+                                    .min_w_0()
+                                    .child(message),
+                            )
                             .when(show_retry, |row| {
                                 row.child(render_text_link(
                                     "commit-history-append-retry",
@@ -1690,7 +1698,6 @@ impl RepositoryPage {
             self.history.open = false;
             self.history.pending = None;
             self.history.error = None;
-            self.history.append_error = None;
             self.history.cancel_interactions();
         }
         cx.notify();
@@ -1840,13 +1847,8 @@ fn cached_page_row(
         row.child(cached_page_feedback(query, error, owner))
     } else {
         row.debug_selector(move || format!("cached-history-page-detail-{page}"))
-            .child(format!("Commit page {page} · {}", error.title))
-            .children(error.detail.map(|detail| {
-                div()
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child(detail)
-            }))
+            .text_size(cx.theme().text_size(TextSize::Sm))
+            .child(commit_page_failure_message(&query, &error))
     }
 }
 
@@ -1856,8 +1858,8 @@ fn cached_page_feedback(
     owner: gpui::WeakEntity<RepositoryPage>,
 ) -> AnyElement {
     let scope = format!("commit page {}", query.page());
-    let reason = error.detail.unwrap_or(error.title);
     if error.retryable {
+        let reason = error.detail.unwrap_or(error.title);
         compact_status::retry(
             "commit-history-retry-cached-page",
             &scope,
@@ -1871,11 +1873,20 @@ fn cached_page_feedback(
         compact_status::explanation(
             ("commit-history-cached-page-error", query.page() as usize),
             "commit-history-cached-page-error",
-            format!("Could not refresh {scope}"),
-            reason,
+            "Cached page refresh failed",
+            commit_page_failure_message(&query, &error),
             None,
         )
     }
+}
+
+pub(super) fn commit_page_failure_message(query: &CommitQuery, error: &PageError) -> String {
+    let mut message = format!("Commit page {}. {}", query.page(), error.title);
+    if let Some(detail) = &error.detail {
+        message.push(' ');
+        message.push_str(detail);
+    }
+    message
 }
 
 fn status_banner(

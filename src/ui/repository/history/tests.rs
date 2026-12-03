@@ -81,11 +81,11 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
         page.apply_history(
             &second_query,
             pending.kind,
-            Err(RepositoryError::LimitExceeded {
+            Update::Finished(Err(RepositoryError::LimitExceeded {
                 resource: "commit history",
                 limit: 100,
             }
-            .into()),
+            .into())),
             cx,
         );
         assert_eq!(page.history.entries.len(), first_len + 2);
@@ -155,20 +155,23 @@ fn cached_history_group_renders_permanent_failures_as_readable_page_details(
         for page in [2, 3] {
             let mut entry = first.clone();
             entry.sha = format!("{page:040x}");
+            let query = history.continuation(page).unwrap();
+            let error = PageError::from_repository(&RepositoryError::LimitExceeded {
+                resource: "commit history",
+                limit: 100,
+            });
+            let message = super::view::commit_page_failure_message(&query, &error);
+            assert!(message.starts_with(&format!("Commit page {page}.")));
+            assert!(message.contains("read limit") && message.contains("100 bytes"));
             history.apply_page(LoadedPage {
-                query: history.continuation(page).unwrap(),
+                query,
                 page: CommitPage {
                     entries: vec![entry],
                     has_next: page == 2,
                     total_count: None,
                 },
                 cached_at: Some(1_700_000_000_000),
-                revalidation_error: Some(PageError::from_repository(
-                    &RepositoryError::LimitExceeded {
-                        resource: "commit history",
-                        limit: 100,
-                    },
-                )),
+                revalidation_error: Some(error),
             });
         }
     });
@@ -737,7 +740,9 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
         page.apply_history(
             &page2_query,
             CommitReadKind::Read,
-            Err(CommitHistoryFailure::from(RepositoryCacheError::Storage)),
+            Update::Finished(Err(CommitHistoryFailure::from(
+                RepositoryCacheError::Storage,
+            ))),
             cx,
         );
     });
