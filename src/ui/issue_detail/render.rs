@@ -1,5 +1,6 @@
 //! Presentation helpers for [`IssueDetailView`].
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -10,9 +11,9 @@ use ely_core::{
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, Context, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::*, px,
+    AnyElement, Bounds, Context, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, Modifiers, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement,
+    Styled, div, prelude::*, px,
 };
 
 use crate::domain::error::GitHubError;
@@ -290,9 +291,8 @@ impl IssueDetailView {
             ))
         });
 
-        // Continuations show their spinner at the tail so the header keeps its height.
-        let refreshing = self.controller.issue_busy
-            || self.controller.comments_busy == Some(CommentsRequestMode::Replace);
+        // The header tracks the issue read. Timeline requests report progress at the tail.
+        let refreshing = self.controller.issue_busy;
 
         let mut meta_row = div()
             .flex()
@@ -323,7 +323,9 @@ impl IssueDetailView {
                     .justify_center()
                     .child(Spinner::new("issue-detail-refresh-spinner").size(IconSize::Sm)),
             );
-        } else if let Some(error) = &self.controller.issue_error {
+        } else if self.controller.comments_busy != Some(CommentsRequestMode::Replace)
+            && let Some(error) = &self.controller.issue_error
+        {
             if self.controller.issue_origin.revalidation_failed() {
                 right_controls = right_controls.child(compact_status::cached(
                     "issue-detail-cached-badge",
@@ -622,61 +624,12 @@ impl IssueDetailView {
                 cx,
             ));
         }
-        if self.controller.comments_loaded
-            && self.controller.comments_busy == Some(CommentsRequestMode::Replace)
-        {
-            status.push(
-                compact_status::loading("issue-comments-loading", "Loading activity", cx)
-                    .into_any_element(),
-            );
-        }
 
         let mut section = div()
             .debug_selector(|| "issue-detail-comments".into())
             .flex()
             .flex_col()
-            .gap_3()
-            .when(!status.is_empty(), |section| {
-                section.child(
-                    div()
-                        .pt_3()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(status),
-                )
-            });
-
-        // Initial loading state (no cached comments yet).
-        if !self.controller.comments_loaded
-            && (self.controller.issue_busy || self.controller.comments_busy.is_some())
-        {
-            section = section.child(
-                div()
-                    .debug_selector(|| "issue-detail-comments-loading".into())
-                    .pt_4()
-                    .child(compact_status::loading(
-                        "issue-comments-loading",
-                        "Loading activity",
-                        cx,
-                    )),
-            );
-            return section.into_any_element();
-        }
-
-        if self.controller.activity_confirmed_empty() {
-            section = section.child(
-                div()
-                    .debug_selector(|| "issue-detail-empty-comments".into())
-                    .w_full()
-                    .pt_4()
-                    .text_size(text_sm)
-                    .text_color(colors.fg_subtle)
-                    .child("No activity yet."),
-            );
-            return section.into_any_element();
-        }
+            .gap_3();
 
         if !self.controller.activity.is_empty() {
             let context = self.controller.context().clone();
@@ -719,6 +672,30 @@ impl IssueDetailView {
             ));
         }
 
+        if !status.is_empty() {
+            section = section.child(
+                div()
+                    .when(self.controller.activity.is_empty(), |row| row.pt_3())
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(status),
+            );
+        }
+
+        if self.controller.activity_confirmed_empty() {
+            section = section.child(
+                div()
+                    .debug_selector(|| "issue-detail-empty-comments".into())
+                    .w_full()
+                    .pt_4()
+                    .text_size(text_sm)
+                    .text_color(colors.fg_subtle)
+                    .child("No activity yet."),
+            );
+        }
+
         // A failed append is retried at the same cursor, beside the loaded comments.
         if comments_mode == Some(CommentsRequestMode::Append)
             && !self.controller.issue_busy
@@ -743,12 +720,29 @@ impl IssueDetailView {
             );
         }
 
-        if self.controller.comments_busy == Some(CommentsRequestMode::Append) {
-            section = section.child(div().pt_1().child(compact_status::loading(
-                "issue-comments-append-spinner",
-                "Loading more activity",
-                cx,
-            )));
+        let loading = match self.controller.comments_busy {
+            Some(CommentsRequestMode::Append) => {
+                Some(("issue-comments-append-spinner", "Loading more activity"))
+            }
+            Some(CommentsRequestMode::Replace) => {
+                Some(("issue-comments-loading", "Loading activity"))
+            }
+            None if !self.controller.comments_loaded && self.controller.issue_busy => {
+                Some(("issue-comments-loading", "Loading activity"))
+            }
+            None => None,
+        };
+        if let Some((id, label)) = loading {
+            section = section.child(
+                div()
+                    .debug_selector(|| "issue-detail-comments-loading".into())
+                    .pt(if self.controller.activity.is_empty() {
+                        gpui::rems(1.0)
+                    } else {
+                        gpui::rems(0.25)
+                    })
+                    .child(compact_status::loading(id, label, cx)),
+            );
         }
 
         section.into_any_element()
@@ -854,7 +848,7 @@ impl IssueDetailView {
             .debug_selector(|| "issue-detail-state".into())
             .role(Role::Button)
             .aria_label(format!("{}. Change issue status", state_spec.aria_label))
-            .tab_index(0)
+            .track_focus(&self.status_trigger_focus)
             .when(!busy, |el| el.cursor_pointer())
             .flex()
             .flex_none()
@@ -870,17 +864,17 @@ impl IssueDetailView {
             .text_size(theme.text_size(TextSize::Xs))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.ink)
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                let _ = weak_click.update(cx, |view, cx| view.toggle_status_menu(cx));
+                let _ = weak_click.update(cx, |view, cx| view.toggle_status_menu(window, cx));
             })
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if !event.is_held
                     && event.keystroke.modifiers == Modifiers::none()
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
                     cx.stop_propagation();
-                    let _ = weak_key.update(cx, |view, cx| view.toggle_status_menu(cx));
+                    let _ = weak_key.update(cx, |view, cx| view.toggle_status_menu(window, cx));
                 }
             })
             .child(leading)
@@ -891,17 +885,51 @@ impl IssueDetailView {
                     .color(palette.ink),
             );
 
-        let mut wrapper = div().relative().flex().flex_none().child(trigger);
-        if self.status_menu_open {
-            wrapper = wrapper.child(self.render_status_menu(issue, capabilities, cx));
-        }
-        wrapper.into_any_element()
+        div()
+            .debug_selector(|| "issue-detail-status-trigger".into())
+            .relative()
+            .flex()
+            .flex_none()
+            .child(trigger)
+            .when(self.status_menu_open, |wrapper| {
+                let trigger_bounds = Rc::new(Cell::new(None));
+                let menu = self.render_status_menu(issue, capabilities, trigger_bounds.clone(), cx);
+                let weak = cx.weak_entity();
+                wrapper
+                    .on_children_prepainted(move |children, window, cx| {
+                        let visible_trigger = children[0].intersect(&window.content_mask().bounds);
+                        if visible_trigger.is_empty() {
+                            let weak = weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.close_status_menu_offscreen(window, cx);
+                                });
+                            });
+                        } else {
+                            trigger_bounds.set(Some(visible_trigger));
+                        }
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(gpui::relative(1.0))
+                            .mt_1()
+                            .child(gpui::deferred(
+                                gpui::anchored()
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(menu),
+                            )),
+                    )
+            })
+            .into_any_element()
     }
 
     fn render_status_menu(
         &self,
         issue: &IssueDetail,
         capabilities: &crate::domain::issue_detail::IssueStatusCapabilities,
+        trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -910,7 +938,7 @@ impl IssueDetailView {
         let text_sm = theme.text_size(TextSize::Sm);
         let text_xs = theme.text_size(TextSize::Xs);
         let busy = self.controller.status_mutation_busy;
-        let weak_esc = cx.entity().downgrade();
+        let weak = cx.weak_entity();
 
         let panel_body: AnyElement = if let Some(prompt) = &self.duplicate_prompt {
             let has_text = !prompt.input.read(cx).text().trim().is_empty();
@@ -954,9 +982,10 @@ impl IssueDetailView {
                             Button::new("issue-detail-duplicate-back", "Back")
                                 .size(ControlSize::Sm)
                                 .variant(ButtonVariant::Ghost)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_back
-                                        .update(cx, |view, cx| view.cancel_duplicate_prompt(cx));
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_back.update(cx, |view, cx| {
+                                        view.cancel_duplicate_prompt(window, cx)
+                                    });
                                 }),
                         )
                         .child(
@@ -970,9 +999,9 @@ impl IssueDetailView {
                                     .size(ControlSize::Sm)
                                     .disabled(!has_text || busy)
                                     .on_click(
-                                        move |_, _, cx| {
+                                        move |_, window, cx| {
                                             let _ = weak_submit.update(cx, |view, cx| {
-                                                view.submit_duplicate_prompt(cx)
+                                                view.submit_duplicate_prompt(window, cx)
                                             });
                                         },
                                     ),
@@ -1066,31 +1095,29 @@ impl IssueDetailView {
                 .into_any_element()
         };
 
-        gpui::deferred(
-            gpui::anchored().snap_to_window_with_margin(px(8.0)).child(
-                div()
-                    .id("issue-detail-status-menu")
-                    .debug_selector(|| "issue-detail-status-menu".into())
-                    .role(Role::Menu)
-                    .mt_1()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .shadow_md()
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        if !event.is_held
-                            && event.keystroke.modifiers == Modifiers::none()
-                            && event.keystroke.key == "escape"
-                        {
-                            cx.stop_propagation();
-                            let _ = weak_esc.update(cx, |view, cx| view.close_status_menu(cx));
-                        }
-                    })
-                    .child(panel_body),
-            ),
-        )
-        .into_any_element()
+        div()
+            .id("issue-detail-status-menu")
+            .debug_selector(|| "issue-detail-status-menu".into())
+            .role(Role::Menu)
+            .track_focus(&self.status_menu_focus)
+            .rounded(radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .shadow_md()
+            .block_mouse_except_scroll()
+            .on_mouse_down_out(move |event, window, cx| {
+                // Leave the trigger press to its toggle handler. Other controls still receive
+                // their own pointer events after capture dismisses the menu.
+                if !trigger_bounds
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    let _ = weak.update(cx, |view, cx| view.close_status_menu(window, cx));
+                }
+            })
+            .child(panel_body)
+            .into_any_element()
     }
 }
 

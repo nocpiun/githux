@@ -953,6 +953,15 @@ fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut Test
     );
 
     let (view, cx) = harness.mount(locator.clone(), cx);
+    let repo_clicks = Rc::new(std::cell::Cell::new(0));
+    view.update(cx, |view, _| {
+        let repo_clicks = repo_clicks.clone();
+        view.on_action(Rc::new(move |action, _, _| {
+            if matches!(action, IssueDetailAction::Repository { .. }) {
+                repo_clicks.set(repo_clicks.get() + 1);
+            }
+        }));
+    });
     harness.settle_until(&view, cx, |cx, view| {
         view.read_with(cx, |view, _| {
             view.controller
@@ -1000,7 +1009,13 @@ fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut Test
         .expect("status trigger");
     cx.simulate_click(trigger.center(), gpui::Modifiers::none());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("issue-detail-status-menu").is_some());
+    let panel = cx.debug_bounds("issue-detail-status-menu").unwrap();
+    let gap = cx.update(|window, _| window.rem_size() * 0.25);
+    assert!(
+        (panel.top() - trigger.bottom() - gap).abs() <= px(1.),
+        "{panel:?} must open below {trigger:?} by {gap:?}"
+    );
+    assert!((panel.left() - trigger.left()).abs() <= px(1.));
     for selector in [
         "issue-detail-status-option-backlog",
         "issue-detail-status-option-todo",
@@ -1015,6 +1030,63 @@ fn issue_detail_status_picker_reads_mutates_and_invalidates_caches(cx: &mut Test
             "missing status option {selector}"
         );
     }
+
+    let click = |cx: &mut VisualTestContext, position| {
+        cx.simulate_click(position, gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, panel.origin + gpui::point(px(2.), px(2.)));
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_some());
+    click(cx, gpui::point(px(900.), px(300.)));
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+
+    click(cx, trigger.center());
+    let repo_link = cx.debug_bounds("issue-detail-repo-link").unwrap();
+    click(cx, repo_link.center());
+    assert_eq!(
+        repo_clicks.get(),
+        1,
+        "the outside link also receives its click"
+    );
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+
+    click(cx, trigger.center());
+    click(cx, trigger.center());
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_some());
+
+    let edge_size = size(px(244.), px(265.));
+    cx.simulate_resize(edge_size);
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("issue-detail-status-menu").unwrap();
+    assert!(
+        panel.left() >= px(7.) && panel.right() <= edge_size.width - px(7.),
+        "{panel:?}"
+    );
+    assert!(
+        panel.top() >= px(7.) && panel.bottom() <= edge_size.height - px(7.),
+        "{panel:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    cx.update(|window, cx| assert!(view.read(cx).status_trigger_focus.is_focused(window)));
+    cx.simulate_resize(size(px(960.), px(720.)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let todo = cx.debug_bounds("issue-detail-status-option-todo").unwrap();
+    click(cx, todo.center());
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    assert!(!harness.transport.graphql_requests().iter().any(|body| {
+        body["query"]
+            .as_str()
+            .is_some_and(|q| q.contains("SetIssueStatus"))
+    }));
+    click(cx, trigger.center());
 
     // Choose "In progress" and verify server-confirmed update + cache invalidation.
     let in_progress = cx
@@ -1174,14 +1246,34 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
     let trigger = cx
         .debug_bounds("issue-detail-state")
         .expect("status trigger");
-    cx.simulate_click(trigger.center(), gpui::Modifiers::none());
-    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, position| {
+        cx.simulate_click(position, gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, trigger.center());
     let dup = cx
         .debug_bounds("issue-detail-status-option-duplicate")
         .expect("duplicate option");
-    cx.simulate_click(dup.center(), gpui::Modifiers::none());
-    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    harness.settle(cx);
+    let viewport = cx.debug_bounds("issue-detail-viewport").unwrap();
+    let scrolled_trigger = cx.debug_bounds("issue-detail-state").unwrap();
+    assert!(scrolled_trigger.bottom() < viewport.top());
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    cx.simulate_keystrokes("home");
+    harness.settle(cx);
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+
+    click(cx, trigger.center());
+    click(cx, dup.center());
     assert!(cx.debug_bounds("issue-detail-duplicate-form").is_some());
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    cx.update(|window, cx| assert!(view.read(cx).status_trigger_focus.is_focused(window)));
+    click(cx, trigger.center());
+    click(cx, dup.center());
 
     // Home and End move the caret in the duplicate target while a scroll range exists.
     let input = view.read_with(cx, |view, _| {
@@ -1214,16 +1306,12 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
     }));
 
     // Valid target "#12" resolves target ID and executes SetIssueStatus with duplicateIssueId.
-    view.update(cx, |view, cx| {
-        let input = view.duplicate_prompt.as_ref().unwrap().input.clone();
-        input.update(cx, |field, cx| field.set_text("#12", cx));
-    });
+    input.update(cx, |field, cx| field.set_text("#12", cx));
+    cx.update(|window, cx| window.focus(&input.read(cx).focus_handle(cx), cx));
     cx.run_until_parked();
-    let submit = cx
-        .debug_bounds("issue-detail-duplicate-submit")
-        .expect("duplicate submit button");
-    cx.simulate_click(submit.center(), gpui::Modifiers::none());
+    cx.simulate_keystrokes("enter");
     harness.settle(cx);
+    cx.update(|window, cx| assert!(view.read(cx).status_trigger_focus.is_focused(window)));
 
     view.read_with(cx, |view, _| {
         let issue = view.controller.issue.as_ref().unwrap();
@@ -1680,7 +1768,7 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
             &json!({ "message": "upstream failure" }).to_string(),
         )],
     );
-    view.update(cx, |view, cx| {
+    cx.update_window_entity(&view, |view, window, cx| {
         view.controller.comments_loaded = false;
         view.controller.comments_error = None;
         view.controller.comments_busy = None;
@@ -1690,7 +1778,7 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
             name: "Todo".into(),
             category: PlanningStatusCategory::Planned,
         };
-        view.submit_status_mutation(todo, None, cx);
+        view.submit_status_mutation(todo, None, window, cx);
     });
     harness.settle(cx);
     view.read_with(cx, |view, _| {
