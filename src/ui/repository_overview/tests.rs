@@ -615,32 +615,33 @@ fn empty_commit_observations_leave_no_strip_padding_but_unknown_and_failed_reads
     let view = overview(&h, cx);
     for cached in [false, true] {
         view.update(cx, |view, cx| {
-            view.set_commit_summary(CommitSummary::Empty { cached }, cx)
+            view.set_commit_summary(CommitSummary::Empty { cached }, cached, cx)
         });
         assert!(cx.debug_bounds("repository-overview").is_none());
         assert!(cx.debug_bounds("overview-commits-cached").is_none());
     }
     view.update(cx, |view, cx| {
-        view.set_commit_summary(CommitSummary::Unknown, cx)
+        view.set_commit_summary(CommitSummary::Unknown, false, cx)
     });
     assert!(cx.debug_bounds("overview-commits").is_some());
     assert!(cx.debug_bounds("overview-commits-count").is_none());
     assert!(cx.debug_bounds("overview-commits-failed").is_none());
     view.update(cx, |view, cx| {
-        view.set_commit_summary(CommitSummary::Failed, cx)
+        view.set_commit_summary(CommitSummary::Failed, false, cx)
     });
     assert!(cx.debug_bounds("overview-commits-failed").is_some());
     assert!(cx.debug_bounds("overview-commits-count").is_none());
+    let summary = CommitSummary::Tip {
+        count: None,
+        subject: "Retained subject".to_owned(),
+        cached: true,
+    };
     view.update(cx, |view, cx| {
-        view.set_commit_summary(
-            CommitSummary::Tip {
-                count: None,
-                subject: "Retained subject".to_owned(),
-                cached: true,
-            },
-            cx,
-        )
+        view.set_commit_summary(summary.clone(), false, cx)
     });
+    assert!(cx.debug_bounds("overview-commits-tip").is_some());
+    assert!(cx.debug_bounds("overview-commits-cached").is_none());
+    view.update(cx, |view, cx| view.set_commit_summary(summary, true, cx));
     assert!(cx.debug_bounds("overview-commits-tip").is_some());
     assert!(cx.debug_bounds("overview-commits-cached").is_some());
     assert!(cx.debug_bounds("overview-commits-count").is_none());

@@ -204,7 +204,7 @@ impl RepositoryOverview {
                     ),
                 )
                 .child(div().min_w_0().child(Ellipsis::new(subject.clone())))
-                .when(*cached, |row| {
+                .when(*cached && self.commit_cache_failed, |row| {
                     row.child(compact_status::cached("overview-commits-cached", None, cx))
                 })
                 .into_any_element(),

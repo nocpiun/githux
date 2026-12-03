@@ -24,7 +24,7 @@ impl CommitOverview {
 
     fn summary(&self) -> CommitSummary {
         if let Some((page, cached)) = &self.value {
-            let cached = *cached && self.failed && !self.busy();
+            let cached = *cached;
             if let Some(tip) = page.entries.first() {
                 return CommitSummary::Tip {
                     count: page.total_count.filter(|count| *count > 0),
@@ -60,6 +60,10 @@ impl RepositoryPage {
         } else {
             CommitSummary::Loading
         }
+    }
+
+    pub(in super::super) fn commit_summary_cache_failed(&self) -> bool {
+        self.commit_overview.failed && !self.commit_overview.busy()
     }
 
     pub(in super::super) fn sync_commit_summary(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -138,7 +142,10 @@ impl RepositoryPage {
     fn publish_commit_summary(&self, cx: &mut Context<Self>) {
         if let Some(overview) = self.overview().cloned() {
             let summary = self.commit_summary();
-            overview.update(cx, |overview, cx| overview.set_commit_summary(summary, cx));
+            let cache_failed = self.commit_summary_cache_failed();
+            overview.update(cx, |overview, cx| {
+                overview.set_commit_summary(summary, cache_failed, cx)
+            });
         }
     }
 }

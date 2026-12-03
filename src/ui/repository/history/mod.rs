@@ -357,15 +357,26 @@ impl History {
     fn apply_page(&mut self, loaded: LoadedPage) {
         let page_num = loaded.query.page();
         let has_next = loaded.page.has_next;
-        if page_num == 1 {
-            if let Some(first) = self.pages.first_mut()
-                && first.query == loaded.query
-                && first.page == loaded.page
-            {
-                *first = loaded;
-                self.loaded = true;
-                return;
+        let target_index = (page_num - 1) as usize;
+        if let Some(previous) = self.pages.get_mut(target_index)
+            && previous.query == loaded.query
+            && previous.page.has_next == has_next
+            && previous
+                .page
+                .entries
+                .iter()
+                .map(|entry| &entry.sha)
+                .eq(loaded.page.entries.iter().map(|entry| &entry.sha))
+        {
+            let changed = previous.page != loaded.page;
+            *previous = loaded;
+            if changed {
+                self.sync_items(true);
             }
+            return;
+        }
+
+        if page_num == 1 {
             self.pages.clear();
             self.pages.push(loaded);
             self.loaded = true;
@@ -375,15 +386,17 @@ impl History {
             return;
         }
 
-        let target_index = (page_num - 1) as usize;
-        if let Some(previous) = self.pages.get_mut(target_index) {
-            if previous.query == loaded.query && previous.page == loaded.page {
-                *previous = loaded;
-                return;
-            }
+        if target_index < self.pages.len() {
             self.pages.truncate(target_index);
             self.pages.push(loaded);
             self.has_next = has_next;
+            if self
+                .append_error
+                .as_ref()
+                .is_some_and(|failure| failure.query.page() > page_num)
+            {
+                self.append_error = None;
+            }
             self.sync_items(true);
             return;
         }
@@ -394,7 +407,6 @@ impl History {
 
         let prev_entry_count = self.entries.len();
         self.pages.push(loaded);
-        self.append_error = None;
         self.sync_items(true);
         // Guard against a malformed server repeating only duplicate SHAs with `has_next: true`.
         self.has_next = has_next && self.entries.len() > prev_entry_count;
@@ -709,7 +721,12 @@ impl RepositoryPage {
         }
         if query.page() == 1 {
             self.history.error = None;
-        } else {
+        } else if self
+            .history
+            .append_error
+            .as_ref()
+            .is_some_and(|failure| failure.query == query)
+        {
             self.history.append_error = None;
         }
         let display_cached =
@@ -865,22 +882,32 @@ impl RepositoryPage {
                     // reading is never interrupted. Stop automatic continuation until Retry.
                     if failure.discard_snapshot {
                         self.history.discard_tail_page(query);
+                        if self
+                            .history
+                            .append_error
+                            .as_ref()
+                            .is_some_and(|other| other.query.page() >= query.page())
+                        {
+                            self.history.append_error = None;
+                        }
                     }
-                    let offline_missing = matches!(
-                        failure.error,
-                        RepositoryCacheError::Miss(CacheMiss::NotCached)
-                    ) || (self.history.has_cached_pages()
-                        && matches!(
+                    if self.history.append_error.is_none() {
+                        let offline_missing = matches!(
                             failure.error,
-                            RepositoryCacheError::Online(RepositoryError::GitHub(
-                                GitHubError::Network { .. } | GitHubError::Timeout { .. }
-                            ))
-                        ));
-                    self.history.append_error = Some(AppendError {
-                        query: query.clone(),
-                        error: PageError::from(failure.error),
-                        offline_missing,
-                    });
+                            RepositoryCacheError::Miss(CacheMiss::NotCached)
+                        ) || (self.history.has_cached_pages()
+                            && matches!(
+                                failure.error,
+                                RepositoryCacheError::Online(RepositoryError::GitHub(
+                                    GitHubError::Network { .. } | GitHubError::Timeout { .. }
+                                ))
+                            ));
+                        self.history.append_error = Some(AppendError {
+                            query: query.clone(),
+                            error: PageError::from(failure.error),
+                            offline_missing,
+                        });
+                    }
                 }
             }
         }

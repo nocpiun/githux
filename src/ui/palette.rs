@@ -542,6 +542,7 @@ pub(super) struct View {
     pub commands: Vec<Command>,
     pub category: Option<Category>,
     pub status: Option<String>,
+    pub coverage: Option<&'static str>,
     pub searching: bool,
     pub appending: bool,
     pub bar: AnyElement,
@@ -732,6 +733,16 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                         cx,
                     ))
                 })
+                .children(view.coverage.map(|reason| {
+                    crate::ui::compact_status::failed(
+                        "palette-coverage",
+                        "Search coverage",
+                        reason,
+                        None::<fn(&mut Window, &mut App)>,
+                        Some("palette-coverage"),
+                        cx,
+                    )
+                }))
                 .child(
                     div()
                         .flex_none()

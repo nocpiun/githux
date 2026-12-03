@@ -30,6 +30,75 @@ fn wheel_down(cx: &mut VisualTestContext, selector: &'static str, pixels: f32) {
 }
 
 #[gpui::test]
+fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_errors(
+    cx: &mut TestAppContext,
+) {
+    let (_, page, cx) = normal(cx);
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    settle(&page, cx, |page| {
+        page.history.loaded && !page.history.busy()
+    });
+    page.update(cx, |page, cx| {
+        let history = &mut page.history;
+        let first_len = history.entries.len();
+        let mut entry = history.entries.first().unwrap().clone();
+        entry.sha = "2222222222222222222222222222222222222222".into();
+        let mut second = CommitPage {
+            entries: vec![entry.clone()],
+            has_next: true,
+            total_count: None,
+        };
+        let second_query = history.continuation(2).unwrap();
+        history.apply_page(LoadedPage {
+            query: second_query.clone(),
+            page: second.clone(),
+            cached_at: Some(1_700_000_000_000),
+            revalidation_failed: true,
+        });
+        entry.sha = "3333333333333333333333333333333333333333".into();
+        history.apply_page(LoadedPage {
+            query: history.continuation(3).unwrap(),
+            page: CommitPage {
+                entries: vec![entry],
+                ..second.clone()
+            },
+            cached_at: None,
+            revalidation_failed: false,
+        });
+        let failed_query = history.continuation(4).unwrap();
+        history.append_error = Some(AppendError {
+            query: failed_query.clone(),
+            error: PageError::new("Could not read page four.", None, true),
+            offline_missing: false,
+        });
+        page.request_history(second_query.clone(), cx);
+        assert!(page.history.busy());
+        assert_eq!(
+            page.history.append_error.as_ref().unwrap().query,
+            failed_query
+        );
+        page.history.pending.take();
+        second.entries[0].author = "Updated author details".into();
+        page.history.apply_page(LoadedPage {
+            query: second_query,
+            page: second,
+            cached_at: None,
+            revalidation_failed: false,
+        });
+        assert_eq!(page.history.entries.len(), first_len + 2);
+        assert_eq!(
+            page.history.entries[first_len].author,
+            "Updated author details"
+        );
+        assert_eq!(
+            page.history.append_error.as_ref().unwrap().query,
+            failed_query
+        );
+        assert!(page.history.cached_fallback().is_none());
+    });
+}
+
+#[gpui::test]
 fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repository(
     cx: &mut TestAppContext,
 ) {

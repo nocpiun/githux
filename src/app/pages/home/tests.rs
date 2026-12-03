@@ -1979,6 +1979,8 @@ fn cached_home_and_feed_paint_before_the_network_read_finishes_then_are_replaced
     });
     assert!(cx.debug_bounds("home-historical").is_none());
     assert!(cx.debug_bounds("feed-historical").is_none());
+    assert!(cx.debug_bounds("home-refresh-spinner").is_some());
+    assert!(cx.debug_bounds("feed-refresh-spinner").is_some());
     page.read_with(cx, |page, cx| {
         assert!(page.view.read(cx).provenance(Column::Home).is_some());
         assert!(page.view.read(cx).provenance(Column::Feed).is_some());
@@ -1991,6 +1993,8 @@ fn cached_home_and_feed_paint_before_the_network_read_finishes_then_are_replaced
     // Release the network: the fresh result replaces the snapshot in both columns.
     fixture.gate.release_columns();
     settle(&page, cx);
+    assert!(cx.debug_bounds("home-refresh-spinner").is_none());
+    assert!(cx.debug_bounds("feed-refresh-spinner").is_none());
     assert_eq!(
         home_title(&page, cx).as_deref(),
         Some("online only"),

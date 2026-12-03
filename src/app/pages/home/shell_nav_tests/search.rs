@@ -91,6 +91,50 @@ fn notifications_search_overlay_pauses_inbox_continuation_until_visible(cx: &mut
 }
 
 #[gpui::test]
+fn github_palette_continues_through_duplicate_search_results_with_coverage(
+    cx: &mut TestAppContext,
+) {
+    let transport = Arc::new(NavTransport::default());
+    let (shell, controller, cx) = open_shell(cx, transport.clone());
+    login(
+        &shell,
+        &controller,
+        cx,
+        "synthetic-palette-first-account",
+        1,
+    );
+    type_search(cx, "palette-duplicate-page");
+    cx.simulate_keystrokes("alt-2");
+    cx.run_until_parked();
+    search_time(cx, 500);
+    wait_for(&shell, &controller, cx, |cx| {
+        cx.debug_bounds("palette-coverage").is_some()
+    });
+    let viewport = cx.debug_bounds("palette-list-region").unwrap();
+    cx.simulate_keystrokes("down ".repeat(19).trim_end());
+    cx.run_until_parked();
+    wait_for(&shell, &controller, cx, |_| {
+        transport.seen("q=palette-duplicate-page&per_page=20&page=2") == 1
+    });
+    let during = cx.debug_bounds("palette-list-region").unwrap();
+    let has_coverage_while_pending = cx.debug_bounds("palette-coverage").is_some();
+    transport.release_search.notify_one();
+    assert_eq!(during, viewport);
+    assert!(!has_coverage_while_pending);
+    wait_for(&shell, &controller, cx, |cx| {
+        shell.read_with(cx, |shell, cx| {
+            shell.palette_has_result_for_test("alice/other", cx)
+        })
+    });
+    assert_eq!(
+        transport.seen("q=palette-duplicate-page&per_page=20&page=3"),
+        1
+    );
+    assert_eq!(cx.debug_bounds("palette-list-region"), Some(viewport));
+    assert!(cx.debug_bounds("palette-coverage").is_some());
+}
+
+#[gpui::test]
 fn github_palette_pages_and_opens_a_repository_outside_the_sidebar(cx: &mut TestAppContext) {
     let transport = Arc::new(NavTransport::default());
     let (shell, controller, cx) = open_shell(cx, transport.clone());

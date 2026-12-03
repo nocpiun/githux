@@ -1019,6 +1019,19 @@ impl Render for NotificationsView {
                     let _ = weak.update(cx, |view, cx| view.request(RequestKind::Refresh, cx));
                 }
             });
+        let coverage = (!busy)
+            .then(|| notification_coverage(&snapshot.partial))
+            .flatten()
+            .map(|reason| {
+                crate::ui::compact_status::failed(
+                    "notifications-partial",
+                    "Some notifications may be missing",
+                    reason,
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("notifications-partial"),
+                    cx,
+                )
+            });
         let header = div()
             .debug_selector(|| "notifications-header".into())
             .flex_none()
@@ -1056,6 +1069,7 @@ impl Render for NotificationsView {
                         String::new()
                     }),
             )
+            .children(coverage)
             .when(!self.shell_refresh, |header| {
                 header.child(
                     div()
@@ -1119,19 +1133,6 @@ impl Render for NotificationsView {
                 crate::ui::compact_status::cached(
                     "notifications-saved",
                     crate::ui::relative_time::snapshot_time(stamp, self.now),
-                    cx,
-                )
-            });
-        let coverage = (!busy)
-            .then(|| notification_coverage(&snapshot.partial))
-            .flatten()
-            .map(|reason| {
-                crate::ui::compact_status::failed(
-                    "notifications-partial",
-                    "Some notifications may be missing",
-                    reason,
-                    None::<fn(&mut Window, &mut App)>,
-                    Some("notifications-partial"),
                     cx,
                 )
             });
@@ -1271,21 +1272,17 @@ impl Render for NotificationsView {
             .text_color(colors.fg)
             .child(visible_lifetime(cx))
             .child(header)
-            .when(
-                error.is_some() || historical.is_some() || coverage.is_some(),
-                |element| {
-                    element.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .children(historical)
-                            .children(error)
-                            .children(coverage),
-                    )
-                },
-            )
+            .when(error.is_some() || historical.is_some(), |element| {
+                element.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(historical)
+                        .children(error),
+                )
+            })
             .child(viewport)
     }
 }

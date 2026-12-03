@@ -21,6 +21,7 @@ pub enum Scene {
     AppendFailure,
     FirstFailure,
     SsoPartial,
+    SsoDuplicatePage,
     Unknown,
     Targets,
     Delayed,
@@ -55,6 +56,7 @@ impl Scene {
             Self::AppendFailure => "Page error",
             Self::FirstFailure => "Load error",
             Self::SsoPartial => "SSO partial",
+            Self::SsoDuplicatePage => "SSO duplicate page",
             Self::Unknown => "Unknown",
             Self::Targets => "Subject targets",
             Self::Delayed => "Delayed",
@@ -253,8 +255,11 @@ impl Fixture {
             );
         }
         let long = scene == Scene::Long;
+        let duplicate_page = scene == Scene::SsoDuplicatePage && page == 2;
         let pages = if long {
             20
+        } else if scene == Scene::SsoDuplicatePage {
+            3
         } else if scene == Scene::Targets {
             1
         } else {
@@ -268,7 +273,7 @@ impl Fixture {
             ((page - 1) * 50..page * 50)
                 .map(|index| timed_thread(index, state.now))
                 .collect()
-        } else if page == 1 {
+        } else if page == 1 || duplicate_page {
             (0..8).map(|index| timed_thread(index, state.now)).collect()
         } else {
             (7..14)
@@ -294,13 +299,13 @@ impl Fixture {
         if page < pages && scene != Scene::Empty {
             response.headers.push(("link".into(), format!("<https://api.github.com/notifications?all=false&participating=false&per_page=50&page={}>; rel=\"next\"", page + 1)));
         }
-        if scene == Scene::SsoPartial {
+        if matches!(scene, Scene::SsoPartial | Scene::SsoDuplicatePage) {
             response.headers.push((
                 "x-github-sso".into(),
                 "partial-results; organizations=123".into(),
             ));
         }
-        (response, scene == Scene::Delayed)
+        (response, scene == Scene::Delayed || duplicate_page)
     }
 }
 impl Transport for Fixture {

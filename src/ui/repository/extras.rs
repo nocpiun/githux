@@ -217,8 +217,9 @@ impl RepositoryPage {
         let view = cx.new(|cx| RepositoryOverview::new(binding.clone(), window, cx));
         let owner = cx.weak_entity();
         let commits = self.commit_summary();
+        let cache_failed = self.commit_summary_cache_failed();
         view.update(cx, |view, cx| {
-            view.set_commit_summary(commits, cx);
+            view.set_commit_summary(commits, cache_failed, cx);
             let summary_owner = owner.clone();
             view.set_additional_groups(std::rc::Rc::new(move |cx| {
                 summary_owner.upgrade().map_or_else(Vec::new, |page| {

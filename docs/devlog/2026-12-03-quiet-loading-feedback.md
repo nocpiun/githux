@@ -6,12 +6,12 @@
 | --- | --- |
 | Home / Feed | 冷启动显示带可访问名称的图标。已有条目的刷新保留行，栏目标题显示正在读的栏目。Feed 触底追加在尾部显示图标，追加失败保留游标和行，单独重试。搜索 1,000 条上限、Events 历史窗口、遗漏的活动和授权问题在完成后用小图标呈现具体原因，能恢复的读失败可刷新对应栏目。只有回退后显示缓存来源。 |
 | Notifications | 正式 Shell 的刷新入口反映当前请求，已有行继续可读。分页上限、无效续页与 SSO 提示取代 `Partial results` 横条。在途隐藏覆盖提示；缓存回退与网络 Retry 仍受现有错误和冷却规则限制。 |
-| 全局 Issues / PR、仓库 Issues / PR | 全局结果已有独立的覆盖图标；仓库列表有本地 Retry 和当前页加载态。共享 pager 的 `Partial results`、当前页反馈与邻页预读分别由 `adaptive-numbered-pager` 与 `numbered-neighbor-prefetch` 接入。 |
+| 全局 Issues / PR、仓库 Issues / PR | 全局结果已有独立的覆盖图标；仓库列表有本地 Retry 和当前页加载态。当前点击未读页时才发起相应读取。共享 pager 与不可见的邻页预读分别由 `adaptive-numbered-pager` 与 `numbered-neighbor-prefetch` 接入。 |
 | 文件列表、README 与代码 | 仓库保留已显示的分支、目录和正文直至替换成功；热分支枚举在选择器旁显示加载图标。根树与子目录已有截断提示，独立目录和文档失败保留局部 Retry。Reader 图片按可见性单独请求，保留现有按资源的占位和错误处理。 |
 | 仓库概览、历史与 Releases | 仅显示有依据的版本/数量和贡献者。旧版聚合数据的不完整状态改用紧凑提示。提交历史的初载和追加只显示加载图标，缓存首屏不会提前出现 `Cached`。历史刷新失败可保留旧行并 Retry，续页失败独立重试。Releases 标签、发布详情与附件由 `release-row-interactions` 接入，概览卡片在本修改内。 |
 | Profile Overview | Basic、README、Pins/Popular 和贡献日历独立发布。可选 README 确认缺省时省略。正式 Shell 的刷新入口反馈热读取，失败回退仍可局部 Retry。Pins 的缓存完整性和日历缺失记录用可访问提示说明原因，已知真实零与缺失天数保持区分。 |
 | Profile Repositories | 缓存首屏和续页保留行与筛选条件，读任务在途显示图标。首次回退时显示缓存来源和 Retry。在线成功替换列表，离线续页仍遵循已验证的集合代次。 |
-| Issue / PR 详情 | 正文和已读时间线保留。缓存活动的覆盖提示在请求结束后出现并说明可在线恢复。缓存失败 Retry 与摘要/活动的权限边界保持独立。Issue 状态菜单及时间线图标位置由 `issue-detail-popover-timeline` 接入。PR 时间线追加已在末项后显示图标。Files changed 页码和邻页预读由 pager 与 prefetch 任务接入；截断 patch 已有 GitHub 外链，展开未改上下文是该资源独立操作。 |
+| Issue / PR 详情 | 正文和已读时间线保留。缓存活动的覆盖提示在请求结束后出现并说明可在线恢复。缓存失败 Retry 与摘要/活动的权限边界保持独立。Issue 状态菜单及时间线图标位置由 `issue-detail-popover-timeline` 接入。PR 时间线追加已在末项后显示图标。Files changed 当前在选择未读页时读取，邻页预读与页码布局由各自任务接入。截断 patch 已有 GitHub 外链，展开未改上下文是该资源独立操作。 |
 | 全局搜索 | 搜索首屏与触底请求使用图标，加载后才显示范围或错误；达到 1,000 条上限时提示缩小搜索。 |
 | 账户侧栏与 Settings | 侧栏在已授权缓存首屏或热刷新时保留仓库和图标，在线成功替换，授权撤销立即清除。后页失败且未取得任何仓库时显示简短失败状态并保留 Retry。正式 Settings Accounts 显示账户操作状态，仓库读取结果由侧栏呈现。旧账户预览保留同样的简短空失败文案，其源码文件未挂载在 Settings 或当前示例。 |
 
@@ -30,5 +30,9 @@ Windows 全量应用重跑 `c9fb4352-f713-4cd2-ba6d-21f10da3f676` 在账户文�
 首轮 GitHub `Code check` 在 `pr_files_changed` 独立示例中发现 `compact_status` 未接入薄模块装配。示例现使用与产品相同的状态控件和 tooltip。三方源码核对保留了一份共有的模块声明和 pager 分支独有的 `work_list_pager` 声明。`pr_files_changed` 和 `repository` 示例通过 `clippy -D warnings`，运行 ID `60b33b98-0f64-43fe-9640-36b64b3b510b`，排队 97 秒、命令运行 127 秒。[CI 作业](https://github.com/nocpiun/githux/actions/runs/47115917780/job/144286968920)
 
 Proval 指出两条需要覆盖的路径。提交历史第二页可在第一页验证成功后回退缓存，缓存回退按实际页记录。重试读取同一页，刷新确认成功后收起标记，离线已保存的后续页仍可触底阅读。Contributors 在保留头像的同时按独立请求显示加载图标，当前请求结束后再绘制适用的覆盖提示和缓存恢复操作。提交历史和贡献者的定向回归 `4234e683-f75f-4352-8f6f-5179f8c08f19` 通过 11 项，排队 213 秒、命令运行 97 秒。[本轮审查](https://github.com/nocpiun/githux/pull/196#issuecomment-7380972606)
+
+合入 Issue 更新后的审查核对了授权、滚动和键盘路径。侧栏用请求的账户代次与缓存授权校验保留行。搜索和通知把覆盖提示放进固定标题行，重复页可继续自动读取。Home/Feed 的初次缓存结果保留当前正在验证的状态。提交历史分开缓存来源与失败标记，重试某页时保留无关续页状态，只有页面提交顺序或续页发生变化时才作废关联的后续页。Profile 的紧凑 Retry 在键盘聚焦时显示局部焦点环。[审查总结](https://github.com/nocpiun/githux/pull/196#issuecomment-7382288056)
+
+Windows 全量应用测试 `e2f1892d-9ae1-4103-b29c-b33bbb83cd1e` 通过 1,920 项、忽略 9 项，覆盖新的授权、重复页续读、计数来源和焦点回归。测试排队 164 秒，命令运行 117 秒。全目标 Clippy `13907ee1-2c3d-48ed-a328-411cf2a1e5c7` 通过，包含 `pr_files_changed` 和 `repository` 两个示例，排队 0.21 秒，命令运行 202 秒。
 
 Windows 原生视觉由负责人在集成后的 main 上验收。GPUI 合成窗口测试使用隔离的模拟传输和账户数据。

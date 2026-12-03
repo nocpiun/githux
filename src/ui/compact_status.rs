@@ -86,6 +86,10 @@ pub fn failed(
         Some(retry) => {
             let key_retry = retry.clone();
             base.tab_index(0)
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .rounded(cx.theme().radius(ely_core::theme::Radius::Sm))
+                .focus_visible(|style| style.border_color(colors.focus))
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.8))
                 .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {

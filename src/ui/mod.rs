@@ -3444,6 +3444,7 @@ impl Shell {
                 .search
                 .status(&session.last_query)
                 .map(str::to_owned),
+            coverage: session.search.coverage(),
             searching: session.search.searching(),
             appending: session.search.appending(),
             bar,

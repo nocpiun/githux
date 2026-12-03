@@ -211,10 +211,9 @@ pub enum PanelState<T> {
     },
 }
 
-fn begin_refresh<T>(state: &mut PanelState<T>) {
-    match state {
-        PanelState::Loading => {}
-        PanelState::Ready { refreshing, .. } => *refreshing = true,
+fn set_panel_refreshing<T>(state: &mut PanelState<T>, in_progress: bool) {
+    if let PanelState::Ready { refreshing, .. } = state {
+        *refreshing = in_progress;
     }
 }
 
@@ -806,10 +805,10 @@ impl HomeView {
         cx.notify();
     }
 
-    fn begin_refresh(&mut self, column: Column) {
+    fn mark_refreshing(&mut self, column: Column, in_progress: bool) {
         match column {
-            Column::Home => begin_refresh(&mut self.home.state),
-            Column::Feed => begin_refresh(&mut self.feed.state),
+            Column::Home => set_panel_refreshing(&mut self.home.state, in_progress),
+            Column::Feed => set_panel_refreshing(&mut self.feed.state, in_progress),
         }
     }
 
@@ -826,9 +825,14 @@ impl HomeView {
         if !self.accepts(binding, generation) {
             return false;
         }
-        self.begin_refresh(column);
+        self.mark_refreshing(column, true);
         cx.notify();
         true
+    }
+
+    pub(crate) fn finish_refresh(&mut self, column: Column, cx: &mut Context<Self>) {
+        self.mark_refreshing(column, false);
+        cx.notify();
     }
 
     /// Starts loading one column without disturbing the other. A host normally
@@ -1011,7 +1015,7 @@ impl HomeView {
         }
         self.feed.state = PanelState::Ready {
             content: PanelContent::Ready(outcome),
-            refreshing: false,
+            refreshing: self.feed.state.refreshing(),
         };
         self.feed_append = FeedAppendState::Idle;
         cx.notify();
@@ -1241,7 +1245,7 @@ impl HomeView {
         if !self.can_refresh(column) {
             return;
         }
-        self.begin_refresh(column);
+        self.mark_refreshing(column, true);
         self.emit(
             HomeAction::Refresh(RefreshRequest {
                 column,

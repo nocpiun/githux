@@ -1,4 +1,5 @@
 use super::*;
+use ely_core::theme::ActiveTheme;
 
 const OWNED_QUERY: &str =
     "affiliation=owner&visibility=all&sort=full_name&direction=asc&per_page=30";
@@ -179,7 +180,22 @@ fn owned_repositories_filter_loaded_rows_retry_the_same_page_and_preserve_positi
         .transport
         .owned_next_fails
         .store(false, Ordering::SeqCst);
-    click_owned_control(cx, "profile-owned-retry");
+    // This page harness has no Shell focus scope. Drive its backward focus traversal directly
+    // after setting keyboard input modality.
+    cx.simulate_keystrokes("f6");
+    cx.update(|window, cx| window.focus_prev(cx));
+    pump_page(&harness, cx);
+    let retry = cx.debug_bounds("profile-owned-retry").unwrap();
+    assert!(
+        cx.update(|window, cx| {
+            let focus = cx.theme().colors.focus;
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds == retry.scale(window.scale_factor()) && quad.border_color == focus
+            })
+        }),
+        "keyboard focus paints a local ring around Retry"
+    );
+    cx.simulate_keystrokes("enter");
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| content.rows.len() == 41)
     });

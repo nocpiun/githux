@@ -98,6 +98,22 @@ impl Search {
             .is_some_and(|pending| pending.page > 1)
     }
 
+    pub fn coverage(&self) -> Option<&'static str> {
+        if self.pending.is_some() || self.failure.is_some() || !self.authorized() {
+            return None;
+        }
+        match (self.capped, self.incomplete) {
+            (true, true) => Some(
+                "GitHub Search shows up to 1,000 matches. Some matches may be missing. Refine your query to find more.",
+            ),
+            (true, false) => {
+                Some("GitHub Search shows up to 1,000 matches. Refine your query to find more.")
+            }
+            (false, true) => Some("Some matches may be missing. Try a more specific search."),
+            (false, false) => None,
+        }
+    }
+
     pub fn status(&self, query: &str) -> Option<&str> {
         let category = self.category?;
         if !self.authorized() {
@@ -112,17 +128,12 @@ impl Search {
         if let Some((_, message)) = &self.failure {
             return Some(message);
         }
-        match (self.hits.is_empty(), self.incomplete, self.capped) {
-            (_, _, true) => {
-                Some("GitHub Search shows up to 1,000 matches. Refine your query to find more.")
-            }
-            (_, true, false) => Some("Some matches may be missing. Try a more specific search."),
-            (true, false, false) if self.next.is_some() => None,
-            (true, false, false) if category == Category::Code => {
-                Some("No results in GitHub’s code index.")
-            }
-            (true, false, false) => Some("No matching GitHub results."),
-            _ => None,
+        if !self.hits.is_empty() || self.next.is_some() || self.incomplete || self.capped {
+            None
+        } else if category == Category::Code {
+            Some("No results in GitHub’s code index.")
+        } else {
+            Some("No matching GitHub results.")
         }
     }
 

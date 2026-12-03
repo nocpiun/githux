@@ -536,6 +536,86 @@ fn notifications_continuation_waits_for_uncovered_viewport_and_retries_once(
 }
 
 #[gpui::test]
+fn notifications_continue_through_an_sso_duplicate_page_with_stable_viewport(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    cx.executor().allow_parking();
+    let executor = Arc::new(BackgroundExecutor::new(2));
+    let fixture = Arc::new(fixture::Fixture::new(fixture::Scene::SsoDuplicatePage));
+    let accounts = AccountService::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(GitHubClient::new(GitHubConfig::default(), fixture.clone())),
+        executor.clone(),
+    );
+    let controller = executor.raw_handle().block_on(async {
+        accounts.login(Pat::from_str("synthetic")).await.unwrap();
+        let controller = accounts.repo_service().notifications().unwrap();
+        controller
+            .execute(controller.begin(RequestKind::First).unwrap().unwrap())
+            .await;
+        controller
+    });
+    let covered = Rc::new(std::cell::Cell::new(true));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut view =
+            NotificationsView::new(controller, executor, Rc::new(|_, _, _| {}), window, cx);
+        let covered = covered.clone();
+        view.continuation_guard = Some(Rc::new(move |_| !covered.get()));
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(480.0), px(360.0)));
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("notifications-list-viewport").unwrap();
+    assert!(cx.debug_bounds("notifications-partial").is_some());
+    assert_eq!(view.read_with(cx, |view, _| view.snapshot.items.len()), 8);
+
+    covered.set(false);
+    cx.update(|window, cx| view.update(cx, |view, cx| view.focus.focus(window, cx)));
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.snapshot.busy),
+        Some(RequestKind::More)
+    );
+    assert_eq!(
+        cx.debug_bounds("notifications-list-viewport"),
+        Some(viewport)
+    );
+    assert!(cx.debug_bounds("notifications-partial").is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(cx, |view, _| {
+            !view.snapshot.has_more && view.snapshot.busy.is_none()
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "duplicate page stalled continuation"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture
+            .requests()
+            .iter()
+            .filter(|req| req.url.ends_with("&page=3"))
+            .count(),
+        1,
+    );
+    assert_eq!(view.read_with(cx, |view, _| view.snapshot.items.len()), 14);
+    assert_eq!(
+        cx.debug_bounds("notifications-list-viewport"),
+        Some(viewport)
+    );
+    assert!(cx.debug_bounds("notifications-partial").is_some());
+}
+
+#[gpui::test]
 fn bounded_narrow_keyboard_and_exact_repository_callback(cx: &mut TestAppContext) {
     let (controller, executor, fixture) = setup(cx);
     let expected = controller.snapshot().items[0].repository.clone();

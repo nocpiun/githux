@@ -21,6 +21,7 @@ pub struct RepositoryOverview {
     languages: LanguagesState,
     on_action: Option<OnAction>,
     commits: Option<CommitSummary>,
+    commit_cache_failed: bool,
     commits_focus: gpui::FocusHandle,
     pub(super) additional_groups: Option<AdditionalGroups>,
     last_action: Option<OverviewAction>,
@@ -40,6 +41,7 @@ impl RepositoryOverview {
             languages: SectionState::Idle,
             on_action: None,
             commits: None,
+            commit_cache_failed: false,
             commits_focus: cx.focus_handle().tab_stop(true),
             additional_groups: None,
             last_action: None,
@@ -72,9 +74,15 @@ impl RepositoryOverview {
     pub fn last_action(&self) -> Option<&OverviewAction> {
         self.last_action.as_ref()
     }
-    pub(crate) fn set_commit_summary(&mut self, summary: CommitSummary, cx: &mut Context<Self>) {
-        if self.commits.as_ref() != Some(&summary) {
+    pub(crate) fn set_commit_summary(
+        &mut self,
+        summary: CommitSummary,
+        cache_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commits.as_ref() != Some(&summary) || self.commit_cache_failed != cache_failed {
             self.commits = Some(summary);
+            self.commit_cache_failed = cache_failed;
             cx.notify();
         }
     }
@@ -142,6 +150,7 @@ impl RepositoryOverview {
         }
         self.binding = binding;
         self.commits = self.commits.as_ref().map(|_| CommitSummary::Loading);
+        self.commit_cache_failed = false;
         self.failures = [false; 4];
         self.releases = SectionState::Idle;
         self.latest = None;

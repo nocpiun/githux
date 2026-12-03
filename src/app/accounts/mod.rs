@@ -1235,6 +1235,26 @@ impl Accounts {
         cx.notify();
     }
 
+    fn repository_rows_are_authorized(&self) -> bool {
+        self.repository_context.as_ref().is_some_and(|context| {
+            self.runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.accounts.repo_service().is_current(context))
+        }) && self
+            .repository_authorization
+            .as_ref()
+            .is_none_or(CacheAuthorization::is_current)
+    }
+
+    fn can_restore_repositories(&self, previous: &Repositories) -> bool {
+        previous.account == self.snapshot.active
+            && match &previous.preview {
+                RepositoryPreview::Ready(_) => self.repository_rows_are_authorized(),
+                RepositoryPreview::Failed(_) => true,
+                _ => false,
+            }
+    }
+
     /// The repository list to show after a non-repository mutation settled and the authorization
     /// did not change (for example revalidating a different account, or a rejected PAT).
     ///
@@ -1244,15 +1264,7 @@ impl Accounts {
     /// here would strand the sidebar with no recovery action.
     fn restored_or_idle(&mut self) -> Repositories {
         match self.previous_repositories.take() {
-            Some(previous)
-                if previous.account == self.snapshot.active
-                    && matches!(
-                        previous.preview,
-                        RepositoryPreview::Ready(_) | RepositoryPreview::Failed(_)
-                    ) =>
-            {
-                previous
-            }
+            Some(previous) if self.can_restore_repositories(&previous) => previous,
             _ => Repositories::idle(
                 self.snapshot.active.clone(),
                 "The current account changed; its repositories will load automatically.",
@@ -1303,6 +1315,7 @@ impl Accounts {
                     self.snapshot.repositories.preview,
                     RepositoryPreview::Ready(_)
                 )
+                && self.repository_rows_are_authorized()
             {
                 if let RepositoryListOrigin::Historical {
                     revalidation_failed,
@@ -1592,15 +1605,7 @@ impl Accounts {
         // read again; the failed state below also keeps a scoped Retry visible meanwhile.
         self.loaded = None;
         self.snapshot.repositories = match self.previous_repositories.take() {
-            Some(previous)
-                if previous.account == self.snapshot.active
-                    && matches!(
-                        previous.preview,
-                        RepositoryPreview::Ready(_) | RepositoryPreview::Failed(_)
-                    ) =>
-            {
-                previous
-            }
+            Some(previous) if self.can_restore_repositories(&previous) => previous,
             _ => Repositories {
                 account: self.snapshot.active.clone(),
                 preview: RepositoryPreview::Failed(

@@ -1424,6 +1424,11 @@ impl HomePage {
                 view.apply_error(column, &binding, generation, error, cx);
             }
         });
+        if reply.preliminary {
+            self.view.update(cx, |view, cx| {
+                view.set_refreshing(column, &binding, generation, cx);
+            });
+        }
         if let Some(activities) = feed_activities {
             self.enrich_starred_repositories(&activities, cx);
         }
@@ -1455,6 +1460,7 @@ impl HomePage {
             PublishMark::Historical { .. }
         );
         self.view.update(cx, |view, cx| {
+            view.finish_refresh(column, cx);
             view.set_cache_revalidation_failed(column, retained_snapshot, cx);
             view.set_refresh_availability(
                 column,

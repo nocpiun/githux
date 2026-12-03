@@ -2880,6 +2880,52 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
 }
 
 #[gpui::test]
+fn commit_history_hides_an_unverified_cached_summary_count(cx: &mut TestAppContext) {
+    use crate::ui::repository_overview::CommitSummary;
+
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            matches!(
+                page.commit_summary(),
+                CommitSummary::Tip {
+                    count: Some(33),
+                    cached: false,
+                    ..
+                }
+            )
+        });
+        release_page(&host, cx);
+    }
+    *fixture.transport.held_path.lock().unwrap() = Some("/commits?".into());
+    let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        matches!(
+            page.commit_summary(),
+            CommitSummary::Tip {
+                count: Some(33),
+                cached: true,
+                ..
+            }
+        )
+    });
+    let preview_badge = cx.debug_bounds("overview-commits-cached").is_some();
+    page.update(cx, |page, cx| page.open_commit_history(cx));
+    frames(cx);
+    let preview_count = cx.debug_bounds("commit-history-count").is_some();
+    fixture.transport.tree_release.send_replace(true);
+    assert!(!preview_badge);
+    assert!(!preview_count);
+    settle(&page, cx, |page| {
+        page.history.entries.len() == 30 && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("commit-history-count").is_some());
+    release_page(&host, cx);
+}
+
+#[gpui::test]
 fn repository_contributors_replace_the_coverage_warning_during_a_warm_refresh(
     cx: &mut TestAppContext,
 ) {
