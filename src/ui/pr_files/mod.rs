@@ -7,15 +7,13 @@ mod selection;
 #[path = "../../bin_support/pr_files_tests.rs"]
 pub(crate) mod tests;
 mod words;
-use crate::data::{
-    Scoped,
-    pr_files::{FilesSession, is_files_access_denial},
-};
+use crate::data::{Scoped, pr_files::FilesSession};
 use crate::domain::{error::GitHubError, repository::RepositoryError};
 use crate::github::pr_files::{FILE_LIMIT, File, Page, PageEnd, Patch, Status, patch::RowKind};
 use crate::network::{
     cancel::{CancellationToken, CancellationTokenSource},
     executor::BackgroundExecutor,
+    page_prefetch::PagePrefetch,
 };
 use crate::ui::scroll::{
     self, Bar, BarId, Motion, OnDragging, Placement, ScrollTarget, Style, WheelAxes,
@@ -32,17 +30,33 @@ use gpui::{
     prelude::*, px,
 };
 use navigator::Navigator;
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+type PageResult = Result<Scoped<Page>, RepositoryError>;
+
+struct PageRequest {
+    number: u32,
+    source: CancellationTokenSource,
+    foreground: bool,
+    refresh: bool,
+    completed: Arc<Mutex<Option<PageResult>>>,
+}
 
 pub struct FilesView {
     session: FilesSession,
     executor: Arc<BackgroundExecutor>,
     active: bool,
     page: Option<Page>,
+    reopen_page: u32,
     selected: usize,
     widest_row: Option<usize>,
     widest_text: gpui::Pixels,
-    request: Option<CancellationTokenSource>,
+    request: Option<PageRequest>,
+    prefetch: PagePrefetch<Page>,
     receiver: Option<Task<()>>,
     failure: Option<(u32, RepositoryError)>,
     diff_scroll: UniformListScrollHandle,
@@ -70,10 +84,12 @@ impl FilesView {
             executor,
             active: false,
             page: None,
+            reopen_page: 1,
             selected: 0,
             widest_row: None,
             widest_text: gpui::Pixels::ZERO,
             request: None,
+            prefetch: PagePrefetch::default(),
             receiver: None,
             failure: None,
             diff_scroll,
@@ -111,6 +127,8 @@ impl FilesView {
         self.cancel();
         self.session = session;
         self.page = None;
+        self.reopen_page = 1;
+        self.prefetch = PagePrefetch::default();
         self.failure = None;
         self.reset_filter(cx);
         self.reset_selection(cx);
@@ -121,11 +139,19 @@ impl FilesView {
     }
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        let opened = active && !self.active;
         self.active = active;
         if !active {
+            self.cancel_transition_read(cx);
             self.cancel();
+            if self.page.as_ref().is_some_and(|page| !page.reusable) {
+                self.reopen_page = self.page.take().unwrap().number;
+                self.reset_selection(cx);
+            }
         } else if self.page.is_none() && self.failure.is_none() {
-            self.load(1, cx);
+            self.load(self.reopen_page, cx);
+        } else if opened {
+            self.plan_prefetch(cx);
         }
         cx.notify();
     }
@@ -135,43 +161,166 @@ impl FilesView {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.request.is_some() && self.is_current()
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.foreground)
+            && self.is_current()
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        self.load(1, cx)
+        if !self.active || self.is_loading() || !self.is_current() {
+            return false;
+        }
+        if self.cancel_transition_read(cx) {
+            return false;
+        }
+        self.prefetch = PagePrefetch::default();
+        self.failure = None;
+        self.diff.context.cancel();
+        self.start_page_read(1, true, true, cx);
+        cx.notify();
+        true
     }
 
     fn load(&mut self, number: u32, cx: &mut Context<Self>) -> bool {
-        if !self.active || self.request.is_some() || !self.session.verify() {
+        if !self.active || self.is_loading() || !self.is_current() {
+            return false;
+        }
+        if self.settle_page_denial(cx) {
+            return false;
+        }
+        if number == 1
+            && self
+                .failure
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed == 1)
+        {
+            return self.refresh(cx);
+        }
+        if self.page.as_ref().is_some_and(|page| page.number == number) {
             return false;
         }
         self.failure = None;
-        self.diff.context.cancel();
-        let session = self.session.clone();
-        let (token, source) = CancellationToken::new();
-        let worker_token = token.clone();
-        let worker_session = session.clone();
-        let worker = self
-            .executor
-            .handle()
-            .spawn(async move { worker_session.page(number, worker_token).await });
-        match worker {
-            Ok(worker) => {
-                self.request = Some(source);
-                self.receiver = Some(cx.spawn(async move |view, cx| {
-                    let result = worker.await.unwrap_or_else(|_| Err(worker_closed()));
-                    let _ = view.update(cx, |view, cx| {
-                        view.finish(&session, &token, number, result, cx);
-                    });
-                }));
+        if let Some(page) = self.prefetch.take(number as usize) {
+            self.show_page(page, true, cx);
+            self.prefetch_next(cx);
+        } else {
+            self.diff.context.cancel();
+            if let Some(request) = self.request.as_mut().filter(|request| {
+                request.number == number
+                    && !request
+                        .completed
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|result| {
+                            result.as_ref().is_ok_and(|reply| !reply.value.reusable)
+                        })
+            }) {
+                request.foreground = true;
+            } else if !self.cancel_transition_read(cx) {
+                self.start_page_read(number, true, false, cx);
             }
-            Err(_) => self.failure = Some((number, worker_closed())),
         }
         cx.notify();
         true
     }
 
+    fn start_page_read(
+        &mut self,
+        number: u32,
+        foreground: bool,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.session.clone();
+        let (token, source) = CancellationToken::new();
+        let worker_token = token.clone();
+        let worker_session = session.clone();
+        let completed = Arc::new(Mutex::new(None));
+        let delivery = completed.clone();
+        let worker = self.executor.handle().spawn(async move {
+            let result = worker_session.page(number, worker_token.clone()).await;
+            let mut delivery = delivery.lock().unwrap();
+            if !worker_token.is_cancelled() {
+                *delivery = Some(result);
+            }
+        });
+        match worker {
+            Ok(worker) => {
+                self.request = Some(PageRequest {
+                    number,
+                    source,
+                    foreground,
+                    refresh,
+                    completed: completed.clone(),
+                });
+                self.receiver = Some(cx.spawn(async move |view, cx| {
+                    let result = match worker.await {
+                        Ok(()) => completed.lock().unwrap().take(),
+                        Err(_) => Some(Err(worker_closed())),
+                    };
+                    if let Some(result) = result {
+                        let _ = view.update(cx, |view, cx| {
+                            view.finish_read(&session, &token, number, result, cx);
+                        });
+                    }
+                }));
+            }
+            Err(_) if foreground => self.failure = Some((number, worker_closed())),
+            Err(_) => self.prefetch.stop(),
+        }
+    }
+
+    fn accepts_reply(&self, session: &FilesSession, token: &CancellationToken) -> bool {
+        self.active
+            && !token.is_cancelled()
+            && self.is_current()
+            && session.target() == self.session.target()
+            && session.context() == self.session.context()
+    }
+
+    fn finish_read(
+        &mut self,
+        session: &FilesSession,
+        token: &CancellationToken,
+        number: u32,
+        result: Result<Scoped<Page>, RepositoryError>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_reply(session, token) {
+            return;
+        }
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        if !request.foreground {
+            match result {
+                Ok(scoped)
+                    if &scoped.context == self.session.context()
+                        && scoped.value.number == number
+                        && scoped.value.reusable
+                        && !scoped.value.files.is_empty() =>
+                {
+                    self.prefetch
+                        .observe(number as usize, scoped.value.end == PageEnd::More);
+                    self.prefetch.insert(number as usize, scoped.value);
+                    self.prefetch_next(cx);
+                }
+                Err(error) if error.denies_read() => {
+                    self.fail_page(1, error, cx);
+                    cx.notify();
+                }
+                _ => self.prefetch.stop(),
+            }
+            return;
+        }
+        self.apply_page(number, result, !request.refresh, cx);
+        self.prefetch_next(cx);
+    }
+
+    // Existing layout tests supply a verified reply without running a request worker.
+    #[cfg(test)]
     fn finish(
         &mut self,
         session: &FilesSession,
@@ -180,21 +329,23 @@ impl FilesView {
         result: Result<Scoped<Page>, RepositoryError>,
         cx: &mut Context<Self>,
     ) {
-        if !self.active
-            || token.is_cancelled()
-            || !self.session.verify()
-            || session.target() != self.session.target()
-            || session.context() != self.session.context()
-        {
-            return;
+        if self.accepts_reply(session, token) {
+            self.apply_page(number, result, true, cx);
         }
-        self.request = None;
+    }
+
+    fn apply_page(
+        &mut self,
+        number: u32,
+        result: Result<Scoped<Page>, RepositoryError>,
+        remember_previous: bool,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(scoped)
                 if &scoped.context == self.session.context() && scoped.value.number == number =>
             {
-                self.page = Some(scoped.value);
-                self.reset_selection(cx);
+                self.show_page(scoped.value, remember_previous, cx);
             }
             Ok(_) => {
                 self.failure = Some((
@@ -209,19 +360,123 @@ impl FilesView {
         cx.notify();
     }
 
+    fn show_page(&mut self, page: Page, remember_previous: bool, cx: &mut Context<Self>) {
+        self.prefetch
+            .observe(page.number as usize, page.end == PageEnd::More);
+        let previous = self.page.replace(page);
+        self.reset_selection(cx);
+        self.plan_prefetch_window(cx);
+        if self.page.is_none() {
+            return;
+        }
+        if let Some(previous) = previous.filter(|page| {
+            remember_previous && page.reusable && self.prefetch.wants(page.number as usize)
+        }) {
+            self.prefetch.insert(previous.number as usize, previous);
+        }
+    }
+
+    fn plan_prefetch_window(&mut self, cx: &mut Context<Self>) {
+        let current = self.page.as_ref().map_or(0, |page| page.number as usize);
+        self.prefetch.plan(current, None);
+        if self.request.as_ref().is_some_and(|request| {
+            !request.foreground && !self.prefetch.wants(request.number as usize)
+        }) {
+            self.cancel_transition_read(cx);
+        }
+    }
+
+    fn plan_prefetch(&mut self, cx: &mut Context<Self>) {
+        self.plan_prefetch_window(cx);
+        self.prefetch_next(cx);
+    }
+
+    fn prefetch_next(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.page else {
+            return;
+        };
+        if self.request.is_some() || self.failure.is_some() || !self.is_current() {
+            return;
+        }
+        let current = active.number as usize;
+        if let Some((_, number)) = self.prefetch.next(|pages, target| {
+            let available = target < current
+                || if target == current + 1 {
+                    active.end == PageEnd::More
+                } else {
+                    pages
+                        .get(target - 1)
+                        .is_some_and(|page| page.end == PageEnd::More)
+                };
+            available.then(|| u32::try_from(target).ok()).flatten()
+        }) {
+            self.start_page_read(number, false, false, cx);
+        }
+    }
+
     fn fail_page(&mut self, number: u32, error: RepositoryError, cx: &mut Context<Self>) {
-        if is_files_access_denial(&error) {
+        if error.denies_read() {
+            self.cancel_read();
+            self.prefetch = PagePrefetch::default();
             self.page = None;
+            self.reopen_page = 1;
             self.reset_selection(cx);
         }
         self.failure = Some((number, error));
     }
 
-    fn cancel(&mut self) {
-        if let Some(source) = self.request.take() {
-            source.cancel();
+    fn settle_page_denial(&mut self, cx: &mut Context<Self>) -> bool {
+        let error = self.request.as_ref().and_then(|request| {
+            let mut completed = request.completed.lock().unwrap();
+            if completed
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_err_and(RepositoryError::denies_read))
+            {
+                return completed.take().and_then(Result::err);
+            }
+            None
+        });
+        self.apply_queued_denial(error, cx)
+    }
+
+    fn cancel_transition_read(&mut self, cx: &mut Context<Self>) -> bool {
+        let error = self.request.take().and_then(|request| {
+            let mut completed = request.completed.lock().unwrap();
+            request.source.cancel();
+            completed
+                .take()
+                .and_then(Result::err)
+                .filter(RepositoryError::denies_read)
+        });
+        self.receiver = None;
+        self.apply_queued_denial(error, cx)
+    }
+
+    fn apply_queued_denial(
+        &mut self,
+        error: Option<RepositoryError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(error) = error
+            && self.is_current()
+        {
+            self.fail_page(1, error, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn cancel_read(&mut self) {
+        if let Some(request) = self.request.take() {
+            request.source.cancel();
         }
         self.receiver = None;
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_read();
+        self.prefetch.stop();
         self.diff.context.cancel();
         self.diff.cancel();
         scroll::cancel_region(&mut self.diff_bars, &self.diff_motion);
@@ -249,6 +504,7 @@ impl FilesView {
         self.page = Some(Page {
             number: 1,
             files,
+            reusable: true,
             end: crate::github::pr_files::PageEnd::Complete,
         });
         self.reset_selection(cx);

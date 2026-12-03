@@ -37,7 +37,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
         json!({"name":"Feature", "color":"BLUE"});
     fixture.enqueue(&response.to_string()).await;
     let first_page = cached
-        .repository_issues_online(&first, filter, None, generation, cancel.clone())
+        .repository_issues_online(&first, filter, None, generation, None, cancel.clone())
         .await
         .unwrap();
     fixture.enqueue(&issue_page(29, Some("page:3"))).await;
@@ -47,6 +47,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
             filter,
             first_page.next.as_ref(),
             generation,
+            first_page.total_count,
             cancel.clone(),
         )
         .await
@@ -59,6 +60,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
                 filter,
                 None,
                 new_collection_generation(),
+                None,
                 cancel.clone()
             )
             .await
@@ -104,6 +106,7 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
             filter,
             None,
             new_collection_generation(),
+            None,
             cancel.clone(),
         )
         .await
@@ -136,6 +139,134 @@ async fn repository_issue_cache_restores_visited_pages_under_their_filter_and_ge
 }
 
 #[tokio::test]
+async fn an_issue_continuation_with_a_different_count_cannot_join_the_cached_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repo = repository(12, "first");
+    let generation = new_collection_generation();
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture.enqueue(&issue_page(42, Some("page:2"))).await;
+    let first = cached
+        .repository_issues_online(&repo, filter, None, generation, None, cancel.clone())
+        .await
+        .unwrap();
+    let cursor = first.next.as_ref().unwrap();
+    let mut changed = serde_json::from_str::<serde_json::Value>(&issue_page(29, None)).unwrap();
+    changed["data"]["repository"]["issues"]["totalCount"] = json!(3);
+    fixture.enqueue(&changed.to_string()).await;
+    assert!(matches!(
+        cached
+            .repository_issues_online(
+                &repo,
+                filter,
+                Some(cursor),
+                generation,
+                first.total_count,
+                cancel.clone()
+            )
+            .await,
+        Err(PageCacheError::Read(RepositoryError::InvalidInput {
+            field: "changed issue count"
+        }))
+    ));
+    assert!(
+        cached
+            .repository_issues_cached_page(&repo, filter, cursor, generation, None, cancel.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Mimic an older build that stored the drifting count before the guard existed.
+    fixture.enqueue(&changed.to_string()).await;
+    cached
+        .repository_issues_online(
+            &repo,
+            filter,
+            Some(cursor),
+            generation,
+            None,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let (pages, _) = cached
+        .repository_issues_restore(&repo, filter, cancel)
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 1);
+}
+
+#[tokio::test]
+async fn a_no_store_issue_page_is_transient_and_a_denied_continuation_preserves_the_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repo = repository(12, "first");
+    let filter = IssueFilter::Open;
+    let generation = new_collection_generation();
+    let cancel = CancellationToken::default();
+    fixture.enqueue(&issue_page(42, Some("page:2"))).await;
+    let first = cached
+        .repository_issues_online(&repo, filter, None, generation, None, cancel.clone())
+        .await
+        .unwrap();
+    let cursor = first.next.as_ref();
+    let mut reply = json_response(200, &issue_page(29, None));
+    reply
+        .headers
+        .push(("cache-control".into(), "no-store".into()));
+    fixture.mock.enqueue(Ok(reply)).await;
+    let second = cached
+        .repository_issues_online(
+            &repo,
+            filter,
+            cursor,
+            generation,
+            first.total_count,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!second.reusable);
+    assert!(
+        cached
+            .repository_issues_cached_page(
+                &repo,
+                filter,
+                cursor.unwrap(),
+                generation,
+                first.total_count,
+                cancel.clone()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture.mock.enqueue(Ok(json_response(403, "{}"))).await;
+    assert!(
+        cached
+            .repository_issues_online(
+                &repo,
+                filter,
+                cursor,
+                generation,
+                first.total_count,
+                cancel.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_issues_restore(&repo, filter, cancel)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn sparse_issue_tail_replays_from_disk_without_fetching_the_skipped_pages() {
     let fixture = Fixture::new().await;
     let (directory, store) = temp();
@@ -165,7 +296,7 @@ async fn sparse_issue_tail_replays_from_disk_without_fetching_the_skipped_pages(
         ))
         .await;
     let first = cached
-        .repository_issues_online(&repository, filter, None, generation, cancel.clone())
+        .repository_issues_online(&repository, filter, None, generation, None, cancel.clone())
         .await
         .unwrap();
     let tail = first.tail.as_ref().unwrap();
@@ -177,7 +308,14 @@ async fn sparse_issue_tail_replays_from_disk_without_fetching_the_skipped_pages(
         ))
         .await;
     cached
-        .repository_issues_online(&repository, filter, Some(tail), generation, cancel.clone())
+        .repository_issues_online(
+            &repository,
+            filter,
+            Some(tail),
+            generation,
+            first.total_count,
+            cancel.clone(),
+        )
         .await
         .unwrap();
     drop(cached);
@@ -200,6 +338,7 @@ async fn sparse_issue_tail_replays_from_disk_without_fetching_the_skipped_pages(
             filter,
             prefix[0].tail.as_ref().unwrap(),
             restored.unwrap(),
+            prefix[0].total_count,
             cancel,
         )
         .await

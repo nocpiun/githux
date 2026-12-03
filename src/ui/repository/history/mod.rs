@@ -554,7 +554,7 @@ impl RepositoryPage {
         if !self.can_refresh() || self.details.is_none() {
             return;
         }
-        self.suspend(cx);
+        self.suspend_interactions(cx);
         self.history.open = true;
         self.history.focus_list = true;
         self.sync_history(cx);

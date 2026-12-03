@@ -40,7 +40,9 @@ fn the_open_tab_lists_pages_and_reports_a_typed_open_action_with_the_verified_id
     });
     open_tab(&page, cx);
     settle(&page, cx, |page| {
-        page.pulls_model().is_some_and(|model| model.loaded()) && !page.pulls.busy()
+        page.pulls_model().is_some_and(|model| model.loaded())
+            && !page.pulls.busy()
+            && page.pulls.warming.is_none()
     });
     // Page one is two open pull requests, the first of them non-draft.
     assert_eq!(row_count(&page, cx), 2);
@@ -63,8 +65,8 @@ fn the_open_tab_lists_pages_and_reports_a_typed_open_action_with_the_verified_id
     assert!(cx.debug_bounds("repository-pull-11").is_some());
     // A visible continuation offers "Load more" instead of claiming the list ended.
     assert!(cx.debug_bounds("pager-next").is_some());
-    assert_eq!(fixture.transport.count("/pulls?"), 1);
-    assert_eq!(fixture.transport.count("PullListComments"), 1);
+    assert_eq!(fixture.transport.count("/pulls?"), 2);
+    assert!(!page.read_with(cx, |page, _| page.pulls.busy()));
     assert!(cx.debug_bounds("repository-pull-12-comments").is_some());
 
     for selector in [
@@ -108,11 +110,16 @@ fn a_failed_continuation_keeps_page_one_and_retry_continues_from_its_own_cursor(
     fixture.switch_scene(crate::repository_modules::fixture::Scene::PullPageFailure);
     open_tab(&page, cx);
     settle(&page, cx, |page| {
-        page.pulls_model().is_some_and(|model| model.loaded()) && !page.pulls.busy()
+        page.pulls_model().is_some_and(|model| model.loaded())
+            && !page.pulls.busy()
+            && page.pulls.warming.is_none()
     });
     assert_eq!(row_count(&page, cx), 2);
+    assert_eq!(fixture.transport.count("/pulls?"), 2);
+    assert!(cx.debug_bounds("repository-pulls-retry").is_none());
 
-    // Request the next page: the fixture fails it once.
+    // The unsolicited failure was quiet. Rearm it to exercise an explicit failure and retry.
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::PullPageFailure);
     page.update(cx, |page, cx| page.request_pulls(false, cx));
     settle(&page, cx, |page| {
         page.pulls_model()
@@ -135,9 +142,101 @@ fn a_failed_continuation_keeps_page_one_and_retry_continues_from_its_own_cursor(
             && !page.pulls.busy()
     });
     assert_eq!(row_count(&page, cx), 3);
-    // One read for page one, the failed page-two read, and the retried page two.
-    assert_eq!(fixture.transport.count("/pulls?"), 3);
+    // The explicit request and Retry both read page two.
+    assert_eq!(fixture.transport.count("/pulls?"), 2);
     assert!(cx.debug_bounds("repository-pulls-retry").is_none());
+}
+
+#[gpui::test]
+fn a_pull_prefetch_denial_retires_visible_rows_and_retries_from_page_one(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    *fixture.transport.pull_page_two_status.lock().unwrap() = Some(403);
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_failed().is_some() && !page.pulls.busy()
+    });
+    assert_eq!(fixture.transport.count("/pulls?"), 2);
+    assert_eq!(row_count(&page, cx), 0);
+    assert!(cx.debug_bounds("repository-pull-title-12").is_none());
+    assert!(page.read_with(cx, |page, _| page.pulls_failed().unwrap().0));
+}
+
+#[gpui::test]
+fn pull_prefetch_does_not_buffer_pages_served_with_no_store(cx: &mut TestAppContext) {
+    for queued in [false, true] {
+        let (fixture, page, cx) = normal(cx);
+        *fixture.transport.pull_page_two_no_store.lock().unwrap() = true;
+        open_tab(&page, cx);
+        if queued {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !page.update(cx, |page, cx| {
+                page.drain_pulls(cx);
+                page.pulls.warming.is_some()
+            }) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "prefetch never started"
+                );
+                std::thread::yield_now();
+            }
+        } else {
+            settle(&page, cx, |page| {
+                !page.pulls.busy()
+                    && page.pulls.warming.is_none()
+                    && page.pulls_model().is_some_and(|model| model.loaded())
+            });
+        }
+        page.update(cx, |page, cx| {
+            if queued {
+                let pending = page.pulls.warming.as_mut().unwrap();
+                let reply = pending
+                    .results
+                    .as_ref()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                assert!(!reply.as_ref().unwrap().reusable);
+                let (send, receive) = std::sync::mpsc::channel();
+                send.send(reply).unwrap();
+                pending.results = Some(receive);
+            }
+            assert!(page.pulls.prefetch.get(2).is_none());
+            page.go_to_pull_page(2, cx);
+            assert!(page.pulls.busy());
+        });
+        settle(&page, cx, |page| {
+            !page.pulls.busy()
+                && page
+                    .pulls_model()
+                    .is_some_and(|model| model.history.current() == 2)
+        });
+        assert_eq!(fixture.transport.count("/pulls?"), 3);
+        assert!(cx.debug_bounds("repository-pull-title-10").is_some());
+        page.update(cx, |page, cx| {
+            page.select_tab(RepositoryTab::Code, cx);
+            assert!(page.pulls_model().unwrap().history.range().is_empty());
+            page.select_tab(RepositoryTab::PullRequests, cx);
+            assert!(page.pulls.busy());
+        });
+        settle(&page, cx, |page| !page.pulls.busy());
+        assert_eq!(fixture.transport.count("/pulls?"), 4);
+        page.update(cx, |page, cx| {
+            page.go_to_pull_page(1, cx);
+            let history = &page.pulls_model().unwrap().history;
+            assert_eq!(history.current(), 1);
+            assert!(history.is_expired(2));
+        });
+        settle(&page, cx, |page| page.pulls.warming.is_none());
+        let count = fixture.transport.count("/pulls?");
+        page.update(cx, |page, cx| {
+            page.go_to_pull_page(2, cx);
+            assert!(page.pulls.busy());
+            assert_eq!(page.pulls_model().unwrap().history.current(), 1);
+        });
+        settle(&page, cx, |page| !page.pulls.busy());
+        assert_eq!(fixture.transport.count("/pulls?"), count + 1);
+        assert!(cx.debug_bounds("repository-pull-title-10").is_some());
+    }
 }
 
 #[gpui::test]
@@ -406,7 +505,7 @@ fn the_filter_and_loaded_pages_survive_leaving_the_tab_and_returning(cx: &mut Te
         page.select_tab(super::super::RepositoryTab::Code, cx)
     });
     frames(cx);
-    page.update(cx, |page, _cx| page.suspend_pulls());
+    page.update(cx, |page, cx| page.suspend_pull_pages(cx));
     frames(cx);
     open_tab(&page, cx);
     frames(cx);

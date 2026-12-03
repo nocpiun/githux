@@ -18,7 +18,7 @@ pub struct AccountCache {
 }
 impl AccountCache {
     #[cfg(test)]
-    pub(super) fn from_parts_for_test(store: CacheStore, scope: CacheScope) -> Self {
+    pub(crate) fn from_parts_for_test(store: CacheStore, scope: CacheScope) -> Self {
         Self { store, scope }
     }
     pub fn store(&self) -> &CacheStore {

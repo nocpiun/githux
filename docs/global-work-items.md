@@ -16,7 +16,7 @@
 | Closed | `is:closed`，PR 同时包括 merged 和未合并关闭 |
 | All | 不加状态限定符 |
 
-请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载；筛选、刷新或首次进入一个可达页时读取。Previous 与已读页码复用当前筛选下已加载的页。可信 `rel="last"` 提供可直达范围，页 3 和末页可从首屏直接打开，略去的页码用省略号表示。render 不发请求，没有周期轮询、数据库缓存或远程写操作。
+请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载，筛选和刷新重读第一页。当前页就绪后预取邻页，显式翻页后更新预取范围。Previous 与页码可复用当前筛选下已读和已预取的页。可信 `rel="last"` 提供可直达范围，页 3 和末页可从首屏直接打开。绘制阶段没有网络请求。预取窗口与失败处理见[邻页预取](repository-browser.md#邻页预取)。
 
 Assigned 不包含仅 author、mention、commenter 或 review-requested 的条目。Created 使用 author；两者均不使用 Home 的 involves 语义。PR state 以 `pull_request.merged_at` 区分 Merged/Closed。非空时间表示 Merged，明确 null 表示 Closed，字段缺失或未知 state 单独表示 Unknown。Search 同页提供作者 `user.login`、标签名称与颜色、普通评论数 `comments`、草稿 `draft` 和 Issue `state_reason`。这些字段缺失时保持未知。
 

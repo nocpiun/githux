@@ -14,7 +14,7 @@ Diff 面板顶部提供独立的单文件标题栏（与页面级工具栏分离
 
 `patch` 缺失、空值或空字符串时说明 GitHub 未提供文本 patch。该响应没有二进制标志。可读前缀的 hunk 行数或文件增删统计不符时显示不完整提示。每个 patch 最多处理 256 KiB、8,000 行和单行 8 KiB，达到本地展示上限后保留此前的真实行并显示提示。缺失和不完整的 patch 可打开同一 PR 的 GitHub Files changed 页面。请求失败沿用独立错误与重试入口。
 
-`src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
+`src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页，再通过已验证的连续 Next 链接按[邻页预取](repository-browser.md#邻页预取)读取后续页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
 
 Conversation 和 Files changed 共用固定页头，渲染同一份已获授权的 PR 快照，包括标签与顶部留白。标签按页头可用空间换行，同一宽度和快照下，切换标签页或刷新文件时标签条保持在原位。初次挂载即开始读取该快照，即使在它返回前切到 Files changed 也会更新页头。切换不重复请求 PR。Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和 diff 视口，接入公共 wheel motion 和滚动条。导航和 diff 分别滚动，滚动时保持当前文件。顶部刷新只刷新当前 PR 页签，选中 Files changed 时重新读取第一页。
 
@@ -22,7 +22,7 @@ Conversation 和 Files changed 共用固定页头，渲染同一份已获授权�
 
 完整的修改、重命名或复制文本补丁可以展开未改动区域。首个 hunk 前可向上展开，末尾可向下展开，相邻 hunk 之间可自由选择两种方向。向下显示紧接上方 hunk 的行，向上显示紧邻下方 hunk 的行。每次最多显示 20 行，两侧逐次缩小同一隐藏区间，直到剩余行全部展开并移除控制条。可用鼠标、Enter 或 Space 激活，展开的行进入现有行号、Wrap、选择和复制流程。末尾长度在读取源码后确定，到达 EOF 后移除展开条。页面级工具栏使用与文件树相同的页面表面颜色。
 
-文件列表仍只读取一页补丁。首次展开当前文件时，使用同一文件列表项的 `sha`，从 PR 目标仓库的 `GET /git/blobs/{sha}` 读取不可变的新版内容。GitHub 的 PR 比较以 merge base 为旧侧，后续读取 base 分支 tip 或当前 PR head 均会引入时间差。展开时用完整补丁的 hunk 坐标计算两侧区间，只在两侧间隔相等且不重叠时展开。旧侧行号由对应 hunk 的偏移确定。按目标仓库重建请求，fork PR 也走这个入口。新版 blob 对不上时保留补丁并显示不可用。GitHub 返回的 `contents_url`、`blob_url` 和 `raw_url` 不参与请求。新增和删除文件的完整 patch 已含全部行。无 patch、截断 patch 或无有效 blob SHA 时没有可验证的展开范围。
+正文只绘制当前页补丁，邻页预取与展开文件源码是独立读取。首次展开当前文件时，使用同一文件列表项的 `sha`，从 PR 目标仓库的 `GET /git/blobs/{sha}` 读取不可变的新版内容。GitHub 的 PR 比较以 merge base 为旧侧，后续读取 base 分支 tip 或当前 PR head 均会引入时间差。展开时用完整补丁的 hunk 坐标计算两侧区间，只在两侧间隔相等且不重叠时展开。旧侧行号由对应 hunk 的偏移确定。按目标仓库重建请求，fork PR 也走这个入口。新版 blob 对不上时保留补丁并显示不可用。GitHub 返回的 `contents_url`、`blob_url` 和 `raw_url` 不参与请求。新增和删除文件的完整 patch 已含全部行。无 patch、截断 patch 或无有效 blob SHA 时没有可验证的展开范围。
 
 读取复用账户作用域和 blob 客户端的 2 MiB 解码、8 MiB JSON 上限，校验 Git blob 哈希、可见新版行和边界。非 UTF-8、NUL 或超限文件显示不可用。展开的行沿用 8 KiB 单行上限，碰到超限行时显示具体原因。源码仅驻留当前文件视图，重复展开复用已读内容。切换文件会释放完整源码，已展开行仍随已载入页保留。刷新取得新版文件页后重新建立这些区域。隐藏页面、刷新或切换文件会取消在途展开，旧账户响应也不能发布。
 
@@ -41,4 +41,4 @@ node scripts/verify.mjs -- cargo run --locked --example pr_files_changed
 
 在 PR #5 选择 `src/ui/pr_files/mod.rs`，第二个 hunk 在旧侧 990、新侧 994 开始。向下展开它前面的区间会出现 `pub mod issue_detail;`（旧侧 46、新侧 50）。向上展开会显示直到旧侧 989、新侧 993 的 20 行，可交替展开并检查与上下 hunk 的衔接。切换 Wrap 可检查紧跟 `pub mod issue_detail;` 的长行。首尾展开条可检查首行和末行，Ctrl+C 复制所选的源码。离线回归还注入暂时性故障、旧文件的在途成功和 blob/Files 权限差异。
 
-打开预览后可选择 **Files changed · PR #1 (30+ files)**（多页与分页故障重试）、**Files changed · PR #5 (9 files)**（单页 9 文件、嵌套同名 `mod.rs`、长文件名、hunk 与长行）或 **Files changed · PR #2 (empty)**（空状态）。可收起并用键盘展开目录，通过旧路径 `old name.rs` 找到重命名，再切换到具有相同文件名前缀的 `shared_prefix_*` 文件。对照缺失 patch 的 PNG、空字符串 patch 的 Rust 文件和不完整 patch。`shared_prefix_large.rs` 有 5,503 个补丁行，可从首屏滚到中段和末尾，检查文件保持选中及跨视口复制。第一次进入 **Next** 会返回 503，列表保留第一页。点击 **Retry** 后可用较长的行核对横向滚动和 Wrap。预览工具栏可切换应用配色，调整窗口宽度可检查并排和堆叠布局；也可通过 `GITHUX_PR_FILES_PR`、`GITHUX_PR_FILES_WIDTH`、`GITHUX_PR_FILES_HEIGHT`、`GITHUX_PR_FILES_MODE` 直接进入对应场景进行截图核验。
+打开预览后可选择 **Files changed · PR #1 (30+ files)**（多页与分页故障重试）、**Files changed · PR #5 (9 files)**（单页 9 文件、嵌套同名 `mod.rs`、长文件名、hunk 与长行）或 **Files changed · PR #2 (empty)**（空状态）。可收起并用键盘展开目录，通过旧路径 `old name.rs` 找到重命名，再切换到具有相同文件名前缀的 `shared_prefix_*` 文件。对照缺失 patch 的 PNG、空字符串 patch 的 Rust 文件和不完整 patch。`shared_prefix_large.rs` 有 5,503 个补丁行，可从首屏滚到中段和末尾，检查文件保持选中及跨视口复制。第二页第一次读取时返回 503。若该读取已在后台失败，点击 **Next** 会重新读取第二页；若点击接管在途读取，列表保留第一页并显示 **Retry**。第二页成功后可用较长的行核对横向滚动和 Wrap。预览工具栏可切换应用配色，调整窗口宽度可检查并排和堆叠布局；也可通过 `GITHUX_PR_FILES_PR`、`GITHUX_PR_FILES_WIDTH`、`GITHUX_PR_FILES_HEIGHT`、`GITHUX_PR_FILES_MODE` 直接进入对应场景进行截图核验。

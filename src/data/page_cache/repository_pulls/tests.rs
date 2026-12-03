@@ -472,8 +472,8 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
         .headers
         .push(("cache-control".into(), "no-store".into()));
     fixture.mock.enqueue(Ok(no_store)).await;
-    cached
-        .repository_pulls_online(
+    let reply = cached
+        .repository_pulls_read(
             &repository,
             PullFilter::Closed,
             &limits,
@@ -483,6 +483,9 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
         )
         .await
         .unwrap();
+    assert!(!reply.reusable);
+    assert!(!reply.persisted);
+    assert_eq!(reply.page.pulls[0].number, 8);
     assert!(
         cached
             .repository_pulls_restore(
@@ -493,6 +496,122 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
             )
             .await
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn prefetched_pages_do_not_take_replay_slots_from_an_explicit_visit() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = identity("first", 12);
+    let limits = PullListLimits::default();
+    let collection = new_collection_generation();
+    let filter = PullFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(1, 1), Some(2))))
+        .await;
+    let first = cached
+        .repository_pulls_read(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(collection),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let first_cursor = first.page.next.unwrap();
+    for number in [2, 3, 4, 16] {
+        fixture
+            .mock
+            .enqueue(Ok(page_response(12, page_rows(u64::from(number), 1), None)))
+            .await;
+        let cursor = first_cursor.for_page(number);
+        let reply = cached
+            .repository_pulls_read(
+                &repository,
+                filter,
+                &limits,
+                Some(&cursor),
+                Some(collection),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(reply.persisted);
+    }
+    // Model a quit after the UI accepts page 16 but before its disk write starts.
+    let visit = cached
+        .accept_pull_visit(&repository, filter, &limits, collection, 16)
+        .unwrap();
+    fixture.service.close().await.unwrap();
+    tokio::task::spawn_blocking(visit).await.unwrap();
+    let reopened = Fixture::new().await;
+    let (pages, _) = reopened
+        .cached(&store)
+        .repository_pulls_restore(&repository, filter, &limits, cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        pages.iter().map(|page| page.page).collect::<Vec<_>>(),
+        [1, 16]
+    );
+}
+
+#[tokio::test]
+async fn a_denied_pull_continuation_preserves_the_saved_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = identity("first", 12);
+    let limits = PullListLimits::default();
+    let filter = PullFilter::Open;
+    let collection = new_collection_generation();
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(1, 1), Some(2))))
+        .await;
+    let first = cached
+        .repository_pulls_read(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(collection),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, filter, &limits, cancel.clone())
+            .await
+            .is_some()
+    );
+    fixture.mock.enqueue(Ok(json_response(403, "{}"))).await;
+    assert!(
+        cached
+            .repository_pulls_read(
+                &repository,
+                filter,
+                &limits,
+                first.page.next.as_ref(),
+                Some(collection),
+                cancel.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, filter, &limits, cancel)
+            .await
+            .is_some()
     );
 }
 

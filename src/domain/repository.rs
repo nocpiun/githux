@@ -25,6 +25,27 @@ pub enum RepositoryError {
     SsoPartial { organizations: Vec<String> },
 }
 
+impl RepositoryError {
+    /// The current view cannot continue using a list after this read is refused.
+    pub(crate) fn denies_read(&self) -> bool {
+        self.sso_restricted()
+            || matches!(
+                self,
+                Self::GitHub(
+                    GitHubError::Unauthorized | GitHubError::Forbidden | GitHubError::NotFound
+                )
+            )
+    }
+
+    /// SSO carries explicit restriction evidence. Unqualified 403 and 404 do not.
+    pub(crate) fn sso_restricted(&self) -> bool {
+        matches!(
+            self,
+            Self::GitHub(GitHubError::SsoRequired { .. }) | Self::SsoPartial { .. }
+        )
+    }
+}
+
 /// Validators belonging to one exact REST representation. These never grant
 /// repository access and are not synthesized for GraphQL or aggregate pages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

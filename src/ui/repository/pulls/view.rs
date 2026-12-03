@@ -148,7 +148,9 @@ impl RepositoryPage {
         let next = model.next().is_some();
         let partial = model.is_partial();
         if visible.is_empty() {
-            let message = if model.is_empty_result() {
+            let message = if model.history.is_expired(model.history.current()) {
+                None
+            } else if model.is_empty_result() {
                 Some(match filter {
                     PullFilter::Open => "No open pull requests",
                     PullFilter::Closed => "No closed pull requests",

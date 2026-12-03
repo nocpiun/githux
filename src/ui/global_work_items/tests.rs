@@ -2,7 +2,7 @@ use super::*;
 #[path = "../../bin_support/work_items_fixture.rs"]
 mod fixture;
 use fixture::{FixtureRuntime, Scene};
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, size};
 use std::cell::RefCell;
 
 fn complete(controller: &mut Controller, request: &Request, runtime: &tokio::runtime::Runtime) {
@@ -476,8 +476,10 @@ fn unconnected_title_is_not_a_tab_stop(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn append_then_keyboard_last_row_and_filter_render_real_identity(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let (fixture, view, cx) = open(cx, Scene::Mixed);
     load(&view, cx, RequestMode::Append);
+    wait_for_neighbors(&view, cx, 2);
     assert_eq!(view.read_with(cx, |view, _| view.controller.rows.len()), 59);
     let requests = fixture.transport.requests().len();
     let previous = cx.debug_bounds("pager-previous").unwrap();
@@ -554,6 +556,7 @@ fn wait_for_work_list_page(
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        cx.executor().advance_clock(Duration::from_millis(16));
         cx.run_until_parked();
         if view.read_with(cx, |view, _| {
             assert!(
@@ -572,40 +575,306 @@ fn wait_for_work_list_page(
     }
 }
 
+fn search_pages(fixture: &FixtureRuntime) -> Vec<usize> {
+    fixture
+        .transport
+        .requests()
+        .iter()
+        .filter_map(|url| {
+            let url = reqwest::Url::parse(url).ok()?;
+            url.query_pairs()
+                .find(|(key, _)| key == "page")?
+                .1
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+fn wait_for_neighbors(view: &Entity<WorkItemsView>, cx: &mut VisualTestContext, current: usize) {
+    wait_for_work_list_page(view, cx, current);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view.read_with(cx, |view, _| view.warming.is_some()) {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "neighbors did not settle");
+        std::thread::yield_now();
+    }
+}
+
 #[gpui::test]
-fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut TestAppContext) {
-    // The real click dispatches to the Tokio worker, which wakes GPUI through a oneshot.
+fn both_global_lists_warm_only_the_active_window_and_reuse_ready_pages(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
-        let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
-        window.run_until_parked();
-        assert!(window.debug_bounds("pager-page-4").is_some());
-        assert!(window.debug_bounds("pager-gap").is_none());
-        for (selector, page) in [
-            ("pager-page-3", 3),
-            ("pager-page-1", 1),
-            ("pager-page-5", 5),
-        ] {
-            let control = window.debug_bounds(selector).unwrap();
-            window.simulate_click(control.center(), Modifiers::none());
-            wait_for_work_list_page(&view, window, page);
-        }
-        let requests = fixture.transport.requests();
-        let pages: Vec<_> = requests
-            .iter()
-            .filter_map(|url| {
-                let url = reqwest::Url::parse(url).ok()?;
-                url.query_pairs()
-                    .find(|(key, _)| key == "page")
-                    .map(|(_, value)| value.into_owned())
+        let fixture = FixtureRuntime::new(Scene::Long);
+        cx.update(ely_core::init_for_tests);
+        let (view, window) = cx.add_window_view(|window, cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                kind,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        wait_for_neighbors(&view, window, 1);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4]);
+        view.update(window, |view, cx| {
+            view.go_to_page(3, cx);
+            assert!(!view.is_refreshing());
+            assert_eq!(view.controller.history.current(), 3);
+        });
+        wait_for_neighbors(&view, window, 3);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5]);
+        view.update(window, |view, cx| view.go_to_page(10, cx));
+        wait_for_neighbors(&view, window, 10);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5, 10, 8, 9, 11, 12]);
+        view.update(window, |view, cx| view.go_to_page(34, cx));
+        wait_for_neighbors(&view, window, 34);
+        assert_eq!(&search_pages(&fixture)[10..], &[34, 33, 32, 31]);
+        view.update(window, |view, cx| {
+            view.go_to_page(33, cx);
+            view.go_to_page(34, cx);
+            assert!(!view.is_refreshing());
+        });
+        wait_for_neighbors(&view, window, 34);
+        assert_eq!(&search_pages(&fixture)[10..], &[34, 33, 32, 31]);
+    }
+}
+
+#[gpui::test]
+fn an_unsolicited_global_failure_is_quiet_and_selection_retries_the_same_page(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::AppendFailure);
+    let (view, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&view, window, 1);
+    assert_eq!(search_pages(&fixture), [1, 2]);
+    assert!(view.read_with(window, |view, _| view.controller.error.is_none()));
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    assert_eq!(search_pages(&fixture), [1, 2, 2, 3, 4]);
+}
+
+#[gpui::test]
+fn search_reloads_active_only_rows_after_page_and_tab_navigation(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_second_page_no_store();
+    let (view, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&view, window, 1);
+    assert_eq!(search_pages(&fixture), [1, 2]);
+    view.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_none());
+        view.go_to_page(2, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_neighbors(&view, window, 2);
+    view.update(window, |view, cx| {
+        assert!(!view.controller.history.range().is_empty());
+        view.set_active(false, cx);
+        assert!(view.controller.history.range().is_empty());
+        view.set_active(true, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_neighbors(&view, window, 2);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    let requests = search_pages(&fixture)
+        .into_iter()
+        .filter(|page| *page == 2)
+        .count();
+    view.update(window, |view, cx| {
+        assert!(view.controller.history.is_expired(2));
+        view.go_to_page(2, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_work_list_page(&view, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        requests + 1
+    );
+}
+
+#[gpui::test]
+fn a_current_sso_observation_discards_unseen_warmed_search_pages(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    for promoted in [false, true] {
+        let fixture = FixtureRuntime::new(Scene::Mixed);
+        let (view, window) = cx.add_window_view(|window, cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::Issue,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        wait_for_neighbors(&view, window, 1);
+        let release = fixture.transport.hold_next_page(5);
+        fixture.transport.set_scene(Scene::Partial);
+        view.update(window, |view, cx| {
+            assert!(view.prefetch.get(4).is_some());
+            view.go_to_page(3, cx);
+            assert_eq!(view.warming.as_ref().unwrap().page(), 5);
+            if promoted {
+                view.go_to_page(5, cx);
+            }
+        });
+        release.send(()).unwrap();
+        let current = if promoted { 5 } else { 3 };
+        wait_for_neighbors(&view, window, current);
+        assert!(view.read_with(window, |view, _| view.prefetch.get(4).is_none()));
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5]);
+    }
+}
+
+#[gpui::test]
+fn an_sso_observation_in_pull_requests_invalidates_the_retained_issues_prefetch(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (issues, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&issues, window, 1);
+    issues.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_some());
+        view.set_active(false, cx);
+    });
+    fixture.transport.set_scene(Scene::Partial);
+    let pulls = window.update(|window, cx| {
+        cx.new(|cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::PullRequest,
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+    });
+    wait_for_work_list_page(&pulls, window, 1);
+    pulls.update(window, |view, cx| view.set_active(false, cx));
+    fixture.transport.set_scene(Scene::Mixed);
+    issues.update(window, |view, cx| {
+        view.set_active(true, cx);
+        view.go_to_page(2, cx);
+        assert_eq!(view.controller.history.current(), 1);
+        assert!(view.is_refreshing());
+    });
+    wait_for_work_list_page(&issues, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn an_sso_change_cannot_cancel_the_replacement_for_a_promoted_search(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    for filter in [false, true] {
+        let fixture = FixtureRuntime::new(Scene::Mixed);
+        let release = fixture.transport.hold_next_page(2);
+        let (issues, window) = cx.add_window_view(|window, cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::Issue,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        wait_for_work_list_page(&issues, window, 1);
+        let old_access = issues.update(window, |view, cx| {
+            assert_eq!(view.warming.as_ref().unwrap().page(), 2);
+            view.go_to_page(2, cx);
+            assert!(view.promoted.is_some());
+            view.controller.access_generation()
+        });
+        fixture.transport.set_scene(Scene::Partial);
+        let pulls = window.update(|window, cx| {
+            cx.new(|cx| {
+                WorkItemsView::new(
+                    fixture.accounts.repo_service(),
+                    fixture.executor.clone(),
+                    WorkItemKind::PullRequest,
+                    window,
+                    cx,
+                )
+                .unwrap()
             })
-            .collect();
-        assert_eq!(pages, ["1", "3", "5"]);
+        });
+        wait_for_work_list_page(&pulls, window, 1);
+        fixture.transport.set_scene(Scene::Mixed);
+        issues.update(window, |view, cx| {
+            assert_ne!(view.controller.access_generation(), old_access);
+            assert!(view.promoted.is_some());
+            if filter {
+                view.filter(
+                    WorkItemKind::Issue,
+                    Relation::Created,
+                    StateFilter::Open,
+                    cx,
+                );
+            } else {
+                view.request(RequestMode::Replace, cx);
+            }
+            assert!(view.is_refreshing());
+            assert!(view.promoted.is_none());
+        });
+        let _ = release.send(());
+        wait_for_work_list_page(&issues, window, 1);
         assert!(
-            requests
-                .iter()
-                .filter(|url| url.contains("/search/issues"))
-                .all(|url| url.contains("assignee%3Atest-user") && url.contains("is%3Aopen"))
+            issues.read_with(window, |view, _| !view.controller.rows.is_empty()
+                && view.controller.query.relation
+                    == if filter {
+                        Relation::Created
+                    } else {
+                        Relation::Assigned
+                    })
         );
     }
 }
@@ -629,7 +898,7 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
             .any(|url| url.contains("author%3A"))
     );
     cx.simulate_click(button.center(), Modifiers::none());
-    wait_for_work_list_page(&view, cx, 1);
+    wait_for_neighbors(&view, cx, 1);
     assert_eq!(
         view.read_with(cx, |view, _| (
             view.controller.query.relation,
@@ -653,9 +922,13 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
         queries,
         [
             "is:pr assignee:test-user is:open",
-            "is:pr author:test-user is:open"
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
         ]
     );
+    assert_eq!(search_pages(&fixture), [1, 1, 2, 3, 4]);
     assert!(cx.debug_bounds("work-item-25000").is_some());
 }
 
@@ -901,6 +1174,8 @@ fn elapsed_clock_stops_for_inactive_hidden_and_released_views(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
+            view.controller.next = None;
+            view.controller.last = None;
             view.set_now(None, cx);
             view.sync_time_task(window, cx);
             assert!(view.time_task.is_some());

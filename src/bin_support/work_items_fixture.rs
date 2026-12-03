@@ -43,6 +43,10 @@ struct FixtureState {
     scene: Scene,
     armed: bool,
     requests: Vec<String>,
+    #[cfg(test)]
+    no_store_second: bool,
+    #[cfg(test)]
+    held_page: Option<(u32, tokio::sync::oneshot::Receiver<()>)>,
 }
 /// Deterministic RFC3339 timestamps for the preview and tests: minutes, an
 /// hour, a day, several days, plus one offset spelling and invalid/empty cases.
@@ -79,6 +83,10 @@ impl FixtureTransport {
                 scene,
                 armed: true,
                 requests: Vec::new(),
+                #[cfg(test)]
+                no_store_second: false,
+                #[cfg(test)]
+                held_page: None,
             }),
         }
     }
@@ -89,6 +97,16 @@ impl FixtureTransport {
         let mut state = self.state.lock().unwrap();
         state.scene = scene;
         state.armed = true;
+    }
+    #[cfg(test)]
+    pub fn mark_second_page_no_store(&self) {
+        self.state.lock().unwrap().no_store_second = true;
+    }
+    #[cfg(test)]
+    pub fn hold_next_page(&self, page: u32) -> tokio::sync::oneshot::Sender<()> {
+        let (release, held) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_page = Some((page, held));
+        release
     }
     pub fn requests(&self) -> Vec<String> {
         self.state.lock().unwrap().requests.clone()
@@ -179,6 +197,13 @@ impl FixtureTransport {
                 "partial-results; organizations=123".into(),
             ));
         }
+        #[cfg(test)]
+        if page == 2 && state.no_store_second {
+            response.headers.extend([
+                ("cache-control".into(), "private".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ]);
+        }
         (response, scene == Scene::Delayed && !created)
     }
 }
@@ -190,6 +215,23 @@ impl Transport for FixtureTransport {
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>> {
         Box::pin(async move {
             let (response, delayed) = self.answer(&request);
+            #[cfg(test)]
+            {
+                let page = reqwest::Url::parse(&request.url).ok().and_then(|url| {
+                    url.query_pairs()
+                        .find(|(name, _)| name == "page")
+                        .and_then(|(_, value)| value.parse().ok())
+                });
+                let wait = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .held_page
+                    .take_if(|(held, _)| Some(*held) == page);
+                if let Some((_, wait)) = wait {
+                    let _ = wait.await;
+                }
+            }
             // Deliberately returns the old response even after cancellation,
             // exercising the data/publication barriers as well as transport.
             if delayed {

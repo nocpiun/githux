@@ -173,7 +173,7 @@ const BACKWARD_ACTIVE_QUERY: IssueListProjection = issue_list_projection!("query
   }
 }");
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum IssueFilter {
     #[default]
     Open,
@@ -239,7 +239,7 @@ pub(crate) fn active_search_query(repository: &RepositoryIdentity) -> String {
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IssueCursor {
     repository: RepositoryIdentity,
     filter: IssueFilter,
@@ -339,6 +339,13 @@ pub(crate) struct IssuePage {
     pub partial: bool,
     pub total_count: Option<u64>,
     pub counts: IssueFilterCounts,
+    pub(crate) reusable: bool,
+}
+
+impl IssuePage {
+    pub(crate) fn matches_count(&self, expected: Option<u64>) -> bool {
+        expected.is_none_or(|count| self.total_count == Some(count))
+    }
 }
 
 #[derive(Deserialize)]
@@ -557,8 +564,11 @@ fn map_graphql_error(errors: &[crate::domain::profile::ProfileGraphqlError]) -> 
         })
         .unwrap_or(first);
     match &error.kind {
-        GraphqlErrorKind::Unauthorized => GitHubError::Unauthorized.into(),
-        GraphqlErrorKind::Forbidden => GitHubError::Forbidden.into(),
+        // A GraphQL field refusal concerns this list. HTTP 401 is classified before
+        // GraphQL errors reach this adapter.
+        GraphqlErrorKind::Unauthorized | GraphqlErrorKind::Forbidden => {
+            GitHubError::Forbidden.into()
+        }
         GraphqlErrorKind::NotFound => GitHubError::NotFound.into(),
         GraphqlErrorKind::SsoRequired { authorization_url } => GitHubError::SsoRequired {
             authorization_url: authorization_url.clone(),
@@ -953,6 +963,7 @@ fn build_page(
         partial: false,
         total_count: Some(total),
         counts,
+        reusable: true,
     })
 }
 

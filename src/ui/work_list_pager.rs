@@ -19,13 +19,39 @@ pub(crate) struct PageHistory {
     ranges: BTreeMap<usize, Range<usize>>,
     buffer_end: usize,
     current: usize,
+    transient: Option<usize>,
+    expired: BTreeSet<usize>,
 }
 
 impl PageHistory {
     pub(crate) fn insert(&mut self, page: usize, end: usize) {
         self.ranges.insert(page, self.buffer_end..end);
         self.buffer_end = end;
+        self.expired.remove(&page);
         self.current = page;
+    }
+
+    pub(crate) fn insert_transient(&mut self, page: usize, end: usize) {
+        self.insert(page, end);
+        self.transient = Some(page);
+    }
+
+    /// Discard the active-only rows while keeping the page number available for navigation.
+    pub(crate) fn expire_transient<T>(&mut self, rows: &mut Vec<T>) -> bool {
+        let Some(page) = self.transient.take() else {
+            return false;
+        };
+        let range = self.ranges.get_mut(&page).unwrap();
+        debug_assert_eq!(range.end, rows.len());
+        rows.truncate(range.start);
+        range.end = range.start;
+        self.buffer_end = range.start;
+        self.expired.insert(page);
+        true
+    }
+
+    pub(crate) fn is_expired(&self, page: usize) -> bool {
+        self.expired.contains(&page)
     }
 
     pub(crate) fn current(&self) -> usize {
@@ -35,7 +61,7 @@ impl PageHistory {
         self.ranges.len()
     }
     pub(crate) fn contains(&self, page: usize) -> bool {
-        self.ranges.contains_key(&page)
+        self.ranges.contains_key(&page) && !self.is_expired(page)
     }
     pub(crate) fn range(&self) -> Range<usize> {
         self.ranges.get(&self.current).cloned().unwrap_or(0..0)

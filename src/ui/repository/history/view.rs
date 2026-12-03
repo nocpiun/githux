@@ -1699,6 +1699,7 @@ impl RepositoryPage {
             self.history.pending = None;
             self.history.error = None;
             self.history.cancel_interactions();
+            self.plan_numbered_prefetch();
         }
         cx.notify();
     }

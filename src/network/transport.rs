@@ -161,6 +161,21 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
+    pub(crate) fn prohibits_storage(&self) -> bool {
+        self.headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+            .flat_map(|(_, value)| value.split(','))
+            .any(|directive| {
+                directive
+                    .split('=')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("no-store")
+            })
+    }
+
     pub fn rate_limit(&self) -> RateLimitHeaders {
         RateLimitHeaders {
             limit: self

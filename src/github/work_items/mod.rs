@@ -4,7 +4,7 @@ use crate::domain::error::GitHubError;
 use crate::domain::work_item::*;
 use crate::github::{
     client::GitHubClient,
-    error::{classify_status, classify_transport},
+    error::classify_transport,
     headers::{parse_link_next, parse_link_relation, parse_sso_header},
 };
 use crate::network::cancel::CancellationToken;
@@ -107,6 +107,7 @@ fn linked_page(
         .ok_or(PartialReason::InvalidPagination)
 }
 
+#[cfg(test)]
 pub async fn fetch_page(
     client: &GitHubClient,
     pat: &Pat,
@@ -115,6 +116,19 @@ pub async fn fetch_page(
     limits: &WorkItemLimits,
     cancel: CancellationToken,
 ) -> Result<WorkItemPage, WorkItemError> {
+    fetch_page_with_rate_limit(client, pat, query, cursor, limits, cancel)
+        .await
+        .map(|(page, _)| page)
+}
+
+pub(crate) async fn fetch_page_with_rate_limit(
+    client: &GitHubClient,
+    pat: &Pat,
+    query: &WorkItemQuery,
+    cursor: Option<&WorkItemCursor>,
+    limits: &WorkItemLimits,
+    cancel: CancellationToken,
+) -> Result<(WorkItemPage, crate::network::transport::RateLimitHeaders), WorkItemError> {
     if !(1..=100).contains(&limits.per_page) || limits.response_bytes == 0 {
         return Err(WorkItemError::InvalidInput {
             field: "search limits",
@@ -171,7 +185,7 @@ pub async fn fetch_page(
         }
         .into());
     }
-    if let Some(error) = classify_status(&response) {
+    if let Some(error) = super::search::response_error(&response) {
         return Err(error.into());
     }
     if response.status != 200 {
@@ -354,19 +368,23 @@ pub async fn fetch_page(
             });
         }
     }
-    Ok(WorkItemPage {
-        query: query.clone(),
-        page,
-        items,
-        total_count: raw.total_count,
-        next,
-        last: last.filter(|_| {
-            partial
-                .iter()
-                .all(|reason| *reason == PartialReason::ResultLimit)
-        }),
-        partial,
-    })
+    Ok((
+        WorkItemPage {
+            query: query.clone(),
+            page,
+            items,
+            total_count: raw.total_count,
+            next,
+            last: last.filter(|_| {
+                partial
+                    .iter()
+                    .all(|reason| *reason == PartialReason::ResultLimit)
+            }),
+            partial,
+            reusable: !response.prohibits_storage(),
+        },
+        response.rate_limit(),
+    ))
 }
 
 #[cfg(test)]

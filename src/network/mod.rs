@@ -27,6 +27,7 @@
 
 pub mod cancel;
 pub mod executor;
+pub(crate) mod page_prefetch;
 pub mod reader_images;
 #[cfg(test)]
 pub mod test_server;
