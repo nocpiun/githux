@@ -121,6 +121,8 @@ pub struct IssueDetailView {
     comment_readers: HashMap<crate::domain::issue_detail::TimelineKey, CachedReader>,
 
     status_menu_open: bool,
+    status_trigger_focus: FocusHandle,
+    status_menu_focus: FocusHandle,
     duplicate_prompt: Option<DuplicatePrompt>,
 
     focus: FocusHandle,
@@ -135,6 +137,7 @@ pub struct IssueDetailView {
 
     _activation: Subscription,
     _visibility: Subscription,
+    _status_menu_keys: Subscription,
 }
 
 impl IssueDetailView {
@@ -159,6 +162,31 @@ impl IssueDetailView {
             }
             cx.notify();
         });
+        let weak = cx.weak_entity();
+        let status_menu_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key == "escape"
+                && event.keystroke.modifiers == gpui::Modifiers::none()
+            {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.status_menu_open && view.focus.contains_focused(window, cx) {
+                        let composing_duplicate =
+                            view.duplicate_prompt.as_ref().is_some_and(|prompt| {
+                                prompt.input.read(cx).focus_handle(cx).is_focused(window)
+                                    && prompt.input.update(cx, |input, cx| {
+                                        gpui::EntityInputHandler::marked_text_range(
+                                            input, window, cx,
+                                        )
+                                        .is_some()
+                                    })
+                            });
+                        if !composing_duplicate {
+                            cx.stop_propagation();
+                            view.close_status_menu(window, cx);
+                        }
+                    }
+                });
+            }
+        });
         let mut view = Self {
             controller: Controller::new(session, locator),
             repos,
@@ -172,6 +200,8 @@ impl IssueDetailView {
             body_reader: None,
             comment_readers: HashMap::new(),
             status_menu_open: false,
+            status_trigger_focus: cx.focus_handle().tab_stop(true),
+            status_menu_focus: cx.focus_handle(),
             duplicate_prompt: None,
             focus: cx.focus_handle().tab_stop(true),
             motion: Motion::new(scroll.clone()),
@@ -184,6 +214,7 @@ impl IssueDetailView {
             time_task: None,
             _activation: activation,
             _visibility: visibility,
+            _status_menu_keys: status_menu_keys,
         };
         view.request_issue(true, cx);
         Ok(view)
@@ -580,7 +611,7 @@ impl IssueDetailView {
         true
     }
 
-    pub(super) fn toggle_status_menu(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_status_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.active
             || self.controller.status_mutation_busy
             || !self
@@ -591,24 +622,28 @@ impl IssueDetailView {
         {
             return;
         }
-        self.status_menu_open = !self.status_menu_open;
-        if !self.status_menu_open {
-            self.duplicate_prompt = None;
+        if self.status_menu_open {
+            self.close_status_menu(window, cx);
+        } else {
+            self.status_menu_open = true;
+            cx.notify();
         }
-        cx.notify();
     }
 
-    pub(super) fn close_status_menu(&mut self, cx: &mut Context<Self>) {
-        if self.status_menu_open || self.duplicate_prompt.is_some() {
+    pub(super) fn close_status_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status_menu_open {
+            if self.status_menu_focus.contains_focused(window, cx) {
+                window.focus(&self.status_trigger_focus, cx);
+            }
             self.status_menu_open = false;
             self.duplicate_prompt = None;
             cx.notify();
         }
     }
 
-    pub(super) fn cancel_duplicate_prompt(&mut self, cx: &mut Context<Self>) {
-        if self.duplicate_prompt.is_some() {
-            self.duplicate_prompt = None;
+    pub(super) fn cancel_duplicate_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.duplicate_prompt.take().is_some() {
+            window.focus(&self.status_trigger_focus, cx);
             cx.notify();
         }
     }
@@ -632,7 +667,7 @@ impl IssueDetailView {
             return;
         };
         if status.matches_current(issue.status.as_ref()) {
-            self.close_status_menu(cx);
+            self.close_status_menu(window, cx);
             return;
         }
         if !self
@@ -648,17 +683,19 @@ impl IssueDetailView {
                 cx.new(|cx| TextInput::new(window, cx).placeholder("#123 or owner/repo#123"));
             let focus = input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
-            let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Changed => {
-                    if let Some(prompt) = &mut this.duplicate_prompt {
-                        prompt.error = None;
+            let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Changed => {
+                        if let Some(prompt) = &mut this.duplicate_prompt {
+                            prompt.error = None;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    InputEvent::Submit => {
+                        this.submit_duplicate_prompt(window, cx);
+                    }
+                    _ => {}
                 }
-                InputEvent::Submit => {
-                    this.submit_duplicate_prompt(cx);
-                }
-                _ => {}
             });
             self.duplicate_prompt = Some(DuplicatePrompt {
                 status,
@@ -670,10 +707,10 @@ impl IssueDetailView {
             cx.notify();
             return;
         }
-        self.submit_status_mutation(status, None, cx);
+        self.submit_status_mutation(status, None, window, cx);
     }
 
-    pub(super) fn submit_duplicate_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_duplicate_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.duplicate_prompt.as_mut() else {
             return;
         };
@@ -681,7 +718,7 @@ impl IssueDetailView {
         match parse_duplicate_target(&raw, &self.controller.locator) {
             Ok(target) => {
                 let status = prompt.status.clone();
-                self.submit_status_mutation(status, Some(target), cx);
+                self.submit_status_mutation(status, Some(target), window, cx);
             }
             Err(error) => {
                 prompt.error = Some(error.to_string());
@@ -694,6 +731,7 @@ impl IssueDetailView {
         &mut self,
         status: PlanningStatus,
         duplicate_target: Option<IssueLocator>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self
@@ -701,8 +739,7 @@ impl IssueDetailView {
             .begin_status_mutation(&status, duplicate_target)
         {
             Ok(request) => {
-                self.status_menu_open = false;
-                self.duplicate_prompt = None;
+                self.close_status_menu(window, cx);
                 let online = request.clone();
                 let inbox = self.inbox.clone();
                 let spawned = self.executor.handle().spawn(async move {
