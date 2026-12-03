@@ -1779,7 +1779,7 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     use crate::domain::repository::RepositoryIdentity;
     use crate::github::RepositoryExtrasLimits;
 
-    let fixture = CachedFixture::new(Scene::Normal);
+    let fixture = CachedFixture::new(Scene::OverviewLong);
     fixture.login(1);
     seed_legacy_release_snapshots(&fixture);
     let exact_release = |mode| {
@@ -1813,14 +1813,33 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     ));
     *fixture.transport.failed_path.lock().unwrap() = Some("/repositories/42/releases?".into());
     let (_, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
-    page.update(cx, |page, cx| {
-        page.select_tab(crate::ui::repository::RepositoryTab::Releases, cx);
-        page.activate(cx);
-    });
+    page.update(cx, |page, cx| page.activate(cx));
     settle(&page, cx, |page| {
         page.details().is_some() && !page.is_refreshing()
     });
+    *fixture.transport.held_path.lock().unwrap() = Some("/repos/octo/ledger/releases?".into());
+    page.update(cx, |page, cx| {
+        page.select_tab(crate::ui::repository::RepositoryTab::Releases, cx);
+    });
+    settle(&page, cx, |_| {
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    });
+    // The preview is queued before the held online request starts. Drain it
+    // after observing the hold, even if the worker arrived between frames.
+    page.update_in(cx, |page, window, cx| page.drain(window, cx));
+    frames(cx);
+    assert!(cx.debug_bounds("releases-cached").is_some());
     assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("release-latest").is_none());
+    assert!(cx.debug_bounds("release-notes").is_none());
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| !page.is_refreshing());
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("release-featured").is_some());
     assert!(cx.debug_bounds("release-row-602").is_none());
     let first_reads = fixture
         .transport
@@ -1828,8 +1847,18 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
         .iter()
         .filter(|url| url.contains("/repos/octo/ledger/releases?"))
         .count();
-    let load_more = cx.debug_bounds("releases-load-more").unwrap();
-    cx.simulate_click(load_more.center(), gpui::Modifiers::none());
+    let scroll_to_end = |cx: &mut VisualTestContext| {
+        let position = cx.debug_bounds("release-list-viewport").unwrap().center();
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::none());
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
+            source: gpui::ScrollSource::Touch,
+            ..Default::default()
+        });
+        frames(cx);
+    };
+    scroll_to_end(cx);
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("releases-continuation-error").is_some());
     assert!(cx.debug_bounds("release-row-501").is_some());
@@ -1856,15 +1885,24 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     });
     assert!(cx.debug_bounds("releases-cached").is_some());
     assert!(cx.debug_bounds("release-latest").is_none());
-    let load_cached = cx.debug_bounds("releases-load-more").unwrap();
-    cx.simulate_click(load_cached.center(), gpui::Modifiers::none());
+    scroll_to_end(cx);
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("release-row-602").is_some());
+    let position = cx.debug_bounds("release-list-viewport").unwrap().center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(10_000.0))),
+        source: gpui::ScrollSource::Touch,
+        ..Default::default()
+    });
+    frames(cx);
     let latest = cx.debug_bounds("release-row-501").unwrap();
     cx.simulate_click(latest.center(), gpui::Modifiers::none());
     frames(cx);
     assert!(cx.debug_bounds("release-detail-cached").is_some());
     assert!(cx.debug_bounds("release-notes").is_some());
+    assert!(cx.debug_bounds("release-asset-803").is_some());
+    assert!(cx.debug_bounds("release-asset-meta-803").is_none());
 
     fixture.transport.set_offline(false);
     *fixture.transport.failed_path.lock().unwrap() = Some("/releases?".into());

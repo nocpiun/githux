@@ -34,7 +34,7 @@ Search 最多可访问 1,000 个位置，默认最后一页至多返回 10 个�
 
 ## 共享工作条目组件
 
-Home Involved、全局 Issues/PR 和仓库 Issues/PR 使用 `src/ui/work_item_row.rs` 的 56px 行。两行文本沿用显式行高、8px 水平内边距和 3px 行距。首行显示与详情共用的状态图标、标题和至多三个 GitHub 色标签，超过上限显示 `+N`。列表和详情使用同一个 `work_item_visuals::render_label_chip`，共享字形、主题配色、描边、圆角、高度和 6 logical px 的水平内边距（`px(px(6.0))`，不随 rem 抖动）。列表在首行分配的宽度内截断长标签，详情允许多枚标签换行。颜色缺失或无效时使用主题的中性色。元数据从 `#number` 开始，仓库、状态、实际作者、普通评论数和相对时间紧邻排布。已知 0 条评论会显示 0，未知数值省略。已合并 PR 优先显示有效的相对合并时间，否则使用有效的更新时间，精确时间位于 tooltip。草稿、完成、未计划、重复、关闭及合并使用各自的状态语义。
+Home Involved、全局 Issues/PR 和仓库 Issues/PR 使用 `src/ui/work_item_row.rs` 的 56px 行。两行文本沿用显式行高、8px 水平内边距和 3px 行距。首行显示与详情共用的状态图标、标题和至多三个 GitHub 色标签，超过上限显示 `+N`。列表和详情使用同一个 `work_item_visuals::render_label_chip`，共享字形、主题配色、描边、圆角、高度和 6 logical px 的水平内边距（`px(px(6.0))`，不随 rem 抖动）。列表在首行分配的宽度内截断长标签，详情允许多枚标签换行。颜色缺失或无效时使用主题的中性色。元数据从 `#number` 开始，仓库、状态、实际作者、普通评论数和相对时间紧邻排布。状态文字按列表选择：Home Involved、全局 Issues/PR 与仓库 Issues 在元数据里保留状态文字或类型 chip；仓库 Pull requests 只由行首彩色 glyph 和其无障碍名称表达 Open/Closed/Merged/Draft，元数据不重复状态文字，也不留空槽或额外 gap。已知 0 条评论会显示 0，未知数值省略。已合并 PR 优先显示有效的相对合并时间，否则使用有效的更新时间，精确时间位于 tooltip。草稿、完成、未计划、重复、关闭及合并使用各自的状态语义。
 
 支持详情的行从整行响应 pointer，包括标题、图标、编号和其余留白。聚焦标题或列表所选行时，Enter 打开同一详情。仓库和作者链接仅占显示文字宽度，点击或聚焦后 Enter 只打开各自目标。Home 的 owner/name 保留两个链接，斜杠两侧无额外布局 gap。列表持有筛选、选择、滚动和 typed navigation。
 

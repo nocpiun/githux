@@ -413,7 +413,9 @@ fn pull_row(
                 owner: None,
                 updated: None,
             },
-            state_metadata: work_item_row::StateMetadata::Label,
+            // The colored pull-request glyph already carries Open/Closed/Merged/Draft, so the
+            // metadata line must not repeat that word or reserve a slot for it.
+            state_metadata: work_item_row::StateMetadata::Omitted,
             status: status.clone(),
             metadata: &item.metadata,
             on_author: page.work_item_author_action(&item.metadata, cx),

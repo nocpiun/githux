@@ -1330,6 +1330,141 @@ fn overview_tab_band_covers_the_measured_tab_box(cx: &mut TestAppContext) {
     );
 }
 
+/// The Profile strip is the shared in-page `content_tabs` control, not a local imitation: a pointer
+/// hover changes only the label, keyboard focus fills the tab's own box, and the shared accent band
+/// moves/resizes between the two tabs without changing either tab's measured box.
+#[gpui::test]
+fn profile_tabs_share_hover_focus_and_the_animated_band(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    publish_ready(&view, cx);
+    cx.simulate_resize(gpui::size(px(900.0), px(700.0)));
+    frames(cx);
+    let overview = cx
+        .debug_bounds("profile-overview-tab")
+        .expect("the overview tab is measured");
+    let repositories = cx
+        .debug_bounds("profile-owned-tab")
+        .expect("the repositories tab is measured");
+    let hover_color = cx.update(|_, cx| {
+        use ely_core::theme::ActiveTheme;
+        cx.theme().colors.hover
+    });
+    let scale = cx.update(|window, _| window.scale_factor());
+
+    // Pointer hover is the shared text hover. The old Profile-only wash painted a background quad
+    // on the tab box; the shared strip must not.
+    cx.simulate_mouse_move(repositories.center(), None, gpui::Modifiers::none());
+    frames(cx);
+    let target = repositories.scale(scale);
+    let hover_washes = cx.update(|window, _| {
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.bounds == target && quad.background.as_solid() == Some(hover_color))
+            .count()
+    });
+    assert_eq!(
+        hover_washes, 0,
+        "pointer hover must not paint a Profile-only background wash"
+    );
+
+    // Keyboard navigation reaches the same strip and paints its focus fill on the tab's own box.
+    view.update(cx, |view, _| view.pin_clock(1_000_000));
+    frames(cx);
+    let band = view
+        .read_with(cx, |view, _| view.overview_underline_rect())
+        .expect("the strip paints its band");
+    assert_eq!(
+        (band.left(), band.size.width),
+        (overview.left(), overview.size.width)
+    );
+    view.update_in(cx, |view, window, cx| {
+        window.focus(&view.owned_repositories.tab_focus[0], cx);
+    });
+    cx.simulate_keystrokes("right");
+    frames(cx);
+    assert!(
+        view.read_with(cx, |view, _| view.showing_owned_repositories()),
+        "Right moves the keyboard selection to Repositories"
+    );
+    let moved_overview = cx
+        .debug_bounds("profile-overview-tab")
+        .expect("the overview tab stays measured");
+    let moved_repositories = cx
+        .debug_bounds("profile-owned-tab")
+        .expect("the repositories tab stays measured");
+    // The shared active-weight sizer keeps both boxes identical when the selection changes.
+    assert!((moved_overview.size.width - overview.size.width).abs() <= px(0.01));
+    assert!((moved_repositories.size.width - repositories.size.width).abs() <= px(0.01));
+    let focus_fills = cx.update(|window, _| {
+        let focused = moved_repositories.scale(scale);
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.bounds == focused && quad.background.as_solid() == Some(hover_color)
+            })
+            .count()
+    });
+    assert!(
+        focus_fills >= 1,
+        "keyboard focus fills the tab's own box, not a row-wide ring"
+    );
+    // The band leaves from the tab it was under; the pinned clock steps the same shared move.
+    let start = view
+        .read_with(cx, |view, _| view.overview_underline_rect())
+        .expect("band");
+    assert_eq!(
+        (start.left(), start.size.width),
+        (moved_overview.left(), moved_overview.size.width),
+        "the band starts on the tab it belonged to, not on the new one"
+    );
+    view.update(cx, |view, _| {
+        view.pin_clock(1_000_000 + crate::ui::tab_underline::TAB_UNDERLINE_DURATION_MS / 2)
+    });
+    frames(cx);
+    let midway = view
+        .read_with(cx, |view, _| view.overview_underline_rect())
+        .expect("band");
+    assert!(
+        midway.left() > moved_overview.left() && midway.left() < moved_repositories.left(),
+        "the band interpolates left between the two tabs"
+    );
+    assert!(
+        view.read_with(cx, |view, _| view.overview_underline_is_animating(
+            1_000_000 + crate::ui::tab_underline::TAB_UNDERLINE_DURATION_MS / 2
+        )),
+        "a moving band asks for the next frame"
+    );
+    view.update(cx, |view, _| {
+        view.pin_clock(1_000_000 + crate::ui::tab_underline::TAB_UNDERLINE_DURATION_MS)
+    });
+    frames(cx);
+    let landed = view
+        .read_with(cx, |view, _| view.overview_underline_rect())
+        .expect("band");
+    assert_eq!(landed.left(), moved_repositories.left());
+    assert_eq!(landed.size.width, moved_repositories.size.width);
+    assert_eq!(landed.bottom(), moved_repositories.bottom());
+    assert!(
+        !view.read_with(cx, |view, _| view.overview_underline_is_animating(
+            1_000_000 + crate::ui::tab_underline::TAB_UNDERLINE_DURATION_MS
+        ))
+    );
+    let accent = cx.update(|_, cx| {
+        use ely_core::theme::ActiveTheme;
+        cx.theme().colors.accent
+    });
+    cx.update(|window, _| {
+        let painted = window
+            .painted_quads()
+            .into_iter()
+            .find(|quad| quad.bounds == landed.scale(scale) && !quad.background.is_transparent())
+            .expect("the shared band submits a background quad");
+        assert_eq!(painted.background.as_solid(), Some(accent));
+    });
+}
+
 #[gpui::test]
 fn in_place_refresh_preserves_repository_selection_day_selection_and_heatmap_scroll(
     cx: &mut TestAppContext,

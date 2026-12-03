@@ -260,3 +260,17 @@
 - **原因**　原约定要求 PR 标题用英文，也要求保留 GitHub 默认合并消息，但漏了类型前缀。提交与 PR 都使用普通英文句子时，`main` 上的 squash 提交也会缺少类型。
 - **证据**　#171 的唯一提交与 PR 都以 `Keep task temporary files` 开头，合入后 `cf6f4bf` 仍缺少 `docs:` 前缀。[PR #171](https://github.com/nocpiun/githux/pull/171) · [核对记录](docs/devlog/2026-12-02-conventional-commits.md)
 - **范围**　所有新写的任务提交及 PR 标题，包括文档、草稿 PR 和审查后的修复提交。
+
+## L035：同类通用控件只能有一份呈现，修复要核查全部调用点
+
+- **规则** 相同语义的通用控件（这里指页内横向下划线 Tab）必须复用同一共享实现或同一组明确列出的通用样式参数；改动其中一个页面的控件时，先列出并核对所有调用点。只统一被反馈的那一处会把“同一种控件长得不一样”继续留给下一条路径。判定是否同类要按语义，不按外形近似：工作区文档标签、分段筛选器属于不同控件，不因为都有横向排列或下划线就被并进来。
+- **原因** 仓库内容 Tabs 与 Pull request Conversation / Files changed 已迁到 `src/ui/content_tabs.rs`，本页窄态 Settings 也共用同一组主题参数和 `src/ui/tab_underline.rs`，但 Profile Overview / Repositories 仍保留自己的固定 112px/130px 宽度、居中文字、`SEMIBOLD` 和只属于 Profile 的 hover 背景。负责人用对照图指出同一页内 Tab 的 hover 行为不一致；问题不是某一条样式写错，而是第二份实现没有随共享控件一起迁移。
+- **证据** 2026-12-02 `reading-component-consistency` 把 Profile 条改为 `content_tabs::render`，删除本地固定宽度、居中与 hover 背景；随后把窄态 Settings 逐项重复的 padding/图标/hover/focus 定义也收敛到同一 `content_tabs::draw_tab`，只保留它自己的横滚、键盘 reveal 与 `shrinkable: false`。回归 `profile_tabs_share_hover_focus_and_the_animated_band` 断言 pointer hover 不在 tab 盒上画背景、键盘 focus 填充 tab 自身盒、共享 accent band 移动/变宽；`narrow_tabs_scroll_without_content_overflow_and_keyboard_reveals_last` 加入窄态 hover 无底色断言，并继续验证 End 键揭示最末项。仓库/PR/窄态 Settings 的既有几何与键盘用例保留为同一控件的其他调用点证据。见[开发日志](docs/devlog/2026-12-02-reading-component-consistency.md)与[Settings 共享下划线](docs/settings.md#共享的活动-tab-下划线)。
+- **范围** 页内内容 Tab、设置分类 Tab 等“同一语义、多个入口”的通用控件，以及后续新增同类页面。视觉修复的完成标准包含调用点清单和至少一个能区分旧实现的回归；不要求把语义不同的控件强并为同一个组件。
+
+## L036：长列表按阅读方式选用触底续读或页码
+
+- **规则** 连续阅读活动、评论或通知时，滚到列表末尾自动追加。需要定位、跳转或返回某页时，保留上一页、下一页和页码。普通续页不使用 `Load more` 按钮。续页失败应保留已有内容，重试同一页或游标。
+- **原因** 用户在时间线上关心下一条内容，在可定位的结果列表中关心当前页和返回位置。两种任务需要不同的导航。
+- **证据** 仓库与全局 Issue/PR 列表使用 `src/ui/work_list_pager.rs`，Files changed 保留页码。Issue/PR 活动、Profile 仓库、通知、远端搜索、提交历史与 Releases 滚到末尾续读。Release 的 Show all assets 在本地展开已获取的附件。[Windows 复查路径](docs/devlog/2026-12-02-reading-ui-follow-up.md)
+- **范围** 设计和审查长列表时，按正常入口核对分页、焦点、已有内容和错误重试。

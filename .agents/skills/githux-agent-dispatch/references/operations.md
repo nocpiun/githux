@@ -96,7 +96,7 @@ node .agents/skills/githux-agent-dispatch/scripts/dispatch.mjs status --worktree
 
 ## 启动与恢复时的执行检查点
 
-每次 start/resume 的 KERO-TOKEN.md 除项目 ID 外，还附带最小复现、保留行为、无新证据时退出空转、复用/合并验证及统一收尾的简短约束，详见[共享工作流](../../../../docs/agent-workflow.md#先验证问题再扩大检查)。恢复时新建该上下文文件，不覆盖原 TASK、follow-up 或历史上下文；原验收与裁决记录继续有效。它不是运行期工具循环监控器，也不会因耗时自动换模型或终止子进程。
+每次 start/resume 的 KERO-TOKEN.md 除项目 ID 外，还附带最小复现、保留行为、无新证据时退出空转、复用/合并验证及统一收尾的简短约束，详见[共享工作流](../../../../docs/agent-workflow.md#先验证问题再扩大检查)。同一上下文传递 Proval 自动审查与只读等待规则，给出随实际运行的 dispatch 打包的 review skill 和等待器绝对路径。恢复时新建该上下文文件，不覆盖原 TASK、follow-up 或历史上下文；原验收与裁决记录继续有效。它不是运行期工具循环监控器，也不会因耗时自动换模型或终止子进程。
 
 ## 执行过程中的辅助会话
 

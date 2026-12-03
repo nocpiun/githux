@@ -3,7 +3,7 @@ use crate::app::accounts::runtime::open_accounts_with_cache;
 use crate::auth::token::Pat;
 use crate::network::cancel::CancellationToken;
 use crate::storage::cache::{CacheConfig, CacheStore};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
 const ONLINE: u8 = 0;
@@ -23,6 +23,7 @@ fn no_store_failure() -> HttpResponse {
 struct ConversationTransport {
     base: PageTransport,
     mode: AtomicU8,
+    page_four_attempts: AtomicUsize,
     release_body: Semaphore,
 }
 
@@ -31,6 +32,7 @@ impl ConversationTransport {
         Self {
             base: PageTransport::default(),
             mode: AtomicU8::new(ONLINE),
+            page_four_attempts: AtomicUsize::new(0),
             release_body: Semaphore::new(0),
         }
     }
@@ -135,6 +137,10 @@ impl Transport for ConversationTransport {
                 ));
             }
             if request.url.contains("/repos/alice/demo/issues/5/timeline") {
+                if request.url.ends_with("&page=4") {
+                    self.page_four_attempts.fetch_add(1, Ordering::Relaxed);
+                    return Ok(json(503, serde_json::json!({})));
+                }
                 if mode == OFFLINE {
                     return Err(offline());
                 }
@@ -412,33 +418,17 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         let (shell, cx) = mount(cx, original.clone());
         wait_for_bounds(cx, "pr-comment-501");
         assert_eq!(body(&shell, cx).as_deref(), Some("Original PR body"));
-        wait_for_bounds(cx, "pr-comments-load-more");
-        let more = cx.debug_bounds("pr-comments-load-more").unwrap();
-        cx.simulate_click(
-            gpui::point(more.left() + gpui::px(35.), more.center().y),
-            gpui::Modifiers::none(),
-        );
+        scroll_detail(cx, "pr-conversation-viewport", -10_000.0);
         wait_for_bounds(cx, "pr-comment-502");
         assert!(
             cx.debug_bounds("pr-event-merged-merged:37894137939")
                 .is_some()
         );
-        let conversation = shell
-            .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
-            .unwrap();
-        conversation.update(cx, |view, cx| {
-            view.set_scroll_offset(gpui::point(gpui::px(0.), -view.max_scroll_offset().y));
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let more = cx.debug_bounds("pr-comments-load-more").unwrap();
-        cx.simulate_click(
-            gpui::point(more.left() + gpui::px(35.), more.center().y),
-            gpui::Modifiers::none(),
-        );
+        scroll_detail(cx, "pr-conversation-viewport", -10_000.0);
         wait_for_bounds(cx, "pr-event-head_ref_deleted-head_ref_deleted:37894195664");
         assert_pr_timeline_order(cx);
     }
+    let online_page_four_attempts = harness.transport.page_four_attempts.load(Ordering::Relaxed);
     harness.clock.block_on(original.accounts.close()).unwrap();
     harness.transport.mode.store(OFFLINE, Ordering::Release);
     let other_account = harness.service();
@@ -475,7 +465,7 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         assert!(cx.debug_bounds("pr-comment-501").is_some());
         assert!(cx.debug_bounds("pr-comments-partial").is_some());
         assert!(cx.debug_bounds("pr-comments-empty").is_none());
-        assert!(cx.debug_bounds("pr-comments-load-more").is_none());
+        scroll_detail(cx, "pr-conversation-viewport", -10_000.0);
         assert!(
             cx.debug_bounds("compact-failed-Cached · Pull request refresh failed")
                 .is_none()
@@ -486,6 +476,11 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         wait_for_bounds(cx, "compact-failed-Cached · Pull request refresh failed");
         wait_for_bounds(cx, "pr-comments-retry");
         assert!(cx.debug_bounds("pr-comment-502").is_some());
+        assert_eq!(
+            harness.transport.page_four_attempts.load(Ordering::Relaxed),
+            online_page_four_attempts,
+            "the offline replay must never request its unread continuation",
+        );
         harness.transport.mode.store(UPDATED, Ordering::Release);
         click(cx, "compact-failed-Cached · Pull request refresh failed");
         cx.run_until_parked();

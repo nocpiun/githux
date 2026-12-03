@@ -6,6 +6,22 @@
 
 pub mod images;
 
+/// Format bytes using powers of 1024 and the compact labels used by GitHub.
+pub(crate) fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut unit = 1024_u128;
+    for label in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
+        if tenths < 10_240 || label == "EB" {
+            return format!("{}.{:1} {label}", tenths / 10, tenths % 10);
+        }
+        unit *= 1024;
+    }
+    unreachable!("u64 byte counts fit in EB")
+}
+
 use crate::domain::blob::{BlobBody, BlobIdentity, BlobRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

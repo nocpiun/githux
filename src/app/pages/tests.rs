@@ -63,8 +63,10 @@ struct PageTransport {
     writes: Mutex<Vec<String>>,
     starred: Mutex<bool>,
     long_pr_body: bool,
+    issue_append_release: Option<tokio::sync::Semaphore>,
     empty_home: std::sync::atomic::AtomicBool,
     pr_comments_status: std::sync::atomic::AtomicU16,
+    pr_append_status: std::sync::atomic::AtomicU16,
     avatar_pressure: bool,
 }
 
@@ -111,7 +113,7 @@ impl Transport for PageTransport {
     fn execute<'a>(
         &'a self,
         request: HttpRequest,
-        _cancel: crate::network::cancel::CancellationToken,
+        cancel: crate::network::cancel::CancellationToken,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>,
     > {
@@ -289,22 +291,28 @@ impl Transport for PageTransport {
                 return Ok(json(200, serde_json::json!([])));
             }
             if url.contains("/repos/alice/demo/issues/5/timeline") {
-                let status = self
-                    .pr_comments_status
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let second = url.contains("&page=2");
+                let status = if second {
+                    &self.pr_append_status
+                } else {
+                    &self.pr_comments_status
+                }
+                .load(std::sync::atomic::Ordering::Relaxed);
                 if status != 0 {
                     return Ok(json(status, serde_json::json!({})));
                 }
-                let second = url.contains("&page=2");
-                let mut page = json(
-                    200,
-                    serde_json::json!([{
-                        "event": "commented",
-                        "id": if second { 502 } else { 501 }, "user": {"id": 2, "login": "bob"},
-                        "body": if second { "Second comment **page**" } else { "First comment **page**\n\n![Index diagram](index.svg)" },
-                        "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
-                    }]),
-                );
+                let mut activity = serde_json::json!([{
+                    "event": "commented",
+                    "id": if second { 502 } else { 501 }, "user": {"id": 2, "login": "bob"},
+                    "body": if second { "Second comment **page**" } else { "First comment **page**\n\n![Index diagram](index.svg)" },
+                    "created_at": "2026-10-28T11:00:00Z", "updated_at": "2026-10-28T11:00:00Z"
+                }]);
+                if !second && self.long_pr_body {
+                    activity.as_array_mut().unwrap().extend((510..537).map(|id| {
+                        serde_json::json!({"event":"labeled","id":id,"actor":{"login":"alice"},"label":{"name":"bug"}})
+                    }));
+                }
+                let mut page = json(200, activity);
                 if !second {
                     page.headers.push(("link".into(), "<https://api.github.com/repos/alice/demo/issues/5/timeline?per_page=30&page=2>; rel=\"next\"".into()));
                 }
@@ -412,16 +420,7 @@ impl Transport for PageTransport {
                     })
                     .unwrap_or(1);
                 if page == 1 {
-                    return Ok(HttpResponse {
-                        status: 200,
-                        headers: vec![
-                            ("content-type".into(), "application/json".into()),
-                            (
-                                "link".into(),
-                                r#"<https://api.github.com/repos/alice/demo/issues/21/timeline?per_page=30&page=2>; rel="next""#.into(),
-                            ),
-                        ],
-                        body: serde_json::json!([
+                    let mut activity = serde_json::json!([
                             {"event":"labeled","id":311,"actor":{"login":"alice"},"label":{"name":"bug"},"created_at":"2026-10-28T11:00:00Z"},
                             {
                                 "event": "commented",
@@ -434,9 +433,24 @@ impl Transport for PageTransport {
                                 "author_association": "CONTRIBUTOR"
                             },
                             {"event":"cross-referenced","created_at":"2026-10-28T11:00:00Z","source":{"type":"issue","issue":{"id":99,"title":"Same-time reference"}}}
-                        ])
-                        .to_string(),
-                    });
+                    ]);
+                    if self.issue_append_release.is_some() {
+                        activity.as_array_mut().unwrap().extend((320..342).map(|id| {
+                            serde_json::json!({"event":"labeled","id":id,"actor":{"login":"alice"},"label":{"name":"bug"}})
+                        }));
+                    }
+                    let mut response = json(200, activity);
+                    response.headers.push((
+                        "link".into(),
+                        r#"<https://api.github.com/repos/alice/demo/issues/21/timeline?per_page=30&page=2>; rel="next""#.into(),
+                    ));
+                    return Ok(response);
+                }
+                if let Some(release) = &self.issue_append_release {
+                    tokio::select! {
+                        permit = release.acquire() => permit.unwrap().forget(),
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    }
                 }
                 return Ok(json(
                     200,
@@ -1942,7 +1956,14 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
         });
         cx.run_until_parked();
     }
-    assert_eq!(transport.seen("/repos/alice/demo/issues/5/timeline"), 1);
+    assert_eq!(
+        transport.seen("/repos/alice/demo/issues/5/timeline?per_page=30&page=1"),
+        1
+    );
+    assert_eq!(
+        transport.seen("/repos/alice/demo/issues/5/timeline?per_page=30&page=2"),
+        0
+    );
     cx.update_window_entity(&shell, |shell, window, cx| {
         shell.activate_tab_for_test(first_tab.unwrap(), window, cx);
     });
@@ -1957,15 +1978,44 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
         cx.opened_url().as_deref(),
         Some("https://github.com/alice/demo/blob/HEAD/docs/design.md#decisions")
     );
-    wait_for_bounds(cx, "pr-comments-load-more");
-    let more = cx.debug_bounds("pr-comments-load-more").unwrap();
-    cx.simulate_click(
-        gpui::point(more.left() + gpui::px(35.0), more.center().y),
-        gpui::Modifiers::none(),
+    // Clicking the description focuses its Markdown. Scrolling keys still reach the viewport.
+    let conversation = shell
+        .read_with(cx, |shell, cx| shell.pull_request_conversation_for_test(cx))
+        .unwrap();
+    let paragraph = cx.debug_bounds("markdown-paragraph-1").unwrap();
+    cx.simulate_click(paragraph.center(), gpui::Modifiers::none());
+    cx.update(|window, cx| {
+        let viewport_focus = gpui::Focusable::focus_handle(conversation.read(cx), cx);
+        assert!(viewport_focus.contains_focused(window, cx));
+        assert!(!viewport_focus.is_focused(window));
+    });
+    cx.simulate_keystrokes("down");
+    assert!(conversation.read_with(cx, |view, _| view.scroll_offset().y) < gpui::px(0.0));
+    transport
+        .pr_append_status
+        .store(503, std::sync::atomic::Ordering::Relaxed);
+    cx.simulate_keystrokes("end");
+    wait_for_bounds(cx, "pr-comments-retry");
+    assert!(cx.debug_bounds("pr-comment-501").is_some());
+    cx.simulate_keystrokes("end end");
+    cx.run_until_parked();
+    assert_eq!(
+        transport.seen("/repos/alice/demo/issues/5/timeline?per_page=30&page=2"),
+        1
     );
+    transport
+        .pr_append_status
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let retry = cx.debug_bounds("pr-comments-retry").unwrap();
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
     wait_for_bounds(cx, "pr-comment-502");
     assert!(cx.debug_bounds("pr-comment-501").is_some());
 
+    // Refresh replaces the timeline through the Shell control, which is independent of scroll.
+    assert_eq!(
+        transport.seen("/repos/alice/demo/issues/5/timeline?per_page=30&page=2"),
+        2
+    );
     transport
         .pr_comments_status
         .store(503, std::sync::atomic::Ordering::Relaxed);
@@ -1980,6 +2030,14 @@ fn feed_read_more_opens_and_reuses_the_internal_pr_tab(cx: &mut TestAppContext) 
     transport
         .pr_comments_status
         .store(403, std::sync::atomic::Ordering::Relaxed);
+    cx.update(|window, cx| {
+        window.focus(
+            &gpui::Focusable::focus_handle(conversation.read(cx), cx),
+            cx,
+        );
+    });
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
     let retry = cx.debug_bounds("pr-comments-retry").unwrap();
     cx.simulate_click(retry.center(), gpui::Modifiers::none());
     wait_for_bounds(cx, "compact-failed-Could not read this pull request");
@@ -2065,6 +2123,19 @@ fn assert_reaction_pill_layout(
         count_bounds.left() >= emoji_bounds.right(),
         "{pill}: emoji and count do not overlap: emoji={emoji_bounds:?}, count={count_bounds:?}"
     );
+}
+
+fn scroll_detail(cx: &mut VisualTestContext, selector: &'static str, delta: f32) {
+    let position = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_mouse_move(position, None, gpui::Modifiers::none());
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: Default::default(),
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.run_until_parked();
 }
 
 fn wait_for_bounds(cx: &mut VisualTestContext, selector: &'static str) {
@@ -2777,7 +2848,10 @@ fn cold_start_async_account_restore_opens_visible_issue_detail_once_paginates_re
 ) {
     // Prepare an AccountService with an already-saved signed-in account (just like
     // `examples/issue_detail.rs` and cold-start with a saved account directory).
-    let transport = Arc::new(PageTransport::default());
+    let transport = Arc::new(PageTransport {
+        issue_append_release: Some(tokio::sync::Semaphore::new(0)),
+        ..PageTransport::default()
+    });
     let temp = tempfile::tempdir().unwrap();
     let executor = Arc::new(BackgroundExecutor::new(4));
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2872,17 +2946,47 @@ fn cold_start_async_account_restore_opens_visible_issue_detail_once_paginates_re
     wait_for_bounds(cx, "issue-detail-title");
     wait_for_bounds(cx, "issue-detail-body");
     wait_for_bounds(cx, "issue-comment-301");
-    wait_for_bounds(cx, "issue-detail-load-more");
 
-    // 2. Paginate comments via Load more button: page 2 appends without wiping body or page 1.
-    let load_more = cx
-        .debug_bounds("issue-detail-load-more")
-        .expect("Load more comments button");
-    cx.simulate_click(load_more.center(), gpui::Modifiers::none());
+    assert_eq!(transport.seen("/issues/21/timeline?per_page=30&page=2"), 0);
+    let first = cx.debug_bounds("issue-comment-301").unwrap();
+    scroll_detail(cx, "issue-detail-viewport", -80.0);
+    assert!(cx.debug_bounds("issue-comment-301").unwrap().top() < first.top());
+    assert_eq!(transport.seen("/issues/21/timeline?per_page=30&page=2"), 0);
+
+    // Reaching the end starts exactly one read, even after more input while it is held.
+    scroll_detail(cx, "issue-detail-viewport", -10_000.0);
+    wait_for_bounds(cx, "compact-loading-Loading more activity");
+    for _ in 0..3 {
+        scroll_detail(cx, "issue-detail-viewport", -10_000.0);
+    }
+    // The busy footer itself can scroll. Paint the last input frame before capturing the anchor.
+    cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+    let detail = view
+        .read_with(cx, |shell, cx| shell.issue_detail_for_test(cx))
+        .unwrap();
+    let held_offset = detail.read_with(cx, |detail, _| detail.scroll_offset());
+    let held_position = cx.debug_bounds("issue-comment-301").unwrap().top();
+    transport
+        .issue_append_release
+        .as_ref()
+        .unwrap()
+        .add_permits(1);
     wait_for_bounds(cx, "issue-comment-302");
+    assert_eq!(
+        detail.read_with(cx, |detail, _| detail.scroll_offset()),
+        held_offset
+    );
+    assert_eq!(
+        cx.debug_bounds("issue-comment-301").unwrap().top(),
+        held_position
+    );
     assert!(cx.debug_bounds("issue-detail-body").is_some());
     assert!(cx.debug_bounds("issue-comment-301").is_some());
+    assert_eq!(transport.seen("/issues/21/timeline?per_page=30&page=2"), 1);
+    scroll_detail(cx, "issue-detail-viewport", -10_000.0);
+    assert_eq!(transport.seen("/issues/21/timeline?per_page=30&page=2"), 1);
+    assert_eq!(transport.seen("/issues/21/timeline?per_page=30&page=3"), 0);
 
     // 3. Close the detail tab -> automatically activates left neighbour `Route::Issues`.
     let detail_tab = view.read_with(cx, |shell, _| shell.active_tab_id());
@@ -2910,6 +3014,19 @@ fn cold_start_async_account_restore_opens_visible_issue_detail_once_paginates_re
     wait_for_bounds(cx, "issue-detail-body");
     wait_for_bounds(cx, "issue-comment-301");
 
+    // Focus the reopened Issue's Markdown, start the next page, then switch targets.
+    let body = view.read_with(cx, |shell, cx| {
+        shell
+            .issue_detail_for_test(cx)
+            .unwrap()
+            .read(cx)
+            .body_first_block_bounds(cx)
+            .unwrap()
+    });
+    cx.simulate_click(body.center(), gpui::Modifiers::none());
+    cx.simulate_keystrokes("end");
+    wait_for_bounds(cx, "compact-loading-Loading more activity");
+
     // 5. Missing (404) and permission denied (403) render distinct error states in Shell.
     cx.update_window_entity(&view, |shell, window, cx| {
         shell.navigate(
@@ -2924,6 +3041,13 @@ fn cold_start_async_account_restore_opens_visible_issue_detail_once_paginates_re
     });
     cx.run_until_parked();
     wait_for_bounds(cx, "issue-detail-error-missing");
+    transport
+        .issue_append_release
+        .as_ref()
+        .unwrap()
+        .add_permits(1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("issue-comment-302").is_none());
 
     cx.update_window_entity(&view, |shell, window, cx| {
         shell.navigate(

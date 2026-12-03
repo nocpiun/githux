@@ -579,8 +579,15 @@ impl Controller {
         }
     }
 
+    pub(crate) fn can_continue_activity(&self) -> bool {
+        self.comments_next.is_some()
+            && self.comments_busy.is_none()
+            && self.comments_failed_mode.is_none()
+            && !matches!(self.comments_origin, IssueOrigin::Cached { .. })
+    }
+
     pub fn begin_comments(&mut self, mode: CommentsRequestMode) -> Option<CommentsRequest> {
-        if !self.current() {
+        if !self.current() || !self.reading_is_authorized() {
             return None;
         }
         if self.comments_busy == Some(mode) {
@@ -588,6 +595,7 @@ impl Controller {
         }
         if mode == CommentsRequestMode::Append
             && (self.comments_busy.is_some()
+                || self.status_mutation_busy
                 || matches!(self.comments_origin, IssueOrigin::Cached { .. }))
         {
             return None;
@@ -785,6 +793,9 @@ impl Controller {
             }
             Err(error) => {
                 if error.is_cancelled() {
+                    // Keep the cursor and the visible prefix, but wait for revalidation before
+                    // auto-continuing a request that ended in cancellation.
+                    self.comments_failed_mode = Some(request.mode);
                     return true;
                 }
                 let cleared = error.is_missing() || error.is_auth_or_permission();

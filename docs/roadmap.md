@@ -1,6 +1,8 @@
 # 开发路线图
 
-更新于 2026-12-02。Windows 阅读体验修复、仓库 Releases 和 Profile 仓库列表已合入 `main`，下一步由负责人在同一版应用上验收。[本轮验收路径](devlog/2026-12-02-reading-integration.md) · [本批交付](#搜索仓库历史与阅读更新) · [后续里程碑](#下一批发布物与仓库发现) · [Windows 试用清单](#windows-日常试用issuepr-阅读清单)
+更新于 2026-12-03。Windows 阅读界面进入主分支验收。可按[本轮界面复查路径](devlog/2026-12-02-reading-ui-follow-up.md)检查提交历史、Releases、列表续读和共享标签，再按[前一轮验收清单](devlog/2026-12-02-reading-integration.md)检查其他阅读入口。
+
+[本批交付](#搜索仓库历史与阅读更新) · [后续里程碑](#下一批发布物与仓库发现) · [Windows 试用清单](#windows-日常试用issuepr-阅读清单)
 
 功能范围以 [产品约定](product.md#首版范围) 为准；状态边界、数据策略及交付规则分别见 [架构方案](architecture.md)、[缓存策略](cache-strategy.md)、[Agent 工作流](agent-workflow.md)。路线图只维护顺序、依赖和完成标准，不复制另一套产品规则。
 
@@ -51,7 +53,7 @@ Notifications 与全局 Issues/PRs 的现有功能保留；其余筛选、搜索
 | --- | --- | --- |
 | 在工作区切换页面 | 右栏在主面板外展开。宽屏和 880px 窄窗都由整个主面板让出空间，活动标记靠右，拖动条靠左。Code 分支按钮位于标签栏最右侧，与页头操作对齐，距内容区右缘 20px。 | [#159](https://github.com/nocpiun/githux/pull/159) |
 | 搜索并找到仓库 | `Ctrl+K` 可直接打开可访问的 `owner/repo`，也可分类搜索仓库、用户或组织、Issue、PR、代码与提交。侧栏支持按账户固定仓库，按本人、各组织和其他所有者分组。浏览贡献者时侧栏保留已加载头像。 | [#162](https://github.com/nocpiun/githux/pull/162)、[#163](https://github.com/nocpiun/githux/pull/163) |
-| 看仓库概览和历史 | 第一张 Commits 卡片复用 Releases、Contributors 的布局，显示当前分支的提交总数，点击卡片可分页阅读历史。License 打开仓库的许可证，Used By 显示公开下游使用者头像。Topics 和 Website 分行排在卡片上方。 | [#164](https://github.com/nocpiun/githux/pull/164)、[#168](https://github.com/nocpiun/githux/pull/168) |
+| 看仓库概览和历史 | 第一张 Commits 卡片复用 Releases、Contributors 的布局，显示当前分支的提交总数，点击后按日期分组阅读，滚动到末尾续读，在提交列表和详情中都能复制 SHA。License 打开仓库的许可证，Used By 显示公开下游使用者头像。Topics 和 Website 分行排在卡片上方。 | [#164](https://github.com/nocpiun/githux/pull/164)、[#168](https://github.com/nocpiun/githux/pull/168)、[提交历史 #191](https://github.com/nocpiun/githux/pull/191) |
 | 追踪 Issue | 仓库列表提供 Open、Active 和 Closed 筛选。详情显示 GitHub 的工作状态。有权限的账户可修改，选择 Duplicate 时指定目标 Issue。 | [#167](https://github.com/nocpiun/githux/pull/167) |
 | 阅读 Issue 和 PR | Markdown 的 `#N` 和 `owner/repo#N` 可进入对应详情。标签收紧横向留白，reaction 按钮增高。时间线使用自然词间距和更大的提交图标，合并只显示一次。Files changed 的目录和导航面板支持平滑展开与反向收起。 | [#160](https://github.com/nocpiun/githux/pull/160)、[#165](https://github.com/nocpiun/githux/pull/165)、[#166](https://github.com/nocpiun/githux/pull/166)、[#169](https://github.com/nocpiun/githux/pull/169) |
 | 阅读仓库 README | `<picture>` 跟随明暗主题选择图片，SVG 依据声明尺寸和可用宽度显示，支持 Rolldown 标志这类横幅。 | [#161](https://github.com/nocpiun/githux/pull/161) |
@@ -62,8 +64,8 @@ Issue/PR 阅读路径（仓库列表、详情、Conversation、Files changed、�
 
 | 里程碑 | 用户目标 | 当前基础与依赖 | 第一段可验收体验 |
 | --- | --- | --- | --- |
-| N1 Releases 阅读 | 从摘要或仓库找到版本，读发布说明并打开附件 | 已接入仓库 Releases 标签和摘要版本入口。[实现 #178](https://github.com/nocpiun/githux/pull/178) · [数据与窗口验证](devlog/2026-12-02-release-browser.md) | 每页 10 条，按需加载。选择版本后可读 Markdown 说明，查看附件名称和大小并主动打开，返回后保留列表位置。草稿、预发行、Latest 与历史快照分别处理。正文图片目前仅显示占位，私有附件的浏览器权限待真机验收。 |
-| N2 Profile → Repositories | 从个人主页查找目标用户拥有的仓库，点击进入仓库页 | 已在正式 Profile 的 Overview 旁接入 Repositories。[实现 #179](https://github.com/nocpiun/githux/pull/179) · [数据与窗口验证](devlog/2026-12-02-profile-repository-list.md) | 每页 30 项，按名称筛选已加载内容。本人可查看凭据授权的私有仓库，他人主页列出其公开仓库。返回后保留筛选、页与滚动位置。合成测试覆盖账户切换、离线快照和权限变化，真实 PAT 的访问边界交由 Windows 试用核对。 |
+| N1 Releases 阅读 | 从摘要或仓库找到版本，读发布说明并打开附件 | 已接入仓库 Releases 标签和摘要版本入口。[实现 #178](https://github.com/nocpiun/githux/pull/178) · [数据与窗口验证](devlog/2026-12-02-release-browser.md) | 版本列表每页 10 条，滚动到底部续读。经 GitHub 确认的 Latest 默认展开；手动收起后，后台刷新保留该选择。附件显示可用的校验摘要、下载次数、大小及日期，多于 10 个上传文件时可就地展开。源码包使用该版本提供的链接。返回列表保留阅读位置。[阅读与附件 #189](https://github.com/nocpiun/githux/pull/189) 正文图片目前仅显示占位，私有附件的浏览器权限待真机验收。 |
+| N2 Profile → Repositories | 从个人主页查找目标用户拥有的仓库，点击进入仓库页 | 已在正式 Profile 的 Overview 旁接入 Repositories。[实现 #179](https://github.com/nocpiun/githux/pull/179) · [数据与窗口验证](devlog/2026-12-02-profile-repository-list.md) | 每页 30 项，按名称筛选已加载内容。滚动到可见结果尾部时续读。若下一页没有匹配项，仍会寻找后续匹配；已加载的行和筛选条件保留。[续读 #190](https://github.com/nocpiun/githux/pull/190) 本人可查看凭据授权的私有仓库，他人主页列出其公开仓库。返回后保留筛选、页与滚动位置。合成测试覆盖账户切换、离线快照和权限变化，真实 PAT 的访问边界交由 Windows 试用核对。 |
 | N3 Packages 可行性与首个只读切片 | 判断包与版本的浏览是否可做，并在可做时提供只读入口 | 12 月 2 日核验，仓库级入口暂缓。REST 组织容器列表返回 403，GraphQL 包名也要求 `read:packages`。[权限证据与重启条件](github-api-capabilities.md#仓库-packages-的读取边界) | 先用目标账户和代表性样例核对包归属、仓库关联、读取权限、类型/版本与分页，把结论写回[能力表](github-api-capabilities.md)或新主题并给出 go/no-go。仅当 go 时实现一种有样例的包类型（建议容器镜像）：仓库内包列表、版本、标识与已核实的复制命令；同一 owner 下两个仓库不串包。不发布、删除或自动执行安装命令；查不到关联不能把 owner 的全部包挂到仓库 |
 | N4 试用必需范围决定 | 明确哪些日常工作要在客户端完成，而不是无限扩张 | 负责人/主 Agent 决定；产出写入 [产品约定](product.md)与对应主题后才拆实现任务。可与 N1–N3 并行 | 定稿尚未决定的剩余项：全局/仓库 Settings 首批项目、通知剩余交互、New 与其他 H7 动作（搜索范围与 Issue 状态写操作已在当前批次确认，不再重复讨论）。每项标记“试用前必需 / 后续 / 不做”；必需项写明权限、失败反馈、写入后缓存失效与页面更新。负责人已确认发表普通评论与创建 Issue 排在试用后；阅读已有评论纳入试用清单。评审提交与合并 PR 另定 |
 | N5 Windows 日常试用与 R6 | 在真实 Windows、真实 PAT 下完整走通保留路径 | 最新 main、真实账户、右栏视觉验收与 N4 决定；N1–N3 仅在被选为试用必需时加入 | 按[试用清单](#windows-日常试用issuepr-阅读清单)完整走通 Issue/PR 阅读，完成 R6 的原生检查并记录已覆盖/未覆盖。没有真实数据或没有操作用的步骤明确标为未覆盖，不用合成数据或 CI 代替 |
@@ -90,12 +92,12 @@ Issue/PR 阅读路径（仓库列表、详情、Conversation、Files changed、�
 
 1. 侧栏点开一个确有多条 Issue 的仓库，切到页内 **Issues** Tab。
 2. 核对列表只含该仓库的 Issue（不混入 PR），单击切换 Open、Active 和 Closed。用页尾 **Next** 读取下一页，再用 **Previous** 或已读页码返回。
-3. 点一条标题 → 打开新标签，看到 Issue 正文（Markdown）与普通评论，空正文显示 “No description provided.”，评论可 **Load more comments**。
+3. 点一条标题 → 打开新标签，看到 Issue 正文（Markdown）与普通评论，空正文显示 “No description provided.”，向下滚动到时间线底部，核对下一批活动接在已读内容之后，同一条评论只出现一次。
 4. 关掉详情标签，回到仓库页：筛选与滚动位置保持，不重读列表。
 
 ### 2 · 仓库 PRs 列表 → Conversation → Files changed
 
-1. 同一仓库切到 **Pull requests** Tab，单击切换 Open/Closed，用页尾 **Next** 续页，或在 API 确认范围时从首屏直达页 3 和末页。Draft/Open/Merged/Closed 状态可见。
+1. 同一仓库切到 **Pull requests** Tab，单击切换 Open/Closed，用页尾 **Next** 续页，或在 API 确认范围时从首屏直达页 3 和末页。核对状态图标、编号、作者与评论数；编号和作者之间不再重复显示 Open 等筛选状态。
 2. 点一条标题 → PR Conversation：摘要（作者、base/head 分支、合并状态）、正文与普通评论；切到 **Files changed** Tab。
 3. Files changed 首次点击才读取；文本 diff 有增删与行号，重命名显示原路径，无 patch 显示不可用；**Previous/Next** 分页，空 PR 显示 “No changed files.”。
 4. 关掉详情回到仓库页：筛选与分页位置保持。
@@ -158,7 +160,7 @@ N1 的 Releases 阅读和 N2 的用户仓库列表已交付。N3 暂缓，待取
 
 | 路径 | 可独立交付的一步 | 与已有功能的边界 |
 | --- | --- | --- |
-| 从代码追历史 | 独立 Tags 列表，单次提交的文件差异 | 已有按分支分页的提交历史。后续可复用 PR 差异阅读器，保留返回时选中的提交。 |
+| 从代码追历史 | 独立 Tags 列表，单次提交的文件差异 | 已有按分支与日期组织、滚动续读的提交历史。后续可复用 PR 差异阅读器，保留返回时选中的提交。 |
 | 从仓库找到维护者，再发现项目 | Contributors 完整列表 → Profile；后续是 Stars、Followers/Following | 先贯通已有贡献者摘要、用户主页和仓库入口；个人收藏、关注关系、贡献时间线分别排期。 |
 | 从变更看交付结果 | Actions 运行列表与只读结果；Environments / Deployments 的环境和部署记录 | PR Checks、工作流运行、部署记录分别呈现；无权限不报作“没有运行”。重跑、审批与部署另议。 |
 | 从提醒找到下一项工作 | Settings、New 与其余通知动作 | 可识别通知和跨仓库搜索已有入口。后续按 N4 确认还需要哪些操作。 |
