@@ -15,6 +15,27 @@ export function checkoutRevision(log) {
   return unique.length === 1 ? unique[0] : null;
 }
 
+async function latestRun(options, pr, workflow, api, signal) {
+  const endpoint = 'repos/' + options.repo + '/actions/workflows/' + workflow.id +
+    '/runs?event=pull_request&head_sha=' + options.head + '&per_page=100';
+  const runs = await api(endpoint, { signal, paginate: true, collection: 'workflow_runs' });
+  if (!Array.isArray(runs)) throw new Error('Invalid workflow-run list');
+  const matched = runs.filter(r => r.workflow_id === workflow.id && r.path === workflow.path &&
+    r.repository?.full_name?.toLowerCase() === options.repo.toLowerCase() && r.event === 'pull_request' &&
+    r.head_sha?.toLowerCase() === options.head && Array.isArray(r.pull_requests) &&
+    r.pull_requests.some(p => p.number === options.pr && p.head?.sha?.toLowerCase() === options.head &&
+      p.base?.ref === pr.base.ref));
+  if (matched.some(r => !positive(r.id) || !positive(r.run_number) || !positive(r.run_attempt)))
+    throw new Error('Invalid workflow-run identity');
+  return matched.sort((a, b) => b.run_number - a.run_number || b.id - a.id || b.run_attempt - a.run_attempt)[0];
+}
+
+export async function ciRunStillCurrent(options, pr, run, api, signal) {
+  const latest = await latestRun(options, pr, { id: run.workflow_id, path: run.path }, api, signal);
+  return latest?.id === run.id && latest.run_attempt === run.attempt &&
+    latest.status === 'completed' && latest.conclusion === 'success';
+}
+
 export async function inspectCI(options, pr, api, signal) {
   const base = 'repos/' + options.repo;
   const config = { signal };
@@ -22,19 +43,7 @@ export async function inspectCI(options, pr, api, signal) {
   const workflow = await api(base + '/actions/workflows/' + encodeURIComponent('ci.yml'), config);
   if (!positive(workflow?.id) || workflow.path !== '.github/workflows/ci.yml')
     return { state: 'unverified', reason: 'Unexpected CI workflow identity' };
-  const endpoint = base + '/actions/workflows/' + workflow.id + '/runs?event=pull_request&head_sha=' + options.head + '&per_page=100';
-  const select = runs => {
-    if (!Array.isArray(runs)) throw new Error('Invalid workflow-run list');
-    const matched = runs.filter(r => r.workflow_id === workflow.id && r.path === workflow.path &&
-      r.repository?.full_name?.toLowerCase() === options.repo.toLowerCase() && r.event === 'pull_request' &&
-      r.head_sha?.toLowerCase() === options.head && Array.isArray(r.pull_requests) &&
-      r.pull_requests.some(p => p.number === options.pr && p.head?.sha?.toLowerCase() === options.head &&
-        p.base?.ref === pr.base.ref));
-    if (matched.some(r => !positive(r.id) || !positive(r.run_number) || !positive(r.run_attempt)))
-      throw new Error('Invalid workflow-run identity');
-    return matched.sort((a, b) => b.run_number - a.run_number || b.id - a.id || b.run_attempt - a.run_attempt)[0];
-  };
-  const run = select(await list(endpoint, 'workflow_runs'));
+  const run = await latestRun(options, pr, workflow, api, signal);
   if (!run) return { state: 'pending', reason: 'No CI run for this PR/head', checks: [] };
   const identity = { id: run.id, attempt: run.run_attempt, workflow_id: workflow.id,
     path: run.path, url: run.html_url, head: run.head_sha, event: run.event };
@@ -98,7 +107,7 @@ export async function inspectCI(options, pr, api, signal) {
     });
   }
   // A rerun/new run that appeared while collecting evidence supersedes old success.
-  const latest = select(await list(endpoint, 'workflow_runs'));
+  const latest = await latestRun(options, pr, workflow, api, signal);
   if (!latest || latest.id !== run.id || latest.run_attempt !== run.run_attempt || latest.status !== run.status ||
       latest.conclusion !== run.conclusion)
     return result('pending', { checks, reason: 'CI run/attempt changed while reading evidence' });

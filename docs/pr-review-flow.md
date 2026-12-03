@@ -1,153 +1,63 @@
 # PR 审查与等待流程
 
-这是已确认工作流的可执行约定，适用于主 Agent 和任务执行者。脚本收集事实，执行者处理代码、线程与权限；合并仍遵守 [Agent 工作流](agent-workflow.md#合并前的门槛)。2026-10-25 的完整重构包含此前流程图的判断，以及后来增加的一小时后单次重试。
-
-## 主流程
+PR 打开和每次 head push 由已安装的 Proval App 自动触发。等待器只读收集证据，执行者核对意见并按 [Agent 工作流](agent-workflow.md#合并前的门槛) 交付。
 
 ```mermaid
 flowchart TD
-    A[记录 repo / PR / 完整 head / 本轮触发凭据] --> B[开始本次 run，结果文件写 running]
-    B --> C{PR 关闭、head 改变或合并冲突？}
-    C -->|是| STOP[返回状态和证据，停止旧轮次]
-    C -->|否| LABEL[校验实时标签，将 blocked 记为合并限制]
-    LABEL --> READ[串行读取审查、全部线程、所选 CI、目标分支 ref]
-    READ --> BASE{目标分支变化或 CI 测试旧基线？}
-    BASE -->|是| REBASE[返回 base_changed，验证与新基线的组合]
-    BASE -->|否| EVIDENCE{未知消息、审查失败或证据异常？}
-    EVIDENCE -->|未知消息 / 明确失败| CHECK[交回执行者核实]
-    EVIDENCE -->|传播缺口 / 证据冲突| GRACE[最多复查两分钟，仍异常则带证据返回]
-    EVIDENCE -->|否| FEEDBACK{本轮有整批反馈，或 CI 失败？}
-    FEEDBACK -->|是| WORK[同时交回审查意见与 CI 状态]
-    FEEDBACK -->|否| CLEAN{本轮审查明确完成且无问题？}
-    CLEAN -->|否| WAIT[程序等待，不调用模型]
-    CLEAN -->|是| THREADS{仍有未解决线程？}
-    THREADS -->|是| HISTORY[交回线程收尾，不等不存在的新评论]
-    THREADS -->|否| CI{所选 CI 全部成功？}
-    CI -->|否| WAIT
-    CI -->|是| BLOCK{blocked 标签、Draft 或其他合并阻塞？}
-    BLOCK -->|是| CHECK
-    BLOCK -->|否| READY[checks_ready：执行者核验最终合并权限与验收]
-    WAIT --> DEADLINE{达到本轮时限？}
-    DEADLINE -->|否| C
-    DEADLINE -->|是| RETRY[进入有界超时恢复流程]
+    A[核对 repo、PR、完整 head] --> B[记录本次 run_id，读取实时标签和目标 ref]
+    B --> C[读取分页正文、正式 review、行内意见、线程与所选 CI]
+    C --> D{head、目标基线或 PR 状态变化？}
+    D -->|是| E[停止使用旧证据]
+    D -->|否| F{反馈、待核实正文或 CI 异常？}
+    F -->|是| G[交回证据和未完成项]
+    F -->|否| H{还在等待？}
+    H -->|是| I[轮询至有结果或到期]
+    H -->|否| J[核验实际 Proval 轮次和所有合并门槛]
 ```
 
-各维度分别保留。比如本轮有反馈且 CI 失败，返回整批反馈同时附 `ci.state=failed`，执行者一次处理两类问题。图中的分支不是“找到一种问题便丢弃其他证据”；遇到 head/关闭/冲突时停止沿用旧批次；标签在收集前后均检查。添加 blocked 只改变合并限制，不中断同一 head 的审查收集与轮询；即使有标签，反馈仍须修复。
+## 审查与线程
 
-代码的返回优先级：head/关闭/冲突与目标分支变化 → 新触发轮次 → 未知 Bot 信息/审查失败 → 本轮反馈 → CI 失败 → 证据冲突/缺失 → CI 旧基线/无法验证 → 线程收尾 → CI 等待 → 合并阻塞/最终核验。即使同时命中多个条件，已收集的 review、threads、ci、integration 与 next_actions 一并返回。
+GitHub 讨论区保留 Proval 最终总结和正文式发现。负责人确认，在当前 head 到达以后由真实 Proval App 创建的最终无阻塞总结，可以作为本轮通过依据。等待器用 GitHub [仓库 Activity](https://docs.github.com/en/rest/repos/repos#list-repository-activities) 的源分支最新 ref 记录与 PR `created_at` 取较晚边界。Activity 的 `after` 必须匹配当前完整 head。评论的 `created_at` 必须严格晚于边界。首开、push 和恢复使用同一规则，结果不依赖本地游标、Git 提交日期或评论编辑时间。负责人裁决将这条顺序作为归属依据。仅靠公开时间无法区分上一轮延迟发布的总结。
 
-## 本轮审查与历史线程
+行内发现以 GitHub 记录的原始提交为准。收到一条行内意见时可以开始复核，其余同轮输出可能仍在发布。过时（outdated）的线程仍须处理。GraphQL 分页获取 resolved/outdated，REST 分页保留正文和人类回复。执行者查看所有当前、历史和人工线程，核实已解决且无争议后才逐条收尾。只有线程状态改变时，用原 head 重新只读核验。
 
-```mermaid
-flowchart TD
-    S[按 Bot 身份、SHA、触发 ID/服务端时间筛选] --> U{格式和身份可验证？}
-    U -->|否| UNKNOWN[unverified_bot_message]
-    U -->|是| R[同时读取摘要、收据、正式 review 正文与行内意见]
-    R --> F{明确失败、取消或错误？}
-    F -->|是| FAILED[review_failed]
-    F -->|否| X{无问题证据与本轮反馈冲突？}
-    X -->|是| XC[短暂复查后 evidence_conflict]
-    X -->|否| RUN{摘要仍 running？}
-    RUN -->|是| W[等整批完成；收据已到则进入短暂同步核验]
-    RUN -->|否| P{本轮明确无问题？}
-    P -->|是| T[独立核对所有未解决线程]
-    P -->|否| FB{有本轮正文或行内反馈？}
-    FB -->|是| ARRIVED[review_arrived：整批交回，不等同通过]
-    FB -->|否| DONE{摘要已完成但缺少对应证据？}
-    DONE -->|是| GAP[最多两分钟，随后 evidence_incomplete]
-    DONE -->|否| W
-    T --> TH{旧线程或人工线程还未关闭？}
-    TH -->|是| TASK[history_pending：执行者逐条核实]
-    TH -->|否| CC[审查维度 clean，继续 CI / 合并核验]
-```
+### 正文语义分诊
 
-- 识别的可信无问题收据，或已完成且无未解决 findings 的可信摘要，可构成本轮 clean 证据；同时核对本轮正式 reviews，不能只看摘要的 Completed。
-- `has_unresolved_findings=true` 可能包含旧线程。出现可信本轮 clean 收据且无本轮冲突时，旧线程作为独立待办，不能继续等“新行内评论”。PR #14 的故障场景由回归测试覆盖。
-- 纯正文反馈同样交回。只有正式 APPROVED/COMMENTED、空正文、没有评论或退出码 0 都不自动推导项目通过。
-- 有 running 摘要时先等整批完成，避免首条反馈截断一轮；完成后的缺口和矛盾最多等待 120 秒（受总预算限制），可用 `--evidence-grace-seconds` 调整。单次诊断直接返回异常证据。
-- GraphQL 分页获取线程 resolved/outdated，REST 分页补齐正文和回复。保留人工回复；outdated 不等于 resolved。无法关联线程根时明确返回证据缺口。
+读取 `review.summary` 中最新的真实 Proval 评论，确认它确实总结了本轮工作，并通读评论、当前 review、行内意见与回复。清晰的无阻塞总结可通过，含阻塞发现、混合结论、普通回复或结论不明确的正文继续分诊。后续 Proval 正文、手动请求、仍生效的正式变更请求或未解决线程都须纳入复核。正式变更请求按每位审查者在整个 PR 中的最新有效决定处理，可跨 push 保留。普通评论不撤销变更请求，GitHub 标记撤销的 review 只影响本身。
 
-执行者收到线程待办后，核对当前代码、修复提交及完整讨论。已解决且没有争议的线程可以通过 `gh` 调用 GitHub 的 `resolveReviewThread` 收尾，并保存处理依据；禁止盲目批量 resolve。仍成立的问题按修复循环处理；误报、冲突或新取舍按永久裁决记录交负责人/主 Agent。只关闭已核实线程、没有新提交时，使用原 head/触发凭据重新只读核验，不为线程收尾重复触发审查。脚本本身不 resolve、不改代码、不合并。
+自动规则没有识别自由格式或其他语言的清晰结论时，执行者可以根据上述公开证据做语义核验。记录核验者、完整 head、摘要链接与结论。再以同一 head 和 `--clean-summary-digest` 加 `review.summary.digest` 重新只读读取。摘要必须仍是当前最新候选，正文、GitHub ref 活动和 head 必须匹配。已识别的阻塞意见和未解决线程仍会阻止放行。正式批准、私有运行记录或正文中的 SHA 无须作为通过凭据。
 
 ## CI 与集成核验
 
-```mermaid
-flowchart TD
-    A[确定 .github/workflows/ci.yml 的 workflow ID] --> B[筛选同仓库、PR、head、pull_request 事件的运行]
-    B --> C[选择最新运行及其最新 attempt，不取任意成功历史]
-    C --> D[读取该 attempt 的 jobs 及对应 Actions check-runs]
-    D --> E{CI 汇总及追加检查身份一致、全部 success？}
-    E -->|缺失 / pending| WAIT[继续等待；已结束却缺检查则交回核实]
-    E -->|失败 / 取消 / skipped / neutral| FAIL[ci_failed]
-    E -->|身份歧义| UNKNOWN[短暂复查后 ci_unverified]
-    E -->|是| F[读取各已执行成功 job 的 checkout 日志]
-    F --> G[用实际 checkout SHA 的父提交核验 head 与目标分支 ref]
-    G -->|证据缺失 / 无法对应| UNKNOWN
-    G -->|旧目标基线| STALE[base_changed]
-    G -->|匹配| H[再次核验最新 run/attempt 与目标分支]
-    H -->|运行变化| WAIT
-    H -->|基线变化| STALE
-    H -->|稳定| OK[ci.state = success]
-```
+`--wait-ci true` 始终核对 `CI` 汇总。`--check NAME` 只能追加同一 workflow 内的 job。脚本用 workflow ID、repo、PR、head、事件、最新 run/attempt、检查 suite 和 App 核验所选检查。只有 completed + success 通过。实际运行的成功 jobs 使用 checkout 日志的 SHA 和该临时 merge commit 的父节点证明测试组合。目标分支实时 SHA 读 `git/ref/heads/...`，因为 PR 的 `base.sha` 可能滞后。旧 checkout 基线返回 `base_changed`。格式、权限或证据异常交回核实。
 
-`CI` 永远在所需检查集合里；`--check NAME` 只能追加当前 CI workflow 内的检查，不能替换 CI。其他 workflow 的门槛不由这个参数隐式信任。检查绑定 GitHub Actions App、check suite、job、run、attempt、PR 和完整 head。同名歧义不猜测；旧成功不能覆盖新 pending/failed。
+意见早于 CI 到达时，可用 `gh run watch RUN_ID --repo OWNER/REPO --exit-status` 等待本轮 CI，再用等待器重新采集完整证据。合并仍要求 `ci.state=success`、`PR` 工作流的独立 `Check`、最新 head 和基线。`blocked` 在首读、最终复核和 `integration.blockers` 中单独核验。它禁止合并，但继续收集各维度。负责人移除后重新读取。`pending` 对应人工验收。遵循 [标签与规模门槛](agent-workflow.md#pr-标签与规模门槛) 和 [合并权限](agent-workflow.md#跨轮次保存合并权限)。
 
-不能把 PR 响应里的 `base.sha` 当作目标分支实时 HEAD：真实 PR #17 验证已观察到它滞后。脚本开始和结束时读取目标分支 `git/ref/heads/...`，并与 CI 实际 checkout 的临时 merge 提交父节点比较。checkout 日志不可读取、格式变化、jobs 测试不同 revision，或无法证明测试组合时交回核实。正常文档任务被策略允许的上游 skipped 不参与 checkout 核验，但汇总 CI 必须 success。
+## 等待与手动重触发
 
-`blocked` 标签在首读、最终复核和自动重审前都独立校验：它作为 `integration.blockers` 中的 `blocked_label` 保留，**不停止 review/线程/所选 CI 的读取、轮询或原有有界自动重审**。本轮反馈、失败、证据问题及超时照常返回，各维度与标签限制一起交回；调用者仍禁止合并。审查 clean、线程已处理且所选 CI 就绪后，最终仍带标签才返回 `merge_blocked`（退出 15）；即使未传 `--wait-ci` 也不能返回 `review_completed` 来绕过它。标签在等待中加入/移除会在后续轮询与最终复核中更新，缺失/无效标签数据报错，不放行。`pending` 仅标识人工验收，具体职责及独立 `PR` 行数门槛见 [工作流](agent-workflow.md#pr-标签与规模门槛)。
-
-`checks_ready` 只代表已收集维度齐备，不授权合并。合并前再次确认实时无 `blocked`，`PR` 工作流的 `Check` required check 通过，且 `pending` 对应的负责人验收已通过。执行者仍需核对完整裁决历史、负责人 UI 验收、milestone、最新分支保护及当前 head，并按工作流使用 squash merge 和 GitHub 默认消息。
-
-## 一小时超时恢复
-
-```mermaid
-flowchart TD
-    A[本轮默认等待一小时] --> B{仍无本轮审查结果且允许重试？}
-    B -->|否| EXIT[返回缺项/错误，不补发]
-    B -->|是| C[重新读取当前 PR 与全部证据，遵守限流等待]
-    C --> D{状态仍适用且同 head 尚未自动重试？}
-    D -->|否| EXIT
-    D -->|是| CLAIM[排他保存 intent]
-    CLAIM --> POST[发送一次精确的 @codex review]
-    POST --> E{收到有效服务端 ID/created_at 且落盘成功？}
-    E -->|否| UNKNOWN[retry_uncertain，核对评论后恢复，不盲目重发]
-    E -->|是| F[保存 sent，从新触发起点再等最多一小时]
-    F --> G{本轮有结果？}
-    G -->|是| HANDLE[按主流程处理]
-    G -->|否| TIMEOUT[timeout；不再自动重试]
-```
-
-已有审查完成、CI 单独等待、旧线程/证据待处理、明确错误/未知消息、新触发、关闭/冲突/head 或基线变化，都不属于“无结果恢复”。重试日志按同一任务 repo/PR/head 保存，重启不重置第二轮期限；跨状态文件/机器不是全局锁。`--timeout-seconds 0` 和 `--auto-retry false` 禁止自动评论。
-
-`blocked` 不是停止重审的条件：没有审查结果时仍按上述额度重试，第二轮无结果返回 `timeout` 并携带合并限制，不因标签无限等待或增加额度。
-
-同 SHA 的摘要没有唯一 run ID。新触发 ID/服务端时间可以排除之前可见的证据，不能证明晚到的旧运行属于新运行。发现重叠或矛盾须核实，不以重试绕过审查。
+默认只读等待 3600 秒，轮询间隔 30 秒。`--timeout-seconds 0` 仅诊断一次。部分传播缺口默认缓冲 120 秒，受总预算限制。限流按服务端等待。超时后看 `waiting_on`、CI、线程和公开的 Proval 证据。末次查询失败时，`last_observation` 保留此前完整观察及时间，`partial_observation` 保留失败前取到的中间证据。两者仅供诊断。确需手动重触发时只使用单独的 `@nocpiun-proval`，先确认当前 head 和有无进行中的运行，再按 [skill](../.agents/skills/githux-pr-review/SKILL.md#手动重触发) 记录服务端回执。时间和游标只能界定候选结果。正常打开和 push 一律不评论。
 
 ## 返回与调用约定
 
-结果 schema 2 使用本次 `run_id`，包含 `review`、`threads`、`ci`、`integration`、`next_actions` 及已读取的证据；早期关闭/head 变化、参数或权限错误可能尚无完整维度。评论只保留必要身份、时间、位置与完整正文，不回传无关用户/API 元数据。
+结果 schema 4 使用本次 `run_id`。`review_passed=true`、`verdict=no_blocking_findings` 表示当前总结清晰且线程证据齐全。`false` 表示收到冲突或有待处理的反馈，`null` 表示未确认通过。查看 `review`、`threads`、`ci`、`integration` 与 `next_actions`。head/关闭/冲突和目标分支真正移动会使旧证据失效。其他异常或可处理意见附带已采集的各维度，例如 `review_arrived` 可同时携带 `ci.state=failed`。
 
 | 状态 | 退出码 | 下一步 |
 | --- | --- | --- |
-| review_arrived | 0 | 按共享工作流分类整批正文/行内问题，同时处理 CI 状态 |
-| review_completed | 0 | 审查与线程维度已就绪，未请求 CI；继续合并门槛核验 |
-| checks_ready | 0 | 进行最终权限、验收、保护及 SHA 核验，非自动批准 |
-| timeout | 2 | 读取 waiting_on/last_error/retry，报告缺项 |
-| head_changed / pr_closed | 3 / 4 | 停止旧轮次 |
-| unverified_bot_message | 5 | 核实错误、身份或未知格式 |
-| ci_failed / review_failed | 6 / 7 | 修复或排查，不能当通过 |
-| merge_conflict | 8 | 解决冲突后对新 head 走完整循环 |
-| retry_uncertain | 9 | 保留意图，核对 GitHub 实际评论，不重发 |
-| history_pending | 10 | 核对并收尾未解决历史/人工线程，争议走裁决 |
-| evidence_incomplete / evidence_conflict | 11 / 12 | 短暂复查后仍有缺口/矛盾，交回证据 |
-| base_changed | 13 | 验证与新目标基线的组合；有新提交则重新 CI/review |
-| ci_unverified | 14 | workflow/run/check/checkout 证据无法唯一核验 |
-| merge_blocked | 15 | 审查及所选检查就绪，但 `blocked` 标签（`blocked_label`）、Draft、保护或未知 mergeability 阻塞；标签须由负责人移除后重查 |
-| trigger_changed | 16 | 核对新的触发评论并改用对应服务端游标 |
-| error / interrupted | 1 / 130 | 明确错误/取消，不算成功 |
+| `review_arrived` | 0 | 核对正式 review、行内发现和本轮最终总结 |
+| `review_completed` / `checks_ready` | 0 | 当前总结和线程核验通过。`checks_ready` 同时核验所选 CI，仍需检查合并权限与独立门槛 |
+| `timeout` | 2 | 查看 `waiting_on`、已收集证据及限流信息 |
+| `head_changed` / `pr_closed` | 3 / 4 | 结束旧轮次 |
+| `unverified_bot_message` | 5 | 分诊已绑定当前分支活动的 Proval 正文 |
+| `ci_failed` | 6 | 排查当前 CI |
+| `merge_conflict` | 8 | 解决冲突并验证新基线 |
+| `history_pending` | 10 | 核实未解决线程 |
+| `evidence_incomplete` | 11 | 证据缺口持续存在，查看所涉 review 或线程 |
+| `base_changed` | 13 | 验证与新基线的组合 |
+| `ci_unverified` | 14 | 核对 workflow/run/check/checkout 证据 |
+| `merge_blocked` | 15 | 已取得审查证据，仍存在标签、Draft、保护或未知 mergeability |
+| `trigger_changed` | 16 | 核对新手动请求并选择正确的轮次 |
+| `error` / `interrupted` | 1 / 130 | 读取错误或取消证据 |
 
-每次 CLI 先用新 run_id 写 `running` 使旧成功失效，随后所有正常、错误、取消路径原子保存最终结果；参数错误也在可安全确定的 `--out` 路径更新结果。结果路径不能覆盖 retry journal；路径不明、不可写时 stdout 明确报错，调用方不得退回信任旧文件。调用方同时核对本次 run_id/head/status、退出码和完整 JSON，不用 `| tail` 或后续 echo 的退出码代替脚本原始结果。
+CLI 先用新 run_id 原子写入 `running`，正常、错误和取消都保存最终结果。输出路径不明或不可写时读取 stdout 与原始退出码。不能沿用旧成功文件。
 
-轮询默认 30 秒，正常间隔遵从配置；错误指数退避并尊重 Retry-After / X-RateLimit-Reset，总期限先到则带缺项退出，不提前请求。GET 使用内存 ETag 条件请求并逐页核验，状态变化时才更新简短进度；GraphQL 和证据核验不假定永久缓存有效。脚本仍是前台程序，没有后台唤醒服务。
-
-实现入口：[等待循环](../.agents/skills/githux-pr-review/scripts/wait-review.mjs)、[审查判定](../.agents/skills/githux-pr-review/scripts/review-state.mjs)、[CI 判定](../.agents/skills/githux-pr-review/scripts/ci-evidence.mjs)、[GitHub 适配器](../.agents/skills/githux-pr-review/scripts/github-api.mjs)。运行步骤见 [skill](../.agents/skills/githux-pr-review/SKILL.md)。
+[等待循环](../.agents/skills/githux-pr-review/scripts/wait-review.mjs) · [审查判定](../.agents/skills/githux-pr-review/scripts/review-state.mjs) · [CI 判定](../.agents/skills/githux-pr-review/scripts/ci-evidence.mjs) · [GitHub 适配器](../.agents/skills/githux-pr-review/scripts/github-api.mjs)

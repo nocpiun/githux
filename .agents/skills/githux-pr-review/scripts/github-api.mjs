@@ -18,7 +18,8 @@ function nextPage(link) {
   const match = /<([^>]+)>;\s*rel="next"/.exec(link ?? '');
   if (!match) return null;
   const url = new URL(match[1]);
-  if (url.origin !== 'https://api.github.com' || url.username || url.password || !url.pathname.startsWith('/repos/'))
+  const repositoryPath = url.pathname.startsWith('/repos/') || /^\/repositories\/\d+\/activity$/.test(url.pathname);
+  if (url.origin !== 'https://api.github.com' || url.username || url.password || !repositoryPath)
     throw new Error('Untrusted pagination URL');
   return url.pathname.slice(1) + url.search;
 }
