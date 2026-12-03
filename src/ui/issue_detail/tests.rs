@@ -1254,6 +1254,17 @@ fn issue_detail_duplicate_validates_target_resolves_id_and_renders_link(cx: &mut
     let dup = cx
         .debug_bounds("issue-detail-status-option-duplicate")
         .expect("duplicate option");
+    cx.simulate_keystrokes("end");
+    harness.settle(cx);
+    let viewport = cx.debug_bounds("issue-detail-viewport").unwrap();
+    let scrolled_trigger = cx.debug_bounds("issue-detail-state").unwrap();
+    assert!(scrolled_trigger.bottom() < viewport.top());
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+    cx.simulate_keystrokes("home");
+    harness.settle(cx);
+    assert!(cx.debug_bounds("issue-detail-status-menu").is_none());
+
+    click(cx, trigger.center());
     click(cx, dup.center());
     assert!(cx.debug_bounds("issue-detail-duplicate-form").is_some());
 

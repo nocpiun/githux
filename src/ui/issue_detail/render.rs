@@ -883,6 +883,7 @@ impl IssueDetailView {
             );
 
         div()
+            .debug_selector(|| "issue-detail-status-trigger".into())
             .relative()
             .flex()
             .flex_none()
@@ -890,11 +891,20 @@ impl IssueDetailView {
             .when(self.status_menu_open, |wrapper| {
                 let trigger_bounds = Rc::new(Cell::new(None));
                 let menu = self.render_status_menu(issue, capabilities, trigger_bounds.clone(), cx);
+                let weak = cx.weak_entity();
                 wrapper
-                    .on_children_prepainted(move |children, window, _| {
+                    .on_children_prepainted(move |children, window, cx| {
                         let visible_trigger = children[0].intersect(&window.content_mask().bounds);
-                        trigger_bounds
-                            .set((!visible_trigger.is_empty()).then_some(visible_trigger));
+                        if visible_trigger.is_empty() {
+                            let weak = weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.close_status_menu_offscreen(window, cx);
+                                });
+                            });
+                        } else {
+                            trigger_bounds.set(Some(visible_trigger));
+                        }
                     })
                     .child(
                         div()

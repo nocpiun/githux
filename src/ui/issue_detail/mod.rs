@@ -138,6 +138,7 @@ pub struct IssueDetailView {
     _activation: Subscription,
     _visibility: Subscription,
     _status_menu_keys: Subscription,
+    _status_menu_focus_out: Subscription,
 }
 
 impl IssueDetailView {
@@ -187,6 +188,10 @@ impl IssueDetailView {
                 });
             }
         });
+        let focus = cx.focus_handle().tab_stop(true);
+        let status_menu_focus_out = cx.on_focus_out(&focus, window, |view, _, window, cx| {
+            view.close_status_menu(window, cx);
+        });
         let mut view = Self {
             controller: Controller::new(session, locator),
             repos,
@@ -203,7 +208,7 @@ impl IssueDetailView {
             status_trigger_focus: cx.focus_handle().tab_stop(true),
             status_menu_focus: cx.focus_handle(),
             duplicate_prompt: None,
-            focus: cx.focus_handle().tab_stop(true),
+            focus,
             motion: Motion::new(scroll.clone()),
             scroll,
             bars: Bars::new(),
@@ -215,6 +220,7 @@ impl IssueDetailView {
             _activation: activation,
             _visibility: visibility,
             _status_menu_keys: status_menu_keys,
+            _status_menu_focus_out: status_menu_focus_out,
         };
         view.request_issue(true, cx);
         Ok(view)
@@ -639,6 +645,20 @@ impl IssueDetailView {
             self.duplicate_prompt = None;
             cx.notify();
         }
+    }
+
+    pub(super) fn close_status_menu_offscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.status_menu_open
+            && (self.status_trigger_focus.is_focused(window)
+                || self.status_menu_focus.contains_focused(window, cx))
+        {
+            window.focus(&self.focus, cx);
+        }
+        self.close_status_menu(window, cx);
     }
 
     pub(super) fn cancel_duplicate_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {

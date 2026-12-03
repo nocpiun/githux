@@ -72,6 +72,22 @@ impl Transport for IssueTransport {
                     message: "synthetic offline".into(),
                 });
             }
+            if url.ends_with("/graphql")
+                && request
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.contains("query IssueStatusMetadata"))
+            {
+                let status = serde_json::json!({ "id": "IS_todo", "name": "Todo", "category": { "key": "planned" } });
+                return Ok(json(
+                    200,
+                    serde_json::json!({"data":{"repository":{
+                        "planningStatuses": { "nodes": [status] },
+                        "issue": { "id": "I_issue_21", "number": 21, "status": status,
+                            "viewerCanSetStatus": true, "viewerCanClose": false, "viewerCanReopen": false }
+                    }}}),
+                ));
+            }
             if url.contains("/demo/issues/21/timeline")
                 && self.hold_timeline.load(Ordering::Acquire)
             {
@@ -256,6 +272,20 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
     wait_for_bounds(view, "compact-loading-Loading activity");
     assert!(view.debug_bounds("issue-comment-301").is_none());
     assert!(view.debug_bounds("issue-detail-empty-comments").is_none());
+
+    view.update(|window, _| window.activate_window());
+    wait_for_bounds(view, "issue-detail-status-trigger");
+    let trigger = view.debug_bounds("issue-detail-state").unwrap();
+    view.simulate_click(trigger.center(), gpui::Modifiers::none());
+    wait_for_bounds(view, "issue-detail-status-menu");
+    view.simulate_keystrokes("secondary-k");
+    view.run_until_parked();
+    assert!(shell.read_with(view, |shell, _| shell.palette_open()));
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    assert!(!shell.read_with(view, |shell, _| shell.palette_open()));
+    assert!(view.debug_bounds("issue-detail-status-menu").is_none());
+
     transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-301");
     scroll_detail(view, "issue-detail-viewport", -10_000.0);
@@ -264,9 +294,9 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
         "issue-event-cross-referenced-page-1-2",
         "compact-loading-Loading more activity",
     );
-    transport.hold_timeline.store(false, Ordering::Release);
     transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-302");
+    transport.hold_timeline.store(false, Ordering::Release);
     assert_page_order(view);
     view.update_window_entity(&shell, |_, window, _| window.remove_window());
     clock.block_on(online.accounts.close()).unwrap();
@@ -316,9 +346,9 @@ fn issue_detail_reopens_two_read_pages_and_retries_from_page_one(cx: &mut TestAp
         "compact-loading-Loading activity",
     );
     assert!(view.debug_bounds("issue-detail-refreshing").is_none());
-    transport.hold_timeline.store(false, Ordering::Release);
     transport.release_timeline.add_permits(1);
     wait_for_bounds(view, "issue-comment-401");
+    transport.hold_timeline.store(false, Ordering::Release);
     assert!(
         view.debug_bounds("compact-loading-Loading activity")
             .is_none()

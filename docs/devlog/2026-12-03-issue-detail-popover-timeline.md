@@ -10,4 +10,12 @@ Initial activity reads show a compact spinner in the activity section. Replaceme
 
 The Windows preview used the production Shell with synthetic Issue #42. Input sent to its HWND exercised the trigger, panel padding, a blank outside area, Escape, the already selected status, and the repository link. UI Automation measured the picker 6 screen pixels below the trigger and aligned with its left edge. The repository click left the Issue view. Preview build `3f8a207c` ran for 42s after a 3m 30s slot wait. The owner will visually review the integrated application.
 
+## Proval follow-up
+
+The picker closes when focus moves to another Shell control or when the trigger scrolls completely above the viewport. Focus stays with the newly focused control. If scrolling clips the trigger while it or the picker has focus, focus moves to the Issue reading viewport. The Shell regression opens the command palette from an open picker and dismisses it with Escape. The long-description regression scrolls the trigger out of view, then back to the top, and checks that the picker remains closed. Timeline fixtures now keep the transport gate enabled until the released response appears, so a continuation permit cannot satisfy a later replacement.
+
+Follow-up verification passed formatting (`7860f86f`) and all 37 Issue detail tests (`84619d48`, 4m 13s slot wait, 1m 33s running). Native Windows input confirmed End dismisses the picker when the trigger leaves the viewport and Home returns to the header with the picker closed. A UI Automation focus request for Shell search also dismissed the picker. Windows reported the preview window itself as the focused accessibility element, so the Shell regression covers the Ctrl+K and Escape path. The preview build passed in `ede3c899` (15s slot wait, 39s running).
+
+[Review summary](https://github.com/nocpiun/githux/pull/198#issuecomment-7380804695)
+
 [Issue detail behavior](../issue-detail.md)
