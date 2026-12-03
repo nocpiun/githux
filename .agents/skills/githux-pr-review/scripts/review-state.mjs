@@ -172,8 +172,10 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const recent = (item, at, cursor) => Number.isSafeInteger(item.id) && item.id > cursor && Date.parse(at) >= since;
   const comments = await list(base + '/issues/' + options.pr + '/comments');
   if (!Array.isArray(comments)) throw new Error('Invalid issue comments');
+  // Review and inline evidence can arrive before the final Proval comment.
+  const hasBoundary = options.since !== undefined;
   const messages = comments.filter(c => authors.has(PROVAL.login) && isProvalMessage(c));
-  const newMessages = messages.filter(c => recent(c, c.created_at, options.afterCommentId));
+  const newMessages = hasBoundary ? messages.filter(c => recent(c, c.created_at, options.afterCommentId)) : [];
   const newMessageIds = new Set(newMessages.map(c => c.id));
   const all = await list(endpoint + '/reviews');
   if (!Array.isArray(all)) throw new Error('Invalid formal reviews');
@@ -187,13 +189,12 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     r.comments = await list(endpoint + '/reviews/' + r.id + '/comments');
     if (!Array.isArray(r.comments)) throw new Error('Invalid inline review comments');
   }
-  const inline = await list(endpoint + '/comments');
-  if (!Array.isArray(inline)) throw new Error('Invalid PR inline comments');
+  const prComments = await list(endpoint + '/comments');
+  if (!Array.isArray(prComments)) throw new Error('Invalid PR inline comments');
+  const inline = [...new Map([...reviews.flatMap(r => r.comments), ...prComments].map(c => [c.id, c])).values()];
   const threads = await readThreads(options, inline, reviews, since, api, signal);
-  const currentInline = [...new Map([...inline, ...reviews.flatMap(r => r.comments)]
-    .filter(c => isReviewer(c) && !c.in_reply_to_id && inlineHead(c) === options.head &&
-      recent(c, c.created_at, 0) && !threads.resolved_comment_ids.includes(c.id))
-    .map(c => [c.id, c])).values()];
+  const currentInline = inline.filter(c => isReviewer(c) && !c.in_reply_to_id && inlineHead(c) === options.head &&
+    recent(c, c.created_at, 0) && !threads.resolved_comment_ids.includes(c.id));
   const latest = [...latestByAuthor.values()];
   const review = {
     state: 'pending', reason: null,
@@ -201,7 +202,8 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     reviews: reviews.map(r => ({ ...commentEvidence(r), comments: r.comments.map(commentEvidence) })),
     inline: currentInline.map(commentEvidence),
     messages: newMessages.map(commentEvidence),
-    historical_messages: messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence),
+    historical_messages: hasBoundary ? messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence) : [],
+    unscoped_messages: hasBoundary ? [] : messages.map(commentEvidence),
   };
   if (currentInline.length || latest.some(r => r.state === 'CHANGES_REQUESTED' ||
     (r.state !== 'DISMISSED' && Boolean(r.body?.trim())))) {
@@ -216,7 +218,7 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     review.state = 'incomplete';
     review.reason = 'The latest submitted review does not establish approval or show actionable findings';
   }
-  const newer = authors.has(PROVAL.login) ? comments.filter(c => isManualTrigger(c, pr) &&
+  const newer = hasBoundary && authors.has(PROVAL.login) ? comments.filter(c => isManualTrigger(c, pr) &&
     recent(c, c.created_at, options.afterCommentId)).sort((a, b) => b.id - a.id)[0] : null;
   for (const thread of [...threads.current, ...threads.historical]) thread.comments = thread.comments.map(commentEvidence);
   const snapshot = { review, threads, ci: { state: 'not_requested' }, integration,

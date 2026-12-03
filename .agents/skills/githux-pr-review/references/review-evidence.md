@@ -8,7 +8,7 @@
 - PR 端点限定仓库和 PR。正式 review 核对完整 `commit_id` 与提交时间，排序以 `submitted_at` 和 ID 为准。最新 `COMMENTED`、`CHANGES_REQUESTED` 和 `DISMISSED` 可替代此前的 `APPROVED`。完整批次记录保留在 `review.reviews`，当前最新状态在 `review.latest`。GitHub 上的正式批准单独呈现。仍需核对实际运行完成。
 - Proval 行内发布使用检出的 head 作为 `commit_id`。GitHub 返回 `original_commit_id` 时优先使用原始提交，避免重定位后旧意见被当成新发现。GraphQL 收集线程状态，REST 收集评论和回复。已解决线程、历史线程、人工回复各有各自的证据。只从当前提交的可信作者识别当前发现，仍向执行者保留其他线程。
 - Proval 源码 `post-pull-request-comment.ts` 将摘要发布为普通 PR 评论，首轮 `evaluate-pull-request.ts` 可能在 PR 上加 👍。分别缺少可信提交/轮次绑定或独立运行标识。等待器原样提供正文供分诊，不解析标题、表情、Markdown 标记、SHA 文本或措辞来判定通过。手动和自动轮次都适用 [人工核验](../../../../docs/pr-review-flow.md#人工核验当前轮次)。
-- `--since`、`--after-comment-id`、`--after-review-id` 只裁剪本轮候选证据。评论以 `created_at` 筛选，编辑不会把旧评论变成新轮次。看到现行游标之后的独立 `@nocpiun-proval` 请求会提示 `trigger_changed`，要求核对发起者和轮次。脚本仅识别 GitHub 用户类型为 User 的 PR 作者或仓库成员/协作者的这类候选请求；是否被 App 接收仍由实际 Activity 核实。
+- `--since`、`--after-comment-id`、`--after-review-id` 只裁剪本轮候选证据。没有显式时间边界时正文留在 `review.unscoped_messages`，旧正文和手动请求不会截断新 head 的等待。评论以 `created_at` 筛选，编辑不会把旧评论变成新轮次。有边界时，看到现行游标之后的独立 `@nocpiun-proval` 请求会提示 `trigger_changed`，要求核对发起者和轮次。脚本仅识别 GitHub 用户类型为 User 的 PR 作者或仓库成员/协作者的这类候选请求；是否被 App 接收仍由实际 Activity 核实。
 
 ## CI 与当前目标分支
 

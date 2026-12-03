@@ -72,7 +72,7 @@
 
 已安装的 Proval App (`nocpiun-proval`) 在 PR 打开和每次 head push 后自动审查，包括代码、文档、修复和基线更新。确认远端 head 后直接只读等待，普通打开或 push 一律不发 mention。超时先核对实际运行。确需人工重触发时，通过 `gh` 发独立的 `@nocpiun-proval`，记录服务端评论 ID、时间和当时的完整 head。发送结果不明先查评论。见 [手动重触发](../.agents/skills/githux-pr-review/SKILL.md#手动重触发)。
 
-基层 Agent 使用 [githux-pr-review](../.agents/skills/githux-pr-review/SKILL.md) 以前台工具调用等待普通程序轮询；工具返回后原会话继续。等待期间无需反复调用模型。超时、Bot 额度失败、无回复或无法绑定提交均不能认定通过。等待器发现合并冲突会返回 `merge_conflict`（退出码 8）；执行者先同步目标分支并解决冲突，推送后对新 head 触发审查再等待，不原样重启等待器。冲突中的语义取舍按裁决流程处理，已有人工 review / Draft 限制不变。
+基层 Agent 使用 [githux-pr-review](../.agents/skills/githux-pr-review/SKILL.md) 以前台工具调用等待普通程序轮询；工具返回后原会话继续。等待期间无需反复调用模型。超时、Bot 额度失败、无回复或无法绑定提交均不能认定通过。等待器发现合并冲突会返回 `merge_conflict`（退出码 8）；执行者先同步目标分支并解决冲突，推送后等待新 head 的自动审查，不原样重启等待器。冲突中的语义取舍按裁决流程处理，已有人工 review / Draft 限制不变。
 
 等待器按 [完整流程](pr-review-flow.md) 分别报告当前提交的 review、未绑定轮次的 Proval 正文、历史和人工线程、CI 及集成状态。执行者核对当前代码与讨论后收尾已解决且无争议的线程，争议走永久裁决记录。正文反馈也须分诊。普通评论缺少可信的轮次绑定，使用 [人工核验当前轮次](pr-review-flow.md#人工核验当前轮次) 补证。CI 绑定最新 run/attempt 与真实 checkout 基线，额外检查不能移除 CI 汇总。
 
@@ -97,7 +97,7 @@ gh api repos/nocpiun/githux/issues/PR_NUMBER --jq .milestone.number
 
 ## 收到一批审查意见
 
-先读完正文和全部行内意见。“可以直接解决”意味着既有要求足以决定正确行为；能轻易写出代码不等于有权决定产品。可以采用不同于 Bot suggestion 的修法，但必须解决成立的问题。
+先核验已完成的 Proval Activity，再重新读取整批正文、行内意见及人工回复，之后判断是否全部可直接解决。已经到达的单条意见可以先查证。“可以直接解决”意味着既有要求足以决定正确行为；能轻易写出代码不等于有权决定产品。可以采用不同于 Bot suggestion 的修法，但必须解决成立的问题。
 
 | 本批情况 | 基层 Agent 行为 | 此 PR 合并权限 |
 | --- | --- | --- |

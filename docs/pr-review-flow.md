@@ -17,13 +17,13 @@ flowchart TD
 
 ## 审查与线程
 
-GitHub 讨论区保留 Proval 的正文摘要与可能的正文式发现。机器人账户、App ID、完整 SHA 和时间游标的用途见 [技术契约](../.agents/skills/githux-pr-review/references/review-evidence.md#审查证据)。`review.messages` 是候选正文，`review.historical_messages` 保留游标之前的正文。正文、PR 级反应、缺少行内意见、正式 `APPROVED` 或空的 `COMMENTED` 均无法单独证明自动轮次完成并通过。正式 review 的最新状态按作者和当前提交展示，`DISMISSED` 或后续 review 不沿用旧批准。
+GitHub 讨论区保留 Proval 的正文摘要与可能的正文式发现。机器人账户、App ID、完整 SHA 和时间游标的用途见 [技术契约](../.agents/skills/githux-pr-review/references/review-evidence.md#审查证据)。提供已记录的时间边界时，`review.messages` 是候选正文，`review.historical_messages` 保留游标之前的正文。没有边界时，正文留在 `review.unscoped_messages`，等待继续。正文、PR 级反应、缺少行内意见、正式 `APPROVED` 或空的 `COMMENTED` 均无法单独证明自动轮次完成并通过。正式 review 的最新状态按作者和当前提交展示，`DISMISSED` 或后续 review 不沿用旧批准。
 
 行内发现以 GitHub 记录的原始提交为准。收到一条行内意见时可以开始复核，其余同轮输出可能仍在发布。过时（outdated）的线程仍须处理。GraphQL 分页获取 resolved/outdated，REST 分页保留正文和人类回复。执行者查看所有当前、历史和人工线程，核实已解决且无争议后才逐条收尾。只有线程状态改变时，用原 head 重新只读核验。
 
 ### 人工核验当前轮次
 
-GitHub 上的普通 Proval 评论没有运行 ID 和可信的提交绑定。需由已有访问权限的执行者或负责人在 Proval 的 Activity 详情中找到该仓库、PR 编号和完整 head 对应的自动 `pr_review` 运行。可在 Activity 中查看详情，或通过现有授权连接读 `GET /api/activity/<id>`。确认 `type`、仓库、`targetIid`、`headSha`、`status=completed`，并核对运行时间、触发来源及已发布的讨论和行内意见。多个同 SHA 运行时确认是哪一轮，并排除还有更晚的待处理运行。人工重触发若只得到 `pr_reply` 或无法确认审查的完整范围，继续核实所需审查是否发生。
+GitHub 上的普通 Proval 评论没有运行 ID 和可信的提交绑定。由已有访问权限的执行者或负责人在 Proval 的 Activity 中找到该仓库和 PR 的 `pr_review` 运行。Activity 界面只显示短 SHA 时，通过现有授权连接读 `GET /api/activity/<id>` 核对完整 `headSha`、`type`、仓库、`targetIid` 和 `status=completed`。核对运行时间、触发来源及已发布的讨论和行内意见。多个同 SHA 运行时确认是哪一轮，查明是否跳过实际审查，并排除还有更晚的待处理运行。人工重触发若只得到 `pr_reply` 或无法确认审查的完整范围，继续核实所需审查是否发生。
 
 读取该轮完整正文、行内评论和回复，将每项发现与当前代码核对。需要改动时按修复循环生成新 head，重新审查。记录核验者、运行 ID 或链接、PR/head、所核对的公开评论和结论，必要时记录上一轮跟进范围。只提供可共享的证据，不复制私有日志或凭据。只有在实际轮次完成、当前提交通过审查且线程和其余门槛齐备时才可合并。缺少 Activity 权限、无法绑定当前轮次或记录冲突时，保留待核实状态并按裁决流程交回。
 
@@ -35,7 +35,7 @@ GitHub 上的普通 Proval 评论没有运行 ID 和可信的提交绑定。需�
 
 ## 等待与手动重触发
 
-默认只读等待 3600 秒，轮询间隔 30 秒。`--timeout-seconds 0` 仅诊断一次。部分传播缺口默认缓冲 120 秒，受总预算限制。限流按服务端等待。超时后看 `waiting_on`、CI、线程和 Proval Activity。确需手动重触发时只使用单独的 `@nocpiun-proval`，先确认当前 head 和有无进行中的运行，再按 [skill](../.agents/skills/githux-pr-review/SKILL.md#手动重触发) 记录服务端回执。时间和游标只能界定候选结果。正常打开和 push 一律不评论。
+默认只读等待 3600 秒，轮询间隔 30 秒。`--timeout-seconds 0` 仅诊断一次。部分传播缺口默认缓冲 120 秒，受总预算限制。限流按服务端等待。超时后看 `waiting_on`、CI、线程和 Proval Activity。末次查询失败时，`last_observation` 保留此前完整观察及时间，仅供诊断。确需手动重触发时只使用单独的 `@nocpiun-proval`，先确认当前 head 和有无进行中的运行，再按 [skill](../.agents/skills/githux-pr-review/SKILL.md#手动重触发) 记录服务端回执。时间和游标只能界定候选结果。正常打开和 push 一律不评论。
 
 ## 返回与调用约定
 

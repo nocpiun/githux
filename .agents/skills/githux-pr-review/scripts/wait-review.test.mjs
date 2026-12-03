@@ -133,7 +133,7 @@ test('body-only feedback is delivered with concurrent CI failure', async () => {
 
 test('top-level Proval prose remains visible for triage even with a full SHA or an approval', async () => {
   for (const body of ['No findings on ' + A, 'The error path drops data', 'Can help with this PR']) {
-    const r = await inspectReview(options({ waitCi: true }), fixture({ comments: [message({ body })], reviews: [approval()] }).api);
+    const r = await inspectReview(options({ since, waitCi: true }), fixture({ comments: [message({ body })], reviews: [approval()] }).api);
     assert.equal(r.status, 'unverified_bot_message');
     assert.equal(r.review.state, 'unverified');
     assert.equal(r.review.messages[0].body, body);
@@ -156,7 +156,7 @@ test('former bot receipts and Proval lookalikes are ignored as review evidence',
     message({ performed_via_github_app: undefined })];
   const reviews = [approval({ user: former }), approval({ user: { ...bot, login: 'nocpiun-prova1[bot]' } }),
     approval({ user: { ...bot, id: 11 } }), approval({ performed_via_github_app: { id: 10 } })];
-  assert.equal(await inspectReview(options(), fixture({ comments, reviews }).api), null);
+  assert.equal(await inspectReview(options({ since }), fixture({ comments, reviews }).api), null);
 });
 
 test('latest submitted review supersedes older approval or requested changes for the same author', async () => {
@@ -189,6 +189,31 @@ test('manual trigger advances the triage cursor without binding subsequent prose
   assert.equal(r.status, 'unverified_bot_message');
   assert.deepEqual(r.review.messages.map(c => c.id), [100]);
   assert.deepEqual(r.review.historical_messages.map(c => c.id), [22]);
+  assert.equal(r.newer_trigger, null);
+});
+
+test('without a push boundary, old prose and requests are retained for triage without ending a wait', async t => {
+  const h = await harness(t, { timeoutMs: 0 });
+  const comments = [message(), trigger()];
+  const f = fixture({ comments, reviews: [approval({ commit_id: B })] });
+  const r = await waitForReview(h.opts, { ...h.deps, api: f.api });
+  assert.equal(r.status, 'timeout');
+  assert.equal(r.waiting_on, 'review');
+  assert.equal(r.newer_trigger, null);
+  assert.deepEqual(r.review.messages, []);
+  assert.deepEqual(r.review.unscoped_messages.map(c => c.id), [30]);
+  assert.equal(r.discussion[0].body, '@nocpiun-proval');
+});
+
+test('a push boundary keeps earlier prose and requests from interrupting the next review', async t => {
+  const h = await harness(t, { since: stamp, afterCommentId: 99 });
+  const api = fixture(() => ({ comments: h.now() === Date.parse(since)
+    ? [message(), trigger()] : [message(), trigger(), message({ id: 100 })] })).api;
+  const r = await waitForReview(h.opts, { ...h.deps, api });
+  assert.deepEqual(h.sleeps, [1000]);
+  assert.equal(r.status, 'unverified_bot_message');
+  assert.deepEqual(r.review.messages.map(c => c.id), [100]);
+  assert.deepEqual(r.review.historical_messages.map(c => c.id), [30]);
   assert.equal(r.newer_trigger, null);
 });
 
@@ -334,6 +359,21 @@ test('rate-limit deadline takes priority over poll backoff', async t => {
   assert.equal(calls, 1);
 });
 
+test('a failed last poll preserves the prior observation without calling its CI current', async t => {
+  const h = await harness(t, { timeoutMs: 2000, waitCi: true });
+  const f = fixture();
+  const api = async (...args) => {
+    if (h.now() > Date.parse(since)) throw Object.assign(new Error('HTTP 503'), { transient: true });
+    return f.api(...args);
+  };
+  const r = await waitForReview(h.opts, { ...h.deps, api });
+  assert.equal(r.status, 'timeout');
+  assert.equal(r.waiting_on, 'api');
+  assert.equal(r.ci, undefined);
+  assert.equal(r.last_observation.ci.state, 'success');
+  assert.equal(r.last_observation.observed_at, new Date(since).toISOString());
+});
+
 test('transient failures back off; fatal errors and external cancellation do not pretend success', async t => {
   const h = await harness(t);
   const successful = fixture({ reviews: [approval()] }).api;
@@ -468,8 +508,13 @@ test('current standalone findings, lagging threads and resolved comments retain 
   assert.equal(standalone.review.inline[0].commit_id, A);
   const missing = fixture({ reviews: [approval()], reviewInline: inline });
   assert.equal((await inspectReview(options(), missing.api)).status, 'review_arrived');
-  const resolved = fixture({ reviews: [approval()], inline: [comment({ resolved: true })] });
-  assert.equal((await inspectReview(options(), resolved.api)).review.state, 'approved');
+  const resolved = fixture({ reviews: [approval()], reviewInline: inline, threadPages: [{
+    nodes: [{ id: 'resolved-thread', isResolved: true, comments: { nodes: [{ id: inline[0].node_id }] } }],
+    pageInfo: { hasNextPage: false },
+  }] });
+  const resolvedResult = await inspectReview(options(), resolved.api);
+  assert.equal(resolvedResult.review.state, 'approved');
+  assert.deepEqual(resolvedResult.threads.resolved_comment_ids, [inline[0].id]);
   const stale = await inspectReview(options(), fixture({ reviews: [approval()], inline: [comment({ original_commit_id: B })] }).api);
   assert.equal(stale.status, 'history_pending');
   assert.equal(stale.review.inline.length, 0);
@@ -494,7 +539,7 @@ test('only the exact standalone request from a plausible human initiator superse
     trigger({ body: 'Please review @nocpiun-proval' }), trigger({ user: bot }),
     trigger({ author_association: 'NONE' })];
   for (const comments of [variants, [...variants, trigger()]]) {
-    const r = await inspectReview(options(), fixture({ comments, reviews: [approval()] }).api);
+    const r = await inspectReview(options({ since }), fixture({ comments, reviews: [approval()] }).api);
     assert.equal(r.status, comments.length === variants.length ? 'review_arrived' : 'trigger_changed');
   }
 });
@@ -673,7 +718,7 @@ test('blocked does not hide unbound review messages, CI failures or unresolved h
     { reviews: [approval()], inline: [comment({ commit_id: B, pull_request_review_id: 8 })], status: 'history_pending' },
   ];
   for (const data of cases) {
-    const r = await inspectReview(options({ waitCi: true }), fixture({ ...data, heads: [pr({ labels: [{ name: 'blocked' }] })] }).api);
+    const r = await inspectReview(options({ since, waitCi: true }), fixture({ ...data, heads: [pr({ labels: [{ name: 'blocked' }] })] }).api);
     assert.equal(r.status, data.status);
     assert.ok(r.integration.blockers.includes('blocked_label'));
     assert.ok(r.next_actions.includes('wait_for_owner_unblock'));

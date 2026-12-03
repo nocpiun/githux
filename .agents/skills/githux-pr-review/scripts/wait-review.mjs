@@ -81,11 +81,12 @@ export async function waitForReview(options, {
   signal, progress = () => {},
 } = {}) {
   const current = { ...options }, deadline = now() + options.timeoutMs;
-  let errors = 0, attempts = 0, lastError, lastProgress = '', pending;
+  let errors = 0, attempts = 0, lastError, lastProgress = '', pending, lastObservation;
   let nextQueryAt = 0, softResult, evidenceDeadline;
   const softStates = new Set(['evidence_incomplete', 'ci_unverified']);
   const finish = (status, extra = {}) => event(current, status, {
-    ...pending, status, attempts, last_error: lastError ?? null, ...extra,
+    ...pending, status, attempts, last_error: lastError ?? null,
+    ...(lastError && lastObservation ? { last_observation: lastObservation } : {}), ...extra,
   });
 
   const query = async budget => {
@@ -96,6 +97,7 @@ export async function waitForReview(options, {
     try {
       const found = await inspectReview(current, api, request.signal, value => {
         pending = value;
+        lastObservation = { ...value, observed_at: new Date(now()).toISOString() };
         current.expectedBase ??= value.integration?.base_sha;
       });
       errors = 0; lastError = undefined; nextQueryAt = 0;
@@ -113,7 +115,7 @@ export async function waitForReview(options, {
       errors++;
       lastError = request.signal.aborted ? '查询达到等待时限' : error.message;
       nextQueryAt = Math.max(nextQueryAt, error.retryAt || 0);
-      pending = error.snapshot ? { ...error.snapshot, waiting_on: 'api' } : undefined;
+      pending = { ...error.snapshot, waiting_on: 'api' };
       return null;
     } finally {
       clearTimeout(timer);
@@ -127,7 +129,7 @@ export async function waitForReview(options, {
     if (attempts && now() >= deadline) return finish('timeout');
     attempts++;
     const end = Math.min(deadline, softResult ? evidenceDeadline : Infinity);
-    const found = await query(options.timeoutMs === 0 ? 30000 : Math.max(1, end - now()));
+    const found = await query(options.timeoutMs === 0 ? 50000 : Math.max(1, end - now()));
     if (found) return finish(found.status, found);
     if (!options.timeoutMs) return finish('timeout');
     const phase = [pending?.review?.state ?? 'unknown', pending?.threads?.state ?? 'unknown', pending?.ci?.state ?? 'unknown'];

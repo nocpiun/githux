@@ -7,7 +7,7 @@ metadata:
 
 # Githux PR 审查循环
 
-在任务 worktree 使用 Node.js 20+ 和已登录的 `gh`。先读 [共享工作流](../../../docs/agent-workflow.md) 和 [PR 审查与等待流程](../../../docs/pr-review-flow.md)。旧 worktree 从已更新的协调仓库使用本 skill 和脚本，保留任务 worktree 为当前目录。
+在任务 worktree 使用 Node.js 20+ 和已登录的 `gh`。先读 [共享工作流](../../../docs/agent-workflow.md) 和 [PR 审查与等待流程](../../../docs/pr-review-flow.md)。旧 worktree 使用 start/resume 上下文给出的当前 skill 和脚本绝对路径，保留任务 worktree 为当前目录。
 
 ## 开始与等待
 
@@ -16,11 +16,18 @@ metadata:
 3. 默认最多等待一小时，轮询间隔 30 秒。`--timeout-seconds 0` 做一次只读诊断。工具调用留足等待预算，按本次 `run_id`、完整 JSON、head 和原始退出码判断。`--wait-ci true` 核对当前 CI 汇总和真实 checkout，`--check NAME` 只能追加同一 CI workflow 的检查。
 
 ```sh
-gh api --method GET repos/OWNER/REPO/pulls/123 --jq .head.sha
-node "/ABSOLUTE/SKILL/DIR/scripts/wait-review.mjs" --repo OWNER/REPO --pr 123 --head FULL_40_CHARACTER_SHA --wait-ci true --out .agents/task/review-result.json
+gh api --method GET repos/OWNER/REPO/pulls/123 --jq '{head: .head.sha, opened_at: .created_at}'
+node "/ABSOLUTE/SKILL/DIR/scripts/wait-review.mjs" --repo OWNER/REPO --pr 123 --head FULL_40_CHARACTER_SHA --since SERVER_TIME --after-comment-id COMMENT_ID --wait-ci true --out .agents/task/review-result.json
 ```
 
-后续 push 可用 `--since` 限定分诊时间窗，例如取 push 前读取的 GitHub 服务端时间。正文和触发评论还可用 `--after-comment-id` 排除已记录的评论，正式 review 可用 `--after-review-id` 排除已读条目。游标只帮助定位候选，不验证轮次。旧正文保留在 `review.historical_messages`。
+首次打开使用 GitHub 返回的 `opened_at` 和评论游标 `0`。后续 push 前记录 GitHub 响应的 `Date`（转为 ISO 时间）和已见最大的讨论区评论 ID（无评论用 `0`）。push 后核对远端完整 head，把这组时间、游标和新 head 写入任务交付状态，恢复时对同一 head 复用。以下只读命令可取推送前的边界。
+
+```sh
+gh api --method GET --include repos/OWNER/REPO/pulls/123 --jq .head.sha
+gh api --method GET --paginate 'repos/OWNER/REPO/issues/123/comments?per_page=100' --jq 'map(.id) | max // 0'
+```
+
+游标用于定位候选，轮次仍需核验。`--after-review-id` 可排除已读的正式 review。无法恢复边界时省略 `--since` 和 `--after-comment-id`，继续等待绑定当前提交的证据。普通 Proval 正文仍在 `review.unscoped_messages` 供分诊，旧正文或手动请求不会提前结束等待。单次诊断可查看全部当前可见证据。
 
 ## 手动重触发
 
@@ -40,7 +47,7 @@ gh api --method POST repos/OWNER/REPO/issues/123/comments -f 'body=@nocpiun-prov
 - `timeout`、`evidence_incomplete`、`ci_unverified` 等返回缺项。`base_changed` 和 `merge_conflict` 要求验证与当前目标分支的组合。新 head 自动进入下一轮。始终核对 `integration.blockers` 中的 `blocked_label` 以及 Draft、保护状态。
 - 合并前按 [人工核验当前轮次](../../../docs/pr-review-flow.md#人工核验当前轮次) 取得已完成的 Proval Activity 证据，并核对 `ci.state=success`、独立 `PR` 工作流的 `Check`、线程、标签、验收、milestone 与全程裁决记录。
 
-全部问题可直接修复时，验证、提交、push 后等待新的自动轮次。存在裁决事项时先永久记录 `true/coordinator`，再依共享工作流处理；此后只能由负责人或主 Agent 合并。门槛齐备后使用 GitHub 默认 squash 信息，并核验实际 `MERGED` 状态。
+按 [人工核验当前轮次](../../../docs/pr-review-flow.md#人工核验当前轮次) 确认 Proval Activity 完成，并重新读取整批正文和线程后再判断是否全部可修、是否需裁决。早到的行内意见可以先查证。全部问题可直接修复时，验证、提交、push 后等待新的自动轮次。存在裁决事项时先永久记录 `true/coordinator`，再依共享工作流处理。此后只能由负责人或主 Agent 合并。门槛齐备后使用 GitHub 默认 squash 信息，并核验实际 `MERGED` 状态。
 
 ```sh
 gh pr merge PR --repo OWNER/REPO --squash --match-head-commit FULL_HEAD_SHA
