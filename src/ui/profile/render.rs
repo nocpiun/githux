@@ -73,19 +73,15 @@ impl ProfileView {
             }
         }
         if let Some(reason) = prov.partial_reason() {
-            let reason = reason.to_string();
             let selector = format!("{id_prefix}-provenance-partial");
-            badges.push(
-                div()
-                    .id(gpui::ElementId::Name(selector.clone().into()))
-                    .debug_selector(move || selector.clone())
-                    .tooltip(ui_tooltip(reason))
-                    .child(
-                        crate::ui::badge::Badge::new("Partial")
-                            .tone(ely_core::data_display::Tone::Warning),
-                    )
-                    .into_any_element(),
-            );
+            badges.push(crate::ui::compact_status::failed(
+                format!("{id_prefix}-provenance-coverage"),
+                "Some information may be missing",
+                reason,
+                None::<fn(&mut Window, &mut App)>,
+                Some(&selector),
+                cx,
+            ));
         }
         badges
     }
@@ -196,7 +192,6 @@ pub(super) fn loading(label: &'static str, cx: &App) -> AnyElement {
             label,
             cx,
         ))
-        .child(label)
         .into_any_element()
 }
 
@@ -937,7 +932,7 @@ impl ProfileView {
             ));
         }
         if model.has_field_errors {
-            notes.push("Partial data: field errors accompanied the usable calendar.".into());
+            notes.push("GitHub could not return the entire contribution calendar.".into());
         }
         let days = model
             .weeks
@@ -1128,11 +1123,14 @@ impl ProfileView {
                     .children(contrib_badges),
             )
             .children((!notes.is_empty()).then(|| {
-                div()
-                    .debug_selector(|| "profile-heatmap-partial".into())
-                    .text_size(cx.theme().text_size(TextSize::Xs))
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child(notes.join(" "))
+                crate::ui::compact_status::failed(
+                    "profile-heatmap-coverage",
+                    "Some contribution data may be missing",
+                    notes.join(" "),
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("profile-heatmap-partial"),
+                    cx,
+                )
             }))
             .child(
                 div()

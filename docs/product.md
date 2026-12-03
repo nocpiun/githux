@@ -153,6 +153,8 @@ account-shell 在正式 Shell 中加入的 **Settings › Accounts** 只承担�
 
 应用内私有 UI 字族 **Githux UI** 的拉丁、数字、标点与简体中文字形均直接衍生自 **Noto Sans SC**，使用真实 400/500/600/700 字重，不是 Noto Sans 与 SC 的组合回退；代码为 **Google Sans Code**。当前来源、字形覆盖、文件摘要与生成方式见[字体清单](../assets/fonts/README.md)。应用内注册 SC 衍生字族绕过 GPUI/Windows 仅查询系统字体的 fallback 限制，不依赖用户安装 SC。tooltip 作为独立根需自带主题字体。2026-10-30 中文样本/混排/标题的实际字形命中与截图见[字体开发日志](devlog/2026-10-29-ui-fonts.md)。Emoji、其余字符、IME/多 DPI/跨平台仍分别验收；测量与绘制须用一致布局结果。
 
+阅读页面的加载、缓存回退和结果范围遵循统一的界面规则。见 [UI 设计规范](https://github.com/nocpiun/githux/pull/186) 和[加载反馈接入记录](devlog/2026-12-03-quiet-loading-feedback.md)。
+
 首版真实窗口需要验证：Windows 多 DPI 和跨屏、缩放、文本混排、中文 IME 预编辑与候选确认、焦点和键盘操作、选取复制、长列表滚动、窗口状态变化、island 裁切和浮层。macOS/Linux 原生验收延后；截图不能证明帧率、内存或输入行为。
 
 ## 仍待决定

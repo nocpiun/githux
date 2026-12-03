@@ -249,7 +249,10 @@ impl RepositoryPage {
             );
         }
 
-        if let Some(time) = self.history.cached_at() {
+        if !self.history.busy()
+            && self.history.error.is_some()
+            && let Some(time) = self.history.cached_at()
+        {
             left = left.child(compact_status::cached(
                 "commit-history-cached",
                 Some(super::super::format_sync_age(time)),
@@ -435,7 +438,6 @@ impl RepositoryPage {
                         "Loading commits…",
                         cx,
                     ))
-                    .child("Loading commits…")
                     .into_any_element(),
             );
         }
@@ -1088,7 +1090,7 @@ impl RepositoryPage {
                                 "Loading more commits…",
                                 cx,
                             ))
-                            .child("Loading more commits…"),
+                            .into_any_element(),
                     )
                     .into_any_element(),
             );

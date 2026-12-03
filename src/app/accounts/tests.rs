@@ -2571,12 +2571,9 @@ fn a_network_failure_falls_back_to_the_cached_list_as_history(cx: &mut TestAppCo
     );
 }
 
-/// Cache-first sidebar: a recorded list is published immediately while the online `/user/repos` read
-/// is still pending, and the live result then replaces it.
+/// A warm sidebar keeps its rendered list during refresh and replaces it with the live result.
 #[gpui::test]
-fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_replaced(
-    cx: &mut TestAppContext,
-) {
+fn the_warm_sidebar_keeps_its_rows_and_shows_a_spinner_during_refresh(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let cache = CacheStore::open(CacheConfig::at(temp.path().join("cache"))).unwrap();
     let mock = Arc::new(MockTransport::new());
@@ -2606,30 +2603,18 @@ fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_repla
     });
     wait_idle(&controller, cx);
 
-    // Hold the network and refresh: the recorded list must appear while the read is in flight.
+    // Hold the network and refresh: the existing rows remain available throughout the read.
     transport.hold(true);
     refresh(&controller, cx);
-    assert!(
-        beat_until(&controller, cx, |controller, cx| {
-            controller.read_with(cx, |accounts, _| {
-                accounts.busy()
-                    && matches!(
-                        accounts.snapshot().repositories.origin,
-                        RepositoryListOrigin::Historical { .. }
-                    )
-                    && accounts
-                        .snapshot()
-                        .repositories
-                        .historical_status()
-                        .is_none()
-                    && matches!(
-                        &accounts.snapshot().repositories.preview,
-                        RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 1
-                    )
-            })
-        }),
-        "the cached list must paint silently while the online read is still pending"
-    );
+    assert!(beat_until(&controller, cx, |controller, cx| {
+        controller.read_with(cx, |accounts, _| accounts.repositories_loading())
+            && cx.debug_bounds("repo-loading").is_some()
+    }));
+    let pending = snapshot(&controller, cx);
+    assert_eq!(pending.repositories.origin, RepositoryListOrigin::Network);
+    assert_eq!(pending.repositories.rows().len(), 1);
+    assert!(pending.repositories.historical_status().is_none());
+    assert!(cx.debug_bounds("repo-list-retry").is_none());
 
     // Releasing the network replaces it with the live, complete list.
     transport.hold(false);
@@ -2647,10 +2632,9 @@ fn a_cached_repository_list_paints_before_the_online_read_finishes_then_is_repla
     );
 }
 
-/// Regression (review finding): a cache-first list is displayed while the online read is still
-/// pending, so an explicit revocation in that window must retire the visible rows immediately.
+/// An explicit revocation during refresh retires the visible sidebar rows immediately.
 #[gpui::test]
-fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
+fn a_revocation_retires_the_retained_list_while_the_online_read_is_pending(
     cx: &mut TestAppContext,
 ) {
     let temp = tempfile::tempdir().unwrap();
@@ -2684,18 +2668,14 @@ fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
     assert!(
         beat_until(&controller, cx, |controller, cx| {
             controller.read_with(cx, |accounts, _| {
-                accounts.busy()
-                    && matches!(
-                        accounts.snapshot().repositories.origin,
-                        RepositoryListOrigin::Historical { .. }
-                    )
+                accounts.repositories_loading()
                     && matches!(
                         &accounts.snapshot().repositories.preview,
                         RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 1
                     )
             })
         }),
-        "the cached list must be displayed while the online read is pending"
+        "existing rows must be displayed while the online read is pending"
     );
 
     // An explicit revocation retires the displayed rows even though the read is in flight.
@@ -2720,7 +2700,7 @@ fn a_revocation_retires_a_preliminary_list_while_the_online_read_is_pending(
                 )
             })
         }),
-        "a revoked preliminary list must not stay on screen while the read is pending"
+        "revoked rows must be cleared while the read is pending"
     );
     transport.hold(false);
     transport.release_all();

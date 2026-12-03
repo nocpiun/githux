@@ -505,7 +505,11 @@ fn partial_home_keeps_rows_and_explains_that_it_is_not_a_complete_history(cx: &m
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("home-item-row-0").is_some());
-    assert!(cx.debug_bounds("home-partial").is_some());
+    let notice = bounds("home-partial", cx);
+    assert!(
+        notice.size.width <= px(20.0),
+        "coverage uses a glyph-sized slot"
+    );
     let summary = view.read_with(cx, |view, _| match view.home_state() {
         PanelState::Ready {
             content: PanelContent::Ready(outcome),
@@ -514,8 +518,11 @@ fn partial_home_keeps_rows_and_explains_that_it_is_not_a_complete_history(cx: &m
         other => panic!("expected a ready Home outcome, got {other:?}"),
     });
     let notice = summary.notice.unwrap();
-    assert!(notice.contains("1,000"));
-    assert!(notice.contains("not a complete history"));
+    assert_eq!(
+        notice,
+        "GitHub Search shows up to 1,000 matches. Use a narrower search to find more. Some matches may be missing."
+    );
+    assert!(cx.debug_bounds("home-refresh-spinner").is_none());
 }
 
 #[gpui::test]
@@ -1210,11 +1217,11 @@ fn feed_summary_states_the_events_window_without_claiming_full_history() {
     );
     let summary = feed_summary(&outcome);
     let notice = summary.notice.unwrap();
-    assert!(notice.contains("Partial"));
-    assert!(notice.contains("300"));
-    assert!(notice.contains("delayed"));
-    // The notice states the followed-account constraint, not a generic event dump.
-    assert!(notice.contains("accounts you follow"));
+    assert_eq!(
+        notice,
+        "GitHub Events covers up to 300 events from the last 30 days."
+    );
+    assert!(!summary.retry);
 
     // A policy-only empty result keeps the source's Complete readiness and
     // therefore adds no partial warning at all.
@@ -1291,6 +1298,7 @@ fn refresh_spinner_replaces_the_icon_in_the_same_slot(cx: &mut TestAppContext) {
     apply(&view, cx);
     let before = bounds("home-refresh-slot", cx);
     click("home-refresh-slot", cx);
+    assert!(cx.debug_bounds("home-item-row-0").is_some());
     assert!(cx.debug_bounds("home-refresh-spinner").is_some());
     assert_eq!(before, bounds("home-refresh-slot", cx));
     assert!(cx.debug_bounds("feed-refresh-spinner").is_none());

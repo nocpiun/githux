@@ -542,6 +542,7 @@ pub(super) struct View {
     pub commands: Vec<Command>,
     pub category: Option<Category>,
     pub status: Option<String>,
+    pub searching: bool,
     pub appending: bool,
     pub bar: AnyElement,
     pub on_hover: Hover,
@@ -724,6 +725,13 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                 .border_color(border)
                 .child(Icon::new(IconName::Search).size(IconSize::Sm).color(subtle))
                 .child(div().flex_1().min_w_0().child(view.input.clone()))
+                .when(view.searching, |header| {
+                    header.child(crate::ui::compact_status::loading(
+                        "palette-searching",
+                        "Searching GitHub",
+                        cx,
+                    ))
+                })
                 .child(
                     div()
                         .flex_none()

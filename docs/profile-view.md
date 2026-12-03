@@ -66,7 +66,7 @@ Pinned/Popular 卡片的仓库简介改为自然换行、最多三行：`line_cl
 3. **历史快照、Partial 与缺失缓存的紧凑视觉区分**：
    - `ProfileProvenance` 记录 `historical`（`PageOrigin::HistoricalSnapshot`）、时间戳与 `CacheCompleteness`。
    - Online 失败并成功回退到历史快照时，在对应 Basic、README、Pinned/Popular 或 Contributions 标题旁显示 `Cached · <relative time>` 与分区 Retry。并发缓存预读保留同一来源与时间戳，首屏与重试在途均隐藏 Cached 与缓存重试入口。重试期间保留正文或其他可用结果；成功替换该区，另一区的结果独立结算。
-   - `CacheCompleteness::Partial` 显示紧凑 Warning `Badge`（`Partial`，hover tooltip 显示具体不完整原因），与完整结果明确区分。
+   - `CacheCompleteness::Partial` 保留在数据模型中。受影响的区块用小型警告图标和具体可访问提示表达覆盖范围，保留已有内容。仓库列表缓存首屏和重试期间显示加载图标，缓存来源标记与重试入口在刷新失败后才出现。
    - 离线无缓存快照（`PageValue::Miss(CacheMiss::NotCached)`）或缓存损坏映射为 `PresentationError::NotCached` / `CacheCorrupt`，显示黄色 warning 图标、hover 原因与点击重试（`RetryBasic` / `RetryRepositories` / `RetryContributions` / `RetryReadme`），绝不将未缓存或网络/授权失败伪装成“无 README”或空列表。
    - 已缓存的确认无 README（`ProfileReadme::Missing` / `NotEligible`）离线恢复时继续映射为 `SectionState::Unavailable` 并整段省略。
    - 贡献日历的缓存键包含区间端点，而 host 的区间是当天最近滚动一年。成功读取后把实际区间写入聚合门禁命名空间的 `profile-calendar-range` 标记；离线回退在当天区间 miss 后用记录的区间重读，命中时 host 采用该区间（`ProfileView::set_range`），标题、tooltip 与热力图因此始终描述屏上数据。标记缺失（未缓存或已被撤权清理）仍是带重试的 `NotCached`，不会显示成“无贡献”。

@@ -586,9 +586,19 @@ impl RepositoryOverview {
             ));
         }
         if summary.is_none()
+            && !loading_row
+            && list_failed.is_none()
+            && latest_failed.is_none()
             && (list_partial || self.latest.as_ref().is_some_and(SectionState::is_partial))
         {
-            row = row.child(text("Partial", cx));
+            row = row.child(compact_status::failed(
+                "overview-releases-coverage",
+                "Some releases may be missing",
+                "Open Releases to check the available versions.",
+                None::<fn(&mut Window, &mut App)>,
+                Some("overview-releases-coverage"),
+                cx,
+            ));
         }
         let feedback = (retained_list || retained_latest).then(|| {
             let cached_latest = retained_latest
@@ -642,7 +652,9 @@ impl RepositoryOverview {
         let mut row = div().flex().items_center().gap_1().min_w_0();
         if let Some(outcome) = self.contributors.value() {
             const VISIBLE_AVATARS: usize = 5;
-            if outcome.contributors.is_empty() {
+            let incomplete = self.contributors.is_partial()
+                || matches!(outcome.completeness, ExtrasCompleteness::Partial { .. });
+            if outcome.contributors.is_empty() && !incomplete {
                 return None;
             }
             for (index, contributor) in outcome
@@ -713,6 +725,16 @@ impl RepositoryOverview {
                         .debug_selector(move || format!("overview-contributors-overflow-{omitted}"))
                         .child(text(format!("+{omitted}"), cx)),
                 );
+            }
+            if incomplete {
+                row = row.child(compact_status::failed(
+                    "overview-contributors-coverage",
+                    "Some contributors may be missing",
+                    "Check the repository’s contributors on GitHub for additional results.",
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("overview-contributors-coverage"),
+                    cx,
+                ));
             }
         } else if let Some(error) = self.contributors.failure() {
             row = row.child(self.failure_mark(

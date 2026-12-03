@@ -2,7 +2,8 @@
 //!
 //! These helpers only render host-supplied state. They do not read services, schedule retries or
 //! invent empty results. A failure is a warning mark with its readable reason in a tooltip; a busy
-//! state uses Ely's own animated spinner; true empty and partial outcomes keep their own wording.
+//! state uses Ely's own animated spinner. Hosts keep absence and coverage distinct and supply
+//! a specific reason when a warning is needed.
 
 use ely_core::{
     buttons::Button,

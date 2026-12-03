@@ -1,133 +1,108 @@
 use crate::domain::error::GitHubError;
 use crate::domain::home::{
-    FeedOutcome, FeedPartialReason, FeedReadiness, HomeError, HomePartialReason, HomeReadiness,
-    HomeSearchOutcome,
+    FeedOutcome, FeedPartialReason, HomeError, HomePartialReason, HomeReadiness, HomeSearchOutcome,
 };
 
 pub(super) struct Summary {
     pub notice: Option<String>,
+    pub retry: bool,
 }
 
 pub(super) fn home_summary(outcome: &HomeSearchOutcome) -> Summary {
-    let notice = match &outcome.readiness {
-        HomeReadiness::Complete if outcome.incomplete_results => {
-            "GitHub marked the search results incomplete. involves:current login · updated descending · no time window; this is not an unread or complete-history list.".to_string()
-        }
-        HomeReadiness::Complete if outcome.total_count > 1000 => {
-            "Partial result · GitHub Search exposes at most 1,000 results. This is not a complete history or unread list.".to_string()
-        }
-        HomeReadiness::Complete => return Summary { notice: None },
-        HomeReadiness::Partial { reasons } => {
-            let details = reasons.iter().map(home_partial).collect::<Vec<_>>().join(" ");
-            format!(
-                "Partial result · {details} The visible entries keep the supplied updated-descending order; this is not a complete history or unread list."
-            )
-        }
-    };
-    Summary {
-        notice: Some(notice),
-    }
-}
+    use HomePartialReason::*;
 
-fn home_partial(reason: &HomePartialReason) -> String {
-    match reason {
-        HomePartialReason::PageFailed { .. } => {
-            "A later page failed; earlier entries remain available.".to_string()
+    let reasons = match &outcome.readiness {
+        HomeReadiness::Complete => &[][..],
+        HomeReadiness::Partial { reasons } => reasons.as_slice(),
+    };
+    let mut messages = Vec::new();
+    let capped = outcome.total_count > 1000 || reasons.contains(&ResultLimit);
+    let incomplete = outcome.incomplete_results || reasons.contains(&IncompleteResults);
+    let retry = (incomplete && !capped)
+        || reasons
+            .iter()
+            .any(|reason| matches!(reason, PageFailed { .. } | ParseFailed { .. }));
+    if capped {
+        messages.push(
+            "GitHub Search shows up to 1,000 matches. Use a narrower search to find more."
+                .to_string(),
+        );
+    }
+    if incomplete {
+        messages.push("Some matches may be missing.".to_string());
+    }
+    for reason in reasons {
+        let message = match reason {
+            PageFailed { .. } | ParseFailed { .. } => "A later page could not be read.".into(),
+            PageLimit | EntryLimit | ResponseLimit => {
+                "Open GitHub Search to see more matches.".into()
+            }
+            UntrustedPagination | InvalidPagination | PaginationCycle => {
+                "The next page could not be read. Open GitHub Search to continue.".into()
+            }
+            SsoPartial { organizations } => sso_notice(organizations),
+            ResultLimit | IncompleteResults => continue,
+        };
+        if !messages.contains(&message) {
+            messages.push(message);
         }
-        HomePartialReason::PageLimit => "The local page budget stopped the search.".to_string(),
-        HomePartialReason::EntryLimit => "The local entry budget truncated the search.".to_string(),
-        HomePartialReason::ResultLimit => {
-            "GitHub Search exposes at most 1,000 results for this query.".to_string()
-        }
-        HomePartialReason::IncompleteResults => {
-            "GitHub marked the search results incomplete.".to_string()
-        }
-        HomePartialReason::UntrustedPagination => {
-            "An untrusted pagination link was rejected.".to_string()
-        }
-        HomePartialReason::InvalidPagination => {
-            "A pagination link was invalid for this search.".to_string()
-        }
-        HomePartialReason::PaginationCycle => "A pagination cycle was stopped.".to_string(),
-        HomePartialReason::ResponseLimit => {
-            "A later response exceeded its size budget.".to_string()
-        }
-        HomePartialReason::ParseFailed { .. } => {
-            "A later page could not be parsed; earlier entries remain available.".to_string()
-        }
-        HomePartialReason::SsoPartial { organizations } => {
-            let organizations = safe_list(organizations);
-            format!("Some organizations require SSO authorization: {organizations}.")
-        }
+    }
+    Summary {
+        notice: (!messages.is_empty()).then(|| messages.join(" ")),
+        retry,
     }
 }
 
 pub(super) fn feed_summary(outcome: &FeedOutcome) -> Summary {
-    let notice = match &outcome.readiness {
-        FeedReadiness::Complete => return Summary { notice: None },
-        FeedReadiness::Partial { reasons } => {
-            let details = reasons
-                .iter()
-                .map(feed_partial)
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                "Partial result · {details} This page only shows activities by accounts you follow, from Received Events, which covers at most 30 days / 300 events and may be delayed."
-            )
+    use FeedPartialReason::*;
+
+    let mut messages = Vec::new();
+    let mut retry = false;
+    for reason in outcome.readiness.reasons() {
+        let message = match reason {
+            PageFailed { .. } | ParseFailed { .. } => {
+                retry = true;
+                "Older activity could not be read.".into()
+            }
+            PageLimit | EntryLimit => {
+                "GitHub Events covers up to 300 events from the last 30 days.".into()
+            }
+            ResponseLimit | UntrustedPagination | InvalidPagination | PaginationCycle => {
+                "Older activity could not be loaded here. Check your feed on GitHub.".into()
+            }
+            SsoPartial { organizations } => sso_notice(organizations),
+            FollowingIncomplete { .. } => {
+                retry = true;
+                "Some followed accounts could not be checked, so their activity may be missing."
+                    .into()
+            }
+            AuthorUnresolved { .. } => {
+                "Some contributions are missing because their authors could not be verified.".into()
+            }
+        };
+        if !messages.contains(&message) {
+            messages.push(message);
         }
-    };
+    }
     Summary {
-        notice: Some(notice),
+        notice: (!messages.is_empty()).then(|| messages.join(" ")),
+        retry,
     }
 }
 
-fn feed_partial(reason: &FeedPartialReason) -> String {
-    match reason {
-        FeedPartialReason::PageFailed { .. } => {
-            "A later page failed; earlier retained activities remain available.".to_string()
-        }
-        FeedPartialReason::PageLimit => "The local page budget stopped the read.".to_string(),
-        FeedPartialReason::EntryLimit => "The local event budget truncated the read.".to_string(),
-        FeedPartialReason::ResponseLimit => {
-            "A later response exceeded its size budget.".to_string()
-        }
-        FeedPartialReason::ParseFailed { .. } => {
-            "A later page could not be parsed; earlier retained activities remain available."
-                .to_string()
-        }
-        FeedPartialReason::UntrustedPagination => {
-            "An untrusted pagination link was rejected.".to_string()
-        }
-        FeedPartialReason::InvalidPagination => {
-            "A pagination link was invalid for this event stream.".to_string()
-        }
-        FeedPartialReason::PaginationCycle => "A pagination cycle was stopped.".to_string(),
-        FeedPartialReason::SsoPartial { organizations } => format!(
-            "Some organizations require SSO authorization: {}.",
-            safe_list(organizations)
-        ),
-        FeedPartialReason::FollowingIncomplete { details } => format!(
-            "Your followed accounts could not all be read ({}), so activities from accounts that may be followed were withheld.",
-            safe_list(details)
-        ),
-        FeedPartialReason::AuthorUnresolved { count } => format!(
-            "The author of {} merged pull request(s) could not be confirmed, so those contributions were withheld.",
-            count
-        ),
-    }
-}
-
-fn safe_list(values: &[String]) -> String {
-    let values = values
+fn sso_notice(organizations: &[String]) -> String {
+    let names = organizations
         .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
         .take(5)
+        .map(String::as_str)
         .collect::<Vec<_>>();
-    if values.is_empty() {
-        "names unavailable".to_string()
+    if names.is_empty() {
+        "Authorize your token for your organizations on GitHub, then refresh.".into()
     } else {
-        values.join(", ")
+        format!(
+            "Authorize your token for {} on GitHub, then refresh.",
+            names.join(", ")
+        )
     }
 }
 

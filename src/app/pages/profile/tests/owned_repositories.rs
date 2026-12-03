@@ -293,22 +293,35 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
     });
     assert!(cx.debug_bounds("profile-overview").is_some());
     click_owned_control(cx, "profile-owned-tab");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut preview_visible = false;
     wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| {
+        preview_visible = owned_content_is(&harness, cx, |content| {
             content.rows.len() == 21
                 && content.historical
                 && content.loading
                 && content.error.is_none()
-        })
+        }) && cx.debug_bounds("profile-owned-append-status").is_some();
+        preview_visible || std::time::Instant::now() >= deadline
     });
+    let cached_while_pending = cx.debug_bounds("profile-owned-cached").is_some();
+    let retry_while_pending = cx.debug_bounds("profile-owned-retry").is_some();
     harness.transport.release_all();
+    assert!(
+        preview_visible,
+        "the held read must paint warm rows and a spinner"
+    );
+    assert!(!cached_while_pending);
+    assert!(!retry_while_pending);
     wait_for_profile(&harness, cx, |cx| {
         owned_content_is(&harness, cx, |content| {
             content.rows.len() == 21
                 && content.historical
                 && content.error == Some(PresentationError::Offline)
-        })
+        }) && cx.debug_bounds("profile-owned-cached").is_some()
     });
+    assert!(cx.debug_bounds("profile-owned-retry").is_some());
+    assert!(cx.debug_bounds("profile-owned-append-status").is_none());
     let viewport = cx.debug_bounds("profile-owned-scroll").unwrap();
     cx.simulate_event(gpui::ScrollEvent {
         position: viewport.center(),
@@ -317,10 +330,23 @@ fn owned_repositories_restore_cached_pages_and_authorization_retires_them(cx: &m
         touch_phase: Default::default(),
         source: gpui::ScrollSource::Pointer,
     });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     wait_for_profile(&harness, cx, |cx| {
-        owned_content_is(&harness, cx, |content| {
+        let advanced = owned_content_is(&harness, cx, |content| {
             content.rows.len() == 41 && content.historical && !content.has_more && !content.loading
-        })
+        });
+        if !advanced && std::time::Instant::now() >= deadline {
+            harness.page.read_with(cx, |page, cx| {
+                let view = page.view.as_ref().unwrap().read(cx);
+                let (content, scroll) = view.owned_repositories_for_test();
+                panic!(
+                    "offline continuation stalled: rows={} more={} busy={} error={:?} scroll={:?}/{:?}",
+                    content.rows.len(), content.has_more, content.loading, content.error,
+                    scroll.offset(), scroll.max_offset(),
+                );
+            });
+        }
+        advanced
     });
     let session = harness.accounts.page_session().unwrap();
     let cache = harness

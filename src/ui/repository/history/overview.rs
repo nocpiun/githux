@@ -24,15 +24,16 @@ impl CommitOverview {
 
     fn summary(&self) -> CommitSummary {
         if let Some((page, cached)) = &self.value {
+            let cached = *cached && self.failed && !self.busy();
             if let Some(tip) = page.entries.first() {
                 return CommitSummary::Tip {
                     count: page.total_count.filter(|count| *count > 0),
                     subject: tip.subject().to_string(),
-                    cached: *cached,
+                    cached,
                 };
             }
             return if page.total_count == Some(0) {
-                CommitSummary::Empty { cached: *cached }
+                CommitSummary::Empty { cached }
             } else {
                 CommitSummary::Unknown
             };
@@ -111,6 +112,9 @@ impl RepositoryPage {
             match result {
                 Ok(read) if self.context.as_ref() == Some(&read.context) => {
                     let (page, provenance) = read.value;
+                    self.commit_overview.failed = provenance
+                        .as_ref()
+                        .is_some_and(|value| value.revalidation_failed);
                     let cached = provenance
                         .is_some_and(|value| value.origin == RepositoryCacheOrigin::Snapshot);
                     self.commit_overview.value = Some((page, cached));
@@ -120,8 +124,6 @@ impl RepositoryPage {
                     self.commit_overview.failed = true;
                     if failure.discard_snapshot || !history_failure_can_retain(&failure.error) {
                         self.commit_overview.value = None;
-                    } else if let Some((_, cached)) = self.commit_overview.value.as_mut() {
-                        *cached = true;
                     }
                 }
             }

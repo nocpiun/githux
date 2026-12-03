@@ -2230,7 +2230,23 @@ impl Shell {
     /// real failure offers a retry that disappears with the failure.
     fn repository_list_status(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let state = &self.account_state.repositories;
-        let loading = matches!(state.preview, RepositoryPreview::Loading);
+        let loading = matches!(state.preview, RepositoryPreview::Loading)
+            || self
+                .accounts
+                .as_ref()
+                .and_then(gpui::WeakEntity::upgrade)
+                .is_some_and(|accounts| accounts.read(cx).repositories_loading());
+        if loading {
+            return sidebar::repository_status(
+                &sidebar::RepositoryStatus {
+                    message: None,
+                    warning: false,
+                    loading: true,
+                    retry: None,
+                },
+                cx,
+            );
+        }
         let mut retry: Option<sidebar::SharedRun> = None;
         let (mut message, mut warning) = match &state.preview {
             // A complete list says nothing extra; a partial one keeps its rows usable and also
@@ -2249,7 +2265,7 @@ impl Shell {
                             as std::rc::Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>
                     });
                 }
-                match sidebar::partial_status(readiness) {
+                match sidebar::partial_status(outcome) {
                     Some((warning, message)) => (Some(message), warning),
                     None => (None, false),
                 }
@@ -2293,17 +2309,15 @@ impl Shell {
                 });
             }
         }
-        let has_line = message.is_some() || loading;
-        if !has_line {
-            return None;
-        }
-        let status = sidebar::RepositoryStatus {
-            message,
-            warning,
-            loading,
-            retry,
-        };
-        sidebar::repository_status(&status, cx)
+        sidebar::repository_status(
+            &sidebar::RepositoryStatus {
+                message,
+                warning,
+                loading: false,
+                retry,
+            },
+            cx,
+        )
     }
 
     fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3430,6 +3444,7 @@ impl Shell {
                 .search
                 .status(&session.last_query)
                 .map(str::to_owned),
+            searching: session.search.searching(),
             appending: session.search.appending(),
             bar,
             on_hover: hover,

@@ -2391,7 +2391,21 @@ impl Render for ProfilePage {
                 )
                 .into_any_element();
         }
-        self.placeholder("Loading profile…", cx).into_any_element()
+        use gpui::{ParentElement, Styled, div, prelude::*};
+        div()
+            .debug_selector(|| "profile-page-loading".into())
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(self.work[Section::Basic.index()].is_some(), |view| {
+                view.child(crate::ui::compact_status::loading(
+                    "profile-page-loading",
+                    "Loading profile",
+                    cx,
+                ))
+            })
+            .into_any_element()
     }
 }
 

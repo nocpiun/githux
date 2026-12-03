@@ -1122,7 +1122,19 @@ impl Render for NotificationsView {
                     cx,
                 )
             });
-        let partial = !snapshot.partial.is_empty();
+        let coverage = (!busy)
+            .then(|| notification_coverage(&snapshot.partial))
+            .flatten()
+            .map(|reason| {
+                crate::ui::compact_status::failed(
+                    "notifications-partial",
+                    "Some notifications may be missing",
+                    reason,
+                    None::<fn(&mut Window, &mut App)>,
+                    Some("notifications-partial"),
+                    cx,
+                )
+            });
         let empty = snapshot.is_empty();
         let no_rows = snapshot.items.is_empty();
         let count = snapshot.items.len();
@@ -1260,7 +1272,7 @@ impl Render for NotificationsView {
             .child(visible_lifetime(cx))
             .child(header)
             .when(
-                error.is_some() || historical.is_some() || partial,
+                error.is_some() || historical.is_some() || coverage.is_some(),
                 |element| {
                     element.child(
                         div()
@@ -1270,26 +1282,38 @@ impl Render for NotificationsView {
                             .gap_2()
                             .children(historical)
                             .children(error)
-                            .when(partial, |row| {
-                                row.child(
-                                div()
-                                    .id("notifications-partial")
-                                    .debug_selector(|| "notifications-partial".into())
-                                    .text_size(cx.theme().text_size(TextSize::Xs))
-                                    .text_color(colors.fg_subtle)
-                                    .tooltip(Tooltip::text(format!(
-                                        "Some results could not be loaded: {:?}. Refresh to retry.",
-                                        self.snapshot.partial
-                                    )))
-                                    .child("Partial results"),
-                            )
-                            }),
+                            .children(coverage),
                     )
                 },
             )
             .child(viewport)
     }
 }
+fn notification_coverage(
+    reasons: &[crate::domain::notification::NotificationPartial],
+) -> Option<String> {
+    use crate::domain::notification::NotificationPartial;
+
+    let mut messages = Vec::new();
+    for reason in reasons {
+        let message = match reason {
+            NotificationPartial::Sso { .. } => {
+                "Authorize your token for your organizations on GitHub, then refresh."
+            }
+            NotificationPartial::UnsafePagination => {
+                "The next page could not be read. Open your notifications on GitHub to continue."
+            }
+            NotificationPartial::PageLimit | NotificationPartial::ItemLimit => {
+                "This view loads up to 1,000 notifications. Open your notifications on GitHub to see more."
+            }
+        };
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+    (!messages.is_empty()).then(|| messages.join(" "))
+}
+
 /// The unread dot shares the `info` hue of the unread row tint in both themes.
 /// `accent` made the dot near-white in dark and near-black in light, so the two
 /// read-state cues disagreed about which signal colour meant unread.

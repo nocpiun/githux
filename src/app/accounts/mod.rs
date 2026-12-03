@@ -334,6 +334,10 @@ impl Accounts {
         &self.snapshot
     }
 
+    pub(crate) fn repositories_loading(&self) -> bool {
+        self.operation.is_some() && self.current_operation == Some(Operation::Repositories)
+    }
+
     pub fn repository_pins(&self) -> HashSet<u64> {
         match (&self.runtime, &self.snapshot.active) {
             (Some(runtime), Some(account)) => runtime.accounts.repository_pins(account),
@@ -957,22 +961,14 @@ impl Accounts {
 
     /// Includes online and historical copies; atomic token checks never perform disk I/O.
     fn clear_revoked_repositories(&mut self, cx: &mut Context<Self>) {
-        // Only clear a *displayed* list from the drain. While a read is in flight its reply is
-        // validated against the same token/context in `apply`, which also owns replacing the
-        // pending list; clearing here would overwrite that reply's own failure (e.g. a classified
-        // 401) and reset the auto-load marker into a retry loop.
-        //
-        // A cache-first list is the exception: it is displayed while the online read is still
-        // pending, so a revocation during that window must retire the visible rows immediately
-        // instead of waiting for the request to settle. It does not end the operation.
-        let preliminary_displayed = matches!(
-            self.snapshot.repositories.origin,
-            RepositoryListOrigin::Historical { .. }
-        ) && matches!(
-            self.snapshot.repositories.preview,
-            RepositoryPreview::Ready(_)
-        );
-        if self.operation.is_some() && !preliminary_displayed {
+        // Retire visible rows immediately, including a warm list or a cache-first snapshot under
+        // revalidation. For an unpublished read, its reply owns the final state and error.
+        if self.operation.is_some()
+            && !matches!(
+                self.snapshot.repositories.preview,
+                RepositoryPreview::Ready(_)
+            )
+        {
             return;
         }
         let invalid = self
@@ -989,9 +985,7 @@ impl Accounts {
             self.repository_context = None;
             self.previous_repositories = None;
             // While the read is still running its reply owns the final presentation, including a
-            // classified credential rejection. Retire the visible cache-first rows to a neutral
-            // loading state instead of publishing a competing failure message the reply would then
-            // have to overwrite.
+            // classified credential rejection. Retire visible rows to a neutral loading state.
             let in_flight = self.operation.is_some();
             self.snapshot.repositories = Repositories {
                 account: self.snapshot.active.clone(),
@@ -1305,12 +1299,18 @@ impl Accounts {
         let for_account = self.snapshot.active.clone();
         let publication = if operation == Operation::Repositories {
             if self.snapshot.repositories.account == for_account
-                && let RepositoryListOrigin::Historical {
+                && matches!(
+                    self.snapshot.repositories.preview,
+                    RepositoryPreview::Ready(_)
+                )
+            {
+                if let RepositoryListOrigin::Historical {
                     revalidation_failed,
                     ..
                 } = &mut self.snapshot.repositories.origin
-            {
-                *revalidation_failed = false;
+                {
+                    *revalidation_failed = false;
+                }
             } else {
                 self.snapshot.repositories = Repositories {
                     account: for_account.clone(),

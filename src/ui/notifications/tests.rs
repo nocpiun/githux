@@ -863,8 +863,25 @@ fn empty_failure_and_partial_render_distinctly(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("notifications-partial").is_some());
+    let mark = cx.debug_bounds("notifications-partial").unwrap();
+    assert!(mark.size.width <= gpui::px(20.0));
     assert!(!view.read_with(cx, |view, _| view.snapshot.is_empty()));
+    assert_eq!(
+        super::notification_coverage(&[
+            crate::domain::notification::NotificationPartial::PageLimit,
+            crate::domain::notification::NotificationPartial::ItemLimit,
+        ])
+        .as_deref(),
+        Some(
+            "This view loads up to 1,000 notifications. Open your notifications on GitHub to see more."
+        ),
+    );
+    view.update(cx, |view, cx| {
+        view.snapshot.busy = Some(RequestKind::Refresh);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("notifications-partial").is_none());
 }
 
 #[gpui::test]

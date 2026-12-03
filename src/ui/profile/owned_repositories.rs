@@ -1,13 +1,11 @@
 use ely_core::{
-    buttons::Button,
     forms::{Input, InputEvent, TextInput},
-    motion::Spinner,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, Window,
-    div, prelude::*,
+    div, prelude::*, px,
 };
 
 use crate::{
@@ -22,6 +20,7 @@ pub(crate) struct OwnedRepositoriesContent {
     pub rows: Vec<ProfileRepo>,
     pub ready: bool,
     pub historical: bool,
+    pub revalidation_failed: bool,
     pub cached_at_ms: Option<i64>,
     pub has_more: bool,
     pub partial: bool,
@@ -213,63 +212,105 @@ impl ProfileView {
             .expect("initialized filter");
         let content = &self.owned_repositories.content;
         let refresh_page = !content.append_failed || content.historical;
-        let mut status = Vec::new();
-        let cached_label = content
-            .cached_at_ms
-            .and_then(|time| crate::ui::relative_time::snapshot_time(time, self.now))
-            .map(|time| format!("Cached · {time}"));
-        if content.historical {
-            status.push(
-                cached_label
-                    .as_deref()
-                    .unwrap_or("Showing cached repositories."),
-            );
-        }
-        if content.partial {
-            status.push("GitHub returned an incomplete repository list.");
-        }
-        if let Some(error) = &content.error {
-            status.push(if content.append_failed {
-                "Could not load more repositories."
-            } else {
-                "Could not refresh repositories."
+        let cached =
+            (!content.loading && content.historical && content.revalidation_failed).then(|| {
+                crate::ui::compact_status::cached(
+                    "profile-owned-cached",
+                    content
+                        .cached_at_ms
+                        .and_then(|time| crate::ui::relative_time::snapshot_time(time, self.now)),
+                    cx,
+                )
             });
-            status.push(
-                if content.append_failed
-                    && content.historical
-                    && *error == PresentationError::NotCached
-                {
-                    "This page was not cached."
-                } else {
-                    error.message()
-                },
-            );
-        }
+        let coverage = (!content.loading && content.partial).then(|| {
+            crate::ui::compact_status::failed(
+                "profile-owned-coverage",
+                "Some repositories may be missing",
+                "Check this profile’s repositories on GitHub for additional results.",
+                None::<fn(&mut Window, &mut gpui::App)>,
+                Some("profile-owned-coverage"),
+                cx,
+            )
+        });
+        let failure = match &content.error {
+            _ if content.loading => None,
+            Some(PresentationError::NotCached) if content.append_failed && content.historical => {
+                Some("This page is unavailable offline.")
+            }
+            Some(error) => Some(error.message()),
+            None => cached
+                .is_some()
+                .then_some("Refresh failed. Showing cached repositories."),
+        };
+        let retry = failure.map(|reason| {
+            let (scope, action) = if refresh_page {
+                (
+                    "Retry repositories",
+                    ProfileActionKind::RefreshOwnedRepositories,
+                )
+            } else {
+                (
+                    "Retry loading more repositories",
+                    ProfileActionKind::LoadMoreOwnedRepositories,
+                )
+            };
+            let weak = cx.weak_entity();
+            crate::ui::compact_status::failed(
+                "profile-owned-retry",
+                scope,
+                reason,
+                Some(move |window: &mut Window, cx: &mut gpui::App| {
+                    let _ = weak.update(cx, |view, cx| view.emit(action.clone(), window, cx));
+                }),
+                Some("profile-owned-retry"),
+                cx,
+            )
+        });
+        let feedback = (cached.is_some() || coverage.is_some() || retry.is_some()).then(|| {
+            div()
+                .debug_selector(|| "profile-owned-status".to_string())
+                .flex_none()
+                .flex()
+                .gap_2()
+                .items_center()
+                .children(coverage)
+                .children(cached)
+                .children(retry)
+        });
+        let loading_mark = (content.ready && content.loading).then(|| {
+            div()
+                .debug_selector(|| "profile-owned-append-status".into())
+                .child(crate::ui::compact_status::loading(
+                    "profile-owned-append-status",
+                    "Loading repositories",
+                    cx,
+                ))
+        });
         div()
             .flex()
             .flex_col()
             .gap_2()
             .min_w_0()
             .child(
+                // Keep the viewport height stable across feedback changes. At the tail an empty
+                // cached page still needs the last row in view so continuation can try the next page.
                 div()
-                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(20.0))
+                    .min_w_0()
                     .text_size(theme.text_size(TextSize::Xs))
                     .text_color(theme.colors.fg_muted)
-                    .child("Filter loaded repositories by name")
-                    .when(content.ready && content.loading, |row| {
-                        row.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .id("profile-owned-append-status")
-                                .role(gpui::Role::Status)
-                                .aria_label("Loading repositories")
-                                .child(
-                                    Spinner::new("profile-owned-append-loading").size(IconSize::Xs),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child("Filter loaded repositories by name"),
+                    )
+                    .children(loading_mark)
+                    .children(feedback),
             )
             .child(
                 div()
@@ -280,50 +321,6 @@ impl ProfileView {
                             .prefix(Icon::new(IconName::Search).size(IconSize::Xs)),
                     ),
             )
-            .when(!status.is_empty(), |row| {
-                row.child(
-                    div()
-                        .debug_selector(|| "profile-owned-status".to_string())
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .text_size(theme.text_size(TextSize::Xs))
-                        .text_color(theme.colors.fg_muted)
-                        .child(status.join(" "))
-                        .when(content.error.is_some(), |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(|| "profile-owned-retry".to_string())
-                                    .child(
-                                        Button::new(
-                                            "profile-owned-retry",
-                                            if content.append_failed && content.historical {
-                                                "Refresh"
-                                            } else {
-                                                "Retry"
-                                            },
-                                        )
-                                        .size(ControlSize::Sm)
-                                        .disabled(content.loading)
-                                        .on_click(
-                                            cx.listener(move |view, _, window, cx| {
-                                                view.emit(
-                                                    if refresh_page {
-                                                        ProfileActionKind::RefreshOwnedRepositories
-                                                    } else {
-                                                        ProfileActionKind::LoadMoreOwnedRepositories
-                                                    },
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        }),
-                )
-            })
             .into_any_element()
     }
 
