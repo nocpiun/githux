@@ -1,6 +1,6 @@
 # Agent 开发工作流
 
-更新：2026-11-15。本文是共享流程的主要维护位置，适用于负责人、主 Agent、基层 Agents 和诊断/审查执行者。负责人已授权下述条件内的自主推进；不是每个 PR 都要人工批准，也没有启用无人值守调度服务。
+更新：2026-12-03。本文是共享流程的主要维护位置，适用于负责人、主 Agent、基层 Agents 和诊断/审查执行者。负责人已授权下述条件内的自主推进；不是每个 PR 都要人工批准，也没有启用无人值守调度服务。
 
 ## 角色、派发与并行
 
@@ -70,11 +70,11 @@
 
 实现者完成相关检查，更新改变了契约的主题文档和本任务开发日志，把这些与实现一起提交，再 push 分支并创建目标 `main` 的 PR。PR 标题统一使用英文（包括文档和草稿 PR），与提交标题一同遵循[提交格式约定](#提交历史与合并方式)；正文语言不受此限制。PR 描述包含目标、行为变化、验证、已知限制和任务标识。
 
-首次创建 PR 由本仓库设置自动触发 Codex review。每次后续 push 新提交，无论是代码、文档、修复还是合并基线，都必须通过 `gh` 评论精确的 `@codex review`。先确认远端 head，记录触发评论 ID/时间；不要每次轮询重复评论。负责人已授权等待器在默认 1 小时无审查结果后自动补发一次，使用服务端评论 ID/时间开始第二轮、最多再等 1 小时；重启不重置同一任务/PR/head 的重试额度。已有审查结果但 CI/历史线程未齐、查询不明或 PR 已变化时不补发。具体状态、只读开关与发送不明恢复见 [超时恢复](../.agents/skills/githux-pr-review/references/review-evidence.md#超时恢复)。
+已安装的 Proval App (`nocpiun-proval`) 在 PR 打开和每次 head push 后自动审查，包括代码、文档、修复和基线更新。确认远端 head 后直接只读等待，普通打开或 push 一律不发 mention。超时先核对实际运行。确需人工重触发时，通过 `gh` 发独立的 `@nocpiun-proval`，记录服务端评论 ID、时间和当时的完整 head。发送结果不明先查评论。见 [手动重触发](../.agents/skills/githux-pr-review/SKILL.md#手动重触发)。
 
 基层 Agent 使用 [githux-pr-review](../.agents/skills/githux-pr-review/SKILL.md) 以前台工具调用等待普通程序轮询；工具返回后原会话继续。等待期间无需反复调用模型。超时、Bot 额度失败、无回复或无法绑定提交均不能认定通过。等待器发现合并冲突会返回 `merge_conflict`（退出码 8）；执行者先同步目标分支并解决冲突，推送后对新 head 触发审查再等待，不原样重启等待器。冲突中的语义取舍按裁决流程处理，已有人工 review / Draft 限制不变。
 
-等待器按 [完整流程图](pr-review-flow.md) 分别报告本轮审查、历史/人工线程、CI 和集成状态。本轮 clean 不代表旧线程已关闭；执行者核对当前代码与讨论后收尾已解决且无争议的线程，争议继续走永久裁决记录。正文反馈不要求行内评论；证据缺失或冲突默认最多复查两分钟后交回，不持续等不存在的反馈。CI 绑定最新 run/attempt 与真实 checkout 基线，额外检查不能移除 CI 汇总。
+等待器按 [完整流程](pr-review-flow.md) 分别报告当前提交的 review、未绑定轮次的 Proval 正文、历史和人工线程、CI 及集成状态。执行者核对当前代码与讨论后收尾已解决且无争议的线程，争议走永久裁决记录。正文反馈也须分诊。普通评论缺少可信的轮次绑定，使用 [人工核验当前轮次](pr-review-flow.md#人工核验当前轮次) 补证。CI 绑定最新 run/attempt 与真实 checkout 基线，额外检查不能移除 CI 汇总。
 
 结果使用本次 run_id；启动先写 running，错误/取消同样落盘。执行者读取完整 JSON 和原始退出码，不通过 tail/echo 或旧成功文件判断通过。主 Agent 亲自实现的任务也使用同一契约。
 
@@ -101,12 +101,12 @@ gh api repos/nocpiun/githux/issues/PR_NUMBER --jq .milestone.number
 
 | 本批情况 | 基层 Agent 行为 | 此 PR 合并权限 |
 | --- | --- | --- |
-| 全部可直接解决 | 修复、验证、提交、push、评论 `@codex review`，等待下一轮 | 若此前从未需裁决，仍可由基层 Agent 合并 |
+| 全部可直接解决 | 修复、验证、提交、push，等待 Proval 对新 head 的自动审查 | 若此前从未需裁决，仍可由基层 Agent 合并 |
 | 部分可修、部分需裁决 | 先登记待裁决记录；修独立可修项并验证；说明已修/待裁决事项，停下等指令 | 从此仅负责人或主 Agent |
 | 全部需裁决 | 登记待裁决记录，不改代码；说明理由与选项，停下等指令 | 从此仅负责人或主 Agent |
 | 明确没有待处理问题 | 核对最新提交的全部合并门槛和全程裁决记录 | 从未需裁决则基层 Agent；否则负责人或主 Agent |
 
-混合批次默认将独立小修留在本地，不自行 push/进入新一轮；这是对负责人未指定提交动作的执行默认，不是新增人工审批步骤。任务若明确要求也推送，仍须触发 review，然后停下等裁决。收到裁决指令后，核对远端 head 与已有本地小修，按指令完成剩余处理，再统一验证、提交、push并触发新一轮；不覆盖或重复应用已做的小修。可修部分若依赖未定选择，也等待。不为消除 Bot 意见擅自改需求或扩大任务。
+混合批次默认将独立小修留在本地，等待裁决。任务若明确要求也推送，push 后由 Proval 自动审查，再交回待裁决事项。收到裁决指令后，核对远端 head 与已有本地小修，按指令完成剩余处理，再统一验证、提交和 push，由 Proval 审查新 head。可修部分若依赖未定选择，也等待。保持已有产品要求与任务范围。
 
 误报争议、意见相互冲突、新产品/架构取舍、无法确认结果时交负责人或主 Agent。裁决记录说明依据、选定处理及后续执行者；基层 Agent 可按指令继续修复，但不恢复该 PR 的自行合并权限。仅增加独立诊断 Agent 不等于负责人或主 Agent 已裁决。
 
@@ -148,7 +148,7 @@ merge_owner: coordinator
 - [PR 工作流](../.github/workflows/pr.yml) 的显示名称为 `PR`，job/check 名称为 `Check`。`Check labels` 与 `Check change size` 分步检查；标签检查失败时仍执行行数检查（取消运行除外），任一步失败都会使 job 失败。在 opened/reopened/synchronize/edited/labeled/unlabeled/ready_for_review 时执行，无路径过滤、不跳过 Draft；PR 提交或标签变动无需再推一个空提交。只用只读权限获取当前 PR 元数据，不 checkout 或执行 PR 代码。
 - 通过条件是 **无 `blocked` 标签，且 `additions <= 20000`，且 `deletions <= 20000`**。两个数字是 GitHub PR 全部 diff 的汇总，分别比较、包含边界，不按净增/合计或最近一次提交计算，不豁免锁文件、生成文件、重命名或删除。数据缺失、API 失败、head/base/state 不匹配会失败，不退回旧 webhook 数字。
 - 负责人在 GitHub 的 `main` ruleset/branch protection 中把 **`Check`（GitHub Actions 来源，`PR` 工作流）** 设置为 required status check；这是服务器强制禁止合并的必要配置，新增 YAML 本身不会改仓库保护。与现有 `CI` 一起保留，Agent 不设置绕过。工作流首次引入及旧 PR 需触发一次相关 PR 事件后才有该检查；合并冲突时 `pull_request` 工作流不能运行，不能把缺少检查当通过。
-- `githux-pr-review` 在开始/最终复核/自动重审前校验实时标签。`blocked` 只禁止合并，仍继续读取和轮询 review、线程、所选 CI，并保留既有的一小时后单次自动重审；反馈、失败、证据问题、超时照常交回，同时携带 `integration.blockers` 中的 `blocked_label`。审查 clean 且所选检查就绪后，最终仍带标签则返回 `merge_blocked`（退出 15），不得返回就绪/完成来放行。标签缺失/格式未知报错，不猜测未阻塞。合并前还须再次核对实时标签，避免拿之前的成功结果直接合并。
+- `githux-pr-review` 在首读和最终复核时校验实时标签。带 `blocked` 时继续只读收集审查、线程和所选 CI，所有结果携带 `integration.blockers` 中的 `blocked_label`。正式批准和所选检查齐备时仍带标签则返回 `merge_blocked`（退出 15）。标签缺失或格式未知时报错。合并前再次核对实时标签。
 - 独立 `PR` 工作流不是 `CI` workflow 的追加 job，不能用 `--check Check` 代替 GitHub required check 配置。审查脚本直接强制 `blocked`；规模门槛由 `PR` 工作流及仓库保护执行。
 
 事件及统计口径依据：[GitHub pull_request 事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)、[Get a pull request](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request)。
@@ -158,8 +158,8 @@ merge_owner: coordinator
 无论由谁合并，都核验以下事实：
 
 1. PR 当前远端 head 为完整 SHA `H`，目标为 `main`，任务验收满足且没有遗漏的本地待提交修复；属于首版范围时，确认已关联 milestone #1。
-2. **`H` 的 CI/CD 通过，且以 `H` 触发、针对 `H` 的 Codex 审查通过。** 检查缺失、失败、取消、尚未完成或未经约定的跳过不等于成功。`pull_request` CI 的临时 merge SHA 必须可对应当前 head 和测试基线。
-3. Review 身份、commit、触发轮次和意见处理有证据。脚本 `review_arrived`/退出 0 仅代表到达，`COMMENTED` 或没有行内问题不等于通过。无 commit 字段的普通 Bot 评论要核实关联，无法确认则停下。
+2. **`H` 的 CI/CD 通过，且 Proval 针对 `H` 的当前审查轮次已完成并通过。** 检查缺失、失败、取消、尚未完成或未经约定的跳过不等于成功。`pull_request` CI 的临时 merge SHA 必须可对应当前 head 和测试基线。
+3. 核实 Proval 身份、完整 commit、触发轮次与全部意见。脚本返回 `review_arrived` 或退出 0 只交回证据。正式批准、普通正文和反应各有独立语义，按 [人工核验当前轮次](pr-review-flow.md#人工核验当前轮次) 确认实际完成的运行。
 4. 没有 `blocked` 标签、未决裁决、冲突或仓库保护要求；`PR` 工作流的 `Check` required check 已通过。并行任务先合入 main 后，后一个 PR 必须验证与新 main 的组合；需要更新分支时，新 head 重新满足 CI 与审查，不能沿用旧 head 的放行。
 5. 合并前再次读取 head、实时标签、检查与合并权限历史，确认无 `blocked` 且 `pending` 对应的人工验收已明确通过。按下节执行 squash merge，使用 GitHub 默认生成的提交信息并以 `--match-head-commit H` 锁定已核验的提交；不使用 `--admin`，不靠 `--auto` 提前放行。不擅自修改仓库保护或 merge queue 配置。
 

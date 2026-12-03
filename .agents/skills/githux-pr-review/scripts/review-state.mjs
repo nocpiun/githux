@@ -1,6 +1,6 @@
 import { ghApi } from './github-api.mjs';
 import { inspectCI } from './ci-evidence.mjs';
-const BOT = 'chatgpt-codex-connector[bot]';
+export const PROVAL = { login: 'nocpiun-proval[bot]', userId: 364227731, appId: 6035246, mention: '@nocpiun-proval' };
 const SHA = /^[a-f0-9]{40}$/i;
 function event(options, status, extra = {}) {
   return { status, repo: options.repo, pr: options.pr, head: options.head,
@@ -22,7 +22,7 @@ function inspectHead(options, pr) {
   if (pr.mergeable === false) return event(options, 'merge_conflict', {
     mergeable: false, mergeable_state: pr.mergeable_state ?? null,
     base_ref: pr.base?.ref ?? null, base_sha: pr.base?.sha ?? null,
-    message: 'PR 存在合并冲突，pull_request CI 无法启动。同步目标分支并解决冲突，推送后针对新 head 重新触发审查；继续轮询无法解决冲突。',
+    message: 'PR 存在合并冲突，pull_request CI 无法启动。同步目标分支并解决冲突，推送后等待新 head 的 Proval 自动审查；继续轮询无法解决冲突。',
   });
   return null;
 }
@@ -34,64 +34,32 @@ function mergeBlockers(pr) {
     ['blocked', 'behind'].includes(pr.mergeable_state) && pr.mergeable_state].filter(Boolean);
 }
 
-const CODEX_APP = 1144995;
-const SUMMARY = '<!-- codex-pull-request-review-summary -->';
-const RECEIPT = '<!-- codex-review-receipt:v1 -->';
-function trustedCodex(comment) {
-  return comment.user?.login === BOT && comment.user?.type === 'Bot' &&
-    comment.performed_via_github_app?.id === CODEX_APP;
-}
-function receiptForHead(comment, head) {
-  const match = /\*\*Reviewed commit:\*\*\s*`([a-f0-9]{10,40})`/i.exec(comment.body ?? '');
-  return trustedCodex(comment) && comment.body?.includes(RECEIPT) &&
-    match && head.startsWith(match[1].toLowerCase());
+function isProval(item) {
+  const app = item.performed_via_github_app;
+  return item.user?.login === PROVAL.login && item.user?.type === 'Bot' && item.user?.id === PROVAL.userId &&
+    (app == null || app.id === PROVAL.appId);
 }
 
-// This is the observed GitHub connector format, not an API stability promise.
-// Security review edits must not refresh an old code-review round.
-function parseSummary(comment, options, since) {
-  if (!trustedCodex(comment)) return { invalid: 'Untrusted summary author/app' };
-  const matches = [...(comment.body ?? '').matchAll(/<!-- codex-review-state:v1 (.*?) -->/g)];
-  if (matches.length !== 1) return { invalid: 'Unknown or ambiguous summary schema' };
-  let state;
-  try { state = JSON.parse(matches[0][1]).code_review; } catch { /* invalid below */ }
-  if (!state || !SHA.test(state.commit_sha ?? '') || typeof state.status !== 'string')
-    return { invalid: 'Invalid code-review state' };
-  if (state.commit_sha.toLowerCase() !== options.head) return { stale: true };
-  const row = /^\|[^|\n]*\*\*Code Review\*\*\s*\|([^|\n]*)\|([^|\n]*)\|([^|\n]*)\|/m.exec(comment.body);
-  const stamp = row && /datetime="([^"]+)"/.exec(row[1]);
-  const time = stamp && Date.parse(stamp[1]);
-  const updated = Date.parse(comment.updated_at);
-  if (!Number.isFinite(time) || !Number.isFinite(updated))
-    return { invalid: 'Missing code-review round timestamp' };
-  if (time < since || updated < since) return { stale: true };
-  if (time > updated + 1000 || (options.afterCommentId && row[3].trim() !== 'Manual request'))
-    return { invalid: 'Cannot bind code-review round to the trigger' };
-  if (!['running', 'completed', 'failed', 'cancelled', 'error'].includes(state.status))
-    return { invalid: 'Unknown code-review status' };
-  if (state.status === 'completed' && (typeof state.has_any_findings !== 'boolean' ||
-      typeof state.has_unresolved_findings !== 'boolean' ||
-      (!state.has_any_findings && state.has_unresolved_findings)))
-    return { invalid: 'Incomplete or inconsistent findings flags' };
-  return { evidence: {
-    comment_id: comment.id, url: comment.html_url, updated_at: comment.updated_at,
-    code_review_at: stamp[1], ...state,
-  } };
+function isProvalMessage(item) {
+  return isProval(item) && item.performed_via_github_app?.id === PROVAL.appId;
 }
 
+function isManualTrigger(item, pr) {
+  return item.body === PROVAL.mention && item.user?.type === 'User' && Number.isSafeInteger(item.user.id) &&
+    (['OWNER', 'MEMBER', 'COLLABORATOR'].includes(item.author_association) || item.user.id === pr.user?.id);
+}
+
+function inlineHead(item) {
+  // GitHub can update a line's position after a push. Keep the original commit identity.
+  return (item.original_commit_id ?? item.commit_id)?.toLowerCase();
+}
 
 function commentEvidence(c) {
-  const fields = ['id', 'node_id', 'body', 'created_at', 'updated_at', 'submitted_at', 'state',
+  const fields = ['id', 'node_id', 'body', 'created_at', 'updated_at', 'submitted_at', 'state', 'author_association',
     'commit_id', 'original_commit_id', 'pull_request_review_id', 'in_reply_to_id', 'path', 'line', 'start_line', 'side'];
   return { ...Object.fromEntries(fields.filter(k => c[k] !== undefined).map(k => [k, c[k]])),
     url: c.html_url ?? c.url, user: c.user ? { login: c.user.login, type: c.user.type, id: c.user.id } : null,
     app_id: c.performed_via_github_app?.id ?? null };
-}
-
-function receiptState(comment, head) {
-  if (!receiptForHead(comment, head)) return 'unknown';
-  const first = comment.body.replace(RECEIPT, '').trim().split(/\r?\n/)[0];
-  return /^Codex Review: Didn't find any major issues\.(?:\s.*)?$/.test(first) ? 'clean' : 'unknown';
 }
 
 async function readThreads(options, inline, currentReviews, since, api, signal) {
@@ -125,8 +93,8 @@ async function readThreads(options, inline, currentReviews, since, api, signal) 
         (result.missing_roots ??= []).push(node);
         continue;
       }
-      const current = currentIds.has(root.pull_request_review_id) ||
-        (root.commit_id?.toLowerCase() === options.head && Date.parse(root.created_at) >= since);
+      const current = inlineHead(root) === options.head &&
+        (currentIds.has(root.pull_request_review_id) || Date.parse(root.created_at) >= since);
       const entry = { id: thread.id, outdated: thread.isOutdated ?? null,
         // Keep human replies too: their context can explain a disputed finding.
         comments: inline.filter(c => c.id === root.id || c.in_reply_to_id === root.id) };
@@ -146,35 +114,30 @@ function decide(options, snapshot) {
   const actions = [];
   const ownerBlocked = integration.blockers.includes('blocked_label');
   if (ownerBlocked) actions.push('wait_for_owner_unblock');
-  if (review.state === 'feedback') actions.push('assess_review');
+  if (['feedback', 'approved', 'unverified'].includes(review.state)) actions.push('assess_review');
   if (threads.historical.length) actions.push('verify_historical_threads');
-  if (review.state === 'clean' && threads.current.length) actions.push('verify_review_threads');
+  if (threads.current.length) actions.push('verify_review_threads');
   if (ci.state === 'failed') actions.push('fix_ci');
-  if (ci.state === 'stale_base') actions.push('verify_current_base');
+  if (ci.state === 'stale_base' || ci.state === 'unverified') actions.push('verify_current_base');
   let status = 'waiting';
   if (snapshot.newer_trigger) status = 'trigger_changed';
-  else if (review.state === 'unverified') status = 'unverified_bot_message';
-  else if (review.state === 'failed') status = 'review_failed';
   else if (review.state === 'feedback') status = 'review_arrived';
   else if (ci.state === 'failed') status = 'ci_failed';
-  else if (review.state === 'conflict') status = 'evidence_conflict';
   else if (review.state === 'incomplete' || threads.state === 'incomplete') status = 'evidence_incomplete';
   else if (ci.state === 'stale_base') status = 'base_changed';
   else if (ci.state === 'unverified') status = 'ci_unverified';
-  else if (review.state === 'clean' && threads.state === 'pending') status = 'history_pending';
-  else if (review.state === 'clean') {
-    if (!options.waitCi) status = ownerBlocked ? 'merge_blocked' : 'review_completed';
-    else if (ci.state === 'success') status = integration.blockers.length ? 'merge_blocked' : 'checks_ready';
+  else if (review.state === 'unverified') status = 'unverified_bot_message';
+  else if (review.state === 'approved' && threads.state === 'pending') status = 'history_pending';
+  else if (review.state === 'approved') {
+    if (!options.waitCi || ci.state === 'success')
+      status = integration.blockers.length ? 'merge_blocked' : 'review_arrived';
   }
-  if (['unverified_bot_message', 'evidence_conflict', 'evidence_incomplete', 'ci_unverified', 'trigger_changed'].includes(status)) actions.push('verify_evidence');
-  if (status === 'review_failed') actions.push('inspect_review_failure');
+  if (['unverified_bot_message', 'evidence_incomplete', 'ci_unverified', 'trigger_changed'].includes(status)) actions.push('verify_evidence');
   if (status === 'merge_blocked') actions.push('verify_merge_blockers');
-  if (status === 'checks_ready' || status === 'review_completed') actions.push('verify_final_merge_policy');
   if (status === 'waiting') actions.push('wait');
   return event(options, status, { ...snapshot, next_actions: [...new Set(actions)],
-    waiting_on: review.state === 'running' || review.state === 'pending' ? 'review' :
-      ['incomplete', 'conflict'].includes(review.state) ? 'review_evidence' : ci.state === 'pending' ? 'ci' : null,
-    review_received: !['pending', 'running'].includes(review.state) || review.reviews.length > 0 || review.receipts.length > 0,
+    waiting_on: review.state === 'pending' ? 'review' : ci.state === 'pending' ? 'ci' : null,
+    review_received: review.state !== 'pending',
   });
 }
 
@@ -202,61 +165,63 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const since = Date.parse(options.since ?? pr.created_at);
   if (!Number.isFinite(since)) throw new Error('Missing review time boundary');
   const authors = new Set(options.reviewers.map(s => s.toLowerCase()));
-  const recent = (item, at, cursor) => authors.has(item.user?.login?.toLowerCase()) &&
-    Number.isSafeInteger(item.id) && item.id > cursor && Number.isFinite(Date.parse(at)) && Date.parse(at) >= since;
+  const isReviewer = item => {
+    const login = item.user?.login?.toLowerCase();
+    return authors.has(login) && (login !== PROVAL.login || isProval(item));
+  };
+  const recent = (item, at, cursor) => Number.isSafeInteger(item.id) && item.id > cursor && Date.parse(at) >= since;
   const comments = await list(base + '/issues/' + options.pr + '/comments');
   if (!Array.isArray(comments)) throw new Error('Invalid issue comments');
-  const review = { state: 'pending', summaries: [], receipts: [], reviews: [], unknown: [], reason: null };
-  for (const c of comments) {
-    if (!authors.has(c.user?.login?.toLowerCase())) continue;
-    if (c.body?.includes(SUMMARY)) {
-      const parsed = parseSummary(c, options, since);
-      if (parsed.evidence) review.summaries.push(parsed.evidence);
-      else if (parsed.invalid && (recent(c, c.created_at, options.afterCommentId) || Date.parse(c.updated_at) >= since)) review.unknown.push(c);
-    } else if (recent(c, c.created_at, options.afterCommentId)) {
-      if (receiptState(c, options.head) === 'clean') review.receipts.push(c);
-      else review.unknown.push(c);
-    }
-  }
+  const messages = comments.filter(c => authors.has(PROVAL.login) && isProvalMessage(c));
+  const newMessages = messages.filter(c => recent(c, c.created_at, options.afterCommentId));
+  const newMessageIds = new Set(newMessages.map(c => c.id));
   const all = await list(endpoint + '/reviews');
   if (!Array.isArray(all)) throw new Error('Invalid formal reviews');
-  for (const r of all.filter(r => recent(r, r.submitted_at, options.afterReviewId) &&
-    ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED'].includes(r.state) && r.commit_id?.toLowerCase() === options.head)) {
-    if (r.user.login === BOT && r.user.type !== 'Bot') { review.unknown.push(r); continue; }
-    const inline = await list(endpoint + '/reviews/' + r.id + '/comments');
-    if (!Array.isArray(inline)) throw new Error('Invalid inline review comments');
-    review.reviews.push({ ...r, comments: inline });
+  const reviews = all.filter(r => isReviewer(r) && r.commit_id?.toLowerCase() === options.head &&
+    recent(r, r.submitted_at, options.afterReviewId) && ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state))
+    .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at) || b.id - a.id);
+  const latestByAuthor = new Map();
+  for (const r of reviews) {
+    const login = r.user.login.toLowerCase();
+    if (!latestByAuthor.has(login)) latestByAuthor.set(login, r);
+    r.comments = await list(endpoint + '/reviews/' + r.id + '/comments');
+    if (!Array.isArray(r.comments)) throw new Error('Invalid inline review comments');
   }
   const inline = await list(endpoint + '/comments');
   if (!Array.isArray(inline)) throw new Error('Invalid PR inline comments');
-  const threads = await readThreads(options, inline, review.reviews, since, api, signal);
-  const summary = review.summaries.length === 1 ? review.summaries[0] : null;
-  const clean = review.receipts.length > 0 || (summary?.status === 'completed' && !summary.has_unresolved_findings);
-  const feedback = review.reviews.some(r => r.state === 'CHANGES_REQUESTED' ||
-    (!r.comments.length && Boolean(r.body?.trim())) ||
-    r.comments.some(c => !threads.resolved_comment_ids.includes(c.id))) ||
-    threads.current.some(t => authors.has(t.comments[0]?.user?.login?.toLowerCase()));
-  if (review.unknown.length || review.summaries.length > 1) review.state = 'unverified';
-  else if (['failed', 'cancelled', 'error'].includes(summary?.status)) review.state = 'failed';
-  else if (clean && feedback) { review.state = 'conflict'; review.reason = 'Clean evidence conflicts with current feedback'; }
-  else if (summary?.status === 'running') {
-    review.state = review.receipts.length ? 'conflict' : 'running';
-    review.reason = review.receipts.length ? 'Receipt arrived before summary completion' : null;
-  } else if (clean) review.state = 'clean';
-  else if (summary?.status === 'completed') {
-    review.state = feedback ? 'feedback' : 'incomplete';
-    review.reason = feedback ? null : 'Completed findings summary has no current feedback or clean receipt';
-  } else if (review.reviews.length) review.state = 'feedback'; // Even body-only/empty COMMENTED is delivered for assessment.
-  else if (threads.current.length) { review.state = 'incomplete'; review.reason = 'Current threads have no submitted batch'; }
-  const newer = comments.filter(c => c.body?.trim() === '@codex review' && c.id > options.afterCommentId && Date.parse(c.created_at) >= since)
-    .sort((a, b) => b.id - a.id)[0];
-  review.receipts = review.receipts.map(commentEvidence);
-  review.unknown = review.unknown.map(commentEvidence);
-  review.reviews = review.reviews.map(r => ({ ...commentEvidence(r), comments: r.comments.map(commentEvidence) }));
+  const threads = await readThreads(options, inline, reviews, since, api, signal);
+  const currentInline = [...new Map([...inline, ...reviews.flatMap(r => r.comments)]
+    .filter(c => isReviewer(c) && !c.in_reply_to_id && inlineHead(c) === options.head &&
+      recent(c, c.created_at, 0) && !threads.resolved_comment_ids.includes(c.id))
+    .map(c => [c.id, c])).values()];
+  const latest = [...latestByAuthor.values()];
+  const review = {
+    state: 'pending', reason: null,
+    latest: latest.map(commentEvidence),
+    reviews: reviews.map(r => ({ ...commentEvidence(r), comments: r.comments.map(commentEvidence) })),
+    inline: currentInline.map(commentEvidence),
+    messages: newMessages.map(commentEvidence),
+    historical_messages: messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence),
+  };
+  if (currentInline.length || latest.some(r => r.state === 'CHANGES_REQUESTED' ||
+    (r.state !== 'DISMISSED' && Boolean(r.body?.trim())))) {
+    review.state = 'feedback';
+  } else if (newMessages.length) {
+    review.state = 'unverified';
+    review.reason = 'Proval conversation comments have no trusted head or review-round binding';
+  } else if (latest.some(r => r.state === 'APPROVED')) {
+    review.state = 'approved';
+    review.reason = 'Formal approval recorded. Verify completion of the required Proval round separately.';
+  } else if (latest.length) {
+    review.state = 'incomplete';
+    review.reason = 'The latest submitted review does not establish approval or show actionable findings';
+  }
+  const newer = authors.has(PROVAL.login) ? comments.filter(c => isManualTrigger(c, pr) &&
+    recent(c, c.created_at, options.afterCommentId)).sort((a, b) => b.id - a.id)[0] : null;
   for (const thread of [...threads.current, ...threads.historical]) thread.comments = thread.comments.map(commentEvidence);
   const snapshot = { review, threads, ci: { state: 'not_requested' }, integration,
-    newer_trigger: newer ? { id: newer.id, created_at: newer.created_at, url: newer.html_url } : null,
-    discussion: comments.filter(c => !authors.has(c.user?.login?.toLowerCase()) &&
+    newer_trigger: newer ? commentEvidence(newer) : null,
+    discussion: comments.filter(c => !isProvalMessage(c) &&
       (Date.parse(c.created_at) >= since || c.body?.includes('githux:arbitration-required:v1'))).map(commentEvidence),
   };
   try { if (options.waitCi) snapshot.ci = await inspectCI(options, pr, api, signal); }

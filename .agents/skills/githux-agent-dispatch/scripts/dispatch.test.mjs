@@ -179,6 +179,9 @@ test('real child lifecycle, repeat launch refused, exact resume preserves origin
   const firstContext = fs.readFileSync(firstContextPath, 'utf8');
   assert.match(firstContext, /Shared project ID: fixture-project-one/);
   assert.match(firstContext, /## Execution checkpoints/);
+  assert.match(firstContext, /automatically reviews PR opens and head pushes\. Post no review mention on either event/);
+  assert.match(firstContext, /standalone manual retrigger is @nocpiun-proval\./);
+  assert.ok(firstContext.includes('read-only githux-pr-review waiter from the updated coordinator checkout: ' + s.repo));
   assert.match(firstContext, /minimal reproduction/);
   assert.match(firstContext, /3 consecutive investigation rounds/);
   assert.match(firstContext, /checks, builds, tests, probes and application runs/);
@@ -229,6 +232,7 @@ test('real child lifecycle, repeat launch refused, exact resume preserves origin
   assert.match(fs.readFileSync(resumedContextPath, 'utf8'), /kero new --project fixture-project-two/);
   assert.doesNotMatch(fs.readFileSync(resumedContextPath, 'utf8'), /fixture-project-one/);
   assert.match(fs.readFileSync(resumedContextPath, 'utf8'), /## Execution checkpoints/);
+  assert.match(fs.readFileSync(resumedContextPath, 'utf8'), /Post no review mention on either event\. The standalone manual retrigger is @nocpiun-proval\./);
   fs.writeFileSync(path.join(s.session_dir, 'exit-gate'), 'exit');
   assert.equal((await f.children[1].done).code, 0);
   exited = taskStatus(s.worktree);
