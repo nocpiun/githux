@@ -7,7 +7,7 @@
 | 需要了解 | 文档 |
 | --- | --- |
 | 产品范围、UI 与未定选择 | [产品约定](product.md) |
-| UI 设计规范、共享控件权属、交互态与评审清单（Draft，待负责人审阅） | [UI 设计规范](ui-design.md) |
+| UI 设计规范、共享控件权属、交互态与评审清单 | [UI 设计规范](ui-design.md) |
 | 正式深色 Geek Neutral palette、安装与继承边界 | [正式深色主题](theme.md) |
 | 首版开发顺序、依赖与验收讨论稿 | [开发路线图](roadmap.md) |
 | 模块职责、状态归属与实现提案 | [架构方案](architecture.md) |

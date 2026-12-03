@@ -1,18 +1,13 @@
 # Githux UI 设计规范
 
-更新：2026-12-02。以 `main`（`3931e4a`，含 #188、#190、#191）正式 Githux Windows 应用（Rust + GPUI 0.3.10 + Ely）为样本提炼，并同步登记在途产品 PR（#187、#189、#192）的已选定交互，供后续设计、实现与 PR 评审使用。
-
-> **状态标注与两层边界**（区分**具体实现选择**与**整份规范批准**）：
-> - **【已实现事实】**：已在 `main`（`3931e4a`）源码与测试落地的组件、token、几何与交互；源码/测试通过不等于真实 Windows 原生视觉已验收（[L002](../LESSONS.md#l002模拟验证要写清边界)）。
-> - **【已选定方向 / 在途 PR】**：交互方案已经明确选定、正由在途 PR（#187/#189/#192）落地或收口；新开发直接遵循，**不再**列回待裁决事项。
-> - **【待批准规范】**：整份规范（及冲突升级流程、PR 自查清单与极少数未涉及边缘项）当前保持 Draft + `pending`，待负责人亲自审阅批准后生效。
+2026-12-03 由负责人批准，作为 Githux Windows 应用设计、实现与 PR 评审的共享规范。组件与交互基线取自 Rust、GPUI 和 Ely 实现，包含已合入的 #187–#192。文中“已实现事实”指可由源码或测试核对的行为；真机视觉验收另行记录。标为“设计要求”的条目用于约束实现和验收。
 
 ---
 
 ## 0. 定位、冲突处理与语汇转译
 
 - **单一维护分工**：本文维护跨页面、跨组件的**核心规则、共享权属、正反例与导航索引**；各子系统深层实现契约保留在原主题文档，不重复抄写：[深色主题与阴影](theme.md) · [左栏](sidebar-layout.md) · [右栏](right-sidebar.md) · [统一滚动](scrolling.md) · [字体清单](../assets/fonts/README.md) · [页面接入](shell-page-integration.md) · [缓存策略](cache-strategy.md) · [产品约定](product.md)。
-- **规范冲突升级流程【待批准规范】**：新需求、上游 API 形态或实现方案与已批准规范冲突时，Agent 不得静默破例或照搬 API 字段当展示（[L017](../LESSONS.md#l017新页面不得把-api-字段直接变成产品展示)），必须向负责人说明：① 具体冲突条款与控件路径、② 理由与证据、③ 可选方案与代价。**负责人最新明确指令优先**，决定后回写本规范与所属主题文档。
+- **规范冲突升级流程【设计要求】**：新需求、上游 API 形态或实现方案与已批准规范冲突时，Agent 不得静默破例或照搬 API 字段当展示（[L017](../LESSONS.md#l017新页面不得把-api-字段直接变成产品展示)），必须向负责人说明：① 具体冲突条款与控件路径、② 理由与证据、③ 可选方案与代价。**负责人最新明确指令优先**，决定后回写本规范与所属主题文档。
 - **GitHub 参照的本项目语汇转译【已实现事实】**：
 
 | GitHub 网页参照 | Githux 桌面原生语汇 | 权威入口 |
@@ -137,11 +132,11 @@
 - **四态互斥（`src/ui/interaction.rs`）**：Hover（`colors.hover`；链接下划线；underline tab 仅改字色）、Press（`colors.active`）、Selected（持留 `colors.active` 或指示条/下划线）、Keyboard Focus（1px `colors.focus` 环，基准态预留透明 `border_1` 保证 **0.0px 位移**）、Disabled（`DISABLED_OPACITY = 0.45` + 原因说明）。
 - **指针点击不画键盘焦点环（[L032](../LESSONS.md#l032指针点击不应画键盘焦点环焦点指示要局部包裹控件)）**：可点击且可聚焦控件统一用 `.focus_visible(...)`，禁用 `.focus(...)` 或手写 `is_focused` 边框；整行命中时焦点环只局部包裹控件内容（如 `<details>` summary 的三角+标题）。左栏圆形收起按钮与会话标签维持无蓝框的中性焦点设计。
 
-### 7.2 页内横向 Underline Tabs【已实现事实 + 在途 PR #192】
+### 7.2 页内横向 Underline Tabs【已实现事实】
 
 - **统一实现**：仓库页 Tabs、PR 详情 Tabs、Settings 窄屏 Tabs、Profile Tabs 属同类控件，统一归属 `src/ui/content_tabs.rs` + `src/ui/tab_underline.rs`（单行不换行、尾部附件固定、2px `colors.accent` 滑动底线、1px 共享基线不双画、隐藏 `MEDIUM` sizer 锁宽防切换抖动、`Role::TabList` / `Role::Tab` 及方向键/Home/End/Enter/Space 完整支持）。
 - **同类 underline tabs 不涂 hover 底色**：指针悬停仅提升文字色至 `colors.fg`，不涂 `colors.hover` 背景；键盘聚焦用 `.focus_visible` 中性背景（不用边框，避免偏移下划线测量）。
-- **正例 / 旧基线反例**：正例 `src/ui/content_tabs.rs` 与 `src/ui/settings/layout.rs`；旧基线中 `src/ui/profile/render.rs` 曾独绘带 `.hover(|tab| tab.bg(hover))` 与固定宽度的 `profile_tabs`（正由 PR #192 收口至共享 `content_tabs`）；另 `src/ui/chrome.rs` 的 `SearchEntry` 当前仍用 `.focus(...)`。
+- **正例 / 旧基线反例**：正例 `src/ui/content_tabs.rs` 与 `src/ui/settings/layout.rs`；旧基线中 `src/ui/profile/render.rs` 曾独绘带 `.hover(|tab| tab.bg(hover))` 与固定宽度的 `profile_tabs`（已由 PR #192 收口至共享 `content_tabs`）；另 `src/ui/chrome.rs` 的 `SearchEntry` 当前仍用 `.focus(...)`。
 
 ### 7.3 应用会话标签条与分段筛选器【已实现事实】
 
@@ -152,10 +147,10 @@
 
 ## 8. 列表、分组、时间与数据呈现
 
-### 8.1 工作条目行与 PR 列表去冗余状态【已实现事实 + 在途 PR #192】
+### 8.1 工作条目行与 PR 列表去冗余状态【已实现事实】
 
 - **共享两行结构（`src/ui/work_item_row.rs`，高 `56px`）**：上行 = 16px 状态图标 + 标题链接 + 最多 3 标签与 `+N`；下行 = `#number` + 仓库链接（库内省略/全局单链/Home 分拆）+ 分类元数据 + 作者 + 评论数 + 相对时间。
-- **仓库 PR 列表去冗余状态**：行首彩色 PR 图标（Open/Draft/Merged/Closed）加无障碍名已明确状态，仓库 PR 列表第二行不再重复打印 `"Open"`/`"Merged"`/`"Closed"`/`"Draft"` 文字，也不预留空槽或多余间距（正由 PR #192 通过 `work_item_row::StateMetadata::Omitted` 落地，与仓库 Issues 列表在 `src/ui/repository/issues/view.rs` 采用 `StateMetadata::IssueType` 保持一致）。
+- **仓库 PR 列表去冗余状态**：行首彩色 PR 图标（Open/Draft/Merged/Closed）加无障碍名已明确状态，仓库 PR 列表第二行不再重复打印 `"Open"`/`"Merged"`/`"Closed"`/`"Draft"` 文字，也不预留空槽或多余间距（已由 PR #192 通过 `work_item_row::StateMetadata::Omitted` 落地，与仓库 Issues 列表在 `src/ui/repository/issues/view.rs` 采用 `StateMetadata::IssueType` 保持一致）。
 - **旧基线对照与多视图边界**：旧基线 `src/ui/repository/pulls/view.rs` 曾传 `StateMetadata::Label` 重复状态文本；Home（`src/ui/home/rows.rs`）与全局列表（`src/ui/global_work_items/rows.rs`）当前保留既有元信息呈现。
 
 ### 8.2 分组、提交历史、时间线与可选内容省略【已实现事实】
@@ -170,11 +165,12 @@
 - 已于 PR #188 合入 `main`（`src/ui/relative_time.rs`）：近期保持 `Just now` / `minute(s)` / `hour(s)` / `Yesterday`（或 `1 day`）/ `days`；**满 30 天进入月（上限 `11 months`，不出现 `0 months` 或 `12 months`），满 365 天进入年**（`1 year ago` / `N years ago`）。
 - `relative`、`relative_days`、`snapshot_time` 与缓存来源紧凑格式 `compact`（近时缩写 `min/h/d`、远期共用月/年完整单复数）共享同一阶梯，消除仓库同步时间旁路；所有时间节点在 tooltip 与 `aria_label` 保留原始精确时间戳，缺失/非法值显示 `"Time unavailable"`。Commit History 日期分组继续用绝对日期，不改为相对时间。
 
-### 8.4 Releases 展开、附件单位与本地展开/收起【已选定方向 / 在途 PR #189】
+### 8.4 Releases 展开、附件单位与本地展开/收起
 
 以下交互已选定并由 PR #189 在 `src/ui/repository/releases/` 实现（旧基线曾将全部版本折叠、直出原始字节 `{} B` 并使用 `Load more releases`）：
 
 - **权威 `latest` 默认就地展开**：仅当 GitHub 返回已核实的 `latestRelease` 时，在 Releases 标签页默认就地展开其发行说明（`ReaderView` `MarkdownLayout::FlushFlow`）与附件区；**无权威 `latest` 时（如仅有 draft/prerelease 或未核实快照）不冒认列表第一条为 Latest**。显式展开/折叠与进入详情返回保留滚动与焦点。
+- **发行版标题行（设计要求）**。所有发布版本均可通过同样的标题行和箭头就地展开、收起。Latest 只决定默认展开项。悬停背景覆盖完整的可点击标题行，包括箭头、标题和元信息。附件摘要使用代码字体 Google Sans Code，并保留复制完整值的入口。
 - **附件大小按 1024 进制单位**：采用 1024 进制换算显示 `B / KB / MB / GB`（与 GitHub 网页实测一致：OPanel 2.2.12 首条附件 `61,464,560 bytes` 除以 `1024²` 显示 **`58.6 MB`**），完整摘要可复制，点击附件链接后才走外部打开。
 - **附件本地展示与收起**：默认展示前 **10 个上传附件 + 全部源码归档包**并标明总数，其余已加载附件通过本地披露控件就地展开/收起，且按版本记住展开状态，不把长附件列表全部平铺撑爆阅读流。
 
@@ -188,7 +184,7 @@
 
 | 模式 | 适用用途与特征 | 页面归属 |
 | --- | --- | --- |
-| **模式 A：触底续读（Continuous Append）** | 连续阅读、时间流或流式发现，用户无需记住“第几页” | **已合入 `main`**：Home Feed（`src/ui/home/mod.rs`）、Notifications（`src/ui/notifications/mod.rs`，#190）、Profile Repositories（`src/ui/profile/owned_repositories.rs`，#190）、Command Palette 远端六类搜索（`src/ui/palette.rs`、`src/ui/palette/search.rs`，#190）、Commit History（`src/ui/repository/history/`，#191，跨页同日无缝合并）。<br>**已选定（在途 PR）**：Issue 详情与 PR Conversation 评论活动流（`src/ui/issue_detail/`、`src/ui/pr_conversation/`，#187）、Releases 列表（`src/ui/repository/releases/`，#189）。 |
+| **模式 A：触底续读（Continuous Append）** | 连续阅读、时间流或流式发现，用户无需记住“第几页” | **已合入 `main`**：Home Feed（`src/ui/home/mod.rs`）、Notifications（`src/ui/notifications/mod.rs`，#190）、Profile Repositories（`src/ui/profile/owned_repositories.rs`，#190）、Command Palette 远端六类搜索（`src/ui/palette.rs`、`src/ui/palette/search.rs`，#190）、Commit History（`src/ui/repository/history/`，#191，跨页同日无缝合并）。另有 Issue 详情与 PR Conversation 评论活动流（`src/ui/issue_detail/`、`src/ui/pr_conversation/`，#187）、Releases 列表（`src/ui/repository/releases/`，#189）。 |
 | **模式 B：页码分页（Numbered Pagination）** | 需要跨页定位、返回某页、总量庞大或受接口/性能边界约束 | **明确保留页码**：<br>1. **仓库与全局 Issues / PRs 列表**（`src/ui/work_list_pager.rs`，由 `src/ui/global_work_items/`、`src/ui/repository/issues/`、`src/ui/repository/pulls/` 消费）；<br>2. **PR Files changed**（`src/ui/pr_files/`，页作用域工具栏翻页）。 |
 
 > **关键语义澄清**：**触底续读绝不是“重载已读内容”**！滚底触发的是向尾部追加下一页，已读条目、选中态、滚动位置与焦点保持不动；主动重载整页仍由顶栏固定工具栏 `tab-refresh`（`src/ui/shell_refresh.rs`）显式触发。
@@ -197,6 +193,8 @@
 
 - **触底续读护栏（[L015](../LESSONS.md#l015虚拟列表的未知高度不能当成内容耗尽)）**：① 虚拟列表按已测量末行边界或逻辑锚点触发，禁止把未知高度或小 `max_offset` 判为到底；② 首屏不足一屏或筛选未填满视口时有界自动补页；③ 浮层覆盖时暂停自动触发，关闭后复检视口（#190）；④ 追加中尾部显示紧凑 spinner；⑤ 追加失败保留已读内容，仅尾部提供**一次性局部 Retry**（故障恢复，不属于手动 `Load more` 翻页）；⑥ 离线缓存首屏不自动发起联网续读，须先经同代次缓存校验或在线首屏校验。
 - **页码分页护栏（`src/ui/work_list_pager.rs`）**：仅一页且无下一页/摘要时隐藏；翻页期间禁用并发翻页；失败停留当前页保旧数据；切回已访问页命中本地缓冲。
+
+- **分页控件与预取（设计要求）**。按内容区可用宽度展示页码，省略号打开对应区间的页码菜单，长菜单可滚动。分页列表在第一页预取后 3 页，末页预取前 3 页，中间页各预取前后 2 页，均限制在有效页数内。预取保留当前页和滚动位置，只有当前页在加载时显示加载图标。
 
 ---
 
@@ -215,6 +213,7 @@
 
 - **基本纪律**：`render` 零阻塞 I/O；异步回写发布前同时校验账户上下文、`is_current`、资源代次与独立**写意图代次**（[L019](../LESSONS.md#l019写操作旁的旧读取要用写意图代次拦截)）。
 - **状态分级呈现（`src/ui/compact_status.rs`）**：
+  - **进行中的反馈（设计要求）**。保留已显示的可用内容。当前页或正在阅读的区域尚在加载时显示紧凑的加载图标，续读图标置于已有内容末尾。界面不得以 `Partial result` 或 `Partial results` 表示进度。缓存首屏、刷新期间和刷新成功后均隐藏 `Cached`。仅在刷新确认失败且仍显示有效缓存时，显示缓存标识和对应的重试入口。达到服务端上限或请求已经停止时结束加载图标，必要时说明具体限制。
   - **加载**：局部用 `compact_status::loading`（16px 槽 spinner + aria/tooltip）；整页刷新由 `tab-refresh` 原位转 spinner 防重入，取消旧刷新须交接在途分区的 Loading 所有权（[L030](../LESSONS.md#l030取消刷新工作后必须交接加载态的所有权)）。
   - **瞬态失败保旧**：网络/超时/5xx/限流失败且有合法缓存时，保留已读内容 + `compact_status::cached` + 局部 `Retry`，不擦除兄弟分区。
   - **权威拒绝与撤权（[L022](../LESSONS.md#l022撤权判定不能靠定时探测的最近结果)、[L031](../LESSONS.md#l031摘要只需要的字段不要让正常路径先取整份数据永久的读取上限不能配重试)）**：401/403/SSO/404/身份不符或撤权时**立即清空并替换**私有/受限内容，授权令牌失效永不复活。
@@ -260,7 +259,7 @@
 
 ## 14. 自查清单与规范审阅范围
 
-### 14.1 PR 与设计自查清单【待批准规范】
+### 14.1 PR 与设计自查清单【设计要求】
 
 1. **共享权属**：是否复用 §1 唯一组件与常量，无重复实现？
 2. **双主题与对比度**：Geek Neutral 与 Ely Light 下灰阶、状态色、标签 AA 对比度、透明图衬底与投影是否正常？
@@ -270,11 +269,6 @@
 6. **数据与分页**：是否按规则使用 `months/years`、1024 进制附件单位与前 10 项本地展开/收起、仓库 PR 去冗余状态、可选缺失静默省略，以及按用途选定触底续读或页码分页？
 7. **异步与边界**：瞬态失败保旧、权威拒绝清空、永久上限去 Retry、多步写保中间态，以及 `880×560` 与 100%/150% DPI 是否核验？
 
-### 14.2 人工审阅说明【待批准规范】
+### 14.2 适用范围
 
-请区分**已实际落地的产品交互选择**与**本规范整份批准**两件事：
-
-- **已选定并落地/在途的交互（不再列为待裁决）**：远期相对时间 `months/years`（#188 已合入）、Profile Repositories / Notifications / 远端搜索触底续读（#190 已合入）、Commit History 日分组与触底续读（#191 已合入）、Issue/PR 评论活动流触底续读（#187 在途）、Releases 仅对权威 `latestRelease` 默认展开且无权威 Latest 时不冒认首条、附件 1024 进制单位与前 10 项本地展开/收起（#189 在途）、仓库/全局 Issue/PR 与 `Files changed` 保留页码分页、页内 underline tabs 共享收口去 hover 底色与仓库 PR 行去冗余状态（#192 在途）。
-- **本 PR 请求负责人亲自审阅批准的内容**：
-  1. 整份 `docs/ui-design.md` 作为后续设计、实现与 PR 评审的共享规范基线（含 §0.2 规范冲突三步上交流程与 §14.1 自查清单）；
-  2. 两处尚未纳入上述 PR 的轻量边缘项是否需要另排小修：`src/ui/chrome.rs` 的 `SearchEntry` 从 `.focus(...)` 对齐为 `.focus_visible(...)`，以及全局 PR / Home 列表是否保持现有状态文案。
+负责人已批准本规范。审阅新交互时结合 §14.1 和正式页面的实际行为核对。搜索入口的键盘焦点样式，以及全局 PR 和 Home 列表的状态文案，仍可作为独立体验问题评估。

@@ -24,8 +24,13 @@
 - 离线 CI 范围策略自检：`node --test .github/scripts/ci-scope.test.mjs` 确认纯文档路径规则，并通过远端 GitHub Actions `Detect changes` / `CI` / `PR Check` 核验。
 - 未覆盖范围：本任务为纯文档交付，未修改任何 Rust 源码，也未运行真机 Windows 原生窗口视觉验收；所有【待审规则】与存量反例收口待负责人审阅拍板后另立任务执行。
 
-## 后续
+## 初稿交付安排
 
 - 交付 Draft PR 并打上 `pending` 标签、关联 First Release milestone #1、在正文写明 `Owner design review required, do not merge`。
 - 等待当前最新提交的 CI 与 Codex review，按工作流处理可修文档问题；全程不合并、不移除 `pending`、不启用 auto-merge。
 - 将 PR URL 与实际模型路由写入本地私有 `.agents/task/delivery-state.json`。
+
+
+## 2026-12-03 负责人批准
+
+负责人批准合并设计规范，并要求统一加载反馈。§8、§9、§11 记录了发行版标题行、摘要字体、分页控件、邻页静默预取，以及加载图标与缓存标识的显示时机。具体控件在对应实现任务交付后由负责人统一验收。同步了入口文档和此前已合入的产品 PR 状态。
