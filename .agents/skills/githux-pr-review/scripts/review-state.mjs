@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ghApi } from './github-api.mjs';
 import { inspectCI } from './ci-evidence.mjs';
 export const PROVAL = { login: 'nocpiun-proval[bot]', userId: 364227731, appId: 6035246, mention: '@nocpiun-proval' };
@@ -47,6 +48,49 @@ function isProvalMessage(item) {
 function isManualTrigger(item, pr) {
   return item.body === PROVAL.mention && item.user?.type === 'User' && Number.isSafeInteger(item.user.id) &&
     (['OWNER', 'MEMBER', 'COLLABORATOR'].includes(item.author_association) || item.user.id === pr.user?.id);
+}
+
+const newestComment = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id;
+
+async function headArrival(pr, get) {
+  const repo = pr.head.repo?.full_name;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !pr.head.ref) return null;
+  const ref = 'refs/heads/' + pr.head.ref;
+  const entries = await get('repos/' + repo + '/activity?ref=' + encodeURIComponent(ref) + '&direction=desc&per_page=1');
+  const entry = entries?.[0];
+  if (!Array.isArray(entries)) throw new Error('Invalid repository activity');
+  if (entry?.ref !== ref || entry.after?.toLowerCase() !== pr.head.sha.toLowerCase() ||
+      !['push', 'force_push', 'branch_creation', 'pr_merge', 'merge_queue_merge'].includes(entry.activity_type) ||
+      !Number.isSafeInteger(entry.id) || !Number.isFinite(Date.parse(entry.timestamp))) return null;
+  return { repo, ref, id: entry.id, head: entry.after, activity_type: entry.activity_type, timestamp: entry.timestamp,
+    after: Date.parse(pr.created_at) > Date.parse(entry.timestamp) ? pr.created_at : entry.timestamp };
+}
+
+function discussionRound(comments, pr, boundary) {
+  if (!boundary) return { messages: [], trigger: null };
+  const current = comments.filter(c => Number.isSafeInteger(c.id) && Date.parse(c.created_at) > Date.parse(boundary.after))
+    .sort(newestComment);
+  const trigger = current.find(c => isManualTrigger(c, pr)) ?? null;
+  const messages = current.filter(c => isProvalMessage(c) && (!trigger || newestComment(c, trigger) < 0));
+  return { messages, trigger };
+}
+
+function assessSummary(comment, arrival, options) {
+  if (!comment) return null;
+  const body = comment.body ?? '';
+  const digest = createHash('sha256').update(JSON.stringify([
+    options.repo.toLowerCase(), options.pr, options.head, arrival.repo, arrival.ref, arrival.id, comment.id, body,
+  ])).digest('hex');
+  const blocking = /^\s*(?:[-*]\s+)?(?:🚨|⚫|\[(?:critical|problem)\])/im.test(body) ||
+    /\b(?:(?:do|must|should) not merge|must not be merged|not ready to merge|must be fixed before merging|recommend (?:fixing|addressing) .+ before merging)\b/i.test(body);
+  // Recognize the observed final-summary format conservatively. Other prose can be assessed as a whole.
+  const parts = body.trim().split(/^## Main Issues[ \t]*\r?$/im);
+  const noBlockers = /^No (?:new )?blocking (?:findings|issues)(?: (?:in|for) this push)?\.?(?:\s+I recommend merging once the current head meets the repository[’']s merge requirements\.)?$/i;
+  const clean = noBlockers.test(body.trim()) || (parts.length === 2 && noBlockers.test(parts[1].trim()) &&
+    !/```|~~~|\b(?:blocking|blockers?)\b/i.test(parts[0]));
+  const assessment = blocking ? null : clean ? 'automatic' : options.cleanSummaryDigest === digest ? 'semantic' : null;
+  return { ...commentEvidence(comment), digest, assessment,
+    classification: blocking ? 'blocking' : assessment ? 'clean' : 'needs_triage' };
 }
 
 function inlineHead(item) {
@@ -127,15 +171,21 @@ function decide(options, snapshot) {
   else if (ci.state === 'stale_base') status = 'base_changed';
   else if (ci.state === 'unverified') status = 'ci_unverified';
   else if (review.state === 'unverified') status = 'unverified_bot_message';
-  else if (review.state === 'approved' && threads.state === 'pending') status = 'history_pending';
-  else if (review.state === 'approved') {
+  else if (['approved', 'clean'].includes(review.state) && threads.state === 'pending') status = 'history_pending';
+  else if (review.state === 'clean') {
+    if (!options.waitCi || ci.state === 'success')
+      status = integration.blockers.length ? 'merge_blocked' : options.waitCi ? 'checks_ready' : 'review_completed';
+  } else if (review.state === 'approved') {
     if (!options.waitCi || ci.state === 'success')
       status = integration.blockers.length ? 'merge_blocked' : 'review_arrived';
   }
   if (['unverified_bot_message', 'evidence_incomplete', 'ci_unverified', 'trigger_changed'].includes(status)) actions.push('verify_evidence');
   if (status === 'merge_blocked') actions.push('verify_merge_blockers');
   if (status === 'waiting') actions.push('wait');
-  return event(options, status, { ...snapshot, next_actions: [...new Set(actions)],
+  const passed = review.state === 'clean' && threads.state === 'clear';
+  return event(options, status, { ...snapshot, review_passed: passed ? true : review.state === 'feedback' ? false : null,
+    verdict: passed ? 'no_blocking_findings' : review.state === 'feedback' ? 'blocking_findings' : 'not_evaluated',
+    next_actions: [...new Set(actions)],
     waiting_on: review.state === 'pending' ? 'review' : ci.state === 'pending' ? 'ci' : null,
     review_received: review.state !== 'pending',
   });
@@ -162,9 +212,11 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     blockers: mergeBlockers(pr) };
   if (options.expectedBase && options.expectedBase !== pr.base.sha)
     return event(options, 'base_changed', { integration, previous_base: options.expectedBase, next_actions: ['verify_current_base'] });
-  const since = Date.parse(options.since ?? pr.created_at);
-  if (!Number.isFinite(since)) throw new Error('Missing review time boundary');
   const authors = new Set(options.reviewers.map(s => s.toLowerCase()));
+  const arrival = authors.has(PROVAL.login) ? await headArrival(pr, get) : null;
+  const since = Math.max(Date.parse(pr.created_at), Date.parse(options.since ?? pr.created_at),
+    arrival ? Date.parse(arrival.after) : 0);
+  if (!Number.isFinite(since)) throw new Error('Missing review time boundary');
   const isReviewer = item => {
     const login = item.user?.login?.toLowerCase();
     return authors.has(login) && (login !== PROVAL.login || isProval(item));
@@ -172,10 +224,9 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   const recent = (item, at, cursor) => Number.isSafeInteger(item.id) && item.id > cursor && Date.parse(at) >= since;
   const comments = await list(base + '/issues/' + options.pr + '/comments');
   if (!Array.isArray(comments)) throw new Error('Invalid issue comments');
-  // Review and inline evidence can arrive before the final Proval comment.
-  const hasBoundary = options.since !== undefined;
+  const { messages: newMessages, trigger } = discussionRound(comments, pr, arrival);
+  const summary = assessSummary(newMessages[0], arrival, options);
   const messages = comments.filter(c => authors.has(PROVAL.login) && isProvalMessage(c));
-  const newMessages = hasBoundary ? messages.filter(c => recent(c, c.created_at, options.afterCommentId)) : [];
   const newMessageIds = new Set(newMessages.map(c => c.id));
   const all = await list(endpoint + '/reviews');
   if (!Array.isArray(all)) throw new Error('Invalid formal reviews');
@@ -197,29 +248,35 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
     recent(c, c.created_at, 0) && !threads.resolved_comment_ids.includes(c.id));
   const latest = [...latestByAuthor.values()];
   const review = {
-    state: 'pending', reason: null,
+    state: 'pending', reason: null, head_arrival: arrival, summary,
     latest: latest.map(commentEvidence),
     reviews: reviews.map(r => ({ ...commentEvidence(r), comments: r.comments.map(commentEvidence) })),
     inline: currentInline.map(commentEvidence),
     messages: newMessages.map(commentEvidence),
-    historical_messages: hasBoundary ? messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence) : [],
-    unscoped_messages: hasBoundary ? [] : messages.map(commentEvidence),
+    historical_messages: arrival ? messages.filter(c => !newMessageIds.has(c.id)).map(commentEvidence) : [],
+    unscoped_messages: arrival ? [] : messages.map(commentEvidence),
   };
-  if (currentInline.length || latest.some(r => r.state === 'CHANGES_REQUESTED' ||
-    (r.state !== 'DISMISSED' && Boolean(r.body?.trim())))) {
+  const formalFeedback = r => r.state === 'CHANGES_REQUESTED' || (r.state === 'COMMENTED' && Boolean(r.body?.trim()));
+  const contradicts = summary && all.some(r => r.commit_id?.toLowerCase() === options.head &&
+    Date.parse(r.submitted_at) >= Date.parse(summary.created_at) &&
+    (r.state === 'CHANGES_REQUESTED' || (isReviewer(r) && formalFeedback(r))));
+  if (currentInline.length || contradicts || summary?.classification === 'blocking' || (!summary && latest.some(formalFeedback))) {
     review.state = 'feedback';
-  } else if (newMessages.length) {
+  } else if (summary?.classification === 'clean') {
+    review.state = 'clean';
+  } else if (summary) {
     review.state = 'unverified';
-    review.reason = 'Proval conversation comments have no trusted head or review-round binding';
+    review.reason = 'Assess the latest Proval comment as a complete review summary';
+  } else if (messages.length && !arrival) {
+    review.reason = 'GitHub branch activity does not establish the current head arrival';
   } else if (latest.some(r => r.state === 'APPROVED')) {
     review.state = 'approved';
-    review.reason = 'Formal approval recorded. Verify completion of the required Proval round separately.';
+    review.reason = 'Formal approval recorded; awaiting a current Proval summary';
   } else if (latest.length) {
     review.state = 'incomplete';
     review.reason = 'The latest submitted review does not establish approval or show actionable findings';
   }
-  const newer = hasBoundary && authors.has(PROVAL.login) ? comments.filter(c => isManualTrigger(c, pr) &&
-    recent(c, c.created_at, options.afterCommentId)).sort((a, b) => b.id - a.id)[0] : null;
+  const newer = trigger && !summary && trigger.id > options.afterCommentId ? trigger : null;
   for (const thread of [...threads.current, ...threads.historical]) thread.comments = thread.comments.map(commentEvidence);
   const snapshot = { review, threads, ci: { state: 'not_requested' }, integration,
     newer_trigger: newer ? commentEvidence(newer) : null,
@@ -230,10 +287,30 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   catch (error) { snapshot.ci = { state: 'unavailable', message: error.message }; error.snapshot = snapshot; throw error; }
   let last, finalBase;
   try {
+    if (review.state === 'clean' && threads.state === 'clear') {
+      const endComments = await list(base + '/issues/' + options.pr + '/comments');
+      if (!Array.isArray(endComments)) throw new Error('Invalid issue comments');
+      const endArrival = await headArrival(pr, get);
+      const end = discussionRound(endComments, pr, endArrival).messages[0];
+      const sameEvidence = (before, after) => Array.isArray(after) &&
+        JSON.stringify(before.map(commentEvidence)) === JSON.stringify(after.map(commentEvidence));
+      if (endArrival?.id !== arrival.id || endArrival?.ref !== arrival.ref || endArrival?.repo !== arrival.repo ||
+          end?.id !== summary.id || end?.body !== summary.body || end?.created_at !== summary.created_at ||
+          !sameEvidence(all, await list(endpoint + '/reviews')) ||
+          !sameEvidence(prComments, await list(endpoint + '/comments')) ||
+          (await readThreads(options, inline, reviews, since, api, signal)).state !== 'clear') {
+        review.state = 'incomplete';
+        review.reason = 'GitHub head arrival or review evidence changed during verification';
+      }
+    }
     last = await get(endpoint);
     const invalidated = inspectHead(options, last);
     if (invalidated) return invalidated;
     finalBase = last.base?.ref === pr.base.ref ? await targetHead(last.base.ref) : null;
+    if (review.state === 'clean' && (last.head.ref !== pr.head.ref || last.head.repo?.full_name !== pr.head.repo?.full_name)) {
+      review.state = 'incomplete';
+      review.reason = 'The PR source ref changed during verification';
+    }
   } catch (error) { error.snapshot = snapshot; throw error; }
   if (finalBase !== pr.base.sha || last.base?.ref !== pr.base.ref)
     return event(options, 'base_changed', { ...snapshot, current_base: { ref: last.base?.ref, sha: finalBase }, next_actions: ['verify_current_base'] });

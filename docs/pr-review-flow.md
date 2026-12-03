@@ -17,15 +17,15 @@ flowchart TD
 
 ## 审查与线程
 
-GitHub 讨论区保留 Proval 的正文摘要与可能的正文式发现。机器人账户、App ID、完整 SHA 和时间游标的用途见 [技术契约](../.agents/skills/githux-pr-review/references/review-evidence.md#审查证据)。提供已记录的时间边界时，`review.messages` 是候选正文，`review.historical_messages` 保留游标之前的正文。没有边界时，正文留在 `review.unscoped_messages`，等待继续。正文、PR 级反应、缺少行内意见、正式 `APPROVED` 或空的 `COMMENTED` 均无法单独证明自动轮次完成并通过。正式 review 的最新状态按作者和当前提交展示，`DISMISSED` 或后续 review 不沿用旧批准。
+GitHub 讨论区保留 Proval 最终总结和正文式发现。负责人确认，在当前 head 到达以后由真实 Proval App 创建的最终无阻塞总结，可以作为本轮通过依据。等待器用 GitHub [仓库 Activity](https://docs.github.com/en/rest/repos/repos#list-repository-activities) 的源分支最新 ref 记录与 PR `created_at` 取较晚边界。Activity 的 `after` 必须匹配当前完整 head。评论的 `created_at` 必须严格晚于边界。首开、push 和恢复使用同一规则，结果不依赖本地游标、Git 提交日期或评论编辑时间。
 
 行内发现以 GitHub 记录的原始提交为准。收到一条行内意见时可以开始复核，其余同轮输出可能仍在发布。过时（outdated）的线程仍须处理。GraphQL 分页获取 resolved/outdated，REST 分页保留正文和人类回复。执行者查看所有当前、历史和人工线程，核实已解决且无争议后才逐条收尾。只有线程状态改变时，用原 head 重新只读核验。
 
-### 人工核验当前轮次
+### 正文语义分诊
 
-GitHub 上的普通 Proval 评论没有运行 ID 和可信的提交绑定。由已有访问权限的执行者或负责人在 Proval 的 Activity 中找到该仓库和 PR 的 `pr_review` 运行。Activity 界面只显示短 SHA 时，通过现有授权连接读 `GET /api/activity/<id>` 核对完整 `headSha`、`type`、仓库、`targetIid` 和 `status=completed`。核对运行时间、触发来源及已发布的讨论和行内意见。多个同 SHA 运行时确认是哪一轮，查明是否跳过实际审查，并排除还有更晚的待处理运行。人工重触发若只得到 `pr_reply` 或无法确认审查的完整范围，继续核实所需审查是否发生。
+读取 `review.summary` 中最新的真实 Proval 评论，确认它确实总结了本轮工作，并通读评论、当前 review、行内意见与回复。清晰的无阻塞总结可通过，含阻塞发现、混合结论、普通回复或结论不明确的正文继续分诊。后续 Proval 正文、手动请求、相冲突的正式 review 或未解决线程都须纳入复核。
 
-读取该轮完整正文、行内评论和回复，将每项发现与当前代码核对。需要改动时按修复循环生成新 head，重新审查。记录核验者、运行 ID 或链接、PR/head、所核对的公开评论和结论，必要时记录上一轮跟进范围。只提供可共享的证据，不复制私有日志或凭据。只有在实际轮次完成、当前提交通过审查且线程和其余门槛齐备时才可合并。缺少 Activity 权限、无法绑定当前轮次或记录冲突时，保留待核实状态并按裁决流程交回。
+自动规则没有识别自由格式或其他语言的清晰结论时，执行者可以根据上述公开证据做语义核验。记录核验者、完整 head、摘要链接与结论。再以同一 head 和 `--clean-summary-digest` 加 `review.summary.digest` 重新只读读取。摘要必须仍是当前最新候选，正文、GitHub ref 活动和 head 必须匹配。已识别的阻塞意见和未解决线程仍会阻止放行。正式批准、私有运行记录或正文中的 SHA 无须作为通过凭据。
 
 ## CI 与集成核验
 
@@ -35,25 +35,26 @@ GitHub 上的普通 Proval 评论没有运行 ID 和可信的提交绑定。由�
 
 ## 等待与手动重触发
 
-默认只读等待 3600 秒，轮询间隔 30 秒。`--timeout-seconds 0` 仅诊断一次。部分传播缺口默认缓冲 120 秒，受总预算限制。限流按服务端等待。超时后看 `waiting_on`、CI、线程和 Proval Activity。末次查询失败时，`last_observation` 保留此前完整观察及时间，`partial_observation` 保留失败前取到的中间证据。两者仅供诊断。确需手动重触发时只使用单独的 `@nocpiun-proval`，先确认当前 head 和有无进行中的运行，再按 [skill](../.agents/skills/githux-pr-review/SKILL.md#手动重触发) 记录服务端回执。时间和游标只能界定候选结果。正常打开和 push 一律不评论。
+默认只读等待 3600 秒，轮询间隔 30 秒。`--timeout-seconds 0` 仅诊断一次。部分传播缺口默认缓冲 120 秒，受总预算限制。限流按服务端等待。超时后看 `waiting_on`、CI、线程和公开的 Proval 证据。末次查询失败时，`last_observation` 保留此前完整观察及时间，`partial_observation` 保留失败前取到的中间证据。两者仅供诊断。确需手动重触发时只使用单独的 `@nocpiun-proval`，先确认当前 head 和有无进行中的运行，再按 [skill](../.agents/skills/githux-pr-review/SKILL.md#手动重触发) 记录服务端回执。时间和游标只能界定候选结果。正常打开和 push 一律不评论。
 
 ## 返回与调用约定
 
-结果 schema 3 使用本次 `run_id`，始终保留 `review_passed=null` 和 `verdict=not_evaluated`。查看 `review`、`threads`、`ci`、`integration` 与 `next_actions`。head/关闭/冲突和目标分支真正移动会使旧证据失效。其他异常或可处理意见附带已采集的各维度，例如 `review_arrived` 可同时携带 `ci.state=failed`。
+结果 schema 4 使用本次 `run_id`。`review_passed=true`、`verdict=no_blocking_findings` 表示当前总结清晰且线程证据齐全。`false` 表示收到冲突或有待处理的反馈，`null` 表示未确认通过。查看 `review`、`threads`、`ci`、`integration` 与 `next_actions`。head/关闭/冲突和目标分支真正移动会使旧证据失效。其他异常或可处理意见附带已采集的各维度，例如 `review_arrived` 可同时携带 `ci.state=failed`。
 
 | 状态 | 退出码 | 下一步 |
 | --- | --- | --- |
-| `review_arrived` | 0 | 核对正式 review、行内发现和正文，验证本轮是否已完成 |
+| `review_arrived` | 0 | 核对正式 review、行内发现和本轮最终总结 |
+| `review_completed` / `checks_ready` | 0 | 当前总结和线程核验通过。`checks_ready` 同时核验所选 CI，仍需检查合并权限与独立门槛 |
 | `timeout` | 2 | 查看 `waiting_on`、已收集证据及限流信息 |
 | `head_changed` / `pr_closed` | 3 / 4 | 结束旧轮次 |
-| `unverified_bot_message` | 5 | 分诊 Proval 正文并核对实际运行 |
+| `unverified_bot_message` | 5 | 分诊已绑定当前分支活动的 Proval 正文 |
 | `ci_failed` | 6 | 排查当前 CI |
 | `merge_conflict` | 8 | 解决冲突并验证新基线 |
 | `history_pending` | 10 | 核实未解决线程 |
 | `evidence_incomplete` | 11 | 证据缺口持续存在，查看所涉 review 或线程 |
 | `base_changed` | 13 | 验证与新基线的组合 |
 | `ci_unverified` | 14 | 核对 workflow/run/check/checkout 证据 |
-| `merge_blocked` | 15 | 正式批准已到且所选 CI 已就绪，仍存在标签、Draft、保护或未知 mergeability |
+| `merge_blocked` | 15 | 已取得审查证据，仍存在标签、Draft、保护或未知 mergeability |
 | `trigger_changed` | 16 | 核对新手动请求并选择正确的轮次 |
 | `error` / `interrupted` | 1 / 130 | 读取错误或取消证据 |
 

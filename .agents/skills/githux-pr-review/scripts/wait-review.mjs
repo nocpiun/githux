@@ -10,7 +10,7 @@ import { inspectReview, event, PROVAL } from './review-state.mjs';
 export { ghApi, createGithubApi, inspectReview };
 const SHA = /^[0-9a-f]{40}$/i;
 const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
-const codes = { review_arrived: 0, error: 1, timeout: 2, head_changed: 3,
+const codes = { review_arrived: 0, review_completed: 0, checks_ready: 0, error: 1, timeout: 2, head_changed: 3,
   pr_closed: 4, unverified_bot_message: 5, ci_failed: 6, merge_conflict: 8, history_pending: 10, evidence_incomplete: 11,
   base_changed: 13, ci_unverified: 14, merge_blocked: 15, trigger_changed: 16, interrupted: 130 };
 export const HELP = [
@@ -19,7 +19,7 @@ export const HELP = [
   '  [--since ISO时间] [--after-review-id N] [--after-comment-id N]',
   '  [--reviewer LOGIN ...] [--interval-seconds 30] [--timeout-seconds 3600]',
   '  [--wait-ci true|false] [--check NAME ...] [--evidence-grace-seconds 120]',
-  '  [--out 文件]',
+  '  [--clean-summary-digest SHA256] [--out 文件]',
   'timeout=0 只读查询一次；默认等待1小时。默认作者：' + PROVAL.login,
   '退出码：0 审查证据到达；1 错误；2 超时；3 head改变；4 PR关闭；',
   '5 Bot正文需核实；6 CI失败；8 合并冲突；10 历史或人工线程待处理；',
@@ -31,7 +31,8 @@ export function parseArgs(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
   const values = {};
   const allowed = new Set(['repo', 'pr', 'head', 'since', 'after-review-id',
-    'after-comment-id', 'reviewer', 'interval-seconds', 'timeout-seconds', 'out', 'wait-ci', 'check', 'auto-retry', 'retry-state', 'evidence-grace-seconds']);
+    'after-comment-id', 'reviewer', 'interval-seconds', 'timeout-seconds', 'out', 'wait-ci', 'check', 'auto-retry', 'retry-state',
+    'evidence-grace-seconds', 'clean-summary-digest']);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i].replace(/^--/, '');
     const value = argv[i + 1];
@@ -65,7 +66,10 @@ export function parseArgs(argv) {
   if (values['auto-retry'] !== undefined && values['auto-retry'] !== 'false')
     throw new Error('Review polling is read-only. See the skill for manual retriggers.');
   if (values['retry-state'] !== undefined) throw new Error('--retry-state is retired');
+  if (values['clean-summary-digest'] && !/^[0-9a-f]{64}$/i.test(values['clean-summary-digest']))
+    throw new Error('--clean-summary-digest requires the SHA256 from review.summary.digest');
   return {
+    cleanSummaryDigest: values['clean-summary-digest']?.toLowerCase(),
     waitCi: values['wait-ci'] === 'true', checks: [...new Set(['CI', ...(values.check ?? [])])],
     repo: values.repo, pr: number('pr', undefined, 1), head: values.head.toLowerCase(),
     since: values.since, afterReviewId: number('after-review-id', 0, 0),
@@ -183,7 +187,7 @@ export async function main(argv = process.argv.slice(2), { wait = waitForReview,
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   signal?.addEventListener('abort', stop, { once: true });
   if (signal?.aborted) stop();
-  const identity = { schema_version: 3, run_id: randomUUID(), started_at: new Date().toISOString(),
+  const identity = { schema_version: 4, run_id: randomUUID(), started_at: new Date().toISOString(),
     review_passed: null, verdict: 'not_evaluated' };
   let out, options;
   const complete = async result => {

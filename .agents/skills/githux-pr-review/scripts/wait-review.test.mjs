@@ -13,14 +13,17 @@ const since = '2026-10-25T10:00:00Z', stamp = '2026-10-25T10:00:10Z';
 const args = ['--repo', 'acme/githux', '--pr', '42', '--head', A];
 const options = extra => ({ ...parseArgs(args), ...extra });
 const bot = { login: BOT, type: 'Bot', id: 364227731 };
-const pr = extra => ({ state: 'open', labels: [], head: { sha: A }, base: { ref: 'main', sha: B },
+const pr = extra => ({ state: 'open', labels: [], head: { sha: A, ref: 'chore/topic', repo: { full_name: 'acme/githux' } }, base: { ref: 'main', sha: B },
   created_at: since, mergeable: true, mergeable_state: 'clean', ...extra });
+const activity = extra => ({ id: 72, after: A, ref: 'refs/heads/chore/topic', timestamp: since, activity_type: 'branch_creation', ...extra });
 const review = extra => ({ id: 12, commit_id: A, submitted_at: stamp, user: bot, state: 'COMMENTED', body: '', ...extra });
 const comment = extra => ({ id: 50, node_id: 'root50', user: bot, body: 'Finding', commit_id: A,
   pull_request_review_id: 12, created_at: stamp, ...extra });
 const approval = extra => review({ state: 'APPROVED', ...extra });
 const message = extra => ({ id: 30, user: bot, performed_via_github_app: { id: 6035246 }, created_at: stamp,
   body: 'Walked through the workflow and the checks for this change.', ...extra });
+const summary = extra => message({ body: '## Overview\n\nThe waiter applies the owner’s review policy.\n\n## Main Issues\n\n' +
+  'No new blocking findings in this push. I recommend merging once the current head meets the repository’s merge requirements.', ...extra });
 const trigger = extra => ({ id: 99, user: { login: 'owner', type: 'User', id: 98 }, author_association: 'OWNER',
   created_at: stamp, body: '@nocpiun-proval', ...extra });
 const run = extra => ({ id: 70, workflow_id: 44, check_suite_id: 55, run_number: 7, run_attempt: 1,
@@ -32,7 +35,7 @@ const job = extra => ({ id: 91, name: 'CI', head_sha: A, run_id: 70, run_attempt
 const checkoutLog = sha => '2026-10-25T10:00:00Z [command]/usr/bin/git log -1 --format=%H\n2026-10-25T10:00:01Z ' + sha + '\n';
 function fixture(settings = {}) {
   const calls = [];
-  let headReads = 0, runReads = 0, baseReads = 0;
+  let headReads = 0, runReads = 0, baseReads = 0, activityReads = 0, commentReads = 0, reviewReads = 0;
   const api = async (path, config = {}) => {
     calls.push({ path, config });
     const s = typeof settings === 'function' ? settings() : settings;
@@ -41,8 +44,18 @@ function fixture(settings = {}) {
       const targets = s.targets ?? (s.heads ?? [pr()]).map(p => p.base.sha);
       return { ref: 'refs/heads/main', object: { type: 'commit', sha: targets[Math.min(baseReads++, targets.length - 1)] } };
     }
-    if (path.includes('/issues/42/comments')) return structuredClone(s.comments ?? []);
-    if (path.includes('/pulls/42/reviews?')) return structuredClone(s.reviews ?? []);
+    if (path === 'repos/acme/githux/activity?ref=refs%2Fheads%2Fchore%2Ftopic&direction=desc&per_page=1') {
+      const batches = s.activityReads ?? [s.activity ?? [activity()]];
+      return structuredClone(batches[Math.min(activityReads++, batches.length - 1)]);
+    }
+    if (path.includes('/issues/42/comments')) {
+      const batches = s.commentReads ?? [s.comments ?? []];
+      return structuredClone(batches[Math.min(commentReads++, batches.length - 1)]);
+    }
+    if (path.includes('/pulls/42/reviews?')) {
+      const batches = s.reviewReads ?? [s.reviews ?? []];
+      return structuredClone(batches[Math.min(reviewReads++, batches.length - 1)]);
+    }
     if (/\/reviews\/\d+\/comments/.test(path)) return structuredClone(s.reviewInline ?? s.inline ?? []);
     if (path.includes('/pulls/42/comments?')) return structuredClone(s.inline ?? []);
     if (path === 'graphql') {
@@ -195,7 +208,7 @@ test('manual trigger advances the triage cursor without binding subsequent prose
 test('without a push boundary, old prose and requests are retained for triage without ending a wait', async t => {
   const h = await harness(t, { timeoutMs: 0 });
   const comments = [message(), trigger()];
-  const f = fixture({ comments, reviews: [approval({ commit_id: B })] });
+  const f = fixture({ comments, activity: [], reviews: [approval({ commit_id: B })] });
   const r = await waitForReview(h.opts, { ...h.deps, api: f.api });
   assert.equal(r.status, 'timeout');
   assert.equal(r.waiting_on, 'review');
@@ -205,16 +218,100 @@ test('without a push boundary, old prose and requests are retained for triage wi
   assert.equal(r.discussion[0].body, '@nocpiun-proval');
 });
 
-test('a push boundary keeps earlier prose and requests from interrupting the next review', async t => {
-  const h = await harness(t, { since: stamp, afterCommentId: 99 });
-  const api = fixture(() => ({ comments: h.now() === Date.parse(since)
-    ? [message(), trigger()] : [message(), trigger(), message({ id: 100 })] })).api;
+test('a GitHub push keeps earlier prose and requests from interrupting the next review without a cursor', async t => {
+  const h = await harness(t);
+  const api = fixture(() => ({ activity: [activity({ timestamp: stamp, activity_type: 'push' })],
+    comments: h.now() === Date.parse(since) ? [message(), trigger()] :
+      [message(), trigger(), message({ id: 100, created_at: '2026-10-25T10:00:11Z' })] })).api;
   const r = await waitForReview(h.opts, { ...h.deps, api });
   assert.deepEqual(h.sleeps, [1000]);
   assert.equal(r.status, 'unverified_bot_message');
   assert.deepEqual(r.review.messages.map(c => c.id), [100]);
   assert.deepEqual(r.review.historical_messages.map(c => c.id), [30]);
   assert.equal(r.newer_trigger, null);
+});
+
+test('a trusted GitHub summary passes after branch creation and PR open, independently of CI', async () => {
+  const f = fixture({ comments: [summary()], runs: [run({ status: 'in_progress' })] });
+  const first = await inspectReview(options(), f.api);
+  assert.equal(first.status, 'review_completed');
+  assert.equal(first.review_passed, true);
+  assert.equal(first.verdict, 'no_blocking_findings');
+  assert.equal(first.review.head_arrival.activity_type, 'branch_creation');
+  assert.equal(first.review.summary.assessment, 'automatic');
+  assert.equal(first.ci.state, 'not_requested');
+  const restart = await inspectReview(options({ waitCi: true }), fixture({ comments: [summary()],
+    activity: [activity({ id: 73, activity_type: 'push' })] }).api);
+  assert.equal(restart.status, 'checks_ready');
+  assert.equal(restart.review_passed, true);
+  assert.equal(restart.ci.state, 'success');
+});
+
+test('stale, same-second, and unverifiable branch messages cannot pass even if edited later', async () => {
+  for (const data of [
+    { activity: [activity({ activity_type: 'force_push', timestamp: stamp })], comments: [summary({ updated_at: '2026-10-25T10:05:00Z' })] },
+    { activity: [activity({ after: B })], comments: [summary()] },
+    { activity: [activity({ ref: 'refs/heads/another' })], comments: [summary()] },
+    { comments: [summary({ created_at: '2026-10-25T09:59:59Z' })] },
+  ]) assert.equal(await inspectReview(options(), fixture(data).api), null);
+});
+
+test('later prose, blocking summaries, formal changes, and unresolved threads veto readiness', async () => {
+  const after = { id: 35, created_at: '2026-10-25T10:00:20Z' };
+  const clean = summary();
+  for (const [data, status] of [
+    [{ comments: [clean, message(after)] }, 'unverified_bot_message'],
+    [{ comments: [summary({ body: 'Do not merge until the bug is fixed.\n\n' + clean.body })] }, 'review_arrived'],
+    [{ comments: [clean, summary({ ...after, body: clean.body + '\n\n⚫️ A request can drop data.' })] }, 'review_arrived'],
+    [{ comments: [clean], reviews: [review({ state: 'CHANGES_REQUESTED', submitted_at: after.created_at })] }, 'review_arrived'],
+    [{ comments: [clean], inline: [comment({ original_commit_id: B, user: { login: 'human' } })] }, 'history_pending'],
+  ]) {
+    const r = await inspectReview(options({ waitCi: true, afterReviewId: 99 }), fixture(data).api);
+    assert.equal(r.status, status);
+    assert.notEqual(r.review_passed, true);
+    assert.equal(r.ci.state, 'success');
+  }
+});
+
+test('semantic triage uses the latest trusted body and server activity, with no requirement for English', async () => {
+  const comments = [message({ body: '已审完本轮变更，没有阻塞问题，可以合入。' })];
+  const needs = await inspectReview(options(), fixture({ comments }).api);
+  assert.equal(needs.status, 'unverified_bot_message');
+  const opts = options({ cleanSummaryDigest: needs.review.summary.digest });
+  const passed = await inspectReview(opts, fixture({ comments }).api);
+  assert.equal(passed.review_passed, true);
+  assert.equal(passed.review.summary.assessment, 'semantic');
+  for (const data of [
+    { comments: [message({ body: comments[0].body + ' 仍需修正数据丢失。' })] },
+    { comments, activity: [activity({ id: 73, activity_type: 'force_push' })] },
+  ]) {
+    const stale = await inspectReview(opts, fixture(data).api);
+    assert.equal(stale.status, 'unverified_bot_message');
+    assert.equal(stale.review_passed, null);
+  }
+});
+
+test('review pass and final gates remain independent', async () => {
+  for (const [data, status] of [
+    [{ heads: [pr({ labels: [{ name: 'blocked' }] })] }, 'merge_blocked'],
+    [{ runs: [run({ conclusion: 'failure' })] }, 'ci_failed'],
+  ]) {
+    const r = await inspectReview(options({ waitCi: true }), fixture({ comments: [summary()], ...data }).api);
+    assert.equal(r.status, status);
+    assert.equal(r.review_passed, true);
+  }
+});
+
+test('a changed push identity or summary during verification withholds a previously clean verdict', async () => {
+  for (const mutation of [
+    { activityReads: [[activity()], [activity({ id: 73, activity_type: 'force_push' })]] },
+    { commentReads: [[summary()], [summary(), message({ id: 99 })]] },
+    { reviewReads: [[], [review({ state: 'CHANGES_REQUESTED' })]] },
+  ]) {
+    const r = await inspectReview(options(), fixture({ comments: [summary()], ...mutation }).api);
+    assert.equal(r.status, 'evidence_incomplete');
+    assert.equal(r.review_passed, null);
+  }
 });
 
 test('empty formal review gets bounded evidence grace and can yield to arriving feedback', async t => {
@@ -479,6 +576,14 @@ test('normal CLI polling and one-shot diagnosis issue only GETs and GraphQL quer
     assert.equal((await waitForReview(h.opts, { ...h.deps, api })).status, 'timeout');
     assert.equal(f.calls.filter(c => c.path.startsWith('repos/acme/githux/issues/42/comments?')).length, timeoutMs ? 2 : 1);
   }
+});
+
+test('the adapter accepts GitHub numeric repository activity links on the expected host', async () => {
+  const api = createGithubApi({ execute: async (_file, command) => ({ stdout: http([activity()], 200, {
+    link: command[1].includes('after=') ? '' : '<https://api.github.com/repositories/123/activity?after=cursor>; rel="next"',
+  }) }) });
+  assert.deepEqual(await api('repos/acme/githux/activity?per_page=1'), [activity()]);
+  assert.equal((await api('repos/acme/githux/activity?per_page=1', { paginate: true })).length, 2);
 });
 
 test('adapter honors Retry-After and primary reset headers; permissions remain fatal', async () => {
@@ -777,7 +882,7 @@ test('blocked pending reviews keep polling until current feedback arrives', asyn
   assert.deepEqual(r.integration.blockers, ['blocked_label']);
   assert.ok(r.next_actions.includes('wait_for_owner_unblock'));
   assert.equal(r.ci.state, 'success');
-  assert.equal(r.review_passed, null);
+  assert.equal(r.review_passed, false);
 });
 
 test('blocked label changes during polling do not lose review or final label state', async t => {
