@@ -13,3 +13,5 @@ GitHub App 与机器人账户 API 已核对，分别为 6035246 和 364227731。
 新 head 推送后 Proval 自动启动，等待器保留历史正文和已处理线程。第二轮反馈确认两处缺口。失败 poll 的中间证据和较早的完整观察现在分别保留在诊断字段，末次读失败、证据缓冲中断和 head 移动均不能继承顶层 CI success。推送游标的示例先成功取得所有页，再归并为单一 ID。[Proval 第二轮正文](https://github.com/nocpiun/githux/pull/194#issuecomment-7367744398)
 
 第三轮复核发现断续的 API 错误会刷新证据缓冲，以及退避中取消会丢失诊断快照。等待器保留同一缺口的期限，遵守服务端限流，恢复后用新的查询确认缺口。取消仍保存可用诊断证据。回归使用受控时钟复现这两种时序。[Proval 第三轮正文](https://github.com/nocpiun/githux/pull/194#issuecomment-7367949789)
+
+第四轮确认恢复后的核验和取消诊断，另发现线程缺口可短暂遮住持续未核实的 CI，从而刷新期限。连续的证据缺口共用期限，开始新查询时清除上次的不完整快照。用交替出现的线程缺口和 CI 缺口，以及新的致命查询错误验证。[Proval 第四轮正文](https://github.com/nocpiun/githux/pull/194#issuecomment-7368115798)

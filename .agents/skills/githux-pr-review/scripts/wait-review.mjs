@@ -82,7 +82,7 @@ export async function waitForReview(options, {
 } = {}) {
   const current = { ...options }, deadline = now() + options.timeoutMs;
   let errors = 0, attempts = 0, lastError, lastProgress = '', pending, lastObservation, partialObservation;
-  let nextQueryAt = 0, evidenceStatus, evidenceDeadline;
+  let nextQueryAt = 0, evidenceDeadline;
   const softStates = new Set(['evidence_incomplete', 'ci_unverified']);
   const finish = (status, extra = {}) => event(current, status, {
     ...pending, status, attempts, last_error: lastError ?? null,
@@ -96,21 +96,18 @@ export async function waitForReview(options, {
     signal?.addEventListener('abort', forwardAbort, { once: true });
     const timer = setTimeout(() => request.abort(), budget);
     pending = undefined;
+    partialObservation = undefined;
     try {
       const found = await inspectReview(current, api, request.signal, value => {
         pending = value;
         lastObservation = { ...value, observed_at: new Date(now()).toISOString() };
         current.expectedBase ??= value.integration?.base_sha;
       });
-      errors = 0; lastError = undefined; partialObservation = undefined; nextQueryAt = 0;
+      errors = 0; lastError = undefined; nextQueryAt = 0;
       if (found && softStates.has(found.status) && options.timeoutMs > 0 && options.evidenceGraceMs > 0) {
-        if (evidenceStatus !== found.status) {
-          evidenceStatus = found.status;
-          evidenceDeadline = now() + options.evidenceGraceMs;
-        }
+        evidenceDeadline ??= now() + options.evidenceGraceMs;
         return now() >= evidenceDeadline ? { ...found, propagation_grace_expired: true } : null;
       }
-      evidenceStatus = undefined;
       evidenceDeadline = undefined;
       return found;
     } catch (error) {

@@ -412,6 +412,18 @@ test('transient errors retain evidence grace and the first fresh poll after Retr
   assert.equal(r.partial_observation, undefined);
 });
 
+test('a thread gap masking unverified CI shares the established evidence deadline', async t => {
+  const h = await harness(t, { waitCi: true });
+  const gap = [{ nodes: [{ isResolved: false, comments: { nodes: [{ id: 'missing' }] } }],
+    pageInfo: { hasNextPage: false } }];
+  const api = fixture(() => ({ log: 'checkout revision missing',
+    threadPages: h.now() === Date.parse(since) + 1000 ? gap : undefined })).api;
+  const r = await waitForReview(h.opts, { ...h.deps, api });
+  assert.equal(r.status, 'ci_unverified');
+  assert.equal(r.propagation_grace_expired, true);
+  assert.deepEqual(h.sleeps, [1000, 1000]);
+});
+
 test('a changed head cannot inherit CI evidence from an earlier complete poll', async t => {
   const h = await harness(t, { waitCi: true });
   const f = fixture({ heads: [pr(), pr(), pr({ head: { sha: C } })] });
@@ -561,6 +573,20 @@ test('cancelling during API backoff persists partial and prior complete observat
   assert.equal(final.ci, undefined);
   assert.equal(final.last_observation.ci.state, 'success');
   assert.equal(final.partial_observation.ci.state, 'unavailable');
+});
+
+test('a fatal error at the start of a new poll cannot inherit earlier partial evidence', async t => {
+  const h = await harness(t, { waitCi: true });
+  const f = fixture();
+  const api = async (path, config) => {
+    if (h.now() > Date.parse(since)) throw new Error('HTTP 403 from next poll');
+    if (path.endsWith('/actions/workflows/ci.yml')) throw Object.assign(new Error('HTTP 503'), { transient: true });
+    return f.api(path, config);
+  };
+  const r = await quietMain(args, { wait: () => waitForReview(h.opts, { ...h.deps, api }) });
+  assert.equal(r.code, 1);
+  assert.match(r.output.message, /403 from next poll/);
+  assert.equal(r.output.partial_observation, undefined);
 });
 
 test('CLI will not use the retry journal as result output, even on parse errors', async t => {
