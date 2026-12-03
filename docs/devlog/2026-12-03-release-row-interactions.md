@@ -51,10 +51,9 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- `cargo fmt --all`：`2785ca01` 通过。
-- `cargo test --locked --bin githux ui::repository::releases`：`1b633473` 23 passed。
-- `cargo test --locked --bin githux ui::repository`：`c2426987` 261 passed（`releases` 子集 `5f0c0545` 25 passed）。
-- `cargo clippy --locked --all-targets -- -D warnings`：`201e4a1a` 通过。
+- 与真实 main `155a9a2`（含 #186 与 #196）组合后：`cargo fmt --all`（`4cdb534a`）、`cargo test --locked --bin githux ui::repository` 266 passed（`d32309a6`）、`cargo clippy --locked --all-targets -- -D warnings`（`fe1e5e33`）。
+- 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
+- 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
 新增用例覆盖：
 
