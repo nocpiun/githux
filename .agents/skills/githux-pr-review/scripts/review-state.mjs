@@ -228,11 +228,13 @@ export async function inspectReview(options, api = ghApi, signal, observe = () =
   };
   try { if (options.waitCi) snapshot.ci = await inspectCI(options, pr, api, signal); }
   catch (error) { snapshot.ci = { state: 'unavailable', message: error.message }; error.snapshot = snapshot; throw error; }
-  let last;
-  try { last = await get(endpoint); } catch (error) { error.snapshot = snapshot; throw error; }
-  const invalidated = inspectHead(options, last);
-  if (invalidated) return invalidated;
-  const finalBase = last.base?.ref === pr.base.ref ? await targetHead(last.base.ref) : null;
+  let last, finalBase;
+  try {
+    last = await get(endpoint);
+    const invalidated = inspectHead(options, last);
+    if (invalidated) return invalidated;
+    finalBase = last.base?.ref === pr.base.ref ? await targetHead(last.base.ref) : null;
+  } catch (error) { error.snapshot = snapshot; throw error; }
   if (finalBase !== pr.base.sha || last.base?.ref !== pr.base.ref)
     return event(options, 'base_changed', { ...snapshot, current_base: { ref: last.base?.ref, sha: finalBase }, next_actions: ['verify_current_base'] });
   integration.labels = last.labels.map(label => label.name);

@@ -81,12 +81,13 @@ export async function waitForReview(options, {
   signal, progress = () => {},
 } = {}) {
   const current = { ...options }, deadline = now() + options.timeoutMs;
-  let errors = 0, attempts = 0, lastError, lastProgress = '', pending, lastObservation;
+  let errors = 0, attempts = 0, lastError, lastProgress = '', pending, lastObservation, partialObservation;
   let nextQueryAt = 0, softResult, evidenceDeadline;
   const softStates = new Set(['evidence_incomplete', 'ci_unverified']);
   const finish = (status, extra = {}) => event(current, status, {
     ...pending, status, attempts, last_error: lastError ?? null,
-    ...(lastError && lastObservation ? { last_observation: lastObservation } : {}), ...extra,
+    ...(lastError && lastObservation ? { last_observation: lastObservation } : {}),
+    ...(partialObservation ? { partial_observation: partialObservation } : {}), ...extra,
   });
 
   const query = async budget => {
@@ -94,13 +95,14 @@ export async function waitForReview(options, {
     const forwardAbort = () => request.abort(signal.reason);
     signal?.addEventListener('abort', forwardAbort, { once: true });
     const timer = setTimeout(() => request.abort(), budget);
+    pending = undefined;
     try {
       const found = await inspectReview(current, api, request.signal, value => {
         pending = value;
         lastObservation = { ...value, observed_at: new Date(now()).toISOString() };
         current.expectedBase ??= value.integration?.base_sha;
       });
-      errors = 0; lastError = undefined; nextQueryAt = 0;
+      errors = 0; lastError = undefined; partialObservation = undefined; nextQueryAt = 0;
       if (found && softStates.has(found.status) && options.timeoutMs > 0 && options.evidenceGraceMs > 0) {
         softResult = found;
         evidenceDeadline ??= Math.min(deadline, now() + options.evidenceGraceMs);
@@ -110,12 +112,17 @@ export async function waitForReview(options, {
       evidenceDeadline = undefined;
       return found;
     } catch (error) {
-      if (signal?.aborted) throw error;
-      if (!request.signal.aborted && !error.transient) throw error;
+      if (signal?.aborted || (!request.signal.aborted && !error.transient)) {
+        error.lastObservation = lastObservation;
+        throw error;
+      }
       errors++;
       lastError = request.signal.aborted ? '查询达到等待时限' : error.message;
       nextQueryAt = Math.max(nextQueryAt, error.retryAt || 0);
-      pending = { ...error.snapshot, waiting_on: 'api' };
+      partialObservation = error.snapshot;
+      pending = { waiting_on: 'api' };
+      softResult = undefined;
+      evidenceDeadline = undefined;
       return null;
     } finally {
       clearTimeout(timer);
@@ -198,7 +205,9 @@ export async function main(argv = process.argv.slice(2), { wait = waitForReview,
     const result = await wait(options, { signal: control.signal, progress: text => process.stderr.write(text + '\n') });
     return await complete(result);
   } catch (error) {
-    return await complete({ ...(error.snapshot ?? {}), status: control.signal.aborted ? 'interrupted' : 'error',
+    return await complete({ ...(error.snapshot ? { partial_observation: error.snapshot, waiting_on: 'api' } : {}),
+      ...(error.lastObservation ? { last_observation: error.lastObservation } : {}),
+      status: control.signal.aborted ? 'interrupted' : 'error',
       repo: options?.repo, pr: options?.pr, head: options?.head, message: error.message });
   } finally {
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);

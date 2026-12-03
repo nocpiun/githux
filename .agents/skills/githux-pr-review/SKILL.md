@@ -24,7 +24,9 @@ node "/ABSOLUTE/SKILL/DIR/scripts/wait-review.mjs" --repo OWNER/REPO --pr 123 --
 
 ```sh
 gh api --method GET --include repos/OWNER/REPO/pulls/123 --jq .head.sha
-gh api --method GET --paginate 'repos/OWNER/REPO/issues/123/comments?per_page=100' --jq 'map(.id) | max // 0'
+mkdir -p .agents/task/tmp
+gh api --method GET --paginate --slurp 'repos/OWNER/REPO/issues/123/comments?per_page=100' > .agents/task/tmp/review-comments.json &&
+  node -e 'const pages = require("./.agents/task/tmp/review-comments.json"); console.log(pages.flat().reduce((max, comment) => Math.max(max, comment.id), 0))'
 ```
 
 游标用于定位候选，轮次仍需核验。`--after-review-id` 可排除已读的正式 review。无法恢复边界时省略 `--since` 和 `--after-comment-id`，继续等待绑定当前提交的证据。普通 Proval 正文仍在 `review.unscoped_messages` 供分诊，旧正文或手动请求不会提前结束等待。单次诊断可查看全部当前可见证据。

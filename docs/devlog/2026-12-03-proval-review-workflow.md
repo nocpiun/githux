@@ -9,3 +9,5 @@ GitHub App 与机器人账户 API 已核对，分别为 6035246 和 364227731。
 [PR #194](https://github.com/nocpiun/githux/pull/194) 打开后 11 秒，Proval 自动在 PR 添加 👀。该反应与 PR 关联，可提示已排队或运行，无法判断具体 head 或通过状态。只读等待器核对了初始 head 的 [CI 实际 checkout](https://github.com/nocpiun/githux/actions/runs/47033401476) 和 [Check](https://github.com/nocpiun/githux/actions/runs/47033401487)。实测中末次 API 查询耗尽总时限会丢失此前观察，现保留带时间的 `last_observation` 供诊断，并以回归确认它不会成为当前 CI 状态。
 
 首轮真实输出包含三条绑定完整 SHA 的行内意见、对应的 `COMMENTED` 记录和一份带 App ID 的独立正文。正文在行内意见之后到达，单独没有提交或运行 ID。逐条核对后补齐整批分诊规则、推送前的服务端时间和评论游标、从运行中的派发包定位新版 skill，以及 per-review 与 PR-wide 评论对同一已解决线程的合并读取。[Proval 首轮正文](https://github.com/nocpiun/githux/pull/194#issuecomment-7367509409)
+
+新 head 推送后 Proval 自动启动，等待器保留历史正文和已处理线程。第二轮反馈确认两处缺口。失败 poll 的中间证据和较早的完整观察现在分别保留在诊断字段，末次读失败、证据缓冲中断和 head 移动均不能继承顶层 CI success。推送游标的示例先成功取得所有页，再归并为单一 ID。[Proval 第二轮正文](https://github.com/nocpiun/githux/pull/194#issuecomment-7367744398)

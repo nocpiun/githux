@@ -374,6 +374,35 @@ test('a failed last poll preserves the prior observation without calling its CI 
   assert.equal(r.last_observation.observed_at, new Date(since).toISOString());
 });
 
+test('final PR read failure leaves successful CI in partial evidence, even during evidence grace', async t => {
+  for (const settings of [{ timeoutMs: 0 }, { timeoutMs: 2000 }]) {
+    const h = await harness(t, { ...settings, waitCi: true });
+    const f = fixture({ reviews: [review()] });
+    let failingPollPrReads = 0;
+    const api = async (path, config) => {
+      const failingPoll = !settings.timeoutMs || h.now() > Date.parse(since);
+      if (failingPoll && path.endsWith('/pulls/42') && ++failingPollPrReads === 2)
+        throw Object.assign(new Error('HTTP 503 from final PR read'), { transient: true });
+      return f.api(path, config);
+    };
+    const r = await waitForReview(h.opts, { ...h.deps, api });
+    assert.equal(r.status, 'timeout');
+    assert.equal(r.waiting_on, 'api');
+    assert.equal(r.ci, undefined);
+    assert.equal(r.partial_observation.ci.state, 'success');
+    assert.equal(r.last_observation?.ci.state, settings.timeoutMs ? 'success' : undefined);
+  }
+});
+
+test('a changed head cannot inherit CI evidence from an earlier complete poll', async t => {
+  const h = await harness(t, { waitCi: true });
+  const f = fixture({ heads: [pr(), pr(), pr({ head: { sha: C } })] });
+  const r = await waitForReview(h.opts, { ...h.deps, api: f.api });
+  assert.equal(r.status, 'head_changed');
+  assert.equal(r.current_head, C);
+  assert.equal(r.ci, undefined);
+});
+
 test('transient failures back off; fatal errors and external cancellation do not pretend success', async t => {
   const h = await harness(t);
   const successful = fixture({ reviews: [approval()] }).api;
@@ -463,9 +492,12 @@ test('CLI replaces old success with running before querying and persists runtime
   let running;
   const r = await quietMain([...args, '--out', out], { wait: async () => {
     running = JSON.parse(await readFile(out, 'utf8'));
-    throw new Error('HTTP 401');
+    throw Object.assign(new Error('HTTP 401'), { snapshot: { ci: { state: 'success' } } });
   } });
   const final = JSON.parse(await readFile(out, 'utf8'));
+  assert.equal(final.ci, undefined);
+  assert.equal(final.waiting_on, 'api');
+  assert.equal(final.partial_observation.ci.state, 'success');
   assert.equal(running.status, 'running');
   assert.notEqual(running.run_id, 'old');
   assert.equal(final.status, 'error');
