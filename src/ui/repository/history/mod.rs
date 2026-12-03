@@ -258,8 +258,8 @@ impl History {
         self.pages.iter().any(|page| page.cached_at.is_some())
     }
 
-    fn cached_fallback(&self) -> Option<(&CommitQuery, i64, &PageError)> {
-        self.pages.iter().find_map(|page| {
+    fn cached_fallbacks(&self) -> impl Iterator<Item = (&CommitQuery, i64, &PageError)> {
+        self.pages.iter().filter_map(|page| {
             Some((
                 &page.query,
                 page.cached_at?,
@@ -659,7 +659,6 @@ impl RepositoryPage {
         else {
             return;
         };
-        self.history.append_error = None;
         self.request_history(query, cx);
     }
 
@@ -723,19 +722,25 @@ impl RepositoryPage {
         if self.history.authorization.is_none() {
             self.history.authorization = authorization;
         }
-        if query.page() == 1 {
-            self.history.error = None;
-        } else if self
+        let retrying_append = self
             .history
             .append_error
             .as_ref()
-            .is_some_and(|failure| failure.query == query)
-        {
+            .is_some_and(|failure| failure.query == query);
+        if query.page() == 1 {
+            self.history.error = None;
+        } else if retrying_append {
             self.history.append_error = None;
         }
         let display_cached =
             !self.history.loaded || query.page() as usize > self.history.pages.len();
-        self.history.pending = self.spawn_commit_read(repository.clone(), query, display_cached);
+        let revalidating_loaded_page = query.page() > 1 && !display_cached && !retrying_append;
+        self.history.pending = self.spawn_commit_read(
+            repository.clone(),
+            query,
+            display_cached,
+            revalidating_loaded_page,
+        );
         cx.notify();
     }
 
@@ -744,6 +749,7 @@ impl RepositoryPage {
         repository: RepositoryIdentity,
         query: CommitQuery,
         display_cached: bool,
+        revalidating_loaded_page: bool,
     ) -> Option<Pending> {
         let session = self.session.clone()?;
         let (cancel, source) = CancellationToken::new();
@@ -795,7 +801,7 @@ impl RepositoryPage {
         });
         Some(Pending {
             query,
-            revalidating_loaded_page: !display_cached,
+            revalidating_loaded_page,
             receiver,
             source,
         })

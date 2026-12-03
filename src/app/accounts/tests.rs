@@ -2767,6 +2767,63 @@ fn online_only_sidebar_retires_rows_after_notifications_rejects_the_credential(
     });
 }
 
+#[gpui::test]
+fn online_only_sidebar_discards_the_prefix_of_a_repository_read_rejected_on_page_two(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host_runtime();
+    let mock = Arc::new(MockTransport::new());
+    let mut first_page = repos(1, "alice", &["private-prefix"]);
+    first_page.body = first_page.body.replace("\"public\"", "\"private\"");
+    first_page.headers.push((
+        "link".into(),
+        r#"<https://api.github.com/user/repos?page=2>; rel="next""#.into(),
+    ));
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["previous"]))).await;
+        mock.enqueue(Ok(first_page)).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        mock.clone(),
+    );
+    let repos = runtime.accounts.repo_service();
+    let (shell, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    let previous = repos.session().unwrap();
+    assert!(repos.cache(previous.context()).is_none());
+
+    refresh(&controller, cx);
+    wait_idle(&controller, cx);
+    let settled = snapshot(&controller, cx);
+    assert!(matches!(
+        settled.repositories.preview,
+        RepositoryPreview::Failed(_)
+    ));
+    assert!(settled.repositories.rows().is_empty());
+    assert!(shell.read_with(cx, |shell, _| shell.repositories().is_empty()));
+    assert!(repos.is_current(previous.context()));
+    assert!(!repos.can_publish_repository_list(previous.context()));
+    assert!(
+        host.block_on(mock.recorded())
+            .iter()
+            .any(|request| request.0.ends_with("/user/repos?page=2"))
+    );
+}
+
 /// An explicit revocation during a cold cache-first read retires the sidebar rows immediately.
 #[gpui::test]
 fn a_revocation_retires_the_preliminary_list_while_the_online_read_is_pending(

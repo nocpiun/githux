@@ -3422,7 +3422,7 @@ impl Shell {
                         && session.query(cx).trim() == query
                         && available == Some(page)
                     {
-                        if retry {
+                        if retry || session.coverage_focus.contains_focused(window, cx) {
                             let focus = session.input.read(cx).focus_handle(cx);
                             window.focus(&focus, cx);
                         }
@@ -3435,6 +3435,7 @@ impl Shell {
         let view = palette::View {
             input: session.input.clone(),
             focus: session.focus.clone(),
+            coverage_focus: session.coverage_focus.clone(),
             scroll: session.scroll.clone(),
             smooth: session.smooth.clone(),
             cursor: session.cursor,

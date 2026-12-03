@@ -41,6 +41,11 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
     let (second_query, mut second, first_len, failed_query) = page.update(cx, |page, cx| {
         let history = &mut page.history;
         let first_len = history.entries.len();
+        let first = history.pages.first_mut().unwrap();
+        let first_error = PageError::new("Could not refresh commits.", None, true);
+        first.cached_at = Some(1_700_000_000_000);
+        first.revalidation_error = Some(first_error.clone());
+        history.error = Some((first.query.clone(), first_error));
         let mut entry = history.entries.first().unwrap().clone();
         entry.sha = "2222222222222222222222222222222222222222".into();
         let second = CommitPage {
@@ -84,7 +89,11 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             cx,
         );
         assert_eq!(page.history.entries.len(), first_len + 2);
-        let (query, _, error) = page.history.cached_fallback().unwrap();
+        let (query, _, error) = page
+            .history
+            .cached_fallbacks()
+            .find(|(query, _, _)| query.page() == 2)
+            .unwrap();
         assert_eq!(query, &second_query);
         assert!(!error.retryable);
         assert_eq!(
@@ -94,6 +103,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
         (second_query, second, first_len, failed_query)
     });
     frames(cx);
+    assert!(cx.debug_bounds("commit-history-error").is_some());
     assert!(
         cx.debug_bounds("commit-history-cached-page-error")
             .is_some()
@@ -120,7 +130,13 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             page.history.append_error.as_ref().unwrap().query,
             failed_query
         );
-        assert!(page.history.cached_fallback().is_none());
+        assert_eq!(
+            page.history
+                .cached_fallbacks()
+                .map(|(query, _, _)| query.page())
+                .collect::<Vec<_>>(),
+            [1]
+        );
     });
 }
 
@@ -657,7 +673,7 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
             verified: false,
             parents: Vec::new(),
         }],
-        has_next: false,
+        has_next: true,
         total_count: None,
     };
     page.update(cx, |page, cx| {
@@ -679,14 +695,28 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
     assert_eq!(page.read_with(cx, |page, _| page.history.pages.len()), 2);
 
     // Clicking Retry must actually issue a new page-2 request instead of silently dropping it.
+    fixture.switch_scene(Scene::CommitPageFailure);
     let before_page2_requests = fixture.transport.count("page=2");
+    click(cx, "commit-history-append-retry");
+    settle(&page, cx, |page| {
+        page.history.append_error.is_some() && !page.history.busy()
+    });
+    assert_eq!(fixture.transport.count("page=2"), before_page2_requests + 1);
+    assert_eq!(fixture.transport.count("&page=3"), 0);
+    assert!(cx.debug_bounds("commit-history-append-retry").is_some());
+    assert!(
+        cx.debug_bounds("commit-history-retry-cached-page")
+            .is_none()
+    );
+    assert_eq!(page.read_with(cx, |page, _| page.history.pages.len()), 2);
+
     click(cx, "commit-history-append-retry");
     settle(&page, cx, |page| {
         page.history.entries.len() == 33 && !page.history.busy()
     });
     assert_eq!(
         fixture.transport.count("page=2"),
-        before_page2_requests + 1,
+        before_page2_requests + 2,
         "retrying a retained cached tail page must execute a fresh request"
     );
     assert!(cx.debug_bounds("commit-history-append-error").is_none());

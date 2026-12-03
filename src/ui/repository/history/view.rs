@@ -4,6 +4,7 @@ use std::time::{Instant, SystemTime};
 use ely_core::{
     buttons::IconButton,
     data_display::Tone,
+    overlays::Popover,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, AvatarSize, ControlSize, IconSize, Radius, TextSize},
 };
@@ -240,46 +241,61 @@ impl RepositoryPage {
             );
         }
 
-        if !busy && let Some((query, time, error)) = self.history.cached_fallback() {
+        if !busy && let Some((_, time, _)) = self.history.cached_fallbacks().next() {
             left = left.child(compact_status::cached(
                 "commit-history-cached",
                 Some(super::super::format_sync_age(time)),
                 cx,
             ));
-            if query.page() > 1
-                && self.can_refresh()
-                && self
+            if self.can_refresh() {
+                let pages: Vec<_> = self
                     .history
-                    .append_error
-                    .as_ref()
-                    .is_none_or(|failure| &failure.query != query)
-            {
-                let scope = format!("commit page {}", query.page());
-                let reason = error.detail.as_deref().unwrap_or(&error.title);
-                let query = query.clone();
-                let weak = cx.weak_entity();
-                let feedback = if error.retryable {
-                    compact_status::retry(
-                        "commit-history-retry-cached-page",
-                        &scope,
-                        reason,
-                        false,
-                        move |_, cx| {
-                            let _ =
-                                weak.update(cx, |page, cx| page.request_history(query.clone(), cx));
-                        },
-                    )
-                } else {
-                    compact_status::failed(
-                        "commit-history-cached-page-error",
-                        format!("Could not refresh {scope}"),
-                        reason,
-                        None::<fn(&mut Window, &mut App)>,
-                        Some("commit-history-cached-page-error"),
-                        cx,
-                    )
-                };
-                left = left.child(feedback);
+                    .cached_fallbacks()
+                    .filter(|(query, _, _)| {
+                        query.page() > 1
+                            && self
+                                .history
+                                .append_error
+                                .as_ref()
+                                .is_none_or(|failure| &failure.query != *query)
+                    })
+                    .map(|(query, _, error)| (query.clone(), error.clone()))
+                    .collect();
+                let owner = cx.weak_entity();
+                match pages.as_slice() {
+                    [] => {}
+                    [(query, error)] => {
+                        left = left.child(cached_page_feedback(
+                            query.clone(),
+                            error.clone(),
+                            owner,
+                            cx,
+                        ));
+                    }
+                    _ => {
+                        left = left.child(
+                            Popover::new(
+                                "commit-history-cached-pages",
+                                "Cached pages",
+                                move |_, cx| {
+                                    div().flex().flex_col().items_start().gap_2().children(
+                                        pages.into_iter().map(|(query, error)| {
+                                            div()
+                                                .id(("cached-history-page", query.page() as usize))
+                                                .child(cached_page_feedback(
+                                                    query,
+                                                    error,
+                                                    owner.clone(),
+                                                    cx,
+                                                ))
+                                        }),
+                                    )
+                                },
+                            )
+                            .size(ControlSize::Sm),
+                        );
+                    }
+                }
             }
         }
 
@@ -1811,6 +1827,36 @@ impl RepositoryPage {
             ]);
             self.emit(PageAction::OpenExternal(url.to_string()), window, cx);
         }
+    }
+}
+
+fn cached_page_feedback(
+    query: CommitQuery,
+    error: PageError,
+    owner: gpui::WeakEntity<RepositoryPage>,
+    cx: &App,
+) -> AnyElement {
+    let scope = format!("commit page {}", query.page());
+    let reason = error.detail.unwrap_or(error.title);
+    if error.retryable {
+        compact_status::retry(
+            "commit-history-retry-cached-page",
+            &scope,
+            reason,
+            false,
+            move |_, cx| {
+                let _ = owner.update(cx, |page, cx| page.request_history(query.clone(), cx));
+            },
+        )
+    } else {
+        compact_status::failed(
+            "commit-history-cached-page-error",
+            format!("Could not refresh {scope}"),
+            reason,
+            None::<fn(&mut Window, &mut App)>,
+            Some("commit-history-cached-page-error"),
+            cx,
+        )
     }
 }
 

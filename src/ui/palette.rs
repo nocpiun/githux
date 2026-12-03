@@ -10,10 +10,9 @@
 use std::rc::Rc;
 
 use ely_core::{
-    buttons::{Button, IconButton},
+    buttons::Button,
     forms::TextInput,
     motion::Spinner,
-    overlays::Popover,
     primitives::{Backdrop, FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, Elevation, IconSize, Radius, TextSize},
 };
@@ -392,6 +391,7 @@ pub(super) fn child_index(entries: &[Entry], cursor: usize) -> usize {
 pub(super) struct Session {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
+    pub coverage_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub smooth: scroll::Motion<ScrollHandle>,
     pub bars: scroll::Bars,
@@ -423,6 +423,7 @@ impl Session {
         Self {
             input,
             focus,
+            coverage_focus: cx.focus_handle(),
             scroll,
             smooth,
             bars: scroll::Bars::new(),
@@ -537,6 +538,7 @@ impl Session {
 pub(super) struct View {
     pub input: Entity<TextInput>,
     pub focus: FocusHandle,
+    pub coverage_focus: FocusHandle,
     pub scroll: ScrollHandle,
     pub smooth: scroll::Motion<ScrollHandle>,
     pub cursor: usize,
@@ -742,23 +744,12 @@ pub(super) fn render(view: View, cx: &mut App) -> AnyElement {
                     ))
                 })
                 .children(view.coverage.map(|reason| {
-                    Popover::with_opener(
+                    crate::ui::compact_status::explanation(
                         ("palette-coverage", view.input.entity_id()),
-                        move |toggle| {
-                            div().debug_selector(|| "palette-coverage".into()).child(
-                                IconButton::new("search-coverage", IconName::TriangleAlert)
-                                    .size(ControlSize::Sm)
-                                    .tooltip(format!("Search coverage: {reason}"))
-                                    .on_click(move |_, window, cx| toggle(window, cx)),
-                            )
-                        },
-                        move |_, _, _| {
-                            div()
-                                .debug_selector(|| "palette-coverage-explanation".into())
-                                .max_w(px(250.0))
-                                .text_size(text)
-                                .child(reason)
-                        },
+                        "palette-coverage",
+                        "Search coverage",
+                        reason,
+                        Some(&view.coverage_focus),
                     )
                 }))
                 .child(

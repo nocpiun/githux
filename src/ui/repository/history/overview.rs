@@ -94,7 +94,8 @@ impl RepositoryPage {
         }
         let display_cached = self.commit_overview.value.is_none();
         self.commit_overview.failed = false;
-        self.commit_overview.pending = self.spawn_commit_read(repository, query, display_cached);
+        self.commit_overview.pending =
+            self.spawn_commit_read(repository, query, display_cached, false);
         self.publish_commit_summary(cx);
         cx.notify();
     }

@@ -111,16 +111,29 @@ fn github_palette_continues_through_duplicate_search_results_with_coverage(
         cx.debug_bounds("palette-coverage").is_some()
     });
     let viewport = cx.debug_bounds("palette-list-region").unwrap();
-    cx.simulate_keystrokes("down ".repeat(19).trim_end());
+    let query = shell.read_with(cx, |shell, _| shell.palette_input());
+    let query_focus = cx.update(|_, cx| gpui::Focusable::focus_handle(query.read(cx), cx));
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| query_focus.is_focused(window)));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-5000.0))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
     cx.run_until_parked();
     wait_for(&shell, &controller, cx, |_| {
         transport.seen("q=palette-duplicate-page&per_page=20&page=2") == 1
     });
     let during = cx.debug_bounds("palette-list-region").unwrap();
     let has_coverage_while_pending = cx.debug_bounds("palette-coverage").is_some();
+    let query_focused_while_pending = cx.update(|window, _| query_focus.is_focused(window));
     transport.release_search.notify_one();
     assert_eq!(during, viewport);
     assert!(!has_coverage_while_pending);
+    assert!(query_focused_while_pending);
     wait_for(&shell, &controller, cx, |cx| {
         shell.read_with(cx, |shell, cx| {
             shell.palette_has_result_for_test("alice/other", cx)

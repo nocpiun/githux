@@ -76,9 +76,8 @@ pub(crate) fn snapshot_body(body: &str) -> String {
 /// Fetch all visible repositories across `owner`, `collaborator`, and
 /// `organization_member` affiliations, following the `Link` header fully.
 ///
-/// Mid-pagination failures and SSO `partial-results` produce a partial outcome
-/// with the items fetched so far rather than masquerading as a complete empty
-/// list.
+/// Non-authorization failures after a successful page and SSO `partial-results` preserve the
+/// retrieved prefix. A credential rejection on any page invalidates the whole read.
 pub async fn fetch_user_repos(
     client: &GitHubClient,
     token: &Pat,
@@ -142,10 +141,10 @@ pub async fn fetch_user_repos(
         }
 
         if let Some(err) = classify_status(&response) {
-            if all_repos.is_empty() {
+            if matches!(err, GitHubError::Unauthorized) || all_repos.is_empty() {
                 return Err(err);
             }
-            // A later page failed; keep partial data but mark it incomplete.
+            // Keep the authorized prefix when another kind of failure stops pagination.
             if partial_reason.is_none() {
                 partial_reason = Some(PartialReason::PageFailed {
                     message: format!("{err}"),

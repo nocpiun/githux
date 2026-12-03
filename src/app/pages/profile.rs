@@ -3285,6 +3285,60 @@ mod tests {
             cx.debug_bounds("compact-loading-Refreshing contributions")
                 .is_none()
         );
+        for (selector, explanation) in [
+            (
+                "profile-heatmap-partial",
+                "profile-heatmap-partial-explanation",
+            ),
+            (
+                "profile-repositories-provenance-partial",
+                "profile-repositories-provenance-partial-explanation",
+            ),
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            pump_page(&harness, cx);
+            assert!(cx.debug_bounds(explanation).is_some());
+            cx.simulate_keystrokes("escape");
+            pump_page(&harness, cx);
+            assert!(cx.debug_bounds(explanation).is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn shell_refresh_uses_progress_in_place_of_the_previous_contributions_error(
+        cx: &mut TestAppContext,
+    ) {
+        let (harness, cx) = build_harness_configured(cx, false, "alice", |transport| {
+            transport.calendar_fail.store(true, Ordering::SeqCst);
+        });
+        wait_for_profile(&harness, cx, |cx| {
+            harness
+                .page
+                .read_with(cx, |page, _| page.refresh_state().is_ready())
+                && cx.debug_bounds("profile-section-error").is_some()
+        });
+        harness
+            .transport
+            .calendar_fail
+            .store(false, Ordering::SeqCst);
+        harness.transport.hold(true);
+        let started = harness.page.update(cx, |page, cx| page.refresh_all(cx));
+        pump_page(&harness, cx);
+        let stale_retry = cx.debug_bounds("profile-section-error");
+        let spinner = cx.debug_bounds("compact-loading-Refreshing contributions");
+        harness.transport.hold(false);
+        harness.transport.release_all();
+        assert!(started);
+        assert!(stale_retry.is_none());
+        assert!(spinner.is_some());
+        wait_for_profile(&harness, cx, |cx| {
+            cx.debug_bounds("profile-contribution-day-0").is_some()
+        });
+        assert!(
+            cx.debug_bounds("compact-loading-Refreshing contributions")
+                .is_none()
+        );
     }
 
     /// Cache-first Profile: every section that has a readable snapshot paints while the online reads

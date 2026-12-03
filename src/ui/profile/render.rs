@@ -79,13 +79,12 @@ impl ProfileView {
         };
         if let Some(reason) = reason {
             let selector = format!("{id_prefix}-provenance-partial");
-            badges.push(crate::ui::compact_status::failed(
+            badges.push(crate::ui::compact_status::explanation(
                 format!("{id_prefix}-provenance-coverage"),
+                selector,
                 "Some information may be missing",
                 reason,
-                None::<fn(&mut Window, &mut App)>,
-                Some(&selector),
-                cx,
+                None,
             ));
         }
         badges
@@ -464,6 +463,9 @@ impl ProfileView {
             // `SectionState`.
             SectionState::Unavailable(_) => return None,
             SectionState::Loading => loading("Loading profile README…", cx),
+            SectionState::Error(_) if self.section_pending(ProfileSection::Readme) => {
+                loading("Refreshing profile README", cx)
+            }
             // A real failure keeps one compact warning mark with its reason in the tooltip and
             // accessible name. Retry is offered when the host registered an action handler.
             SectionState::Error(error) => {
@@ -478,14 +480,18 @@ impl ProfileView {
                         });
                     }
                 });
-                crate::ui::compact_status::failed(
-                    "profile-readme-error",
-                    "Profile README could not be loaded",
-                    error.message(),
-                    retry,
-                    Some("profile-readme-error"),
-                    cx,
-                )
+                div()
+                    .flex()
+                    .items_center()
+                    .child(crate::ui::compact_status::failed(
+                        "profile-readme-error",
+                        "Profile README could not be loaded",
+                        error.message(),
+                        retry,
+                        Some("profile-readme-error"),
+                        cx,
+                    ))
+                    .into_any_element()
             }
             SectionState::Ready(()) => div()
                 .debug_selector(|| "profile-readme-reader".to_string())
@@ -551,6 +557,9 @@ impl ProfileView {
         let SectionState::Ready(pinned) = self.repositories.clone() else {
             let body = match &self.repositories {
                 SectionState::Loading => loading("Loading repository pins…", cx),
+                SectionState::Error(_) if self.section_pending(ProfileSection::Repositories) => {
+                    loading("Refreshing repository pins", cx)
+                }
                 SectionState::Error(error) => {
                     let retry = self.on_action.is_some().then(|| {
                         let request = self.request();
@@ -864,9 +873,11 @@ impl ProfileView {
 
     fn render_contributions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let range = format!("{} → {}", self.range.from(), self.range.to());
+        let contributions_pending = self.section_pending(ProfileSection::Contributions);
         let SectionState::Ready(calendar) = self.contributions.clone() else {
             let body = match &self.contributions {
                 SectionState::Loading => loading("Loading contributions…", cx),
+                _ if contributions_pending => loading("Refreshing contributions", cx),
                 SectionState::Error(error) => {
                     let retry = self.on_action.is_some().then(|| {
                         let request = self.request();
@@ -897,7 +908,6 @@ impl ProfileView {
                 .child(panel(body, cx))
                 .into_any_element();
         };
-        let contributions_pending = self.section_pending(ProfileSection::Contributions);
         let contrib_badges = if contributions_pending {
             vec![crate::ui::compact_status::loading(
                 "profile-contributions-loading",
@@ -1132,13 +1142,12 @@ impl ProfileView {
                     )
                     .children(contrib_badges)
                     .children((!contributions_pending && !notes.is_empty()).then(|| {
-                        crate::ui::compact_status::failed(
+                        crate::ui::compact_status::explanation(
                             "profile-heatmap-coverage",
+                            "profile-heatmap-partial",
                             "Some contribution data may be missing",
                             notes.join(" "),
-                            None::<fn(&mut Window, &mut App)>,
-                            Some("profile-heatmap-partial"),
-                            cx,
+                            None,
                         )
                     })),
             )
