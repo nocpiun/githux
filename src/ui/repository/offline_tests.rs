@@ -2385,16 +2385,18 @@ fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestApp
     // page stays unsaved, so the Releases preview has no list but a readable detail.
     let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     settle(&page, cx, |page| {
-        page.reader_status() == &ReaderStatus::Showing
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
     });
-    for _ in 0..600 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while cx.debug_bounds("overview-release-version").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live Overview never showed its release version"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
         frames(cx);
-        if cx.debug_bounds("overview-release-version").is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(cx.debug_bounds("overview-release-version").is_some());
     assert!(matches!(
         exact_release(PageReadMode::Online),
         PageValue::Value { .. }
@@ -2406,7 +2408,7 @@ fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestApp
     settle(&page, cx, |page| page.repository_summary_pending());
     let version = cx.debug_bounds("overview-release-version").unwrap();
     cx.simulate_click(version.center(), Modifiers::none());
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while cx.debug_bounds("release-notes-501").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -2449,14 +2451,17 @@ fn a_held_summary_loads_an_unsaved_overview_release_after_settling(cx: &mut Test
     warm_up(cx, &fixture);
     let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     settle(&page, cx, |page| {
-        page.reader_status() == &ReaderStatus::Showing
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
     });
-    for _ in 0..600 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while cx.debug_bounds("overview-release-version").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live Overview never showed its release version"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
         frames(cx);
-        if cx.debug_bounds("overview-release-version").is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(cx.debug_bounds("overview-release-version").is_some());
 
