@@ -309,7 +309,7 @@ impl IssueDetailSession {
         cancel: &CancellationToken,
     ) -> Option<BodyWrite> {
         let locator = locator.clone();
-        self.cache_commit(cancel, move |session, cache| {
+        self.cache_commit(Some(cancel), false, move |session, cache| {
             let route_key = session.key(&locator, None)?;
             let route = cache.store().begin_write(cache.scope(), &route_key).ok()?;
             let old_scope = load::<ReadingScope>(&cache, &route_key);
@@ -337,17 +337,34 @@ impl IssueDetailSession {
 
     /// Serialize the final context check and cache effect with account selection.
     /// Network reads and proof requests run outside the account commit lock.
+    ///
+    /// An invalidation is not gated on the caller's cancellation token: a denial that
+    /// already arrived stays true when the reader navigates away, and skipping the
+    /// discard would leave the denied reading replayable. Only the account context
+    /// may veto it.
     async fn cache_commit<T: Send + 'static>(
         &self,
-        cancel: &CancellationToken,
+        cancel: Option<&CancellationToken>,
+        invalidate: bool,
         work: impl FnOnce(&Self, AccountCache) -> T + Send + 'static,
     ) -> Option<T> {
         let cache = self.cache.clone()?;
         let session = self.clone();
-        let cancel = cancel.clone();
+        let cancel = cancel.cloned();
         tokio::task::spawn_blocking(move || {
             let _guard = session.repository.service().credential_commit.lock().ok()?;
-            session.check(&cancel).ok()?;
+            if !session.verify() {
+                return None;
+            }
+            #[cfg(test)]
+            if invalidate
+                && let Some(probe) = session.repository.service().take_reading_cleanup_probe()
+            {
+                probe.pause();
+            }
+            if !invalidate && cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return None;
+            }
             Some(work(&session, cache))
         })
         .await
@@ -355,8 +372,8 @@ impl IssueDetailSession {
         .flatten()
     }
 
-    async fn discard_reading(&self, cancel: &CancellationToken, write: BodyWrite) {
-        self.cache_commit(cancel, move |_, cache| {
+    async fn discard_reading(&self, write: BodyWrite) {
+        self.cache_commit(None, true, move |_, cache| {
             discard(&cache, write.route);
             if let Some(ticket) = write.old_reading {
                 discard(&cache, ticket);
@@ -396,8 +413,8 @@ impl IssueDetailSession {
         no_store: bool,
         cancel: &CancellationToken,
     ) -> Result<LiveIssue, IssueDetailError> {
-        self.check(cancel)?;
         let Some((cache, mut write)) = self.cache.clone().zip(write) else {
+            self.check(cancel)?;
             return response.map(|reply| LiveIssue {
                 issue: reply.value.value,
                 repository: None,
@@ -405,6 +422,12 @@ impl IssueDetailSession {
                 authorization: None,
             });
         };
+        let invalidate = no_store || matches!(&response, Err(error) if error.invalidates_reading());
+        if !invalidate {
+            self.check(cancel)?;
+        } else if !self.verify() {
+            return Err(GitHubError::StaleContext.into());
+        }
         if write
             .authorization
             .as_ref()
@@ -412,8 +435,8 @@ impl IssueDetailSession {
         {
             return Err(GitHubError::StaleContext.into());
         }
-        if no_store || matches!(&response, Err(error) if error.invalidates_reading()) {
-            self.discard_reading(cancel, write).await;
+        if invalidate {
+            self.discard_reading(write).await;
             self.check(cancel)?;
             return response.map(|reply| LiveIssue {
                 issue: reply.value.value,
@@ -434,7 +457,7 @@ impl IssueDetailSession {
         }
         let Some(repository_id) = repository else {
             if identity_no_store {
-                self.discard_reading(cancel, write).await;
+                self.discard_reading(write).await;
             }
             self.check(cancel)?;
             return Ok(LiveIssue {
@@ -466,7 +489,7 @@ impl IssueDetailSession {
         let dto = IssueSnapshotDto::from_detail(&issue);
         let auth = authorization.clone();
         let scope = self
-            .cache_commit(cancel, move |_, cache| {
+            .cache_commit(Some(cancel), false, move |_, cache| {
                 if !auth.as_ref()?.is_current() {
                     return None;
                 }
@@ -556,7 +579,7 @@ impl IssueDetailSession {
         let Some(key) = key else { return Ok(None) };
         let begin = || {
             let key = key.clone();
-            self.cache_commit(cancel, move |_, cache| {
+            self.cache_commit(Some(cancel), false, move |_, cache| {
                 cache.store().begin_write(cache.scope(), &key)
             })
         };
@@ -610,7 +633,7 @@ impl IssueDetailSession {
         let requested_scope = scope.cloned();
         let target = locator.clone();
         let work = self
-            .cache_commit(&cancel, move |session, cache| {
+            .cache_commit(Some(&cancel), false, move |session, cache| {
                 let scope = load::<ReadingScope>(&cache, &route?)?;
                 if requested_scope
                     .as_ref()
@@ -648,14 +671,14 @@ impl IssueDetailSession {
         } else {
             collection
         };
+        let invalidate = matches!(&response, Err(error) if error.invalidates_reading());
         let result = self.check(&cancel).and(response);
         if let Some((authorization, key, ticket, persist)) = work {
-            let invalidate = matches!(&result, Err(error) if error.invalidates_reading());
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
             let persisted = self
-                .cache_commit(&cancel, move |_, cache| {
+                .cache_commit(Some(&cancel), invalidate, move |_, cache| {
                     if !stamp.is_current() {
                         return false;
                     }

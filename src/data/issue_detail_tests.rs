@@ -429,6 +429,94 @@ async fn issue_and_comments_no_store_and_denial_invalidate_the_corresponding_sna
 }
 
 #[tokio::test]
+async fn confirmed_issue_denial_is_persisted_after_the_reader_leaves() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let unrelated = IssueLocator::new("acme", "widgets", 43).unwrap();
+    read_issue(&session, &target).await.unwrap();
+    read_issue(&session, &unrelated).await.unwrap();
+    assert!(cached(&session, &target).await.is_some());
+
+    transport.push("/repos/acme/widgets/issues/42", json_response(403, "{}"));
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+                .result
+        }
+    });
+    entered.await.unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    assert!(pending.await.unwrap().unwrap_err().is_cancelled());
+    assert!(
+        cached(&session, &target).await.is_none(),
+        "the denied issue must not replay after the reader switched away"
+    );
+    let survivor = cached(&session, &unrelated).await.unwrap();
+    assert_eq!(survivor.issue.body.as_deref(), Some("Initial body"));
+}
+
+#[tokio::test]
+async fn confirmed_activity_denial_is_persisted_after_the_reader_leaves() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    transport.push(
+        "/repos/acme/widgets/issues/42/timeline",
+        json_response(403, "{}"),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            let limits = IssueDetailLimits::default();
+            session
+                .refresh_comments(
+                    &target,
+                    live.scope.as_ref(),
+                    None,
+                    None,
+                    &limits,
+                    cancel,
+                    true,
+                )
+                .await
+                .result
+        }
+    });
+    entered.await.unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    assert!(pending.await.unwrap().unwrap_err().is_cancelled());
+    assert!(
+        cached(&session, &target).await.is_none(),
+        "denied activity must not replay its route after the reader switched away"
+    );
+}
+
+#[tokio::test]
 async fn in_flight_issue_cannot_restore_a_snapshot_after_concurrent_denial() {
     let temp = tempfile::tempdir().unwrap();
     let transport = ScriptedTransport::new();

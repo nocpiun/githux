@@ -11,6 +11,7 @@ const OFFLINE: u8 = 1;
 const UPDATED: u8 = 2;
 const DENIED: u8 = 3;
 const NO_STORE_FAILURE: u8 = 4;
+const TIMELINE_DENIED: u8 = 5;
 
 fn no_store_failure() -> HttpResponse {
     let mut response = json(503, serde_json::json!({}));
@@ -84,14 +85,20 @@ impl Transport for ConversationTransport {
                     DENIED => Ok(json(403, serde_json::json!({"message": "Forbidden"}))),
                     NO_STORE_FAILURE => Ok(no_store_failure()),
                     _ => {
+                        let query: serde_json::Value =
+                            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                        let variables = &query["variables"];
+                        let owner = variables["owner"].as_str().unwrap();
+                        let name = variables["name"].as_str().unwrap();
+                        let number = variables["number"].as_u64().unwrap();
                         let body = if mode == UPDATED {
                             "Fresh PR body"
                         } else {
                             "Original PR body"
                         };
                         Ok(graphql_ok(serde_json::json!({"repository": {
-                            "nameWithOwner": "alice/demo", "databaseId": 10,
-                            "pullRequest": {"number": 5, "title": "Conversation fixture",
+                            "nameWithOwner": format!("{owner}/{name}"), "databaseId": 10,
+                            "pullRequest": {"number": number, "title": "Conversation fixture",
                                 "state": if mode == UPDATED { "OPEN" } else { "MERGED" },
                                 "mergeCommit": if mode == UPDATED {
                                     serde_json::Value::Null
@@ -140,6 +147,9 @@ impl Transport for ConversationTransport {
                 if request.url.ends_with("&page=4") {
                     self.page_four_attempts.fetch_add(1, Ordering::Relaxed);
                     return Ok(json(503, serde_json::json!({})));
+                }
+                if mode == TIMELINE_DENIED {
+                    return Ok(json(403, serde_json::json!({"message": "Forbidden"})));
                 }
                 if mode == OFFLINE {
                     return Err(offline());
@@ -525,6 +535,162 @@ fn pr_conversation_reopens_offline_retries_and_clears_on_denial(cx: &mut TestApp
         assert!(body(&shell, cx).is_none());
     }
     harness.clock.block_on(denied.accounts.close()).unwrap();
+}
+
+#[test]
+fn conversation_denial_is_persisted_after_the_reader_switches_away() {
+    use crate::data::pr_conversation::ConversationSession;
+    use crate::domain::{
+        error::GitHubError, issue_detail::IssueLocator, pr_conversation::Target,
+        repository::RepositoryLocator,
+    };
+    use crate::github::issue_detail::IssueDetailLimits;
+
+    let harness = Harness::new();
+    let runtime = harness.service();
+    harness.clock.block_on(async {
+        runtime
+            .accounts
+            .login(Pat::from_str("synthetic-alice-conversation"))
+            .await
+            .unwrap();
+        let repos = runtime.accounts.repo_service();
+        let session = repos.session().unwrap();
+        let repository = RepositoryLocator::new("alice", "demo").unwrap();
+        let target = |number| Target::new(repository.clone(), number).unwrap();
+        let locator = |number| IssueLocator::from_repository(repository.clone(), number).unwrap();
+        let limits = IssueDetailLimits::default();
+        let denied = ConversationSession::new(session.clone(), target(5), locator(5));
+        let unrelated = ConversationSession::new(session, target(6), locator(6));
+        for reader in [&denied, &unrelated] {
+            assert!(
+                reader
+                    .refresh(CancellationToken::default())
+                    .await
+                    .result
+                    .is_ok()
+            );
+            assert!(
+                reader
+                    .cached(limits.clone(), CancellationToken::default())
+                    .await
+                    .is_some()
+            );
+        }
+
+        // Let the denial reach the reader, then leave the page while its cleanup is
+        // still running. A cancelled read must not make the denied snapshot replayable.
+        let (entered, release) = repos.pause_reading_cleanup();
+        harness.transport.mode.store(DENIED, Ordering::Release);
+        harness.transport.release_body.add_permits(1);
+        let (cancel, source) = CancellationToken::new();
+        let token = cancel.clone();
+        let reader = denied.clone();
+        let refresh = tokio::spawn(async move { reader.refresh(token).await.result });
+        entered.await.unwrap();
+        source.cancel();
+        release.send(()).unwrap();
+        let result = refresh.await.unwrap();
+        assert!(
+            matches!(result, Err(GitHubError::Cancelled)),
+            "a cancelled refresh reports cancellation"
+        );
+        assert!(
+            denied
+                .cached(limits.clone(), CancellationToken::default())
+                .await
+                .is_none(),
+            "the denied body and route must not replay after the reader switched away"
+        );
+        let survivor = unrelated
+            .cached(limits, CancellationToken::default())
+            .await
+            .expect("an unrelated authorized reading stays replayable");
+        assert_eq!(survivor.reading.body.as_deref(), Some("Original PR body"));
+    });
+}
+
+#[test]
+fn conversation_activity_denial_is_persisted_after_the_reader_switches_away() {
+    use crate::data::pr_conversation::ConversationSession;
+    use crate::domain::{
+        issue_detail::IssueLocator, pr_conversation::Target, repository::RepositoryLocator,
+    };
+    use crate::github::issue_detail::IssueDetailLimits;
+
+    let harness = Harness::new();
+    let runtime = harness.service();
+    harness.clock.block_on(async {
+        runtime
+            .accounts
+            .login(Pat::from_str("synthetic-alice-conversation"))
+            .await
+            .unwrap();
+        let repos = runtime.accounts.repo_service();
+        let session = repos.session().unwrap();
+        let repository = RepositoryLocator::new("alice", "demo").unwrap();
+        let locator = IssueLocator::from_repository(repository.clone(), 5).unwrap();
+        let target = Target::new(repository, 5).unwrap();
+        let conversation = ConversationSession::new(session, target, locator);
+        let limits = IssueDetailLimits::default();
+        let scope = conversation
+            .refresh(CancellationToken::default())
+            .await
+            .result
+            .unwrap()
+            .cache_scope;
+        assert!(
+            conversation
+                .refresh_comments(
+                    scope.clone(),
+                    None,
+                    None,
+                    limits.clone(),
+                    CancellationToken::default(),
+                    true
+                )
+                .await
+                .result
+                .is_ok()
+        );
+        assert!(
+            conversation
+                .cached(limits.clone(), CancellationToken::default())
+                .await
+                .unwrap()
+                .comments
+                .is_some()
+        );
+
+        let (entered, release) = repos.pause_reading_cleanup();
+        harness
+            .transport
+            .mode
+            .store(TIMELINE_DENIED, Ordering::Release);
+        let (cancel, source) = CancellationToken::new();
+        let reader = conversation.clone();
+        let pending = tokio::spawn(async move {
+            reader
+                .refresh_comments(scope, None, None, limits, cancel, true)
+                .await
+                .result
+        });
+        entered.await.unwrap();
+        source.cancel();
+        release.send(()).unwrap();
+        let result = pending.await.unwrap();
+        assert!(
+            matches!(result, Err(err) if err.is_cancelled()),
+            "a cancelled activity refresh reports cancellation"
+        );
+        assert!(
+            conversation
+                .cached(IssueDetailLimits::default(), CancellationToken::default())
+                .await
+                .is_none(),
+            "denied activity must not replay its route after the reader switched away"
+        );
+    });
 }
 
 #[test]
