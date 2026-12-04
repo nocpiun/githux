@@ -71,6 +71,8 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-version` 的循环只推进 `frames(cx)`，而 Overview 的回复是在 `page.drain` 里消费的，因此 Linux runner 上链接永不出现。现在两个用例都先用 `settle` 等到 `reader_status == Showing && overview().is_some()`，再在带 `drain` + `frames` 的截止时间内等待链接，不依赖固定睡眠次数。
 
+分支切换取消首次访问的摘要读取时不再立刻用旧身份取列表：`begin_branch` 先记录 Releases 是否真的依赖这次读取（`repository_summary_pending && repository_summary_error.is_none() && releases.awaiting_parent()`），只有依赖时才重启摘要（不重跑 cache-first bundling，避免把已 settle 的 Overview 取消变回 loading），并在摘要成功后就地恢复 Releases 在线读取（首页与所选 off-page by-ID 详情）。同一个 owner/name 被删除重建时，新数字身份先 settle，再按新身份读写缓存。Code-only 的 Overview 取消路径与其 Retry 不受影响。
+
 父级生命周期统一为 `releases_parent_pending()`（摘要读取在途或 Releases 首次预览等待父级），进入标签、settle/取消、列表与已选详情的渲染、续页探测都走同一判断。分支切换取消摘要时区分两种情况：若被中断的摘要读取尚未 settle 过任何父级结果（首次访问），接续的子级读取走现有授权/拒绝守卫下的在线读取，不能再次缓存重放；若已有 settled 失败（暖缓存 503），仍按原样重放快照以保留 `Cached` 与父 Retry。provisional 详情读取在父级 pending 时的 miss 不落错误，空详情先显示 loading；provisional 首页 miss 仍会尝试所选 release 的 by-ID 缓存查找。续页在父级 pending 期间保持安静，不报“下一頁离线不可用”。
 
 首次进入 Releases 时若摘要读取仍在途，`enter_releases` 以 provisional 读取（`sync_releases(repository_summary_pending())`）只预览已保存观测：保存的行立即出现，而 cache miss/空/错误/Retry/Cached 都不确认；列表与已选详情的可见 loading 都挂到 `repository_summary_pending` 生命周期，`ensure_release_detail` 的 provisional 读取把 `detail_needs_refresh` 留到父级 settled，父级成功仍会发出真实子级复验（不会被预览挡住），取消/终止失败也不会留下 spinner。`a_held_summary_previews_the_saved_releases_page`（含打开已保存 release 的详情 loading）与 `a_held_summary_does_not_confirm_a_missing_release_cache` 覆盖，两者都用观测自身 provenance（`list_is_retained()`）区分 seed/预览/实时读取，并在 warm seed 阶段先断言实时页面。
@@ -81,7 +83,7 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 279 passed（`7b81b1ac`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`52bbb9da`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 279 passed（`d1f63b67`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`97f6d7f6`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
