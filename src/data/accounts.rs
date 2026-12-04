@@ -75,6 +75,17 @@ impl AccountService {
             .unwrap_or_default()
     }
 
+    /// Process-local credential-rejection evidence. It advances on a confirmed rejection of the
+    /// active credential even when the durable journal write fails; exposed for tests that need to
+    /// distinguish "a rejection was recorded" from "a revalidation succeeded".
+    #[cfg(test)]
+    pub fn rejection_generation_for_test(&self) -> u64 {
+        self.registry
+            .lock()
+            .expect("registry lock")
+            .credential_rejection_generation()
+    }
+
     pub async fn set_repository_pin(
         &self,
         context: AuthContext,
@@ -449,15 +460,37 @@ impl AccountService {
             drop(reg);
             // Only a classified Unauthorized is revocation evidence; outages,
             // limits and ambiguous errors leave the last-known gate intact.
-            if matches!(result, Err(LoginError::GitHub(GitHubError::Unauthorized))) {
-                super::account_cache::reject(&cache, &database, &account).map_err(|_| {
+            // The in-memory generation advances before the durable journal write: online-only
+            // sessions have no cache gate, so a failed journal must not be the only record and
+            // leave previously read rows publishable under the rejected credential.
+            let rejection = if matches!(result, Err(LoginError::GitHub(GitHubError::Unauthorized)))
+            {
+                // Rows on screen belong to the active account, so only rejecting that account
+                // retires them; rejecting another saved row must not blank the current list.
+                let mut active = registry.lock().expect("registry lock");
+                if active
+                    .active_context()
+                    .is_some_and(|current| current.account == account)
+                {
+                    active.record_credential_rejection();
+                }
+                drop(active);
+                Some(super::account_cache::reject(&cache, &database, &account))
+            } else {
+                None
+            };
+            // Runtime evidence is committed even when the journal write failed. The journal is for
+            // the next start; this run must stop presenting the rejected credential as verified, and
+            // the epoch advance is what makes the controller reload the list instead of restoring it.
+            let mut reg = registry.lock().expect("registry lock");
+            reg.revalidated(&account, state);
+            if let Some(rejection) = rejection {
+                rejection.map_err(|_| {
                     LoginError::CredentialSave(CredentialError::Platform {
                         message: "private cache authorization update failed".into(),
                     })
                 })?;
             }
-            let mut reg = registry.lock().expect("registry lock");
-            reg.revalidated(&account, state);
             result?;
             Ok(reg
                 .summaries()
