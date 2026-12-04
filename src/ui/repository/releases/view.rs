@@ -657,8 +657,15 @@ impl RepositoryPage {
             .gap_2()
             .child(status_text(selector, error.message.clone(), cx))
             .children(
-                (error.retryable() && !self.releases.busy() && self.can_refresh())
-                    .then(|| retry(request, cx)),
+                (error.retryable() && !self.releases.busy() && self.can_refresh()).then(|| {
+                    if error.parent {
+                        // The proven failure is the repository refresh itself; revalidate it
+                        // online so provenance, Releases and the selected detail recover together.
+                        retry_parent(request, cx)
+                    } else {
+                        retry(request, cx)
+                    }
+                }),
             )
             .into_any_element()
     }
@@ -939,45 +946,71 @@ fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
 }
 
 fn retry(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
-    let owner = cx.weak_entity();
-    let link = cx.theme().colors.link;
-    let selector = match request {
-        Request::List(1) => "releases-retry".to_string(),
-        Request::List(page) => format!("releases-retry-page-{page}"),
-        Request::Detail(id) | Request::Featured(id) => format!("release-retry-{id}"),
-    };
-    render_text_link(
-        selector.clone(),
-        selector.clone(),
-        "Retry",
+    retry_link(
+        request_selector(request),
         "Retry reading releases",
-        link,
-        link,
-        FontWeight::NORMAL,
-        Rc::new(move |_, cx| {
-            let _ = owner.update(cx, |page, cx| {
-                if !page.releases.busy() && page.tab == RepositoryTab::Releases {
-                    page.request_releases(request, false, true, cx);
-                }
-            });
-        }),
+        false,
+        request,
+        cx,
+    )
+}
+
+fn retry_parent(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
+    retry_link(
+        request_selector(request),
+        "Retry refreshing the repository",
+        true,
+        request,
         cx,
     )
 }
 
 fn retry_repository(cx: &Context<RepositoryPage>) -> AnyElement {
+    retry_link(
+        "releases-repository-retry".into(),
+        "Retry loading the repository",
+        true,
+        Request::List(1),
+        cx,
+    )
+}
+
+fn request_selector(request: Request) -> String {
+    match request {
+        Request::List(1) => "releases-retry".into(),
+        Request::List(page) => format!("releases-retry-page-{page}"),
+        Request::Detail(id) | Request::Featured(id) => format!("release-retry-{id}"),
+    }
+}
+
+/// One online Retry: `parent` revalidates the repository refresh that owns the failure, otherwise
+/// it re-requests the exact Releases list/page/detail.
+fn retry_link(
+    selector: String,
+    aria: &'static str,
+    parent: bool,
+    request: Request,
+    cx: &Context<RepositoryPage>,
+) -> AnyElement {
     let owner = cx.weak_entity();
     let link = cx.theme().colors.link;
     render_text_link(
-        "releases-repository-retry",
-        "releases-repository-retry",
+        selector.clone(),
+        selector,
         "Retry",
-        "Retry loading the repository",
+        aria,
         link,
         link,
         FontWeight::NORMAL,
         Rc::new(move |_, cx| {
-            let _ = owner.update(cx, |page, cx| page.refresh_repository(cx));
+            let _ = owner.update(cx, |page, cx| {
+                if parent {
+                    page.clear_release_feedback();
+                    page.refresh_repository(cx);
+                } else if !page.releases.busy() && page.tab == RepositoryTab::Releases {
+                    page.request_releases(request, false, true, cx);
+                }
+            });
         }),
         cx,
     )

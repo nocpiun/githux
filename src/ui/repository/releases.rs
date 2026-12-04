@@ -58,6 +58,9 @@ enum FailureKind {
 struct Failure {
     kind: FailureKind,
     message: String,
+    /// The failure came from the repository's own refresh, not this Releases read. Its Retry
+    /// must revalidate the parent online instead of only re-requesting the child.
+    parent: bool,
 }
 
 impl Failure {
@@ -65,6 +68,7 @@ impl Failure {
         Self {
             kind,
             message: message.into(),
+            parent: false,
         }
     }
 
@@ -139,6 +143,19 @@ impl Failure {
             FailureKind::Offline,
             "No release data is available in the local cache.",
         )
+    }
+
+    /// The repository itself could not revalidate a warm cache. Releases then replays its saved
+    /// observation, which is a confirmed failed refresh with a retained value.
+    fn parent_refresh(page: &RepositoryPage) -> Self {
+        let message = page
+            .error
+            .as_ref()
+            .map(|error| error.title.clone())
+            .unwrap_or_else(|| "Could not refresh this repository.".to_string());
+        let mut failure = Self::new(FailureKind::Retryable, message);
+        failure.parent = true;
+        failure
     }
 
     fn retryable(&self) -> bool {
@@ -263,6 +280,9 @@ pub(super) struct State {
     list_failure_confirmed: bool,
     /// Same confirmed-failure fact for the standalone by-ID detail observation.
     detail_failure_confirmed: bool,
+    /// A parent refresh invalidated the selected by-ID detail; it must be re-read once the parent
+    /// settles, even though its cache provenance is still what is on screen meanwhile.
+    detail_needs_refresh: bool,
     /// A repository-level authoritative refusal cleared Releases. A late snapshot or tab entry
     /// must not restart a cache read until the network re-confirms access for this account.
     denied: bool,
@@ -348,6 +368,43 @@ impl State {
         *self = Self::default();
     }
 
+    /// Diagnostic snapshot for shell/offline integration tests.
+    /// Read-only feedback snapshot for shell/offline integration tests:
+    /// `(cached label, confirmed, provisional, pending)`.
+    #[cfg(test)]
+    pub(super) fn feedback(&self) -> (Option<String>, bool, bool, bool) {
+        (
+            self.list.as_ref().and_then(|list| list.cached.clone()),
+            self.list_failure_confirmed,
+            self.list_failure_provisional,
+            self.awaiting_repository || self.busy(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn selection_is_in_list(&self) -> Option<bool> {
+        self.selection
+            .as_ref()
+            .map(|selection| self.release_in_list(selection.id).is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// `(cached label, confirmed, pending)` for the standalone detail observation.
+    #[cfg(test)]
+    pub(super) fn detail_feedback(&self) -> (Option<String>, bool, bool) {
+        (
+            self.detail
+                .as_ref()
+                .and_then(|detail| detail.cached.clone()),
+            self.detail_failure_confirmed,
+            matches!(self.work, Some((Request::Detail(_), _))),
+        )
+    }
+
     fn expanded(&self, id: u64) -> bool {
         self.expanded_releases.contains(&id)
     }
@@ -424,12 +481,25 @@ impl RepositoryPage {
         }
     }
 
+    /// Hide previous local failure feedback as soon as a refresh/retry starts; the settled reads
+    /// publish new feedback if they fail again.
+    pub(super) fn clear_release_feedback(&mut self) {
+        self.releases.list_error = None;
+        self.releases.detail_error = None;
+        self.releases.list_failure_confirmed = false;
+        self.releases.detail_failure_confirmed = false;
+        self.releases.list_failure_provisional = false;
+    }
+
     pub(super) fn invalidate_release_refresh(&mut self) {
         // Starting a retry does not restore access. Keep `denied` until the network confirms it;
         // meanwhile the old cache must stay hidden.
         self.releases.denied_retry = self.releases.denied;
         self.releases.awaiting_repository = self.releases.requested;
         self.releases.invalidate_featured_detail();
+        // The selected standalone detail revalidates after the parent settles. Provenance stays
+        // intact while the read is pending; the flag below is what issues the by-ID request.
+        self.releases.detail_needs_refresh = self.releases.detail.is_some();
         self.releases.cancel_read();
     }
 
@@ -557,6 +627,7 @@ impl RepositoryPage {
             Request::Detail(_) => {
                 state.detail_error = None;
                 state.detail_failure_confirmed = false;
+                state.detail_needs_refresh = false;
             }
             Request::Featured(_) => {
                 if let DefaultRelease::Featured {
@@ -739,8 +810,15 @@ impl RepositoryPage {
                             // `revalidation_failed`; that is already a confirmed failed refresh.
                             // Keep the parent evidence when the child itself replayed the cache.
                             let retained = value.cached.is_some() || value.value.historical;
+                            let parent_failed = retained && self.cache_failures[0];
                             self.releases.list_failure_confirmed =
-                                failure.is_some() || (retained && self.cache_failures[0]);
+                                failure.is_some() || parent_failed;
+                            // A cache replay after the parent's own revalidation failed is a
+                            // confirmed failed refresh that still has a readable value. The
+                            // child read itself succeeded, so the parent evidence supplies the
+                            // message that makes the local Retry render.
+                            let failure = failure
+                                .or_else(|| parent_failed.then(|| Failure::parent_refresh(self)));
                             self.releases.list = Some(value);
                             self.releases.list_error = failure;
                         }
@@ -826,11 +904,17 @@ impl RepositoryPage {
                 }
                 ResultValue::Detail(result) => match result {
                     Ok(mut value) => {
-                        self.releases.detail_error = value.failure.take();
+                        let mut failure = value.failure.take();
                         let retained = value.cached.is_some();
-                        self.releases.detail_failure_confirmed =
-                            self.releases.detail_error.is_some()
-                                || (retained && self.cache_failures[0]);
+                        let parent_failed = retained && self.cache_failures[0];
+                        if failure.is_none() && parent_failed {
+                            // The offline replay succeeded only because the parent refresh that
+                            // should have revalidated it failed. Own that fact locally so the
+                            // detail shows Cached together with its own Retry.
+                            failure = Some(Failure::parent_refresh(self));
+                        }
+                        self.releases.detail_failure_confirmed = failure.is_some() || parent_failed;
+                        self.releases.detail_error = failure;
                         self.releases.detail = Some(value);
                     }
                     Err(error) => {
@@ -945,11 +1029,12 @@ impl RepositoryPage {
         }
         if let Some(selection) = &self.releases.selection
             && self.releases.release_in_list(selection.id).is_none()
-            && !self
-                .releases
-                .detail
-                .as_ref()
-                .is_some_and(|detail| detail.cached.is_none())
+            && (self.releases.detail_needs_refresh
+                || !self
+                    .releases
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.cached.is_none()))
         {
             self.request_releases(Request::Detail(selection.id), false, false, cx);
         }
