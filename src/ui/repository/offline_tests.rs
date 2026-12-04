@@ -2500,6 +2500,114 @@ fn an_unverified_restarted_summary_replays_snapshots_instead_of_fetching_live(
     assert!(cx.debug_bounds("releases-retry").is_some());
 }
 
+/// A Code page whose summary refresh fails keeps its readable tree, and the page-level Retry —
+/// the same handler the online-only `repository-error` panel's own `repository-retry` button calls
+/// (`view.rs`, `scoped_retry == false`) — revalidates the summary before resolving the retained
+/// branch. A stale repeat activation cannot start a second parent job.
+#[gpui::test]
+fn a_code_retry_under_a_failed_summary_verifies_the_repository_first(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    let summary_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+
+    // The refresh fails only on the summary; the Code page it already shows stays on screen.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+
+    // The page-level Retry is the one that must not resolve the branch first.
+    let commits_before = count(&fixture, "/commits/");
+    let summary_before = summary_reads(&fixture);
+    fixture.transport.fail_repository_details(0);
+    fixture.transport.hold_repository_details(true);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| page.retry(cx));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == held_before
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Code Retry never revalidated the summary"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "exactly one parent read"
+    );
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        commits_before,
+        "no branch resolution starts before the summary settles"
+    );
+    // A stale repeat activation cannot start a second parent job.
+    page.update(cx, |page, cx| page.retry(cx));
+    frames(cx);
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "a repeat activation is refused while the summary read runs"
+    );
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(
+        summary_reads(&fixture) > summary_before,
+        "the single parent read recovered the page"
+    );
+    assert!(
+        count(&fixture, "/commits/") > commits_before,
+        "the settled identity resolves the retained branch exactly then"
+    );
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("repository-error").is_none());
+}
+
 /// A miss under an unverified summary keeps the child's own message but hands its one Retry to the
 /// summary, so a click revalidates the identity before any live Releases request.
 #[gpui::test]
@@ -2611,21 +2719,29 @@ fn a_replaced_repository_identity_reinitializes_releases(cx: &mut TestAppContext
     let tab = cx.debug_bounds("repository-tab-releases").unwrap();
     cx.simulate_click(tab.center(), Modifiers::none());
     settle(&page, cx, |page| page.releases_parent_pending());
+    let old_overview = page.read_with(cx, |page, _| page.overview().map(|view| view.entity_id()));
     page.update(cx, |page, cx| {
         page.select_tab(RepositoryTab::Code, cx);
         page.select_branch("feature/docs-polish", cx);
     });
-    // The restarted summary discovers a different repository at the same route.
+    // The restarted summary discovers a different repository at the same route while Releases
+    // is already the active tab.
     fixture.transport.set_repository_id(Some(99));
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
     fixture.transport.hold_repository_details(false);
     fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_none()
     });
-    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
     settle(&page, cx, |page| {
         !page.is_refreshing() && !page.releases_parent_pending()
     });
+    assert_ne!(
+        page.read_with(cx, |page, _| page.overview().map(|view| view.entity_id())),
+        old_overview,
+        "the replaced identity owns a fresh Overview binding"
+    );
     frames(cx);
     assert!(
         cx.debug_bounds("release-row-501").is_some(),

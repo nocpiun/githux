@@ -322,11 +322,14 @@ impl RepositoryPage {
                 card = card.child(div().min_w_0().px_3().pb_2().child(loading(cx)));
             }
             if let Some(error) = failure.filter(|_| !busy) {
-                card = card.child(div().min_w_0().px_3().pb_2().child(self.release_failure(
-                    &error,
-                    Request::Featured(id),
-                    cx,
-                )));
+                // The retained list already owns the one parent Retry; this card keeps its own
+                // explanation readable without offering a second one.
+                let row = if self.releases.list_error.is_some() && !error.parent {
+                    self.release_failure_message(&error, cx)
+                } else {
+                    self.release_failure(&error, Request::Featured(id), cx)
+                };
+                card = card.child(div().min_w_0().px_3().pb_2().child(row));
             }
             if expanded {
                 card = card.child(
@@ -650,11 +653,7 @@ impl RepositoryPage {
         request: Request,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selector = match error.kind {
-            FailureKind::Denied => "releases-access-denied",
-            FailureKind::Offline => "releases-offline-miss",
-            FailureKind::Retryable | FailureKind::Unavailable => "releases-error",
-        };
+        let selector = Self::failure_selector(error);
         // The child's own message stays truthful, but a missing child under an unverified summary
         // must not retry by owner/name under the old numeric identity: that single Retry belongs
         // to the summary, which revalidates the identity first.
@@ -686,6 +685,19 @@ impl RepositoryPage {
                 }),
             )
             .into_any_element()
+    }
+
+    fn failure_selector(error: &Failure) -> &'static str {
+        match error.kind {
+            FailureKind::Denied => "releases-access-denied",
+            FailureKind::Offline => "releases-offline-miss",
+            FailureKind::Retryable | FailureKind::Unavailable => "releases-error",
+        }
+    }
+
+    /// The failure's own explanation, without any Retry control.
+    fn release_failure_message(&self, error: &Failure, cx: &mut Context<Self>) -> AnyElement {
+        status_text(Self::failure_selector(error), error.message.clone(), cx)
     }
 
     /// Whether `id` is the release whose notes/assets are actually on screen. Actions captured

@@ -935,6 +935,28 @@ impl RepositoryPage {
             self.activate(cx);
             return;
         }
+        if self.repository_summary_error.is_some() {
+            // This panel shows the repository's own settled failure. Revalidate that summary
+            // through its one owner and let its continuation resolve the retained branch intent,
+            // so a reused owner/name cannot attach the replacement's commit to the old identity.
+            // `retry_repository_summary` already refuses a second activation while the read runs.
+            let intent = self.intent.branch.clone().or_else(|| {
+                self.details
+                    .as_ref()
+                    .and_then(|details| details.default_branch.as_ref())
+                    .map(|reference| reference.as_str().to_string())
+            });
+            self.retry_repository_summary(cx);
+            if self.repository_summary_pending
+                && let Some(branch) = intent
+            {
+                // The refresh cancelled pending work before it started, so claim the deferred
+                // branch afterwards; the settled summary owns its single resolution.
+                self.pending_branch = Some(branch);
+                self.branch_owned_by_summary = true;
+            }
+            return;
+        }
         let Some(branch) = self.branch.as_ref().map(|branch| branch.name.clone()) else {
             if self.branches.is_some()
                 && let Some(name) = self.intent.branch.clone()
