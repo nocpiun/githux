@@ -91,7 +91,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 284 passed（`002c394c`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`e9cd3e63`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 309 passed（`f278680d`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`3ab642fa`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

@@ -94,6 +94,8 @@ pub enum Scene {
     IssuePageFailure,
     NumberedIssues,
     NumberedIssueJumpFailure,
+    #[cfg(test)]
+    SixteenIssuePages,
     LargeIssueList,
 }
 
@@ -168,6 +170,8 @@ impl Scene {
             Scene::IssuePageFailure => "Issues · page retry",
             Scene::NumberedIssues => "Issues · five pages",
             Scene::NumberedIssueJumpFailure => "Issues · jump retry",
+            #[cfg(test)]
+            Scene::SixteenIssuePages => "Issues · sixteen pages",
             Scene::LargeIssueList => "Issues · large list",
             Scene::Normal => "Normal",
             Scene::EmptyRepository => "Empty repository",
@@ -247,6 +251,8 @@ impl Scene {
             Scene::NumberedIssueJumpFailure => {
                 "The first read of page three fails, then Retry recovers it."
             }
+            #[cfg(test)]
+            Scene::SixteenIssuePages => "462 issues across sixteen pages.",
             Scene::LargeIssueList => "20,000 issues. The last page contains 20 issues.",
             Scene::IssuePageFailure => {
                 "The third issue page fails once. Retry can be used from any visited page."
@@ -447,6 +453,9 @@ enum ArmedFailure {
     IssuePage,
 }
 
+#[cfg(test)]
+type ListRefusalGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 /// A deterministic, request-addressed repository.
 ///
 /// `execute` answers by identity: the same request returns the same response as
@@ -469,6 +478,38 @@ pub struct FixtureTransport {
     /// Test-only: answer the details read with another numeric repository ID, so a delete and
     /// re-create at the same owner/name can be exercised.
     replacement_id: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pub issue_page_three_count: Mutex<Option<usize>>,
+    #[cfg(test)]
+    pub numbered_issue_total: Mutex<Option<usize>>,
+    #[cfg(test)]
+    pub issue_page_one_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub issue_page_two_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub list_refusal_gate: Mutex<Option<ListRefusalGate>>,
+    #[cfg(test)]
+    pub issue_retry_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
+    pub issue_page_two_no_store: Mutex<bool>,
+    #[cfg(test)]
+    pub pull_page_one_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub pull_page_two_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub pull_comments_refusal: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pub pull_range_last: Mutex<Option<u32>>,
+    #[cfg(test)]
+    pub pull_range_overrides: Mutex<BTreeMap<u32, (u32, bool)>>,
+    #[cfg(test)]
+    pub pull_next_only: Mutex<bool>,
+    #[cfg(test)]
+    pub pull_page_three_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub pull_page_hold: Mutex<Option<(u32, tokio::sync::oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    pub pull_page_two_no_store: Mutex<bool>,
 }
 
 impl FixtureTransport {
@@ -484,6 +525,38 @@ impl FixtureTransport {
             star_methods: Mutex::new(Vec::new()),
             star_counts: Mutex::new(BTreeMap::from([(7, 128), (1, 128), (8, 128)])),
             replacement_id: Mutex::new(None),
+            #[cfg(test)]
+            issue_page_three_count: Mutex::new(None),
+            #[cfg(test)]
+            numbered_issue_total: Mutex::new(None),
+            #[cfg(test)]
+            issue_page_one_status: Mutex::new(None),
+            #[cfg(test)]
+            issue_page_two_status: Mutex::new(None),
+            #[cfg(test)]
+            list_refusal_gate: Mutex::new(None),
+            #[cfg(test)]
+            issue_retry_reply: Mutex::new(None),
+            #[cfg(test)]
+            issue_page_two_no_store: Mutex::new(false),
+            #[cfg(test)]
+            pull_page_one_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_page_two_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_comments_refusal: Mutex::new(None),
+            #[cfg(test)]
+            pull_range_last: Mutex::new(None),
+            #[cfg(test)]
+            pull_range_overrides: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            pull_next_only: Mutex::new(false),
+            #[cfg(test)]
+            pull_page_three_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_page_hold: Mutex::new(None),
+            #[cfg(test)]
+            pull_page_two_no_store: Mutex::new(false),
         }
     }
 
@@ -626,6 +699,12 @@ impl FixtureTransport {
                 let Some(ids) = body["variables"]["ids"].as_array() else {
                     return Ok(self.mismatch(url));
                 };
+                #[cfg(test)]
+                if let Some(number) = *self.pull_comments_refusal.lock().unwrap()
+                    && ids.contains(&serde_json::Value::String(format!("fixture-pull-{number}")))
+                {
+                    return Ok(json_response(401, "{}"));
+                }
                 let nodes: Option<Vec<_>> =
                     ids.iter()
                         .map(|id| {
@@ -1048,9 +1127,13 @@ impl FixtureTransport {
         let needs_retry = self.scene() == Scene::IssuePageFailure;
         let numbered_total = match self.scene() {
             Scene::NumberedIssues | Scene::NumberedIssueJumpFailure => Some(142_usize),
+            #[cfg(test)]
+            Scene::SixteenIssuePages => Some(462),
             Scene::LargeIssueList => Some(20_000),
             _ => None,
         };
+        #[cfg(test)]
+        let numbered_total = self.numbered_issue_total.lock().unwrap().or(numbered_total);
         if let (Some(total), Some("OPEN")) = (numbered_total, state) {
             let cursor = |position| format!("fixture:opaque:{}", position * 7 + 13);
             let position = |value: &serde_json::Value| {
@@ -1081,30 +1164,63 @@ impl FixtureTransport {
             } else {
                 return self.mismatch(url);
             };
+            #[cfg(test)]
+            self.record(&format!("issue-page:{}", start / 30 + 1));
+            #[cfg(test)]
+            if start == 0
+                && let Some(status) = *self.issue_page_one_status.lock().unwrap()
+            {
+                return json_response(status, "{}");
+            }
+            #[cfg(test)]
+            if start == 30
+                && let Some(status) = *self.issue_page_two_status.lock().unwrap()
+            {
+                return json_response(status, "{}");
+            }
             if start == 60 && self.take_armed(ArmedFailure::IssuePage) {
                 return json_response(503, "{}");
             }
+            #[cfg(test)]
+            let reported_count = if start == 60 {
+                self.issue_page_three_count.lock().unwrap().unwrap_or(total)
+            } else {
+                total
+            };
+            #[cfg(not(test))]
+            let reported_count = total;
             let nodes = (start..end)
                 .map(|index| row(2 * (total - index), "OPEN"))
                 .collect::<Vec<_>>();
-            return json_response(
+            let response = json_response(
                 200,
                 &serde_json::json!({"data":{
                     "repository":{
                         "fullDatabaseId":"42",
-                        "openIssues": {"totalCount": total},
+                        "openIssues": {"totalCount": reported_count},
                         "closedIssues": {"totalCount": 2},
                         "issues": {
                             "nodes": nodes,
                             "pageInfo": {"hasPreviousPage": start > 0, "startCursor": cursor(start),
                                 "hasNextPage": end < total, "endCursor": cursor(end - 1)},
-                            "totalCount": total
+                            "totalCount": reported_count
                         }
                     },
                     "activeIssues": {"issueCount": 3}
                 }})
                 .to_string(),
             );
+            #[cfg(test)]
+            let response = {
+                let mut response = response;
+                if start == 30 && *self.issue_page_two_no_store.lock().unwrap() {
+                    response
+                        .headers
+                        .push(("cache-control".into(), "no-store".into()));
+                }
+                response
+            };
+            return response;
         }
         if variables["first"] != 30 {
             return self.mismatch(url);
@@ -1268,6 +1384,55 @@ impl FixtureTransport {
                 "updated_at": "2026-11-01T12:00:00Z"
             })
         };
+        #[cfg(test)]
+        if page == Some("1")
+            && let Some(status) = *self.pull_page_one_status.lock().unwrap()
+        {
+            return json_response(status, "{}");
+        }
+        #[cfg(test)]
+        if state == Some("open")
+            && let Some(last) = *self.pull_range_last.lock().unwrap()
+            && let Some(number) = page.and_then(|page| page.parse::<u32>().ok())
+        {
+            let (last, next_only) = self
+                .pull_range_overrides
+                .lock()
+                .unwrap()
+                .get(&number)
+                .copied()
+                .unwrap_or_else(|| (last, *self.pull_next_only.lock().unwrap()));
+            let body = if number <= last {
+                serde_json::json!([pulled(100 + number, "open", false, None)])
+            } else {
+                serde_json::json!([])
+            };
+            let mut response = json_response(200, &body.to_string());
+            if page == Some("2") && *self.pull_page_two_no_store.lock().unwrap() {
+                response
+                    .headers
+                    .push(("cache-control".into(), "no-store".into()));
+            }
+            if number < last {
+                let link = |page, relation| {
+                    format!(
+                        "<https://api.github.com/repositories/42/pulls?state=open&per_page=30&page={page}>; rel=\"{relation}\""
+                    )
+                };
+                let next = link(number + 1, "next");
+                let links = if next_only {
+                    next
+                } else {
+                    format!("{next}, {}", link(last, "last"))
+                };
+                response.headers.push(("link".into(), links));
+            }
+            return response;
+        }
+        #[cfg(test)]
+        let page_three_status = *self.pull_page_three_status.lock().unwrap();
+        #[cfg(not(test))]
+        let page_three_status: Option<u16> = None;
         let (rows, next) = match (state, page, scene) {
             // A page with no pull requests at all proves a real empty result.
             (_, _, Scene::NoPulls) => (vec![], None),
@@ -1284,7 +1449,15 @@ impl FixtureTransport {
                 ],
                 Some(2),
             ),
-            (Some("open"), Some("2"), _) => (vec![pulled(10, "open", false, None)], None),
+            (Some("open"), Some("2"), _) => (
+                vec![pulled(10, "open", false, None)],
+                page_three_status.map(|_| 3),
+            ),
+            (Some("open"), Some("3"), _) => match page_three_status {
+                Some(200) => (vec![pulled(6, "open", false, None)], None),
+                Some(status) => return json_response(status, "{}"),
+                None => return self.mismatch(url),
+            },
             (Some("closed"), Some("1"), _) => (
                 vec![
                     pulled(9, "closed", false, Some("2026-10-30T12:00:00Z")),
@@ -1295,7 +1468,19 @@ impl FixtureTransport {
             ),
             _ => return self.mismatch(url),
         };
+        #[cfg(test)]
+        if page == Some("2")
+            && let Some(status) = *self.pull_page_two_status.lock().unwrap()
+        {
+            return json_response(status, "{}");
+        }
         let mut response = json_response(200, &serde_json::json!(rows).to_string());
+        #[cfg(test)]
+        if page == Some("2") && *self.pull_page_two_no_store.lock().unwrap() {
+            response
+                .headers
+                .push(("cache-control".into(), "no-store".into()));
+        }
         if let Some(next) = next {
             // The real continuation is rewritten to the repository id and keeps only
             // `state`/`per_page`/`page`; the client must rebuild the rest itself.
@@ -1852,7 +2037,52 @@ impl Transport for FixtureTransport {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                 }
             }
-            self.answer(&request)
+            #[cfg(test)]
+            if request.url.contains("/pulls?")
+                && let Some(page) = request
+                    .url
+                    .rsplit_once("&page=")
+                    .and_then(|(_, page)| page.parse::<u32>().ok())
+            {
+                let hold = self
+                    .pull_page_hold
+                    .lock()
+                    .unwrap()
+                    .take_if(|(number, _)| *number == page);
+                if let Some((_, hold)) = hold {
+                    tokio::select! {
+                        _ = cancel.clone().cancelled() => return Err(TransportError::Cancelled),
+                        _ = hold => {}
+                    }
+                }
+            }
+            let response = self.answer(&request)?;
+            #[cfg(test)]
+            if response.status == 401 {
+                let gate = self.list_refusal_gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    entered.send(()).unwrap();
+                    // Hold this poll so cancellation cannot preempt delivery of the reply.
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+            }
+            #[cfg(test)]
+            if matches!(
+                self.scene(),
+                Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure
+            ) && response.status == 503
+            {
+                let hold = self.issue_retry_reply.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                        _ = hold => {}
+                    }
+                }
+            }
+            Ok(response)
         })
     }
 

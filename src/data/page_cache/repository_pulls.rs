@@ -15,7 +15,7 @@ use super::{
     CachedPageReadSession, CollectionGeneration, PageCacheError, PageReadMode, PageValue,
     metadata_feed_collection, new_collection_generation,
 };
-use crate::data::Scoped;
+use crate::data::{Scoped, repository_pulls::PullPageRead};
 use crate::domain::cache::CacheCompleteness;
 use crate::domain::error::GitHubError;
 use crate::domain::repository::{Completeness, RepositoryError, RepositoryIdentity};
@@ -41,6 +41,7 @@ impl CachedPageReadSession {
     /// continuation is stored under that same generation, so a later first-page replacement
     /// (a refresh or the other filter) makes the old continuation unreachable instead of
     /// silently mixing two list versions.
+    #[cfg(test)]
     pub(crate) async fn repository_pulls_online(
         &self,
         repository: &RepositoryIdentity,
@@ -50,6 +51,27 @@ impl CachedPageReadSession {
         collection: Option<CollectionGeneration>,
         cancel: CancellationToken,
     ) -> Result<PullListPage, PageCacheError<RepositoryError>> {
+        let reply = self
+            .repository_pulls_read(repository, filter, limits, cursor, collection, cancel)
+            .await?;
+        if reply.persisted
+            && let (Some(cursor), Some(collection)) = (cursor, collection)
+        {
+            self.remember_pull_page(repository, filter, limits, collection, cursor.page())
+                .await;
+        }
+        Ok(reply.page)
+    }
+
+    pub(crate) async fn repository_pulls_read(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: PullFilter,
+        limits: &PullListLimits,
+        cursor: Option<&PullPageCursor>,
+        collection: Option<CollectionGeneration>,
+        cancel: CancellationToken,
+    ) -> Result<PullPageRead, PageCacheError<RepositoryError>> {
         let first = cursor.is_none();
         let generation = if first {
             Some(collection.unwrap_or_else(new_collection_generation))
@@ -81,11 +103,16 @@ impl CachedPageReadSession {
             // Without a first-page generation there is nothing safe to append to; the live
             // list keeps working but this page is not persisted.
             self.guard(&cancel)?;
-            return self
+            let result = self
                 .session
                 .repository_pulls(repository, filter, cursor, limits, cancel)
-                .await
-                .map(|value| value.value)
+                .await;
+            return result
+                .map(|value| PullPageRead {
+                    page: value.value,
+                    reusable: false,
+                    persisted: false,
+                })
                 .map_err(PageCacheError::Read);
         };
         match cached {
@@ -95,14 +122,13 @@ impl CachedPageReadSession {
                 },
                 ..
             }) => {
-                if let (Some(cursor), Some(generation)) = (cursor, generation)
-                    && metadata.cache_control.as_deref() != Some("no-store")
-                {
-                    self.remember_pull_page(repository, filter, limits, generation, cursor.page())
-                        .await;
-                }
                 self.guard(&cancel)?;
-                return Ok(value);
+                let reusable = metadata.cache_control.as_deref() != Some("no-store");
+                return Ok(PullPageRead {
+                    page: value,
+                    reusable,
+                    persisted: reusable && cursor.is_some() && generation.is_some(),
+                });
             }
             Ok(Scoped {
                 value: PageValue::Miss(_),
@@ -126,8 +152,14 @@ impl CachedPageReadSession {
             })
             .await?;
         }
+        // A fallback read does not carry the cache policy. It can serve the
+        // requesting page immediately, but is ineligible for speculative reuse.
         result
-            .map(|value| value.value)
+            .map(|value| PullPageRead {
+                page: value.value,
+                reusable: false,
+                persisted: false,
+            })
             .map_err(PageCacheError::Read)
     }
 
@@ -271,6 +303,7 @@ impl CachedPageReadSession {
         .unwrap_or_default()
     }
 
+    #[cfg(test)]
     async fn remember_pull_page(
         &self,
         repository: &RepositoryIdentity,
@@ -279,27 +312,51 @@ impl CachedPageReadSession {
         collection: CollectionGeneration,
         page: u32,
     ) {
-        let Ok(key) = self.pull_page_index_key(repository, filter, limits, collection) else {
-            return;
-        };
-        // One list model writes a generation serially. Save the index after its page, so a
-        // crash can only leave an unindexed snapshot. Cache eviction can still produce misses.
-        let _ = self
-            .blocking::<_, RepositoryError>(move |store, scope| {
+        if let Some(visit) = self.accept_pull_visit(repository, filter, limits, collection, page) {
+            let _ = tokio::task::spawn_blocking(visit).await;
+        }
+    }
+
+    /// Accept the user visit while its session is current. The submitted cache write can
+    /// drain after account shutdown, while a revoked cache authorization still blocks it.
+    pub(crate) fn accept_pull_visit(
+        &self,
+        repository: &RepositoryIdentity,
+        filter: PullFilter,
+        limits: &PullListLimits,
+        collection: CollectionGeneration,
+        page: u32,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        if !self.verify() {
+            return None;
+        }
+        let key = self
+            .pull_page_index_key(repository, filter, limits, collection)
+            .ok()?;
+        let authorization = self
+            .store
+            .authorization(&self.scope, Some(repository.id()))?;
+        let store = self.store.clone();
+        let scope = self.scope.clone();
+        Some(Box::new(move || {
+            let record = || -> Result<(), CacheError> {
                 let mut pages = pull_page_index(&store, &scope, &key)?;
                 if pages.len() < MAX_RESTORED_PAGES - 1 && !pages.contains(&page) {
                     pages.push(page);
                     let bytes = serde_json::to_vec(&pages).map_err(|_| CacheError::Corrupt)?;
                     let ticket = store.begin_write(&scope, &key)?;
-                    store.put(
-                        ticket,
-                        &bytes,
-                        super::metadata(super::now(), CacheCompleteness::Complete, false),
-                    )?;
+                    if authorization.is_current() {
+                        store.put(
+                            ticket,
+                            &bytes,
+                            super::metadata(super::now(), CacheCompleteness::Complete, false),
+                        )?;
+                    }
                 }
                 Ok(())
-            })
-            .await;
+            };
+            let _ = record();
+        }))
     }
 
     /// Read and store the first stored page of one filter.
@@ -317,13 +374,7 @@ impl CachedPageReadSession {
         collection: Option<CollectionGeneration>,
         cancel: CancellationToken,
     ) -> Result<Scoped<PageValue<PullListPage>>, PageCacheError<RepositoryError>> {
-        let parameters = serde_json::json!([
-            repository.locator().owner(),
-            repository.locator().name(),
-            filter.api_state(),
-            limits.per_page,
-            limits.response_bytes
-        ]);
+        let parameters = pull_first_parameters(repository, filter, limits);
         let request_cancel = cancel.clone();
         self.read(
             mode,
@@ -380,6 +431,20 @@ impl CachedPageReadSession {
         )
         .await
     }
+}
+
+fn pull_first_parameters(
+    repository: &RepositoryIdentity,
+    filter: PullFilter,
+    limits: &PullListLimits,
+) -> serde_json::Value {
+    serde_json::json!([
+        repository.locator().owner(),
+        repository.locator().name(),
+        filter.api_state(),
+        limits.per_page,
+        limits.response_bytes
+    ])
 }
 
 fn pull_page_index(

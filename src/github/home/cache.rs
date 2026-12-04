@@ -205,17 +205,7 @@ impl PageTransport {
             }
             None => upstream.execute(request.clone(), cancel.clone()).await,
         };
-        if response.as_ref().is_ok_and(|value| {
-            value.header("cache-control").is_some_and(|v| {
-                v.split(',').any(|d| {
-                    d.split('=')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .eq_ignore_ascii_case("no-store")
-                })
-            })
-        }) {
+        if response.as_ref().is_ok_and(HttpResponse::prohibits_storage) {
             self.no_store
                 .store(true, std::sync::atomic::Ordering::Release);
         }
@@ -243,15 +233,7 @@ impl PageTransport {
                     self.rejected
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
-                if value.header("cache-control").is_some_and(|v| {
-                    v.split(',').any(|d| {
-                        d.split('=')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .eq_ignore_ascii_case("no-store")
-                    })
-                }) {
+                if value.prohibits_storage() {
                     self.no_store
                         .store(true, std::sync::atomic::Ordering::Release);
                 }

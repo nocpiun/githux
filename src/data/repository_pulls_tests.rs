@@ -15,7 +15,11 @@ use crate::network::transport::{
 use crate::storage::accounts::AccountDatabaseConfig;
 use serde_json::{Value, json};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::task::Poll;
 
 fn identity(owner: &str, name: &str, id: u64) -> RepositoryIdentity {
     RepositoryIdentity {
@@ -209,6 +213,7 @@ type Gate = (
 #[derive(Default)]
 struct Delayed {
     gate: Mutex<Option<Gate>>,
+    pull_reads: AtomicUsize,
 }
 
 impl Delayed {
@@ -265,6 +270,7 @@ impl Transport for Delayed {
                     .to_string(),
                 ));
             }
+            self.pull_reads.fetch_add(1, Ordering::Relaxed);
             let gate = self.gate.lock().unwrap().take();
             if let Some((entered, resume, status)) = gate {
                 let _ = entered.send(());
@@ -283,6 +289,67 @@ async fn ready(signal: tokio::sync::oneshot::Receiver<()>, case: &str) {
         .await
         .unwrap_or_else(|_| panic!("boundary reached for {case}"))
         .unwrap();
+}
+
+#[tokio::test]
+async fn queued_online_pull_read_checks_rejection_after_the_network_permit() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(Delayed::default());
+    let service = service(&temp, transport.clone()).await;
+    service.login(Pat::from_str("account-a")).await.unwrap();
+    let repos = service.repo_service();
+    let session = repos
+        .pull_list_session(identity("octo", "repo", 42))
+        .unwrap();
+    let semaphore = repos.executor.semaphore();
+    let permit = semaphore.clone().acquire_owned().await.unwrap();
+    let (entered, release) = transport.block(401);
+    let rejecting = session.clone();
+    let refusal = tokio::spawn(async move {
+        rejecting
+            .read(
+                PullFilter::Open,
+                None,
+                &PullListLimits::default(),
+                CancellationToken::default(),
+            )
+            .await
+    });
+    ready(entered, "first Pull requests read").await;
+    let (recording, record) = repos.pause_rejection();
+    release.send(()).unwrap();
+    ready(recording, "refusal recording").await;
+    // Before the generation advances, the refusing read must still own its permit.
+    let available_while_recording = semaphore.available_permits();
+
+    let limits = PullListLimits::default();
+    let queued = session.read(
+        PullFilter::Open,
+        None,
+        &limits,
+        CancellationToken::default(),
+    );
+    tokio::pin!(queued);
+    assert!(session.can_publish_online());
+    // Poll the second request while the refusal is being recorded.
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    record.send(()).unwrap();
+    assert_eq!(available_while_recording, 0);
+    assert!(matches!(
+        refusal.await.unwrap(),
+        Err(RepositoryError::GitHub(GitHubError::Unauthorized))
+    ));
+    assert!(!session.can_publish_online());
+    drop(permit);
+    assert!(matches!(
+        queued.await,
+        Err(RepositoryError::GitHub(GitHubError::Unauthorized))
+    ));
+    assert_eq!(transport.pull_reads.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

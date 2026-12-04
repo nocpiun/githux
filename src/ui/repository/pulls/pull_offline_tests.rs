@@ -571,6 +571,80 @@ fn a_second_page_pull_request_is_reachable_after_reopening_offline() {
     quit_phase(cx, accounts, executor, store, &profile.runtime);
 }
 
+#[test]
+fn a_queued_pull_denial_hides_the_cached_first_page_through_a_failed_retry() {
+    for leave_list in [false, true] {
+        queued_pull_denial_during_navigation(leave_list);
+    }
+}
+
+fn queued_pull_denial_during_navigation(leave_list: bool) {
+    let profile = Profile::new();
+    let executor = Arc::new(BackgroundExecutor::new(4));
+    let mut cx = TestAppContext::build(gpui::TestDispatcher::new(0), None);
+    setup(&mut cx);
+    let store = profile.open_store();
+    let accounts = profile.open(&executor, store.clone());
+    profile.login(&accounts);
+    {
+        let (host, page, vcx) = open(&mut cx, accounts.clone(), executor.clone());
+        settle(&page, vcx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        profile.transport.hold("page=2");
+        *profile.transport.inner.pull_page_two_status.lock().unwrap() = Some(403);
+        open_pulls(&page, vcx);
+        settle(&page, vcx, |page| {
+            page.pulls.warming.is_some() && numbers(page) == vec![12, 11]
+        });
+        page.update(vcx, |page, cx| {
+            let pending = page.pulls.warming.as_mut().unwrap();
+            profile.transport.release_all();
+            let denial = pending
+                .results
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert!(denial.as_ref().is_err_and(|error| error.access_failure()));
+            let (send, receive) = std::sync::mpsc::channel();
+            send.send(denial).unwrap();
+            pending.results = Some(receive);
+            if leave_list {
+                page.suspend(cx);
+                page.resume_numbered_prefetch(cx);
+            } else {
+                page.go_to_pull_page(1, cx);
+            }
+            assert!(numbers(page).is_empty());
+            assert!(page.pulls_failed().unwrap().0);
+        });
+        profile.transport.hold("page=1");
+        page.update(vcx, |page, cx| page.request_pulls(true, cx));
+        settle(&page, vcx, |page| {
+            page.pulls.busy()
+                && profile
+                    .transport
+                    .pull_requests()
+                    .iter()
+                    .filter(|url| url.ends_with("page=1"))
+                    .count()
+                    == 2
+        });
+        assert!(page.read_with(vcx, |page, _| numbers(page).is_empty()
+            && page.pulls.request.as_ref().unwrap().restore.is_none()));
+        profile.transport.set_offline(true);
+        profile.transport.release_all();
+        settle(&page, vcx, |page| {
+            !page.pulls.busy() && page.pulls_failed().is_some()
+        });
+        assert!(page.read_with(vcx, |page, _| numbers(page).is_empty()));
+        drop(page);
+        drop(host);
+    }
+    quit_phase(cx, accounts, executor, store, &profile.runtime);
+}
+
 /// Both filters restore their own list on the same disk; the current scope keeps them apart.
 #[test]
 fn the_two_filters_restore_their_own_lists() {
@@ -589,7 +663,9 @@ fn the_two_filters_restore_their_own_lists() {
             });
             open_pulls(&page, vcx);
             settle(&page, vcx, |page| {
-                page.pulls_model().is_some_and(|model| model.loaded()) && !page.pulls.busy()
+                page.pulls_model().is_some_and(|model| model.loaded())
+                    && !page.pulls.busy()
+                    && page.pulls.warming.is_none()
             });
             page.update(vcx, |page, cx| page.filter_pulls(PullFilter::Closed, cx));
             settle(&page, vcx, |page| {
@@ -621,11 +697,15 @@ fn the_two_filters_restore_their_own_lists() {
             page.reader_status() == &ReaderStatus::Showing
         });
         open_pulls(&page, vcx);
-        settle(&page, vcx, |page| numbers(page) == vec![12, 11]);
+        settle(&page, vcx, |page| numbers(page) == vec![12, 11, 10]);
+        assert!(
+            page.read_with(vcx, |page, _| page.pulls_model().unwrap().history.current()
+                == 1)
+        );
         page.update(vcx, |page, cx| page.filter_pulls(PullFilter::Closed, cx));
         settle(&page, vcx, |page| numbers(page) == vec![9, 8, 7]);
         page.update(vcx, |page, cx| page.filter_pulls(PullFilter::Open, cx));
-        settle(&page, vcx, |page| numbers(page) == vec![12, 11]);
+        settle(&page, vcx, |page| numbers(page) == vec![12, 11, 10]);
         assert!(
             !page.read_with(vcx, |page, _| numbers(page).contains(&9)),
             "the open list never shows a closed row"

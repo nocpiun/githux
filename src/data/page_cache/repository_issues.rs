@@ -57,6 +57,7 @@ impl CachedPageReadSession {
         filter: IssueFilter,
         cursor: Option<&IssueCursor>,
         collection: CollectionGeneration,
+        expected_count: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<IssuePage, PageCacheError<RepositoryError>> {
         match self
@@ -66,14 +67,23 @@ impl CachedPageReadSession {
                 filter,
                 cursor,
                 Some(collection),
+                expected_count,
                 cancel.clone(),
             )
             .await
         {
             Ok(Scoped {
-                value: PageValue::Value { value, .. },
+                value:
+                    PageValue::Value {
+                        mut value,
+                        metadata,
+                        ..
+                    },
                 ..
-            }) => return Ok(value),
+            }) => {
+                value.reusable = metadata.cache_control.as_deref() != Some("no-store");
+                return Ok(value);
+            }
             Ok(Scoped {
                 value: PageValue::Miss(_),
                 ..
@@ -92,7 +102,7 @@ impl CachedPageReadSession {
         self.guard(&cancel)?;
         let result = self
             .session
-            .repository_issues(repository, filter, cursor, cancel)
+            .repository_issues_with_reuse(repository, filter, cursor, cancel)
             .await;
         if matches!(
             &result,
@@ -104,6 +114,7 @@ impl CachedPageReadSession {
             .await?;
         }
         result
+            .and_then(|value| validate_count(value, expected_count))
             .map(|value| value.value)
             .map_err(PageCacheError::Read)
     }
@@ -121,6 +132,7 @@ impl CachedPageReadSession {
                 filter,
                 None,
                 None,
+                None,
                 cancel.clone(),
             )
             .await
@@ -130,6 +142,11 @@ impl CachedPageReadSession {
         } = first.value
         else {
             return None;
+        };
+        let expected_count = if value.partial {
+            None
+        } else {
+            value.total_count
         };
         let mut pages = vec![value];
         let collection = metadata_feed_collection(&metadata);
@@ -150,6 +167,7 @@ impl CachedPageReadSession {
                     filter,
                     Some(cursor),
                     Some(collection),
+                    expected_count,
                     cancel.clone(),
                 )
                 .await
@@ -167,6 +185,7 @@ impl CachedPageReadSession {
         filter: IssueFilter,
         cursor: &IssueCursor,
         collection: CollectionGeneration,
+        expected_count: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<Option<IssuePage>, PageCacheError<RepositoryError>> {
         let result = self
@@ -176,6 +195,7 @@ impl CachedPageReadSession {
                 filter,
                 Some(cursor),
                 Some(collection),
+                expected_count,
                 cancel,
             )
             .await?;
@@ -185,6 +205,7 @@ impl CachedPageReadSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn repository_issue_page(
         &self,
         mode: PageReadMode,
@@ -192,14 +213,11 @@ impl CachedPageReadSession {
         filter: IssueFilter,
         cursor: Option<&IssueCursor>,
         collection: Option<CollectionGeneration>,
+        expected_count: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<Scoped<PageValue<IssuePage>>, PageCacheError<RepositoryError>> {
         let request_cancel = cancel.clone();
-        let mut parameters = serde_json::json!([
-            repository.locator().owner(),
-            repository.locator().name(),
-            filter.value()
-        ]);
+        let mut parameters = issue_first_parameters(repository, filter);
         let resource = if let Some(cursor) = cursor {
             let generation = collection.expect("stored continuations have a collection");
             parameters
@@ -254,11 +272,35 @@ impl CachedPageReadSession {
                         .replay_legacy_repository_issues(repository, filter, request_cancel)
                         .await;
                 }
-                result
+                result.and_then(|value| validate_count(value, expected_count))
             },
             |page| super::partial(!page.partial, "Stored repository issue prefix"),
             collection,
         )
         .await
+    }
+}
+
+fn issue_first_parameters(
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+) -> serde_json::Value {
+    serde_json::json!([
+        repository.locator().owner(),
+        repository.locator().name(),
+        filter.value()
+    ])
+}
+
+fn validate_count(
+    page: Scoped<IssuePage>,
+    expected: Option<u64>,
+) -> Result<Scoped<IssuePage>, RepositoryError> {
+    if page.value.matches_count(expected) {
+        Ok(page)
+    } else {
+        Err(RepositoryError::InvalidInput {
+            field: "changed issue count",
+        })
     }
 }

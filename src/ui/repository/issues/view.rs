@@ -26,6 +26,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.withdraw_rejected_online_issues(cx);
         let filter = self.issues.filter;
         let busy = self.issues.busy();
         let filters = [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed];
@@ -140,7 +141,12 @@ impl RepositoryPage {
         let cached_prefix = self.issues.historical && self.issues.history.len() > 0;
         let partial = self.issues.partial || (cached_prefix && !self.issues.positions.is_empty());
         if visible.is_empty() {
-            let message = if !self.issues.loaded {
+            let message = if !self.issues.loaded
+                || self
+                    .issues
+                    .history
+                    .is_expired(self.issues.history.current())
+            {
                 None
             } else if self.issues.history.len() > 1 || partial || self.issues.next_page() {
                 Some("No issues on this page")
@@ -190,7 +196,7 @@ impl RepositoryPage {
                 next: can_seek && self.issues.next_page(),
                 last: self.issues.last_page().filter(|_| can_seek),
                 partial: coverage,
-                busy: busy && !self.issues.historical,
+                busy: busy && !self.issues.historical && !self.issues.seeking(),
                 summary,
             },
             cx,

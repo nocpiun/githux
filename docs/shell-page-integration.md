@@ -90,6 +90,8 @@ Feed PR 摘要的 Read more 经 `HomeAction::OpenPullRequest` 和延迟 `PageNav
 
 2026-11-26：合并 PR 卡片的 PR 图标、包含 `#number` 的标题、`Read more` 以及选中卡片后的 Enter 统一发出 `HomeAction::OpenPullRequest`，因此单击或键盘都能进入同一个 `Route::PullRequest` 标签；正文被截断与否都不影响标题入口。目标无法从事件解析出可用仓库/编号时，标题退回纯文本而不加 Link 角色或 Tab stop。Home 与 Feed 的这三类入口在真实 Shell 组合中有离线 fixture 回归（`src/app/pages/home/shell_nav_tests.rs`）；Issue 详情与 PR Conversation 都已在 main，fixture 同时断言真实正文与评论渲染（`issue-detail-body`/`issue-comment-301`、`pr-conversation-body`/`pr-comment-501`/`pr-comment-601`），因此不以空白标签页作为成功证据。
 
+2026-12-05：`Shell::page_navigation_sink` 在挂载页面时捕获该页面所属的 workspace `TabId`，迟延的 `PageNavigation::Open` 派发时仅当它仍是 `workspace.active_id()` 才调用 `Shell::navigate`。覆盖范围是统一 sink 的 Open 分支：用户在回调执行前选中另一标签（click 与 dispatch 之间）时，旧页面的迟延点击或后台回调不能抢走新标签的导航，也不会新建或被复用标签改变选择。与同一 sink 中 `WorkReference` 的 `tab != active_id` 校验、`CanonicalProfile` 的会话校验保持一致；从当前活动标签发出的 Open、打开新标签、复用已打开标签与 `External`/`CanonicalProfile` 语义不变。真实 Shell 回归见 [开发日志](devlog/2026-12-05-deferred-page-navigation.md)。
+
 ## 页面内容几何与共享行（2026-11-04 视觉返工）
 
 - `src/ui/page_layout.rs` 提供四个正式页面共用的内容几何：`PAGE_GUTTER = 16`、`PAGE_TOP = 16`、`PAGE_BOTTOM = 8`、`PAGE_HEADER_HEIGHT = 40`，与 Home 已有的 `px_4 / pt_4 / pb_2` 和 40px 列头一致。Home、Notifications 与全局 Issues/PR 都据此布局，页面 body 负责留白，标题行不再各自叠加内边距。

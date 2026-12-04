@@ -1494,6 +1494,92 @@ fn opening_the_same_page_reuses_its_tab(cx: &mut TestAppContext) {
     );
 }
 
+/// A page's deferred `Open` belongs to the tab that was active when the page queued it. If the
+/// user selects another tab before that callback runs, the stale open must not take over the
+/// newly selected tab; the same sink must still open from the tab that is actually active.
+#[gpui::test]
+fn a_stale_deferred_open_keeps_the_newly_selected_tab(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    let home = view.read_with(cx, |shell, _| shell.active_tab_id());
+
+    // Open repository A and capture the Shell sink its host holds while A is the active tab.
+    click("repo-row-0", cx);
+    let repository = view.read_with(cx, |shell, _| shell.active_tab_id());
+    assert_ne!(repository, home);
+    let stale: crate::app::pages::NavigationSink =
+        view.update(cx, |shell, cx| shell.page_navigation_sink(cx));
+
+    let target = Route::repository(&view.read_with(cx, |shell, _| shell.repositories()[1].clone()));
+    let tabs_before = view.read_with(cx, |shell, _| shell.tab_ids());
+    assert_eq!(tabs_before, vec![home, repository]);
+
+    // Queue the open from the repository tab, then let the user select Home before the deferred
+    // callback is dispatched.
+    cx.update_window_entity(&view, |shell, window, cx| {
+        stale(
+            crate::app::pages::PageNavigation::Open(target.clone()),
+            window,
+            cx,
+        );
+        shell.activate_tab_for_test(home, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.active_tab_id()),
+        home,
+        "the stale open must not select another tab"
+    );
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_ids()),
+        tabs_before,
+        "the stale open must not add a tab"
+    );
+    assert_eq!(route(&view, cx), Route::Home);
+
+    // The same entry point still opens from the tab that is actually active.
+    let active: crate::app::pages::NavigationSink =
+        view.update(cx, |shell, cx| shell.page_navigation_sink(cx));
+    cx.update_window_entity(&view, |_, window, cx| {
+        active(
+            crate::app::pages::PageNavigation::Open(target.clone()),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(route(&view, cx), target);
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_count()),
+        tabs_before.len() + 1
+    );
+    let opened = view.read_with(cx, |shell, _| shell.active_tab_id());
+    assert_ne!(opened, home);
+
+    // Reusing an already open target still works through the same entry point.
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.activate_tab_for_test(home, window, cx)
+    });
+    cx.run_until_parked();
+    let reuse: crate::app::pages::NavigationSink =
+        view.update(cx, |shell, cx| shell.page_navigation_sink(cx));
+    cx.update_window_entity(&view, |_, window, cx| {
+        reuse(
+            crate::app::pages::PageNavigation::Open(target.clone()),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(route(&view, cx), target);
+    assert_eq!(view.read_with(cx, |shell, _| shell.active_tab_id()), opened);
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_count()),
+        tabs_before.len() + 1,
+        "an open target is activated, not duplicated"
+    );
+}
+
 /// Repository A/B and Profile keep their own scroll offset, focus and browsing selection.
 #[gpui::test]
 fn repositories_and_profile_keep_separate_scroll_focus_and_selection(cx: &mut TestAppContext) {
