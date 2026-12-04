@@ -2294,7 +2294,9 @@ fn a_branch_switch_during_a_held_first_visit_resumes_the_releases_read(cx: &mut 
     let mut fixture = fixture;
     fixture.restart();
 
-    fixture.transport.hold(true);
+    // Hold only the summary endpoint: the cached snapshot still paints, while any child read
+    // that wrongly starts early stays observable on the wire.
+    fixture.transport.hold_repository_details(true);
     let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     settle(&page, cx, |page| {
         page.reader_status() == &ReaderStatus::Showing
@@ -2321,19 +2323,57 @@ fn a_branch_switch_during_a_held_first_visit_resumes_the_releases_read(cx: &mut 
             .filter(|url| url.contains("/releases?"))
             .count()
     };
+    let revision_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
     let before_switch = list_reads(&fixture);
+    let before_revision = revision_reads(&fixture);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
     page.update(cx, |page, cx| {
         page.select_tab(RepositoryTab::Code, cx);
         page.select_branch("feature/docs-polish", cx);
     });
-    frames(cx);
+    // Wait until the restarted summary actually reaches the hold.
+    for _ in 0..600 {
+        frames(cx);
+        if fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before,
+        "the restarted summary is the held request"
+    );
     assert_eq!(
         list_reads(&fixture),
         before_switch,
         "no Releases page is fetched before the repository summary settles"
     );
-    fixture.transport.hold(false);
-    fixture.transport.release_all();
+    assert_eq!(
+        revision_reads(&fixture),
+        before_revision,
+        "the deferred branch revision is not fetched before the summary settles"
+    );
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| {
         page.releases.has_list() && !page.is_refreshing()
     });
@@ -2359,6 +2399,100 @@ fn a_branch_switch_during_a_held_first_visit_resumes_the_releases_read(cx: &mut 
     assert!(cx.debug_bounds("releases-offline-miss").is_none());
     assert!(cx.debug_bounds("releases-error").is_none());
     assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+/// The same interrupted first visit, but the restarted summary only falls back to its saved
+/// snapshot: Releases and the deferred branch then replay authorized snapshots and keep the
+/// parent Retry instead of writing anything under an unverified numeric identity.
+#[gpui::test]
+fn an_unverified_restarted_summary_replays_snapshots_instead_of_fetching_live(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.list_is_retained() == Some(false) && !page.is_refreshing()
+        });
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+    let list_before = count(&fixture, "/releases?");
+    let revision_before = count(&fixture, "/commits/");
+
+    // The restarted identity check can only fall back to the saved snapshot.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    assert_eq!(
+        count(&fixture, "/releases?"),
+        list_before,
+        "an unverified identity never fetches Releases live"
+    );
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        revision_before,
+        "the deferred branch replays its snapshot instead of a live revision"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the authorized snapshot is what renders"
+    );
+    // The child replay is a request of its own: while it runs, nothing claims Cached.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while page.read_with(cx, |page, _| page.releases.busy()) {
+        assert!(
+            cx.debug_bounds("releases-cached").is_none(),
+            "Cached waits for its own page read to settle"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the snapshot replay never settled"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
 }
 
 /// Opening the Overview version while the summary is held previews its saved by-ID notes without

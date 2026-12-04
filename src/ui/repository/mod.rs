@@ -534,6 +534,12 @@ pub struct RepositoryPage {
     /// interrupted it. Its success resumes Releases instead of re-opening the Overview sections
     /// the switch already settled.
     repository_summary_resumes_releases: bool,
+    /// The branch a switch selected while that identity check was still running. Its revision
+    /// read is deferred to one continuation owned by the settled summary.
+    pending_branch: Option<String>,
+    /// That continuation already owns the explicit branch resolution, so a branch-list reply may
+    /// only update the picker instead of starting a second revision read.
+    branch_owned_by_summary: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -658,6 +664,8 @@ impl RepositoryPage {
             repository_summary_error: None,
             repository_summary_pending: false,
             repository_summary_resumes_releases: false,
+            pending_branch: None,
+            branch_owned_by_summary: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -808,6 +816,8 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.pending_branch = None;
+        self.branch_owned_by_summary = false;
         self.cursor = None;
         self.invalidate_rows();
         let repo_service = self.services.accounts.repo_service();
@@ -908,6 +918,8 @@ impl RepositoryPage {
         self.error = None;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.pending_branch = None;
+        self.branch_owned_by_summary = false;
         self.authorization_lost = false;
         self.reset_authorization();
         self.cursor = None;
@@ -1785,26 +1797,29 @@ impl RepositoryPage {
         self.branch_request = self.branch_request.wrapping_add(1);
         if interrupted_summary {
             // Re-read the summary first: a delete/recreate at the same path must settle the new
-            // numeric identity before Releases (and its cache writes) resume under it. It is
-            // started after the branch counter moves, so its reply belongs to this generation.
+            // numeric identity before the branch revision or Releases write anything under it.
+            // The revision is deferred to one continuation owned by that settled result.
             self.repository_summary_pending = true;
             // No cache-first bundle here: it would re-open the Overview's sections and turn their
             // settled cancellation into a fresh loading state.
             self.repository_summary_resumes_releases = true;
+            self.pending_branch = Some(name);
+            self.branch_owned_by_summary = true;
             self.spawn_job(Job::Repository {
                 locator: self.locator.clone(),
                 star_write_generation: self.star_write_generation,
                 mode: RepositoryCacheMode::OnlinePreferred,
                 hint: self.cache_hint(),
             });
+        } else {
+            let request = self.branch_request;
+            self.spawn_job(Job::Revision {
+                branch: name,
+                request,
+                identity: details.identity,
+                mode: RepositoryCacheMode::OnlinePreferred,
+            });
         }
-        let request = self.branch_request;
-        self.spawn_job(Job::Revision {
-            branch: name,
-            request,
-            identity: details.identity,
-            mode: RepositoryCacheMode::OnlinePreferred,
-        });
         cx.notify();
     }
 
@@ -1917,6 +1932,7 @@ impl RepositoryPage {
         // settle: the last settled failure (if any) is current again.
         self.repository_summary_pending = false;
         self.repository_summary_resumes_releases = false;
+        self.branch_owned_by_summary = false;
         self.replacement = None;
         if let Some(work) = self.work.take() {
             work.source.cancel();
@@ -2067,6 +2083,8 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.pending_branch = None;
+        self.branch_owned_by_summary = false;
         self.cursor = None;
         self.invalidate_rows();
         self.error = Some(PageError::new(
@@ -2258,6 +2276,10 @@ impl RepositoryPage {
         if star_write_generation != self.star_write_generation && self.details.is_some() {
             return;
         }
+        // Deferred continuations belong to this reply: take them before the identity-reset path
+        // below stops work (which would otherwise drop them).
+        let resume_releases = std::mem::take(&mut self.repository_summary_resumes_releases);
+        let pending_branch = self.pending_branch.take();
         match result {
             Ok((details, provenance)) => {
                 // An older summary response cannot roll back a newer Star
@@ -2317,26 +2339,56 @@ impl RepositoryPage {
                 self.details_provenance = provenance;
                 let mode = if network_verified {
                     RepositoryCacheMode::OnlinePreferred
+                } else if resume_releases {
+                    // The interrupted identity check only had its saved snapshot: replaying
+                    // authorized snapshots is the only safe read until it verifies online.
+                    RepositoryCacheMode::OfflineOnly
                 } else {
                     self.current_read_mode()
                 };
-                if std::mem::take(&mut self.repository_summary_resumes_releases) {
-                    // Only the identity was in question: re-read the branch picker, then resume
-                    // Releases online and leave the already settled Overview sections alone.
-                    self.spawn_job(Job::Branches { identity, mode });
-                    self.resume_interrupted_release_refresh(true, cx);
+                self.spawn_job(Job::Branches {
+                    identity: identity.clone(),
+                    mode,
+                });
+                if resume_releases {
+                    // Only the identity was in question: leave the already settled Overview
+                    // sections alone. A cached fallback replays authorized snapshots instead of
+                    // writing under a numeric identity this summary did not verify.
+                    self.resume_interrupted_release_refresh(network_verified, cx);
                 } else {
-                    self.spawn_job(Job::Branches {
-                        identity: identity.clone(),
+                    self.start_overview(identity.clone(), false, window, cx);
+                }
+                if let Some(branch) = pending_branch {
+                    // One continuation, with the identity and mode this summary actually settled.
+                    self.branch_owned_by_summary = true;
+                    self.spawn_job(Job::Revision {
+                        branch,
+                        request: self.branch_request,
+                        identity,
                         mode,
                     });
-                    self.start_overview(identity, false, window, cx);
                 }
                 if star_request == self.star_request {
                     self.start_star_read(cx);
                 }
             }
             Err(error) => {
+                if let Some(branch) = pending_branch
+                    && let Some(identity) = self
+                        .details
+                        .as_ref()
+                        .map(|details| details.identity.clone())
+                {
+                    // The identity check failed outright: the deferred branch replays only its
+                    // authorized snapshot, and Releases settles on the failure below.
+                    self.branch_owned_by_summary = true;
+                    self.spawn_job(Job::Revision {
+                        branch,
+                        request: self.branch_request,
+                        identity,
+                        mode: RepositoryCacheMode::OfflineOnly,
+                    });
+                }
                 // No branch reply will arrive to release the manual-refresh loading gate.
                 self.cache_failures[0] = true;
                 self.repository_summary_error = Some(RepositorySummaryFailure {
@@ -2446,6 +2498,12 @@ impl RepositoryPage {
                 self.snapshot_preliminary = false;
                 self.settle_snapshot_offline(cx);
             }
+            cx.notify();
+            return;
+        }
+        if self.branch_owned_by_summary {
+            // The settled-summary continuation already resolves the branch this switch selected;
+            // this reply only refreshes the picker.
             cx.notify();
             return;
         }
