@@ -513,6 +513,9 @@ pub struct RepositoryPage {
     details_provenance: Option<RepositoryCacheProvenance>,
     /// Current activation's summary, branch-list and code-snapshot request failures.
     cache_failures: [bool; 3],
+    /// The last repository-summary read outcome. Releases uses this — not the shared `error`,
+    /// which Code also writes for its own selection failures — to offer its parent retry.
+    repository_summary_error: Option<String>,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -634,6 +637,7 @@ impl RepositoryPage {
             details: None,
             details_provenance: None,
             cache_failures: [false; 3],
+            repository_summary_error: None,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -782,6 +786,7 @@ impl RepositoryPage {
         self.reader = None;
         self.readme_path = None;
         self.reader_status = ReaderStatus::Loading;
+        self.repository_summary_error = None;
         self.cursor = None;
         self.invalidate_rows();
         let repo_service = self.services.accounts.repo_service();
@@ -879,6 +884,7 @@ impl RepositoryPage {
         self.readme_path = None;
         self.reader_status = ReaderStatus::Loading;
         self.error = None;
+        self.repository_summary_error = None;
         self.authorization_lost = false;
         self.reset_authorization();
         self.cursor = None;
@@ -1261,6 +1267,12 @@ impl RepositoryPage {
 
     pub fn details_provenance(&self) -> Option<&RepositoryCacheProvenance> {
         self.details_provenance.as_ref()
+    }
+
+    /// The repository-summary failure that should own Releases' parent Retry, if any. Code's own
+    /// selection errors deliberately do not appear here.
+    pub(super) fn repository_summary_error(&self) -> Option<String> {
+        self.repository_summary_error.clone()
     }
 
     pub fn branches(&self) -> Option<&BranchesOutcome> {
@@ -2178,6 +2190,7 @@ impl RepositoryPage {
                 }
                 self.details = Some(details);
                 self.cache_failures[0] = provenance.as_ref().is_some_and(|p| p.revalidation_failed);
+                self.repository_summary_error = None;
                 self.error = None;
                 // Provenance is applied *before* choosing the next read mode, so a page that was
                 // showing a cached snapshot switches back to `OnlinePreferred` for the dependent
@@ -2205,6 +2218,7 @@ impl RepositoryPage {
             Err(error) => {
                 // No branch reply will arrive to release the manual-refresh loading gate.
                 self.cache_failures[0] = true;
+                self.repository_summary_error = error.retryable.then(|| error.title.clone());
                 self.branches_loading = false;
                 self.settle_releases_after_repository_error(&error);
                 self.settle_after_refresh_error(&error, cx);

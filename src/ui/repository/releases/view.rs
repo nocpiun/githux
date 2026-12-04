@@ -1,6 +1,6 @@
 mod assets;
 
-use super::{DefaultRelease, Failure, FailureKind, PageError, RepositoryPage, Request};
+use super::{DefaultRelease, Failure, FailureKind, RepositoryPage, Request};
 use crate::content::PreparedBody;
 use crate::domain::repository_extras::{ExtrasCompleteness, ExtrasIncompleteReason, Release};
 use crate::ui::{
@@ -212,20 +212,20 @@ impl RepositoryPage {
         // The repository error is the page's own state; Releases data cannot re-confirm it. Show
         // exactly one parent Retry while it is live, whether or not a list is already on screen.
         let repository_failure = settled
-            .then(|| self.error.clone())
+            .then(|| self.repository_summary_error())
             .flatten()
             .filter(|_| self.releases.list_error.is_none());
         let Some(list) = &self.releases.list else {
             if settled && self.releases.list_error.is_none() && !busy {
                 content = match repository_failure {
-                    Some(error) => content.child(repository_failure_row(&error, cx)),
+                    Some(title) => content.child(repository_failure_row(&title, cx)),
                     None => content.child(loading(cx)),
                 };
             }
             return content.into_any_element();
         };
-        if let Some(error) = repository_failure {
-            content = content.child(repository_failure_row(&error, cx));
+        if let Some(title) = repository_failure {
+            content = content.child(repository_failure_row(&title, cx));
         }
         // A cached list only earns its badge after a confirmed failed refresh. While the
         // current request is pending (or once it succeeds) nothing is marked Cached.
@@ -945,7 +945,7 @@ fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
     compact_status::loading("releases-loading", "Loading releases…", cx)
 }
 
-fn repository_failure_row(error: &PageError, cx: &Context<RepositoryPage>) -> AnyElement {
+fn repository_failure_row(title: &str, cx: &Context<RepositoryPage>) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -953,7 +953,7 @@ fn repository_failure_row(error: &PageError, cx: &Context<RepositoryPage>) -> An
         .gap_2()
         .child(status_text(
             "releases-repository-unavailable",
-            error.title.clone(),
+            title.to_string(),
             cx,
         ))
         .child(retry_repository(cx))

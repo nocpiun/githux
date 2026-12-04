@@ -763,7 +763,8 @@ fn a_confirmed_repository_fallback_offers_a_local_retry(cx: &mut TestAppContext)
     page.update(cx, |page, _| {
         page.releases.list = None;
         page.releases.list_error = None;
-        page.error = Some(PageError::new("Repository unavailable.", None, true));
+        // The summary read is the only source that owns the Releases parent retry.
+        page.repository_summary_error = Some("Repository unavailable.".into());
     });
     frames(cx);
     assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
@@ -1164,9 +1165,15 @@ fn a_first_releases_visit_keeps_the_repository_retry_without_marking_the_list_ca
         .iter()
         .position(|url| url.trim_end_matches('/').ends_with("/repos/octo/ledger"))
         .unwrap_or_else(|| panic!("the retry must re-request the repository: {issued:?}"));
+    let list = issued
+        .iter()
+        .position(|url| url.contains("/repos/octo/ledger/releases?per_page=10"))
+        .unwrap_or_else(|| {
+            panic!("the retry must reload the first Releases list page: {issued:?}")
+        });
     assert!(
-        issued[repository].contains("/repos/octo/ledger"),
-        "repository first: {issued:?}"
+        repository < list,
+        "the repository request must precede the list read: {issued:?}"
     );
     frames(cx);
     assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
@@ -1184,6 +1191,35 @@ fn a_successful_repository_and_list_show_no_release_failure_feedback(cx: &mut Te
         page.releases.list.is_some() && !page.releases.busy() && !page.is_refreshing()
     });
     assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+#[gpui::test]
+fn a_code_only_branch_error_is_not_reported_as_a_release_failure(cx: &mut TestAppContext) {
+    let (_, page, cx) = ready(cx, Scene::OverviewLong);
+    settle(&page, cx, |page| !page.is_refreshing());
+    // The summary succeeded; only Code's own selection failed and wrote the shared page error.
+    page.update(cx, |page, _| {
+        page.error = Some(PageError::new(
+            "No branch could be selected.",
+            Some(
+                "GitHub returned a complete, empty branch list, so there is no commit to browse."
+                    .into(),
+            ),
+            true,
+        ));
+    });
+    assert!(page.read_with(cx, |page, _| page.repository_summary_error().is_none()));
+    click(cx, "repository-tab-releases");
+    settle(&page, cx, |page| {
+        page.releases.list.is_some() && !page.releases.busy() && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(
+        cx.debug_bounds("releases-repository-unavailable").is_none(),
+        "a Code-only branch error must not retry the repository from Releases"
+    );
     assert!(cx.debug_bounds("releases-cached").is_none());
     assert!(cx.debug_bounds("releases-retry").is_none());
 }
