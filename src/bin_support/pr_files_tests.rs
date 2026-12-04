@@ -732,16 +732,59 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
     assert!(cx.debug_bounds("Page 2 · Files 31–31").is_none());
     assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
 
-    // A fresh authorization recovers normally.
-    let fresh = fixture.session(FIRST);
-    assert!(fresh.can_publish_pages());
-    view.update(cx, |view, cx| {
-        view.rebind(fresh, cx);
-    });
+    // Refresh recovers through the account's fresh authorization for the same PR.
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 1)
     });
+    paint(cx);
     assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+}
+
+#[gpui::test]
+fn files_changed_does_not_publish_a_page_read_before_a_credential_rejection(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    // The rejection lands while page one is visible and page two is in flight.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && !view.can_publish_pages()
+    });
+    // The successful background reply is retired instead of buffered, and no
+    // further speculative read is scheduled.
+    assert!(view.read_with(cx, |view, _| view.prefetch.values().next().is_none()));
+    let reads = fixture.transport.paths.lock().unwrap().len();
+    paint(cx);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    paint(cx);
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
+    assert!(view.read_with(cx, |view, _| view.page.is_none()));
 }
 
 #[gpui::test]

@@ -14,7 +14,7 @@ Diff 面板顶部提供独立的单文件标题栏（与页面级工具栏分离
 
 `patch` 缺失、空值或空字符串时说明 GitHub 未提供文本 patch。该响应没有二进制标志。可读前缀的 hunk 行数或文件增删统计不符时显示不完整提示。每个 patch 最多处理 256 KiB、8,000 行和单行 8 KiB，达到本地展示上限后保留此前的真实行并显示提示。缺失和不完整的 patch 可打开同一 PR 的 GitHub Files changed 页面。请求失败沿用独立错误与重试入口。
 
-`src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页，再用已确认的连续 Next 链接按 `network::page_prefetch::PagePrefetch` 的[邻页预取](repository-browser.md#邻页预取)窗口读取后续页：首页预热后 3 页，确认末页预热前 3 页，其余页预热两侧各 2 页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。已完成的背景回复被显式选择时，其中的明确拒绝同样按访问失败处理；展开读取的拒绝与取消在同一发布锁下结算，页面、文件或标签转换不会丢弃已到达的拒绝或保留被拒绝的补丁。已完成且不是可复用页的背景失败不会被当作前台结果，显式选择该页会重新读取。同账户已确认的凭据拒绝会废弃此前读取的页，包括已预热但从未打开的页和当前已显示的页；视图不再绘制它们，也不复用内存或预取回复，只能以新授权重新读取，分类后的 401 本身和恢复路径保持不变。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
+`src/data/pr_files.rs` 的 `FilesSession` 固定一个账户授权作用域和一个 PR。`PullRequestPage` 用 Conversation 的同一个 `RepositorySession` 创建 Files changed 视图，初始选中 Conversation。首次点击 Files changed 后读取第一页，再用已确认的连续 Next 链接按 `network::page_prefetch::PagePrefetch` 的[邻页预取](repository-browser.md#邻页预取)窗口读取后续页：首页预热后 3 页，确认末页预热前 3 页，其余页预热两侧各 2 页。切回 Conversation 或离开工作区标签时取消在途读取，返回时复用已读取的文件页和选中行。打开另一个 PR 或重建账户挂载时使用新视图。每次发布前复核授权、PR、取消信号和页码。暂时性翻页错误保留前一页，明确的访问失败清除文件内容。已完成的背景回复被显式选择时，其中的明确拒绝同样按访问失败处理；展开读取的拒绝与取消在同一发布锁下结算，页面、文件或标签转换不会丢弃已到达的拒绝或保留被拒绝的补丁。已完成且不是可复用页的背景失败不会被当作前台结果，显式选择该页会重新读取。同账户已确认的凭据拒绝会废弃此前读取的页，包括已预热但从未打开的页和当前已显示的页；视图不再绘制它们，也不复用内存或预取回复，也不在拒绝后继续预取，分类后的 401 本身仍可交付。Refresh 或分页点击会为同一账户与 PR 捕获新的授权后重新读取第一页，因此无需等待 Shell 重挂载即可恢复。读取和 patch 解析走后台执行器，结果只驻留当前视图的内存。
 
 Conversation 和 Files changed 共用固定页头，渲染同一份已获授权的 PR 快照，包括标签与顶部留白。标签按页头可用空间换行，同一宽度和快照下，切换标签页或刷新文件时标签条保持在原位。初次挂载即开始读取该快照，即使在它返回前切到 Files changed 也会更新页头。切换不重复请求 PR。Conversation 使用原有 Shell 纵向滚动。Files changed 使用有界的文件列表和 diff 视口，接入公共 wheel motion 和滚动条。导航和 diff 分别滚动，滚动时保持当前文件。顶部刷新只刷新当前 PR 页签，选中 Files changed 时重新读取第一页。
 
@@ -39,7 +39,7 @@ node scripts/verify.mjs -- cargo run --locked --example pr_files_changed
 
 失败横幅的 Retry 重放导致失败的操作：Refresh 失败继续刷新并保留第一页 Retry，导航失败（如 Previous）重发该页读取。分页的 Previous/Next/页码始终是导航，不继承先前的刷新意图。刷新失败仍停留在旧 `no-store` 页时，离开再返回保留第一页的 Retry；其他导航失败仍按原规则丢弃旧错误并重开被丢弃的 `no-store` 页。
 
-邻页预取回归覆盖首页后台读取不显示进度、点击接管在途的第二页、预取被明确拒绝时清空可见补丁、`no-store` 页离开后重读、下一跳失败后重开当前页、缓存导航前的已完成展开拒绝、已完成背景失败改为重读、离开后保留第一页 Retry、Retry 恰好发起一次新读取，以及同账户凭据拒绝后已预热页不再显示且新授权可恢复。
+邻页预取回归覆盖首页后台读取不显示进度、点击接管在途的第二页、预取被明确拒绝时清空可见补丁、`no-store` 页离开后重读、下一跳失败后重开当前页、缓存导航前的已完成展开拒绝、已完成背景失败改为重读、离开后保留第一页 Retry、Retry 恰好发起一次新读取，同账户凭据拒绝后已预热页不再显示、拒绝期间到达的成功回复不被发布，以及通过 Refresh 以新授权恢复。
 
 离线回归 `files_changed_folder_disclosure_animates_rows_inside_the_pane_and_reverses`、`files_changed_navigator_pane_motion_keeps_bounds_and_snaps_under_reduced_motion` 用可注入的 motion 时钟逐步断言目录展开/收起与面板显隐的中间高度、反向连续性、reduced motion、行内边界与隐藏后的命中/焦点树；正式 Shell 挂载面由 `files_changed_shell_tabs_load_lazily_and_keeps_diffs_scoped_to_the_pr` 覆盖（收起后子行与命中区消失，再次展开不重复读取文件）。GPUI 测试平台不经过 Windows 原生输入分发，真实窗口手感仍由负责人验收。
 

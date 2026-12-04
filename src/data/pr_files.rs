@@ -50,6 +50,15 @@ impl FilesSession {
             .can_publish_repository_list(self.repository.context())
     }
 
+    /// Capture the account's current authorization for the same PR, so a refused
+    /// list can read again without waiting for the Shell to remount the tab.
+    pub(crate) fn recapture(&self) -> Result<Self, RepositoryError> {
+        Ok(Self::new(
+            self.repository.service().session()?,
+            self.target.clone(),
+        ))
+    }
+
     pub(crate) async fn context_source(
         &self,
         page: u32,

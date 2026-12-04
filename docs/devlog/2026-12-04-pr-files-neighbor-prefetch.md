@@ -20,6 +20,9 @@
 - 第五轮审查修正（Proval 7424158844）：`FilesSession` 复用 main #195 的列表发布门禁（`RepoService::can_publish_repository_list`），新增 `can_publish_pages`；`FilesView` 在 `load`/`show_page` 前以及绘制已显示页面前检查它，一旦同账户 401 已被记录，就丢弃内存页、预取回复与在途请求并回到第一页，只有新授权才能重新读取。`verify()`/`is_current()` 语义不变，分类后的 401 本身仍可交付，正常恢复路径保留。
 - 回归：`files_changed_never_shows_a_warmed_page_after_a_credential_rejection` 在合成传输上预热第二页、用同一个已捕获 context 记录拒绝，断言 `is_current` 仍为真而发布门禁为假、点击预热页不显示也不发起请求、重新绑定新授权后恢复显示第一页。按 Proval 7422885512 的建议，Refresh Retry 用例还断言该次点击恰好新增一次第一页请求。
 - 本轮验证：`files_changed_` 31 项通过（run `324837d5-d8c8-42e8-983b-cbd21c9542ef`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `4bc375a2-3ec8-49ff-91f6-000562978000`）；`cargo fmt` 已运行。
+- 第六轮审查修正（Proval 7424158844 后续两条）：① 增加 `FilesSession::recapture` 与视图内 `recapture_session`，Refresh 和分页点击在发布门禁为假时先为同一账户/PR 捕获新授权再读第一页，不再依赖 Shell 重挂载或直接 `rebind`；② `finish_read` 在存储任何成功回复前复查发布门禁，被拒绝的旧读取成功结果直接废弃（分类后的拒绝仍按访问失败结算），`prefetch_next` 也不再启动新预取。
+- 回归：`files_changed_never_shows_a_warmed_page_after_a_credential_rejection` 改为通过渲染控制/`refresh` 恢复，不再直接 `rebind`；新增 `files_changed_does_not_publish_a_page_read_before_a_credential_rejection` 覆盖“第一页仍在显示、第二页在途时记录拒绝”的成功回复被废弃且不继续预取。
+- 本轮验证：`files_changed_` 32 项通过（run `5b0f8611-d653-4108-8bda-9f2f58c9ddee`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `3fa38d7f-40ab-4341-a46e-39e96cb52f78`）；`cargo fmt` 已运行。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证

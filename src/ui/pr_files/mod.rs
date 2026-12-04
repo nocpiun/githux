@@ -216,6 +216,23 @@ impl FilesView {
         true
     }
 
+    /// Rebind to the account's current authorization for this PR. A same-account
+    /// rejection retires older reads without changing the Shell's account
+    /// context, so a fresh session is the only way to read the page again.
+    fn recapture_session(&mut self) -> bool {
+        if self.is_current() && self.can_publish_pages() {
+            return true;
+        }
+        let Ok(session) = self.session.recapture() else {
+            return false;
+        };
+        if session.target() != self.session.target() {
+            return false;
+        }
+        self.session = session;
+        true
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.active || self.is_loading() || !self.is_current() {
             return false;
@@ -224,6 +241,9 @@ impl FilesView {
             return false;
         }
         if self.settle_context_denial(cx) {
+            return false;
+        }
+        if !self.can_publish_pages() && !self.recapture_session() {
             return false;
         }
         self.prefetch = PagePrefetch::default();
@@ -246,6 +266,9 @@ impl FilesView {
         // including warmed replies and the page already on screen. Only a fresh
         // read may run, and it starts from the first page.
         if self.withdraw_rejected_pages(cx) {
+            return false;
+        }
+        if !self.can_publish_pages() && !self.recapture_session() {
             return false;
         }
         // The pager always navigates. Only the failure banner's Retry replays the
@@ -398,6 +421,18 @@ impl FilesView {
         let Some(request) = self.request.take() else {
             return;
         };
+        // A reply read before a confirmed rejection is never published: the
+        // classified denial still settles the request, everything else retires it.
+        if !self.can_publish_pages() {
+            match result {
+                Err(error) if error.denies_read() => self.fail_page(1, error, cx),
+                _ => {
+                    self.withdraw_rejected_pages(cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if !request.foreground {
             match result {
                 Ok(scoped)
@@ -470,7 +505,7 @@ impl FilesView {
     fn show_page(&mut self, page: Page, remember_previous: bool, cx: &mut Context<Self>) {
         // A retired page must never become visible, even when its reply was
         // already buffered when the credential rejection was confirmed.
-        if self.withdraw_rejected_pages(cx) {
+        if self.withdraw_rejected_pages(cx) || !self.can_publish_pages() {
             return;
         }
         // A denied expansion may have completed before this page replaced its view.
@@ -512,7 +547,11 @@ impl FilesView {
         let Some(active) = &self.page else {
             return;
         };
-        if self.request.is_some() || self.failure.is_some() || !self.is_current() {
+        if self.request.is_some()
+            || self.failure.is_some()
+            || !self.is_current()
+            || !self.can_publish_pages()
+        {
             return;
         }
         let current = active.number as usize;
