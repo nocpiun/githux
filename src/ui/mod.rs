@@ -782,7 +782,12 @@ impl Shell {
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |shell, cx| match action {
                     crate::app::pages::PageNavigation::Open(route) => {
-                        shell.navigate(route, window, cx);
+                        // The emitting page holds the tab that was active when it queued this
+                        // action. If the user has selected another tab in the meantime, this
+                        // stale open must not take over that tab's navigation.
+                        if shell.workspace.active_id() == source_tab {
+                            shell.navigate(route, window, cx);
+                        }
                     }
                     crate::app::pages::PageNavigation::WorkReference { context, locator } => {
                         shell.open_work_reference(source_tab, context, locator, window, cx);
