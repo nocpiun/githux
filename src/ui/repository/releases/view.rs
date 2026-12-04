@@ -197,9 +197,9 @@ impl RepositoryPage {
         let mut content = column().debug_selector(|| "repository-releases".into());
         let busy = self.releases.busy();
         let pending_first_page = matches!(self.releases.work, Some((Request::List(1), _)));
-        // While the repository itself is refreshing, the previous failure feedback must not keep
-        // claiming `Cached`/Retry with no Releases child request behind it.
-        let parent_pending = self.releases.awaiting_repository;
+        // While the repository summary read is still in flight, the previous failure feedback
+        // must not keep claiming `Cached`/Retry and no cache miss/empty state is settled yet.
+        let parent_pending = self.releases.awaiting_repository || self.repository_summary_pending();
         // `settled` only means "no Releases child and no parent read is in flight". It never
         // implies a failure: a cache-first preview or a successful refresh is settled too.
         let settled =
@@ -262,7 +262,8 @@ impl RepositoryPage {
                 content = content.child(status_text("releases-partial", message, cx));
             }
             ExtrasCompleteness::Complete
-                if list.value.releases.is_empty()
+                if settled
+                    && list.value.releases.is_empty()
                     && list.value.next.is_none()
                     && latest.is_none()
                     && self.releases.list_error.is_none() =>
@@ -559,7 +560,10 @@ impl RepositoryPage {
         let pending_detail =
             matches!(self.releases.work, Some((Request::Detail(work), _)) if work == id);
         let pending_list = matches!(self.releases.work, Some((Request::List(1), _)));
-        let refreshing = pending_detail || pending_list || self.releases.awaiting_repository;
+        let refreshing = pending_detail
+            || pending_list
+            || self.releases.awaiting_repository
+            || self.repository_summary_pending();
         if refreshing {
             content = content.child(loading(cx));
         }

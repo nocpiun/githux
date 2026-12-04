@@ -2267,6 +2267,175 @@ fn warm_cache_repository_503_keeps_a_working_by_id_retry(cx: &mut TestAppContext
     assert!(cx.debug_bounds("release-retry-501").is_none());
 }
 
+/// First Releases visit while the summary read is still held: the saved page paints immediately,
+/// but no cache miss/empty/error/Retry/Cached is claimed before the parent settles.
+#[gpui::test]
+fn a_held_summary_previews_the_saved_releases_page(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional && page.releases.list_is_retained() == Some(false)
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.releases.list_is_retained()),
+            Some(false),
+            "the seed must be a live page, not an early observation"
+        );
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    let releases_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let before = releases_reads(&fixture);
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.list_is_retained() == Some(true)
+    });
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the preview rows come from the saved observation"
+    );
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "a preview is not a confirmed failed refresh"
+    );
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-empty").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the held summary read still owns the loading state"
+    );
+    assert_eq!(
+        releases_reads(&fixture),
+        before,
+        "the preview must not issue the real child read"
+    );
+
+    // A release opened from the preview shows its saved notes, still without feedback.
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.has_selection() && !page.releases.detail_feedback().2
+    });
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
+    // The opened detail owns the visible loading state while its parent is still pending; the
+    // list is not drawn here, so this selector can only come from the detail.
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the opened detail shows loading while the summary read is pending"
+    );
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        !page.is_refreshing()
+            && page.repository_summary_error().is_none()
+            && page.releases.list_is_retained() == Some(false)
+    });
+    assert!(
+        releases_reads(&fixture) > before,
+        "the settled parent still issues the real child revalidation"
+    );
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    let back = cx.debug_bounds("release-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+/// The same first visit without a saved release page: the held summary keeps a miss unconfirmed
+/// instead of showing an offline release error or an empty result, and the settled read recovers.
+#[gpui::test]
+fn a_held_summary_does_not_confirm_a_missing_release_cache(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        None,
+        "nothing was saved for Releases"
+    );
+    for selector in [
+        "releases-offline-miss",
+        "releases-error",
+        "releases-empty",
+        "releases-retry",
+        "releases-repository-retry",
+        "releases-cached",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is not settled while the summary read is pending"
+        );
+    }
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some()
+    );
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(false)
+    );
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-empty").is_none());
+}
+
 /// Interrupting the Releases parent Retry must not lose the only Retry: the last settled summary
 /// failure survives a cancelled replacement read, so after a branch switch the list can succeed
 /// while Releases still shows exactly one working parent Retry.

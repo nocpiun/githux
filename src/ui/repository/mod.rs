@@ -1299,6 +1299,12 @@ impl RepositoryPage {
             .flatten()
     }
 
+    /// Whether the repository summary read that would settle Releases' parent state is actually
+    /// in flight. A first Releases visit while it runs may only preview the saved observation.
+    pub(super) fn repository_summary_pending(&self) -> bool {
+        self.repository_summary_pending
+    }
+
     /// The settled parent-summary failure that may confirm a *retained* Releases observation as a
     /// failed refresh. `retained` is the observation's own provenance, so a live child never
     /// borrows it. `repository_summary_error()` is already empty while a replacement read is

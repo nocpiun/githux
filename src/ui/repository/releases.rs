@@ -493,9 +493,10 @@ impl RepositoryPage {
             && !self.releases.requested
             && !self.releases.awaiting_repository
         {
-            // While the repository refresh is still in flight, entering the tab must not start
-            // an independent Releases read. The settled parent read starts it.
-            self.sync_releases(false, cx);
+            // A first visit while the summary read is still in flight may only preview the saved
+            // observation: a cache miss, an empty snapshot or an error is not a settled outcome
+            // yet, and the real child revalidation starts once the parent settles.
+            self.sync_releases(self.repository_summary_pending(), cx);
         }
     }
 
@@ -648,7 +649,9 @@ impl RepositoryPage {
             Request::Detail(_) => {
                 state.detail_error = None;
                 state.detail_failure_confirmed = false;
-                state.detail_needs_refresh = false;
+                // A provisional detail read only previews the saved observation; the settled
+                // parent read then revalidates it once.
+                state.detail_needs_refresh = preliminary;
             }
             Request::Featured(_) => {
                 if let DefaultRelease::Featured {
@@ -1060,7 +1063,8 @@ impl RepositoryPage {
                     .as_ref()
                     .is_some_and(|detail| detail.cached.is_none()))
         {
-            self.request_releases(Request::Detail(selection.id), false, false, cx);
+            let preliminary = self.repository_summary_pending();
+            self.request_releases(Request::Detail(selection.id), preliminary, false, cx);
         }
     }
 
