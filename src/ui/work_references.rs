@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context as PollContext, Poll, Waker};
+use std::time::Duration;
 
 use ely_core::theme::{ActiveTheme, TextSize};
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, Task, Window, div};
@@ -146,15 +149,22 @@ impl Shell {
             .executor()
             .handle()
             .spawn(async move { session.work_item_kind(&locator, token).await });
-        let Ok(work) = work else {
+        let Ok(mut work) = work else {
             self.work_references.failure = Some(activation);
             cx.notify();
             return;
         };
         let repos = services.repositories();
         let request = activation.clone();
+        let timer = cx.background_executor().clone();
         let task = cx.spawn_in(window, async move |shell, cx| {
-            let result = work.await.ok().and_then(Result::ok);
+            // Drive completion checks on GPUI's scheduler. Tokio must never hold its local waker.
+            let result = loop {
+                match Pin::new(&mut work).poll(&mut PollContext::from_waker(Waker::noop())) {
+                    Poll::Ready(result) => break result.ok().and_then(Result::ok),
+                    Poll::Pending => timer.timer(Duration::from_millis(15)).await,
+                }
+            };
             let _ = cx.update(|window, cx| {
                 let _ = shell.update(cx, |shell, cx| {
                     if !shell
