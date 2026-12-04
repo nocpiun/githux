@@ -52,6 +52,7 @@ PR #204 的首轮自动审查提出两条非阻塞但成立的意见，均已修
 | 修正后全量应用测试 | `7fbef216-4f6a-48f6-b343-a76e103dfa99` | 1,933 项通过、9 项忽略、0 项失败 |
 | 修正后格式 | `447e50c6-0115-465f-bd23-7130991ce287`、`bbd4a2df-2c4d-4d2d-ad27-f7cef5af71d2` | `cargo fmt --all` 与 `--check` 均通过 |
 | 修正后全目标 Clippy | `a0326f1c-d253-4f23-9619-0ae458c0dc27` | 通过 |
+| 合入 `main@5db3bbd` 后的全量应用测试 | `7ba2ccb6-a463-43c4-8ae9-a4d0b2a3fb2d` | 1,933 项通过、9 项忽略、0 项失败 |
 
 四个回归分别覆盖：PR Conversation 正文、PR Conversation 活动、Issue 正文、Issue 活动。PR 正文用例还断言同一账户中另一个 PR 的已授权正文仍可离线重放；Issue 正文用例断言同一仓库另一个 Issue 不受影响。
 
