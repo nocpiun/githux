@@ -364,6 +364,24 @@ impl RepositorySession {
         F: FnOnce(Pat, CancellationToken) -> Fut,
         Fut: Future<Output = Result<T, RepositoryError>>,
     {
+        self.read_recording_rejection_with(cancel, observed, read)
+            .await
+    }
+
+    /// The same network-only read for any error type the shared path can build from
+    /// [`GitHubError`]. A refusal the transport completed is recorded even when the caller
+    /// cancelled delivery, and the permit is retained until that record settles.
+    pub(in crate::data) async fn read_recording_rejection_with<T, E, F, Fut>(
+        &self,
+        cancel: CancellationToken,
+        observed: &PageTransport,
+        read: F,
+    ) -> Result<T, E>
+    where
+        E: From<GitHubError>,
+        F: FnOnce(Pat, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         self.service
             .read_authenticated_with(&self.context, cancel, false, Some(observed), read)
             .await

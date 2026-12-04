@@ -4,13 +4,13 @@ use crate::domain::error::GitHubError;
 use crate::domain::work_item::*;
 use crate::github::{
     client::GitHubClient,
-    error::{classify_status, classify_transport},
+    error::classify_transport,
     headers::{parse_link_next, parse_link_relation, parse_sso_header},
 };
 use crate::network::cancel::CancellationToken;
 use reqwest::Url;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct WorkItemLimits {
@@ -107,6 +107,7 @@ fn linked_page(
         .ok_or(PartialReason::InvalidPagination)
 }
 
+#[cfg(test)]
 pub async fn fetch_page(
     client: &GitHubClient,
     pat: &Pat,
@@ -115,6 +116,56 @@ pub async fn fetch_page(
     limits: &WorkItemLimits,
     cancel: CancellationToken,
 ) -> Result<WorkItemPage, WorkItemError> {
+    fetch_page_with_rate_limit(client, pat, query, cursor, limits, cancel)
+        .await
+        .map(|(page, _)| page)
+}
+
+/// Classify a Search response, honouring the actual quota reset when GitHub sends no explicit
+/// `Retry-After`. An explicit `Retry-After` still wins; a low remaining count alone never delays
+/// the user's own reads.
+fn classify_search_response(
+    response: &crate::network::transport::HttpResponse,
+) -> Option<GitHubError> {
+    let error = super::search::response_error(response)?;
+    let GitHubError::RateLimited { retry } = &error else {
+        return Some(error);
+    };
+    if retry.seconds.is_some() {
+        return Some(error);
+    }
+    // Only an exhausted bucket owns the reset timestamp. A secondary throttle can arrive while
+    // the primary bucket still has quota, and its reset must not shorten the server's wait.
+    let rate = response.rate_limit();
+    if rate.remaining != Some(0) {
+        return Some(error);
+    }
+    let Some(reset) = rate.reset else {
+        return Some(error);
+    };
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let seconds = u32::try_from(reset.saturating_sub(now))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    Some(GitHubError::RateLimited {
+        retry: crate::domain::error::RetryAfter {
+            seconds: Some(seconds),
+            ..retry.clone()
+        },
+    })
+}
+
+pub(crate) async fn fetch_page_with_rate_limit(
+    client: &GitHubClient,
+    pat: &Pat,
+    query: &WorkItemQuery,
+    cursor: Option<&WorkItemCursor>,
+    limits: &WorkItemLimits,
+    cancel: CancellationToken,
+) -> Result<(WorkItemPage, crate::network::transport::RateLimitHeaders), WorkItemError> {
     if !(1..=100).contains(&limits.per_page) || limits.response_bytes == 0 {
         return Err(WorkItemError::InvalidInput {
             field: "search limits",
@@ -162,6 +213,7 @@ pub async fn fetch_page(
         )
         .await
         .map_err(classify_transport)?;
+    let classified = classify_search_response(&response);
     if cancel.is_cancelled() {
         return Err(GitHubError::Cancelled.into());
     }
@@ -171,7 +223,7 @@ pub async fn fetch_page(
         }
         .into());
     }
-    if let Some(error) = classify_status(&response) {
+    if let Some(error) = classified {
         return Err(error.into());
     }
     if response.status != 200 {
@@ -354,19 +406,23 @@ pub async fn fetch_page(
             });
         }
     }
-    Ok(WorkItemPage {
-        query: query.clone(),
-        page,
-        items,
-        total_count: raw.total_count,
-        next,
-        last: last.filter(|_| {
-            partial
-                .iter()
-                .all(|reason| *reason == PartialReason::ResultLimit)
-        }),
-        partial,
-    })
+    Ok((
+        WorkItemPage {
+            query: query.clone(),
+            page,
+            items,
+            total_count: raw.total_count,
+            next,
+            last: last.filter(|_| {
+                partial
+                    .iter()
+                    .all(|reason| *reason == PartialReason::ResultLimit)
+            }),
+            partial,
+            reusable: !response.prohibits_storage(),
+        },
+        response.rate_limit(),
+    ))
 }
 
 #[cfg(test)]
