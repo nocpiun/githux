@@ -63,6 +63,28 @@ fn identity(name: &str, id: u64) -> RepositoryIdentity {
     }
 }
 
+fn sso_denial() -> crate::network::transport::HttpResponse {
+    let mut denial = json_response(403, "{}");
+    denial.headers.push((
+        "x-github-sso".into(),
+        "required; url=https://github.com/orgs/acme/sso".into(),
+    ));
+    denial
+}
+
+fn sso_partial_page(
+    repository_id: u64,
+    pulls: serde_json::Value,
+    next: Option<u32>,
+) -> crate::network::transport::HttpResponse {
+    let mut response = page_response(repository_id, pulls, next);
+    response.headers.push((
+        "x-github-sso".into(),
+        "partial-results; organizations=acme".into(),
+    ));
+    response
+}
+
 #[tokio::test]
 async fn every_page_actually_read_is_restored_under_its_first_page_generation() {
     let fixture = Fixture::new().await;
@@ -806,5 +828,290 @@ async fn a_page_that_would_cross_the_row_budget_is_not_restored() {
         restored
             .iter()
             .all(|page| page.pulls.iter().all(|row| row.number < 300))
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_sso_denial_on_a_pull_continuation_forgets_only_that_saved_list() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let denied = identity("first", 12);
+    let other = identity("second", 13);
+    let collection = new_collection_generation();
+    let cancel = CancellationToken::default();
+
+    let mut firsts = Vec::new();
+    for (repository, number) in [(&denied, 40), (&other, 70)] {
+        fixture
+            .mock
+            .enqueue(Ok(page_response(
+                repository.id(),
+                page_rows(number, 1),
+                Some(2),
+            )))
+            .await;
+        firsts.push(
+            cached
+                .repository_pulls_online(
+                    repository,
+                    PullFilter::Open,
+                    &limits,
+                    None,
+                    Some(collection),
+                    cancel.clone(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+
+    // An unqualified 403/404 and a transient 5xx are not evidence that access was lost.
+    for response in [
+        json_response(403, "{}"),
+        json_response(404, "{}"),
+        json_response(503, "{}"),
+    ] {
+        fixture.mock.enqueue(Ok(response)).await;
+        assert!(
+            cached
+                .repository_pulls_online(
+                    &denied,
+                    PullFilter::Open,
+                    &limits,
+                    firsts[0].next.as_ref(),
+                    Some(collection),
+                    cancel.clone(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            cached
+                .repository_pulls_restore(&denied, PullFilter::Open, &limits, cancel.clone())
+                .await
+                .is_some(),
+            "a non-SSO failure must keep the saved list"
+        );
+    }
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_pulls_online(
+                &denied,
+                PullFilter::Open,
+                &limits,
+                firsts[0].next.as_ref(),
+                Some(collection),
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    let requests = fixture.mock.recorded_requests().await.len();
+    assert!(
+        cached
+            .repository_pulls_restore(&denied, PullFilter::Open, &limits, cancel.clone())
+            .await
+            .is_none(),
+        "an explicit SSO denial must retire the saved first page"
+    );
+    assert_eq!(
+        fixture.mock.recorded_requests().await.len(),
+        requests,
+        "restore must not issue a speculative request"
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(&other, PullFilter::Open, &limits, cancel)
+            .await
+            .is_some(),
+        "another repository's saved list is unaffected"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_sso_denial_on_a_pull_reread_forgets_the_previous_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(40, 1), Some(2))))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            PullFilter::Open,
+            &limits,
+            None,
+            Some(new_collection_generation()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, PullFilter::Open, &limits, cancel.clone())
+            .await
+            .is_some()
+    );
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_pulls_online(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                None,
+                Some(new_collection_generation()),
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, PullFilter::Open, &limits, cancel)
+            .await
+            .is_none(),
+        "the skipped replacement must not leave the older first page replayable"
+    );
+}
+
+#[tokio::test]
+async fn a_denial_cleanup_captured_before_a_replacement_keeps_the_newer_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let filter = PullFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(40, 1), Some(2))))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(new_collection_generation()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    // This is the state captured before the denied network read.
+    let denied = cached
+        .list_first_page_entries(
+            repository.id(),
+            "repository-pulls",
+            pull_first_parameters(&repository, filter, &limits),
+            None,
+        )
+        .await;
+    assert_eq!(denied.len(), 1);
+
+    // A replacement publishes before the delayed cleanup is applied.
+    let replacement = new_collection_generation();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(50, 1), None)))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(replacement),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    cached.forget_denied_list(denied).await.unwrap();
+    let (restored, generation) = cached
+        .repository_pulls_restore(&repository, filter, &limits, cancel)
+        .await
+        .expect("the newer replacement survives the stale denial cleanup");
+    assert_eq!(generation, Some(replacement));
+    assert_eq!(restored[0].pulls[0].number, 50);
+}
+
+#[tokio::test]
+async fn a_denied_complete_continuation_retires_an_older_partial_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let filter = PullFilter::Open;
+    let cancel = CancellationToken::default();
+
+    // An older partial first page stays in its own slot.
+    fixture
+        .mock
+        .enqueue(Ok(sso_partial_page(12, page_rows(40, 1), Some(2))))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(new_collection_generation()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    // A complete refresh replaces what the reader sees, but not the partial slot.
+    let complete_generation = new_collection_generation();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(50, 1), Some(2))))
+        .await;
+    let complete = cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(complete_generation),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_pulls_online(
+                &repository,
+                filter,
+                &limits,
+                complete.next.as_ref(),
+                Some(complete_generation),
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, filter, &limits, cancel)
+            .await
+            .is_none(),
+        "restore must not fall back to the older partial first page"
     );
 }

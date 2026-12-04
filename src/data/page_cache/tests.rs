@@ -420,3 +420,85 @@ async fn scope_account_and_pat_gates_remain_independent_of_repository_proof() {
         Err(PageCacheError::Context(GitHubError::StaleContext))
     ));
 }
+
+type ObservedSlot<'a> = Result<Option<(&'a str, Option<String>, i64)>, CacheError>;
+
+fn first_page_slot(name: &str, revision: ObservedSlot<'_>) -> FirstPageSlot {
+    FirstPageSlot {
+        key: CacheKey::mutable(Some(12), true, name, "query-v1", "json-api-2022", 1).unwrap(),
+        revision: revision.map(|observed| {
+            observed.map(|(id, validator, fetched_at)| {
+                (EntryRevision::from_id(id), validator, fetched_at)
+            })
+        }),
+    }
+}
+
+fn validator(generation: CollectionGeneration) -> String {
+    format!("collection:{}", generation.0)
+}
+
+#[test]
+fn denial_capture_retires_unreadable_slots_and_older_fallbacks_only() {
+    let served = new_collection_generation();
+    let older = new_collection_generation();
+    let newer = new_collection_generation();
+
+    // The served first page cannot be read: no replacement published during this read can
+    // outrank a first page whose identity is unknown, so every stored slot is retired.
+    let unreadable = select_first_page_entries(
+        vec![
+            first_page_slot("complete", Err(CacheError::Database)),
+            first_page_slot("partial", Ok(Some(("old", Some(validator(older)), 10)))),
+        ],
+        Some(served),
+    );
+    assert_eq!(
+        unreadable,
+        vec![
+            (
+                CacheKey::mutable(Some(12), true, "complete", "query-v1", "json-api-2022", 1)
+                    .unwrap(),
+                None
+            ),
+            (
+                CacheKey::mutable(Some(12), true, "partial", "query-v1", "json-api-2022", 1)
+                    .unwrap(),
+                Some(EntryRevision::from_id("old"))
+            ),
+        ]
+    );
+
+    // An unreadable older slot plus an identifiable served generation: the unreadable slot
+    // is still retired, the served and older variants are retired, the newer one is kept.
+    let mixed = select_first_page_entries(
+        vec![
+            first_page_slot(
+                "complete",
+                Ok(Some(("served", Some(validator(served)), 20))),
+            ),
+            first_page_slot("partial", Err(CacheError::Database)),
+            first_page_slot("legacy", Ok(Some(("newer", Some(validator(newer)), 30)))),
+            first_page_slot("rest", Ok(Some(("rest", None, 5)))),
+            first_page_slot("empty", Ok(None)),
+        ],
+        Some(served),
+    );
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[0].1, Some(EntryRevision::from_id("served")));
+    assert_eq!(mixed[1].1, None);
+    assert_eq!(
+        mixed[1].0,
+        CacheKey::mutable(Some(12), true, "partial", "query-v1", "json-api-2022", 1).unwrap()
+    );
+    assert_eq!(
+        mixed[2].0,
+        CacheKey::mutable(Some(12), true, "rest", "query-v1", "json-api-2022", 1).unwrap()
+    );
+    assert!(
+        !mixed.iter().any(|(key, _)| *key
+            == CacheKey::mutable(Some(12), true, "legacy", "query-v1", "json-api-2022", 1)
+                .unwrap()),
+        "an identifiable newer first page must survive the denial"
+    );
+}
