@@ -814,9 +814,10 @@ impl HomePage {
         if column == Column::Feed && self.feed_ready.is_some_and(|ready| Instant::now() < ready) {
             return;
         }
+        let binding = self.binding.clone();
+        let generation = self.generation;
         if column == Column::Feed {
-            // A replacement Feed read invalidates any outstanding append: cancel it
-            // and bump the append epoch so its late reply is rejected.
+            // Cancel the old append and reject even a reply already queued for it.
             if let Some(append) = self.feed_append.take() {
                 append.source.cancel();
             }
@@ -825,8 +826,10 @@ impl HomePage {
                 enrich.work.source.cancel();
             }
             self.feed_repo_descriptions.clear();
-            self.view
-                .update(cx, |view, cx| view.clear_repository_descriptions(cx));
+            self.view.update(cx, |view, cx| {
+                view.feed_append_cancelled(&binding, generation, cx);
+                view.clear_repository_descriptions(cx);
+            });
         }
         let Some(session) = self.session.clone() else {
             return;
@@ -851,8 +854,6 @@ impl HomePage {
         let work = Work::new();
         let cancel = work.token.clone();
         self.work[index] = Some(work);
-        let binding = self.binding.clone();
-        let generation = self.generation;
         self.view.update(cx, |view, cx| {
             view.set_cache_revalidation_failed(column, false, cx);
             if initial {
@@ -1308,6 +1309,12 @@ impl HomePage {
             self.work[index] = None;
         }
         self.published[index] = mark.unwrap_or(PublishMark::Empty);
+        if same_as_shown {
+            // Finish the refresh in place. The retained Feed may include older pages and
+            // their continuation cursor, while this reply carries only the saved first page.
+            self.finish_read(reply.column, cx);
+            return;
+        }
         let binding = self.binding.clone();
         let generation = self.generation;
         let column = reply.column;
@@ -1315,40 +1322,6 @@ impl HomePage {
             ColumnResult::Feed(Ok(Some(read))) => Some(read.value.activities.clone()),
             _ => None,
         };
-        // Re-applying the identical persisted snapshot would reset the list's scroll position and
-        // keyboard selection for no new information, so the already displayed copy is kept as is.
-        // The Feed still needs its end-of-scroll append state normalized: a cached first paint can
-        // leave the view mid-append while the online read owns the column.
-        if same_as_shown {
-            if reply.preliminary {
-                return;
-            }
-            if let ColumnResult::Feed(Ok(Some(read))) = reply.result {
-                // Only normalize the append state when the retained list is not longer than this
-                // snapshot. `apply_feed_page` grows the virtual list and never removes rows, so
-                // replacing a longer (already continued) collection with this first page would
-                // leave rows pointing past the new content. In that case the merged collection of
-                // the same cached generation is kept as is.
-                let retained = self.view.read(cx).feed_state().clone();
-                let retained_len = match retained {
-                    crate::ui::home::PanelState::Ready {
-                        content: crate::ui::home::PanelContent::Ready(outcome),
-                        ..
-                    } => outcome.activities.len(),
-                    _ => 0,
-                };
-                let incoming_len = read.value.activities.len();
-                if retained_len <= incoming_len {
-                    let binding = self.binding.clone();
-                    let generation = self.generation;
-                    self.view.update(cx, |view, cx| {
-                        view.apply_feed_page(&binding, generation, read.value, cx);
-                    });
-                }
-            }
-            self.finish_read(reply.column, cx);
-            return;
-        }
         self.view.update(cx, |view, cx| match reply.result {
             ColumnResult::Home(Ok(Some(read))) => match read.source {
                 ReadSource::Network { .. } => {

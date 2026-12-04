@@ -1038,6 +1038,19 @@ impl HomeView {
         true
     }
 
+    /// Settles the loading indicator when a replacement read invalidates the append.
+    pub(crate) fn feed_append_cancelled(
+        &mut self,
+        binding: &RequestBinding,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accepts(binding, generation) && self.feed_append == FeedAppendState::Loading {
+            self.feed_append = FeedAppendState::Idle;
+            cx.notify();
+        }
+    }
+
     /// Records a retryable append failure while keeping the visible list intact.
     pub fn feed_append_failed(
         &mut self,
@@ -1948,7 +1961,7 @@ fn panel_body_with<T: PanelRows + 'static>(
     let list = list_rows::<T>(column, opacity, handles, data.len(), cx);
     let append_footer = if column == Column::Feed {
         let state = append_state.unwrap_or(&FeedAppendState::Idle);
-        let footer = feed_append_footer(state, append_binding, append_generation, cx);
+        let footer = feed_append_footer(state, !active_read, append_binding, append_generation, cx);
         if matches!(state, FeedAppendState::Idle) {
             footer
         } else {
@@ -2016,6 +2029,7 @@ fn column_name(column: Column) -> &'static str {
 /// warning with click-to-retry, never a `Loading…`/`Load more` prose button.
 fn feed_append_footer(
     state: &FeedAppendState,
+    can_retry: bool,
     binding: RequestBinding,
     generation: u64,
     cx: &mut Context<HomeView>,
@@ -2056,12 +2070,15 @@ fn feed_append_footer(
                 .into_any_element()
         }
         FeedAppendState::Failed { page } => {
-            let retry = {
+            let page = *page;
+            let retry = can_retry.then(|| {
                 let entity = cx.entity().downgrade();
-                let binding = binding.clone();
                 move |window: &mut Window, cx: &mut App| {
                     let _ = entity.update(cx, |view, cx| {
-                        view.feed_append = FeedAppendState::Loading;
+                        if view.feed.state.is_busy() || !view.accepts(&binding, generation) {
+                            return;
+                        }
+                        // The host marks the retry loading when it claims the append slot.
                         view.emit(
                             HomeAction::LoadMoreFeed(RefreshRequest {
                                 column: Column::Feed,
@@ -2073,6 +2090,11 @@ fn feed_append_footer(
                         );
                     });
                 }
+            });
+            let detail = if can_retry {
+                format!("Retry page {page}")
+            } else {
+                format!("Page {page}")
             };
             div()
                 .id("feed-append-failed")
@@ -2085,9 +2107,9 @@ fn feed_append_footer(
                 .child(crate::ui::compact_status::failed(
                     "feed-append-retry",
                     "Could not load older activity",
-                    format!("Retry page {page}"),
-                    Some(retry),
-                    Some("feed-append-retry"),
+                    detail,
+                    retry,
+                    can_retry.then_some("feed-append-retry"),
                     cx,
                 ))
                 .into_any_element()
