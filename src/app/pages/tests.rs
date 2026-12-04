@@ -3003,7 +3003,17 @@ fn global_lists_use_one_loading_indicator_for_page_reads_and_refreshes(cx: &mut 
         assert!(cx.debug_bounds("tab-refresh-spinner").is_none());
         assert!(shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_disabled()));
         release.add_permits(1);
-        wait_for_bounds(cx, second_row);
+        // A click may promote a prefetch. Its completion is polled on the GPUI frame clock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds(second_row).is_none() {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{second_row} did not appear"
+            );
+            std::thread::yield_now();
+        }
 
         let refresh = cx.debug_bounds("tab-refresh").unwrap();
         cx.simulate_click(refresh.center(), gpui::Modifiers::none());
