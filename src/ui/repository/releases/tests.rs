@@ -1053,7 +1053,7 @@ fn leaving_a_collapsed_release_detail_recycles_its_reader(cx: &mut TestAppContex
 
 #[gpui::test]
 fn a_by_id_detail_keeps_its_own_feedback_through_a_parent_failure(cx: &mut TestAppContext) {
-    let (_, page, cx) = ready(cx, Scene::OverviewPartial);
+    let (fixture, page, cx) = ready(cx, Scene::OverviewPartial);
     // The verified Latest is outside the first page, so this detail comes from a by-ID read.
     click(cx, "overview-release-version");
     settle(&page, cx, |page| page.releases.selected_release().is_some());
@@ -1091,12 +1091,31 @@ fn a_by_id_detail_keeps_its_own_feedback_through_a_parent_failure(cx: &mut TestA
     );
     assert!(cx.debug_bounds("releases-retry").is_none());
 
-    // Retrying hides both marks at once, and the successful by-ID reply keeps them hidden.
+    // Retrying hides both marks at once and revalidates the repository first; only then is the
+    // same by-ID observation re-read, so a child success can never mask a live parent error.
+    let before = fixture.transport.recorded().len();
     click(cx, "release-retry-501");
     frames(cx);
     assert!(cx.debug_bounds("release-detail-cached").is_none());
     assert!(cx.debug_bounds("release-retry-501").is_none());
-    settle(&page, cx, |page| !page.releases.busy());
+    settle(&page, cx, |page| {
+        !page.releases.busy() && !page.is_refreshing()
+    });
+    // Inspect the requests issued by the click itself: the parent repository GET must precede
+    // the by-ID re-read, so a child success can never mask a live parent error.
+    let issued: Vec<String> = fixture.transport.recorded().split_off(before);
+    let repository = issued
+        .iter()
+        .position(|url| url.trim_end_matches('/').ends_with("/repos/octo/ledger"))
+        .unwrap_or_else(|| panic!("the Retry must re-request the repository: {issued:?}"));
+    let by_id = issued
+        .iter()
+        .position(|url| url.contains("/releases/501"))
+        .unwrap_or_else(|| panic!("the Retry must re-read the by-ID detail: {issued:?}"));
+    assert!(
+        repository < by_id,
+        "the repository request must come before the by-ID re-read: {issued:?}"
+    );
     frames(cx);
     assert!(cx.debug_bounds("release-notes-501").is_some());
     assert!(cx.debug_bounds("release-detail-cached").is_none());

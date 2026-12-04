@@ -145,7 +145,16 @@ impl Failure {
         )
     }
 
-    /// The repository itself could not revalidate a warm cache. Releases then replays its saved
+    /// The repository itself failed. The Retry must revalidate the repository online, not only
+    /// re-request the Releases child, which could otherwise clear the local feedback while the
+    /// repository error remains.
+    fn parent(message: impl Into<String>) -> Self {
+        let mut failure = Self::new(FailureKind::Retryable, message);
+        failure.parent = true;
+        failure
+    }
+
+    /// The repository could not revalidate a warm cache. Releases then replays its saved
     /// observation, which is a confirmed failed refresh with a retained value.
     fn parent_refresh(page: &RepositoryPage) -> Self {
         let message = page
@@ -153,9 +162,7 @@ impl Failure {
             .as_ref()
             .map(|error| error.title.clone())
             .unwrap_or_else(|| "Could not refresh this repository.".to_string());
-        let mut failure = Self::new(FailureKind::Retryable, message);
-        failure.parent = true;
-        failure
+        Self::parent(message)
     }
 
     fn retryable(&self) -> bool {
@@ -535,7 +542,8 @@ impl RepositoryPage {
         }
         self.releases.cancel_read();
         self.releases.mark_historical();
-        let failure = Failure::new(FailureKind::Retryable, error.title.clone());
+        // The supplied title is the repository's own failure and owns the online parent Retry.
+        let failure = Failure::parent(error.title.clone());
         self.releases.list_failure_confirmed = true;
         self.releases.list_error = Some(failure.clone());
         // A by-ID detail that was fetched outside the list keeps its notes only as a retained

@@ -2118,15 +2118,12 @@ fn warm_cache_repository_503_keeps_a_working_list_retry(cx: &mut TestAppContext)
     let tab = cx.debug_bounds("repository-tab-releases").unwrap();
     cx.simulate_click(tab.center(), Modifiers::none());
 
-    // First paint may already show retained rows; settle on request state, never on the badge.
+    // First paint may already show retained rows; settle on the consumed responses (repository
+    // fallback plus the final Releases list reply), never on the badge we are about to check.
     settle(&page, cx, |page| {
         let (_, _, provisional, pending) = page.releases.feedback();
-        !pending && !provisional
+        !pending && !provisional && page.cache_failures[0]
     });
-    assert!(
-        page.read_with(cx, |page, _| page.cache_failures[0]),
-        "the parent revalidation failed"
-    );
     let (cached, confirmed, _, _) = page.read_with(cx, |page, _| page.releases.feedback());
     assert!(
         cached.is_some() && confirmed,
@@ -2209,16 +2206,23 @@ fn warm_cache_repository_503_keeps_a_working_by_id_retry(cx: &mut TestAppContext
     settle(&page, cx, |page| {
         page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
     });
+    // Wait for the repository fallback and the Overview's own release reply before clicking.
+    settle(&page, cx, |page| {
+        page.cache_failures[0] && page.overview().is_some()
+    });
+    for _ in 0..600 {
+        if cx.debug_bounds("overview-release-version").is_some() {
+            break;
+        }
+        frames(cx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let version = cx.debug_bounds("overview-release-version").unwrap();
     cx.simulate_click(version.center(), Modifiers::none());
     settle(&page, cx, |page| {
         let (_, _, pending) = page.releases.detail_feedback();
         !pending && page.releases.has_selection()
     });
-    assert!(
-        page.read_with(cx, |page, _| page.cache_failures[0]),
-        "the parent revalidation failed"
-    );
     assert!(cx.debug_bounds("release-notes-501").is_some());
     assert!(cx.debug_bounds("release-detail-cached").is_some());
     assert!(cx.debug_bounds("release-retry-501").is_some());
