@@ -94,7 +94,6 @@ pub struct AccountService {
     closed: Arc<std::sync::atomic::AtomicBool>,
     persistent: bool,
     cache: account_cache::Shared,
-    work_item_search: work_items::SearchPrefetchBudgets,
 }
 
 /// Repository read service scoped to the active account.
@@ -108,7 +107,6 @@ pub struct RepoService {
     credential_commit: Arc<std::sync::Mutex<()>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     cache: account_cache::Shared,
-    work_item_search: work_items::SearchPrefetchBudgets,
     database: accounts::Database,
     #[cfg(test)]
     rejection_probe: Arc<std::sync::Mutex<Option<account_cache::RejectionProbe>>>,
@@ -167,7 +165,6 @@ impl AccountService {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent: false,
             cache: Arc::new(std::sync::Mutex::new(None)),
-            work_item_search: Default::default(),
         }
     }
 
@@ -186,7 +183,6 @@ impl AccountService {
             credential_commit: self.credential_commit.clone(),
             closed: self.closed.clone(),
             cache: self.cache.clone(),
-            work_item_search: self.work_item_search.clone(),
             database: self.database.clone(),
             #[cfg(test)]
             rejection_probe: Arc::new(std::sync::Mutex::new(None)),
@@ -953,7 +949,6 @@ mod tests {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent: false,
             cache: Arc::new(std::sync::Mutex::new(None)),
-            work_item_search: Default::default(),
         };
 
         svc.login(Pat::from_str("ghp_old")).await.expect("login");
@@ -1182,7 +1177,6 @@ mod tests {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent: false,
             cache: Arc::new(std::sync::Mutex::new(None)),
-            work_item_search: Default::default(),
         };
 
         svc.login(Pat::from_str("ghp_a1")).await.expect("login A");

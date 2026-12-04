@@ -43,16 +43,6 @@ struct FixtureState {
     scene: Scene,
     armed: bool,
     requests: Vec<String>,
-    #[cfg(test)]
-    no_store_page: Option<u32>,
-    #[cfg(test)]
-    next_only: bool,
-    #[cfg(test)]
-    total_count: Option<u32>,
-    #[cfg(test)]
-    page_total: Option<(u32, u32)>,
-    #[cfg(test)]
-    held_page: Option<(u32, tokio::sync::oneshot::Receiver<()>)>,
 }
 /// Deterministic RFC3339 timestamps for the preview and tests: minutes, an
 /// hour, a day, several days, plus one offset spelling and invalid/empty cases.
@@ -89,16 +79,6 @@ impl FixtureTransport {
                 scene,
                 armed: true,
                 requests: Vec::new(),
-                #[cfg(test)]
-                no_store_page: None,
-                #[cfg(test)]
-                next_only: false,
-                #[cfg(test)]
-                total_count: None,
-                #[cfg(test)]
-                page_total: None,
-                #[cfg(test)]
-                held_page: None,
             }),
         }
     }
@@ -109,28 +89,6 @@ impl FixtureTransport {
         let mut state = self.state.lock().unwrap();
         state.scene = scene;
         state.armed = true;
-    }
-    #[cfg(test)]
-    pub fn mark_page_no_store(&self, page: u32) {
-        self.state.lock().unwrap().no_store_page = Some(page);
-    }
-    #[cfg(test)]
-    pub fn omit_last_link(&self) {
-        self.state.lock().unwrap().next_only = true;
-    }
-    #[cfg(test)]
-    pub fn set_total_count(&self, total: u32) {
-        self.state.lock().unwrap().total_count = Some(total);
-    }
-    #[cfg(test)]
-    pub fn set_page_total(&self, page: u32, total: u32) {
-        self.state.lock().unwrap().page_total = Some((page, total));
-    }
-    #[cfg(test)]
-    pub fn hold_next_page(&self, page: u32) -> tokio::sync::oneshot::Sender<()> {
-        let (release, held) = tokio::sync::oneshot::channel();
-        self.state.lock().unwrap().held_page = Some((page, held));
-        release
     }
     pub fn requests(&self) -> Vec<String> {
         self.state.lock().unwrap().requests.clone()
@@ -186,13 +144,6 @@ impl FixtureTransport {
             Scene::Long => 1200,
             _ => 123,
         };
-        #[cfg(test)]
-        let total = state
-            .page_total
-            .filter(|&(target, _)| page == target)
-            .map(|(_, total)| total)
-            .or(state.total_count)
-            .unwrap_or(total);
         let start = (page - 1) * per_page;
         let count = if scene == Scene::Partial {
             0
@@ -214,33 +165,19 @@ impl FixtureTransport {
         }).collect();
         let mut response = json_response(200, &json!({"total_count":total,"incomplete_results":scene == Scene::Partial,"items":items}).to_string());
         if count > 0 && start + count < total.min(1000) {
-            let next = page + 1;
-            let mut link =
-                format!("<https://api.github.com/search/issues?page={next}>; rel=\"next\"");
-            #[cfg(test)]
-            let include_last = !state.next_only;
-            #[cfg(not(test))]
-            let include_last = true;
-            if include_last {
-                let last = total.min(1000).div_ceil(per_page);
-                link.push_str(&format!(
-                    ", <https://api.github.com/search/issues?page={last}>; rel=\"last\""
-                ));
-            }
-            response.headers.push(("link".into(), link));
+            response.headers.push((
+                "link".into(),
+                format!(
+                    "<https://api.github.com/search/issues?page={}>; rel=\"next\", <https://api.github.com/search/issues?page={}>; rel=\"last\"",
+                    page + 1, total.min(1000).div_ceil(per_page)
+                ),
+            ));
         }
         if scene == Scene::Partial {
             response.headers.push((
                 "x-github-sso".into(),
                 "partial-results; organizations=123".into(),
             ));
-        }
-        #[cfg(test)]
-        if state.no_store_page == Some(page) {
-            response.headers.extend([
-                ("cache-control".into(), "private".into()),
-                ("Cache-Control".into(), "no-store".into()),
-            ]);
         }
         (response, scene == Scene::Delayed && !created)
     }
@@ -253,23 +190,6 @@ impl Transport for FixtureTransport {
     ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, TransportError>> + Send + 'a>> {
         Box::pin(async move {
             let (response, delayed) = self.answer(&request);
-            #[cfg(test)]
-            {
-                let page = reqwest::Url::parse(&request.url).ok().and_then(|url| {
-                    url.query_pairs()
-                        .find(|(name, _)| name == "page")
-                        .and_then(|(_, value)| value.parse().ok())
-                });
-                let wait = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .held_page
-                    .take_if(|(held, _)| Some(*held) == page);
-                if let Some((_, wait)) = wait {
-                    let _ = wait.await;
-                }
-            }
             // Deliberately returns the old response even after cancellation,
             // exercising the data/publication barriers as well as transport.
             if delayed {

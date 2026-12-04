@@ -174,5 +174,4 @@ pub struct WorkItemPage {
     pub next: Option<WorkItemCursor>,
     pub last: Option<WorkItemCursor>,
     pub partial: Vec<PartialReason>,
-    pub(crate) reusable: bool,
 }

@@ -372,11 +372,13 @@ impl Drop for PullListModel {
     }
 }
 
-/// Latest definitive bound or withdrawal. A Next link can disprove the end on its own.
+/// Latest definitive bound or withdrawal, retained even when a newer Next disproves it.
 #[derive(Default)]
 struct PullRange {
     bound_order: u64,
     end: Option<u32>,
+    /// A validated address for reconstructing direct links within the effective range.
+    last_link: Option<PullPageCursor>,
     last: Option<PullPageCursor>,
 }
 
@@ -464,6 +466,10 @@ impl PullListModel {
         self
     }
 
+    pub(crate) fn online_access_current(&self) -> bool {
+        self.cached.is_some() || self.session.can_publish_online()
+    }
+
     pub fn set_cache(&mut self, cached: Option<CachedPageReadSession>) {
         self.cached =
             cached.filter(|cached| cached.context() == self.session.context() && cached.verify());
@@ -501,7 +507,7 @@ impl PullListModel {
     }
 
     pub(crate) fn verified_end(&self) -> Option<usize> {
-        self.range.end.map(|page| page as usize)
+        self.history.page_limit()
     }
 
     fn next_for_page(&self, page: usize) -> Option<PullPageCursor> {
@@ -919,9 +925,10 @@ impl PullListModel {
 
     fn record_pagination(&mut self, page: &PullListPage, order: u64) {
         let complete = page.completeness == Completeness::Complete;
-        let complete_range =
-            complete && !matches!(self.completeness, Some(Completeness::Partial { .. }));
-        let end = if complete_range {
+        if complete && let Some(last) = &page.last {
+            self.range.last_link.get_or_insert_with(|| last.clone());
+        }
+        let end = if complete {
             page.last.as_ref().map(PullPageCursor::page).or_else(|| {
                 (page.next.is_none() && (page.page == 1 || !page.pulls.is_empty()))
                     .then_some(page.page)
@@ -929,36 +936,9 @@ impl PullListModel {
         } else {
             None
         };
-        let extends_past_end = self
-            .range
-            .end
-            .zip(page.next.as_ref())
-            .is_some_and(|(end, next)| next.page() > end);
-        let revises_bound = end.is_some() || !complete_range || page.next.is_none();
-        // A newer page-specific link can disprove an older global end, even when it
-        // provides no Last of its own.
-        let contradicted = end.is_some_and(|end| {
-            self.continuations.values().any(|link| {
-                link.order > order && link.next.as_ref().is_some_and(|next| next.page() > end)
-            })
-        });
-        if order >= self.range.bound_order && !contradicted {
-            if revises_bound {
-                let last = end.and_then(|end| {
-                    page.last
-                        .clone()
-                        .or_else(|| self.last().map(|last| last.for_page(end)))
-                });
-                self.range = PullRange {
-                    bound_order: order,
-                    end,
-                    last,
-                };
-            } else if extends_past_end {
-                self.range.end = None;
-                self.range.last = None;
-            }
-            self.history.set_page_limit(self.verified_end());
+        if order >= self.range.bound_order && (end.is_some() || !complete || page.next.is_none()) {
+            self.range.bound_order = order;
+            self.range.end = end;
         }
         let number = page.page as usize;
         if (complete || page.next.is_some())
@@ -975,6 +955,22 @@ impl PullListModel {
                 },
             );
         }
+    }
+
+    fn resolve_pagination(&mut self, number: usize) {
+        // Next proves its target exists. It can withdraw an older bound without replacing
+        // that bound with a maximum or reviving a superseded Last.
+        let end = self.range.end.filter(|&end| {
+            !matches!(self.completeness, Some(Completeness::Partial { .. }))
+                && !self.continuations.values().any(|link| {
+                    link.order > self.range.bound_order
+                        && link.next.as_ref().is_some_and(|next| next.page() > end)
+                })
+        });
+        self.range.last =
+            end.and_then(|end| self.range.last_link.as_ref().map(|link| link.for_page(end)));
+        self.history.set_page_limit(end.map(|end| end as usize));
+        self.next = self.next_for_page(number);
     }
 
     /// Publish one finished request.
@@ -1086,7 +1082,6 @@ impl PullListModel {
             }
             self.history.insert_transient(number, self.rows.len());
         }
-        self.next = self.next_for_page(number);
         self.cached_more = false;
         self.historical = false;
         self.restore_generation = None;
@@ -1105,6 +1100,7 @@ impl PullListModel {
             }
             (_, _, current) => current,
         });
+        self.resolve_pagination(number);
         self.error = None;
         self.failed_mode = None;
         self.loaded = true;

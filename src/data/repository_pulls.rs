@@ -73,6 +73,12 @@ impl PullListSession {
         self.repository.verify()
     }
 
+    pub(crate) fn can_publish_online(&self) -> bool {
+        self.repository
+            .service()
+            .can_publish_repository_list(self.context())
+    }
+
     /// The query for one filter of this session's repository.
     pub fn query(&self, filter: PullFilter) -> PullListQuery {
         PullListQuery::new(self.identity.locator().clone(), filter)
@@ -111,7 +117,7 @@ impl PullListSession {
     ) -> Result<PullPageRead, RepositoryError> {
         let transport = Arc::new(PageTransport::recording(self.client.transport().clone()));
         let client = GitHubClient::new(self.client.config().clone(), transport.clone());
-        let page = self
+        let result = self
             .repository
             .read(cancel, async move |pat, cancel| {
                 repository_pulls::fetch_page(
@@ -125,10 +131,18 @@ impl PullListSession {
                 )
                 .await
             })
-            .await?
-            .value;
+            .await;
+        // A complete HTTP refusal belongs to this credential even if the caller cancelled
+        // delivery before the result left the read session.
+        if transport.rejected() {
+            let _ = self
+                .repository
+                .service()
+                .credential_rejected(self.context())
+                .await;
+        }
         Ok(PullPageRead {
-            page,
+            page: result?.value,
             reusable: !transport.no_store(),
             persisted: false,
         })

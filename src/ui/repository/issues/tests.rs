@@ -150,7 +150,7 @@ fn cancelled_issue_prefetch_with_wire_401_withdraws_online_only_rows(cx: &mut Te
     let (entered, reading) = mpsc::channel();
     let (release, held) = mpsc::channel();
     *fixture.transport.issue_page_two_status.lock().unwrap() = Some(401);
-    *fixture.transport.issue_refusal_gate.lock().unwrap() = Some((entered, held));
+    *fixture.transport.list_refusal_gate.lock().unwrap() = Some((entered, held));
     page.update(cx, |page, cx| {
         assert!(page.cache_binding.is_none());
         page.select_tab(RepositoryTab::Issues, cx);

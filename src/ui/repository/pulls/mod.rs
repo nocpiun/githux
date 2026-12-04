@@ -350,7 +350,9 @@ impl RepositoryPage {
         // otherwise the rows it holds were read under another authorization.
         let mut model = match self.pulls.model.take() {
             Some(model)
-                if model.context() == &context && model.identity().id() == identity.id() =>
+                if model.context() == &context
+                    && model.identity().id() == identity.id()
+                    && model.online_access_current() =>
             {
                 model
             }
@@ -377,7 +379,15 @@ impl RepositoryPage {
     /// Retry the read that failed. The model owns the decision: a failed continuation
     /// continues from its own cursor instead of restarting the list.
     pub(super) fn retry_pulls(&mut self, cx: &mut Context<Self>) {
-        let request = self.pulls.model.as_mut().and_then(PullListModel::retry);
+        if self.settle_pull_denial(cx) {
+            return;
+        }
+        let request = self
+            .pulls
+            .model
+            .as_mut()
+            .filter(|model| model.online_access_current())
+            .and_then(PullListModel::retry);
         match request {
             Some(request) => self.spawn_pulls(request, false, cx),
             None => self.request_pulls(true, cx),
@@ -583,6 +593,10 @@ impl RepositoryPage {
         let Some(model) = &self.pulls.model else {
             return false;
         };
+        if (model.loaded() || model.busy().is_some()) && !model.online_access_current() {
+            self.deny_pull_access(PullListError::Read(GitHubError::Unauthorized.into()), cx);
+            return true;
+        }
         let denial = self
             .pulls
             .request
@@ -622,6 +636,9 @@ impl RepositoryPage {
     }
 
     pub(super) fn drain_pulls(&mut self, cx: &mut Context<Self>) {
+        if self.settle_pull_denial(cx) {
+            return;
+        }
         self.sync_pulls(cx);
         let Some(mut pending) = self.pulls.request.take() else {
             self.drain_pull_prefetch(cx);
@@ -761,6 +778,7 @@ impl RepositoryPage {
             .pulls
             .model
             .as_mut()
+            .filter(|model| model.online_access_current())
             .and_then(|model| model.select_filter(filter));
         match request {
             Some(request) => {

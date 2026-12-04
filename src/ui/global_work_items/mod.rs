@@ -18,10 +18,10 @@ mod time;
 use crate::ui::scroll::{self, Bars, Motion};
 use crate::ui::work_list_pager::{self, PagerOptions};
 use crate::{
-    data::{RepoService, RepositoryReadContext, work_items::work_items_access_limited},
+    data::{RepoService, RepositoryReadContext},
     domain::work_item::*,
     github::work_items::WorkItemLimits,
-    network::{executor::BackgroundExecutor, page_prefetch::PagePrefetch},
+    network::executor::BackgroundExecutor,
 };
 use controller::{Controller, Request, RequestMode};
 use ely_core::{
@@ -35,10 +35,8 @@ use gpui::{
     Render, Subscription, Task, Window, div, prelude::*, px,
 };
 use std::{
-    pin::Pin,
     rc::Rc,
     sync::Arc,
-    task::{Context as PollContext, Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -69,11 +67,6 @@ pub struct WorkItemsView {
     executor: Arc<BackgroundExecutor>,
     limits: WorkItemLimits,
     receiver: Option<Task<()>>,
-    prefetch: PagePrefetch<(WorkItemCursor, WorkItemPage)>,
-    prefetch_access_generation: u64,
-    warming: Option<Request>,
-    prefetch_receiver: Option<Task<()>>,
-    promoted: Option<Request>,
     offsets: std::collections::HashMap<usize, gpui::ListOffset>,
     content_insets: scroll::ListInsets,
     focus: FocusHandle,
@@ -121,11 +114,6 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
-            prefetch: PagePrefetch::default(),
-            prefetch_access_generation: 0,
-            warming: None,
-            prefetch_receiver: None,
-            promoted: None,
             offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
@@ -149,7 +137,6 @@ impl WorkItemsView {
         view.request(RequestMode::Replace, cx);
         Ok(view)
     }
-
     /// Deterministic test/preview assembly with an already-owned controller.
     /// It deliberately performs no request until the caller applies one.
     #[cfg(test)]
@@ -180,11 +167,6 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
-            prefetch: PagePrefetch::default(),
-            prefetch_access_generation: 0,
-            warming: None,
-            prefetch_receiver: None,
-            promoted: None,
             offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
@@ -247,31 +229,16 @@ impl WorkItemsView {
     }
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        let opened = active && !self.active;
         self.active = active;
         if !active {
             self.shutdown_activity();
         } else if !self.controller.loaded {
             self.request(RequestMode::Replace, cx);
-        } else if opened {
-            let current = self.controller.history.current();
-            if self.controller.history.is_expired(current) {
-                self.go_to_page(current, cx);
-            } else {
-                self.plan_prefetch(cx);
-            }
         }
         cx.notify();
     }
     fn shutdown_activity(&mut self) {
         self.controller.cancel();
-        if self.controller.expire_transient() {
-            self.offsets.insert(
-                self.controller.history.current(),
-                self.list.logical_scroll_top(),
-            );
-        }
-        self.cancel_prefetch();
         self.receiver = None;
         self.time_task = None;
         scroll::cancel_region(&mut self.bars, &self.motion);
@@ -324,8 +291,6 @@ impl WorkItemsView {
     pub fn rebind(&mut self, cx: &mut Context<Self>) -> Result<(), WorkItemError> {
         let session = self.repos.work_item_session();
         self.controller.cancel();
-        self.cancel_prefetch();
-        self.prefetch = PagePrefetch::default();
         self.receiver = None;
         self.controller.rows.clear();
         self.controller.clear_pages();
@@ -355,7 +320,6 @@ impl WorkItemsView {
         if !self.active {
             return;
         }
-        self.sync_prefetch_access();
         if let Some(request) = self.controller.filter(kind, relation, state) {
             self.offsets.clear();
             self.reset_list();
@@ -377,36 +341,12 @@ impl WorkItemsView {
         if !self.active {
             return;
         }
-        self.sync_prefetch_access();
         if let Some(request) = self.controller.begin(mode) {
             self.dispatch(request, cx);
         }
     }
     fn dispatch(&mut self, request: Request, cx: &mut Context<Self>) {
-        self.sync_prefetch_access();
         self.receiver = None;
-        if request.page() == 1 {
-            self.cancel_prefetch();
-            self.prefetch = PagePrefetch::default();
-        } else if self
-            .warming
-            .as_ref()
-            .is_some_and(|warm| warm.cursor == request.cursor && !warm.complete_no_store())
-        {
-            self.promoted = Some(request);
-            cx.notify();
-            return;
-        } else if self
-            .prefetch
-            .get(request.page())
-            .is_some_and(|(cursor, _)| Some(cursor) == request.cursor.as_ref())
-        {
-            let (_, page) = self.prefetch.take(request.page()).unwrap();
-            self.apply_result(&request, Ok(page), cx);
-            return;
-        } else {
-            self.cancel_prefetch();
-        }
         let worker_request = request.clone();
         let limits = self.limits.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -444,180 +384,22 @@ impl WorkItemsView {
         result: Result<WorkItemPage, WorkItemError>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let complete = result.as_ref().is_ok_and(|page| {
-            page.partial
-                .iter()
-                .all(|reason| *reason == PartialReason::ResultLimit)
-        });
-        let restricted = work_items_access_limited(result.as_ref());
         let previous = self.controller.history.current();
-        let previous_last = self.controller.last.clone();
-        let target = request.page();
-        let offset = self
-            .controller
-            .history
-            .is_expired(target)
-            .then(|| self.offsets.get(&target).copied())
-            .flatten();
         if !self.controller.finish(request, result) {
             return false;
         }
-        if restricted || self.controller.last != previous_last {
-            self.cancel_prefetch();
-            self.prefetch = PagePrefetch::default();
-        }
         if self.controller.error.is_none() {
-            if complete {
-                self.prefetch
-                    .observe(request.page(), self.controller.next.is_some());
-            }
             if request.mode == RequestMode::Replace {
                 self.offsets.clear();
-            } else if previous != target {
+            } else {
                 self.offsets
                     .insert(previous, self.list.logical_scroll_top());
             }
-            self.show_page(offset);
-            self.plan_prefetch(cx);
+            self.show_page(None);
         }
         cx.notify();
         true
     }
-
-    fn cancel_prefetch(&mut self) {
-        self.prefetch_receiver = None;
-        if let Some(request) = self.warming.take() {
-            request.abort();
-        }
-        self.promoted = None;
-        self.prefetch.stop();
-    }
-
-    fn sync_prefetch_access(&mut self) {
-        let current = self.controller.access_generation();
-        if current != self.prefetch_access_generation {
-            if let Some(promoted) = &self.promoted {
-                self.controller.cancel_request(promoted);
-            }
-            self.cancel_prefetch();
-            self.prefetch = PagePrefetch::default();
-            self.prefetch_access_generation = current;
-        }
-    }
-
-    fn plan_prefetch(&mut self, cx: &mut Context<Self>) {
-        self.sync_prefetch_access();
-        let last = self.controller.prefetch_end();
-        self.prefetch.plan(self.controller.history.current(), last);
-        if self
-            .warming
-            .as_ref()
-            .is_some_and(|warm| !self.prefetch.wants(warm.page()))
-        {
-            self.prefetch_receiver = None;
-            self.warming.take().unwrap().abort();
-        }
-        self.prefetch_next(cx);
-    }
-
-    fn prefetch_next(&mut self, cx: &mut Context<Self>) {
-        if !self.active
-            || !self.controller.current()
-            || self.controller.busy.is_some()
-            || self.controller.error.is_some()
-            || self
-                .controller
-                .partial
-                .iter()
-                .any(|reason| matches!(reason, PartialReason::SsoPartial { .. }))
-            || self.warming.is_some()
-        {
-            return;
-        }
-        let Some((_, cursor)) = self.prefetch.next(|prefetch, page| {
-            if self.controller.history.contains(page) {
-                return None;
-            }
-            self.controller.page_cursor(page).or_else(|| {
-                prefetch
-                    .get(page - 1)
-                    .and_then(|(_, previous)| previous.next.clone())
-            })
-        }) else {
-            return;
-        };
-        let Some(request) = self.controller.prefetch(cursor) else {
-            self.prefetch.stop();
-            return;
-        };
-        let worker_request = request.clone();
-        let limits = self.limits.clone();
-        let Ok(mut worker) = self
-            .executor
-            .handle()
-            .spawn(async move { worker_request.execute(&limits).await })
-        else {
-            self.prefetch.stop();
-            return;
-        };
-        self.warming = Some(request.clone());
-        let timer = cx.background_executor().clone();
-        self.prefetch_receiver = Some(cx.spawn(async move |view, cx| {
-            // Tokio completion must not wake a GPUI local task from the network thread.
-            let result = loop {
-                match Pin::new(&mut worker).poll(&mut PollContext::from_waker(Waker::noop())) {
-                    Poll::Ready(result) => {
-                        break result.unwrap_or_else(|_| {
-                            Err(crate::domain::error::GitHubError::Network {
-                                message: "request worker closed".into(),
-                            }
-                            .into())
-                        });
-                    }
-                    Poll::Pending => timer.timer(Duration::from_millis(15)).await,
-                }
-            };
-            let _ = view.update(cx, |view, cx| {
-                if request.cancel.is_cancelled() || !view.active || !view.controller.current() {
-                    return;
-                }
-                let restricted = work_items_access_limited(result.as_ref());
-                if !restricted && request.access_generation != view.controller.access_generation() {
-                    view.sync_prefetch_access();
-                    cx.notify();
-                    return;
-                }
-                view.warming = None;
-                view.prefetch_receiver = None;
-                if let Some(promoted) = view.promoted.take() {
-                    view.apply_result(&promoted, result, cx);
-                } else if restricted {
-                    view.sync_prefetch_access();
-                    view.prefetch = PagePrefetch::default();
-                } else {
-                    match result {
-                        Ok(page)
-                            if page.reusable
-                                && page.query == request.query
-                                && page.page as usize == request.page()
-                                && !page.items.is_empty()
-                                && page
-                                    .partial
-                                    .iter()
-                                    .all(|reason| *reason == PartialReason::ResultLimit) =>
-                        {
-                            view.prefetch.observe(request.page(), page.next.is_some());
-                            view.prefetch
-                                .insert(request.page(), (request.cursor.unwrap(), page));
-                            view.prefetch_next(cx);
-                        }
-                        _ => view.prefetch.stop(),
-                    }
-                }
-            });
-        }));
-    }
-
     fn show_page(&mut self, offset: Option<gpui::ListOffset>) {
         self.reset_list();
         self.list
@@ -627,12 +409,7 @@ impl WorkItemsView {
         }
     }
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.sync_prefetch_access();
-        if !self.active
-            || !self.controller.current()
-            || self.controller.busy.is_some()
-            || !self.controller.history.allows(page)
-        {
+        if !self.active || !self.controller.current() || self.controller.busy.is_some() {
             return;
         }
         let previous = self.controller.history.current();
@@ -640,22 +417,8 @@ impl WorkItemsView {
             self.offsets
                 .insert(previous, self.list.logical_scroll_top());
             self.show_page(self.offsets.get(&page).copied());
-            self.plan_prefetch(cx);
             cx.notify();
         } else if let Some(request) = self.controller.begin_page(page) {
-            self.dispatch(request, cx);
-        } else if let Some(cursor) = self
-            .prefetch
-            .get(page)
-            .map(|(cursor, _)| cursor.clone())
-            .or_else(|| {
-                self.warming
-                    .as_ref()
-                    .filter(|warm| warm.page() == page)
-                    .and_then(|warm| warm.cursor.clone())
-            })
-            && let Some(request) = self.controller.begin_cursor(cursor)
-        {
             self.dispatch(request, cx);
         }
     }
@@ -799,12 +562,6 @@ impl Focusable for WorkItemsView {
         self.focus.clone()
     }
 }
-impl Drop for WorkItemsView {
-    fn drop(&mut self) {
-        self.cancel_prefetch();
-    }
-}
-
 impl Render for WorkItemsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_time_task(window, cx);
@@ -950,12 +707,6 @@ impl Render for WorkItemsView {
                 .pb(insets.bottom)
                 .child("Account changed")
                 .into_any_element()
-        } else if self
-            .controller
-            .history
-            .is_expired(self.controller.history.current())
-        {
-            div().flex_1().into_any_element()
         } else if self.controller.is_empty() {
             let query = &self.controller.query;
             let assigned_prs =

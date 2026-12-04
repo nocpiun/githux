@@ -162,6 +162,72 @@ fn a_pull_prefetch_denial_retires_visible_rows_and_retries_from_page_one(cx: &mu
 }
 
 #[gpui::test]
+fn cancelled_online_pull_refusal_retires_visible_rows_and_retry_uses_a_fresh_context(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = normal(cx);
+    let (entered, reading) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *fixture.transport.pull_page_two_status.lock().unwrap() = Some(401);
+    *fixture.transport.list_refusal_gate.lock().unwrap() = Some((entered, held));
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_some()
+    });
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    reading
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let (read_context, result) = page.update(cx, |page, cx| {
+        assert!(page.cache_binding.is_none());
+        let context = page.pulls_model().unwrap().context().clone();
+        let result = page.pulls.warming.as_mut().unwrap().results.take().unwrap();
+        page.select_tab(RepositoryTab::Code, cx);
+        assert!(page.pulls.warming.is_none());
+        (context, result)
+    });
+    release.send(()).unwrap();
+    assert!(matches!(
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        Err(PullListError::Read(RepositoryError::GitHub(
+            GitHubError::Cancelled
+        )))
+    ));
+    assert!(!page.read_with(cx, |page, _| {
+        page.services
+            .accounts
+            .repo_service()
+            .can_publish_repository_list(&read_context)
+    }));
+
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    page.update_in(cx, |page, window, cx| {
+        let opened = opened.clone();
+        page.on_action(Rc::new(move |action, _, _| {
+            opened.borrow_mut().push(action)
+        }));
+        page.select_tab(RepositoryTab::PullRequests, cx);
+        page.open_pull(PullFilter::Open, 12, window, cx);
+    });
+    assert!(opened.borrow().is_empty());
+    frames(cx);
+    assert!(cx.debug_bounds("repository-pull-title-12").is_none());
+    assert_eq!(row_count(&page, cx), 0);
+    assert_eq!(fixture.transport.count("/pulls?"), 2);
+
+    *fixture.transport.pull_page_two_status.lock().unwrap() = None;
+    let retry = cx.debug_bounds("repository-pulls-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_none()
+    });
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    assert_eq!(fixture.transport.count("/pulls?"), 4);
+}
+
+#[gpui::test]
 fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppContext) {
     for status in [200, 403, 503] {
         let (fixture, page, cx) = normal(cx);
@@ -372,6 +438,57 @@ fn same_window_pull_replies_keep_their_read_order_when_selected(cx: &mut TestApp
         assert_eq!(cx.debug_bounds("pager-page-6").is_some(), next_only);
         assert_eq!(fixture.transport.count("&page=2"), 1);
         assert_eq!(fixture.transport.count("&page=3"), 1);
+    }
+}
+
+#[gpui::test]
+fn conflicting_pull_replies_resolve_the_same_range_in_every_selection_order(
+    cx: &mut TestAppContext,
+) {
+    for order in [
+        [2, 3, 4],
+        [2, 4, 3],
+        [3, 2, 4],
+        [3, 4, 2],
+        [4, 2, 3],
+        [4, 3, 2],
+    ] {
+        let (fixture, page, cx) = normal(cx);
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(4);
+        fixture
+            .transport
+            .pull_range_overrides
+            .lock()
+            .unwrap()
+            .extend([(2, (6, false)), (3, (4, false)), (4, (5, true))]);
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            order
+                .iter()
+                .all(|&number| page.pulls.prefetch.get(number).is_some())
+        });
+        page.update(cx, |page, cx| {
+            for number in order {
+                page.go_to_pull_page(number, cx);
+                assert_eq!(page.pulls_model().unwrap().history.current(), number);
+                assert!(!page.pulls.busy());
+                if number == 4 && order[0] == 4 {
+                    page.go_to_pull_page(1, cx);
+                }
+            }
+            let model = page.pulls_model().unwrap();
+            assert!(model.last().is_none(), "selection order {order:?}");
+            assert!(model.verified_end().is_none());
+            assert!(model.page_cursor(6).is_none());
+            page.go_to_pull_page(4, cx);
+            assert_eq!(page.pulls_model().unwrap().next().unwrap().page(), 5);
+        });
+        frames(cx);
+        assert!(cx.debug_bounds("pager-page-5").is_some());
+        assert!(cx.debug_bounds("pager-page-6").is_none());
+        for number in order {
+            assert_eq!(fixture.transport.count(&format!("&page={number}")), 1);
+        }
     }
 }
 

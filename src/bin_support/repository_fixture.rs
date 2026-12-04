@@ -451,7 +451,7 @@ enum ArmedFailure {
 }
 
 #[cfg(test)]
-type IssueRefusalGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+type ListRefusalGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// A deterministic, request-addressed repository.
 ///
@@ -481,7 +481,7 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub issue_page_two_status: Mutex<Option<u16>>,
     #[cfg(test)]
-    pub issue_refusal_gate: Mutex<Option<IssueRefusalGate>>,
+    pub list_refusal_gate: Mutex<Option<ListRefusalGate>>,
     #[cfg(test)]
     pub issue_retry_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
@@ -525,7 +525,7 @@ impl FixtureTransport {
             #[cfg(test)]
             issue_page_two_status: Mutex::new(None),
             #[cfg(test)]
-            issue_refusal_gate: Mutex::new(None),
+            list_refusal_gate: Mutex::new(None),
             #[cfg(test)]
             issue_retry_reply: Mutex::new(None),
             #[cfg(test)]
@@ -2006,7 +2006,7 @@ impl Transport for FixtureTransport {
             let response = self.answer(&request)?;
             #[cfg(test)]
             if response.status == 401 {
-                let gate = self.issue_refusal_gate.lock().unwrap().take();
+                let gate = self.list_refusal_gate.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
                     entered.send(()).unwrap();
                     // Hold this poll so cancellation cannot preempt delivery of the reply.

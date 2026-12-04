@@ -63,7 +63,6 @@ impl AccountService {
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persistent: true,
             cache: Arc::new(Mutex::new(None)),
-            work_item_search: Default::default(),
         })
     }
 

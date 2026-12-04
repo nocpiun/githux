@@ -254,7 +254,7 @@ fn parse_hit(category: Category, value: Value) -> Option<Hit> {
     Some(Hit { label, target })
 }
 
-pub(crate) fn response_error(response: &HttpResponse) -> Option<GitHubError> {
+fn response_error(response: &HttpResponse) -> Option<GitHubError> {
     let mut error = classify_status(response)?;
     if error == GitHubError::Forbidden
         && serde_json::from_str::<Value>(&response.body).is_ok_and(|body| {

@@ -33,6 +33,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.settle_pull_denial(cx);
         let filter = self.pulls.filter();
         let busy = self.pulls.busy();
         let controls = SegmentedControl::new("repository-pull-state", filter.api_state())

@@ -40,39 +40,6 @@ async fn fetch(
     )
     .await
 }
-#[tokio::test]
-async fn search_propagates_cooldown_and_no_store_policy() {
-    use crate::domain::error::RateLimitKind;
-    let query = query(WorkItemKind::Issue);
-    let secondary = json_response(
-        403,
-        r#"{"message":"You have exceeded a secondary rate limit."}"#,
-    );
-    assert!(
-        matches!(fetch(secondary, &query).await, Err(WorkItemError::GitHub(GitHubError::RateLimited { retry })) if retry.kind == RateLimitKind::Secondary)
-    );
-    let mut primary = json_response(403, "{}");
-    primary
-        .headers
-        .retain(|(header, _)| header != "x-ratelimit-remaining");
-    let reset = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 180;
-    primary.headers.extend([
-        ("x-ratelimit-remaining".into(), "0".into()),
-        ("x-ratelimit-reset".into(), reset.to_string()),
-    ]);
-    assert!(
-        matches!(fetch(primary, &query).await, Err(WorkItemError::GitHub(GitHubError::RateLimited { retry })) if retry.kind == RateLimitKind::Primary && retry.seconds.is_some_and(|seconds| seconds >= 170))
-    );
-    let mut no_store = json_response(
-        200,
-        r#"{"total_count":0,"incomplete_results":false,"items":[]}"#,
-    );
-    no_store
-        .headers
-        .push(("cache-control".into(), "private, no-store".into()));
-    assert!(!fetch(no_store, &query).await.unwrap().reusable);
-}
-
 #[test]
 fn exact_queries_cover_every_filter_and_never_involves() {
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
