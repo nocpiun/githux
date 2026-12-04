@@ -333,34 +333,43 @@ fn warmed_pull_rows_use_the_latest_available_pagination_evidence(cx: &mut TestAp
 
 #[gpui::test]
 fn same_window_pull_replies_keep_their_read_order_when_selected(cx: &mut TestAppContext) {
-    for (first, second, first_last) in [(2, 3, 5), (3, 2, 3)] {
+    for (initial, older, newer, next_only, [first, second], first_last) in [
+        (4, 5, 3, false, [2, 3], Some(5)),
+        (4, 5, 3, false, [3, 2], Some(3)),
+        (3, 6, 6, true, [2, 3], Some(6)),
+        (3, 6, 6, true, [3, 2], None),
+    ] {
         let (fixture, page, cx) = normal(cx);
-        *fixture.transport.pull_range_last.lock().unwrap() = Some(4);
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(initial);
         fixture
             .transport
             .pull_range_overrides
             .lock()
             .unwrap()
-            .extend([(2, 5), (3, 3)]);
+            .extend([(2, (older, false)), (3, (newer, next_only))]);
         open_tab(&page, cx);
         settle(&page, cx, |page| {
             page.pulls.prefetch.get(2).is_some() && page.pulls.prefetch.get(3).is_some()
         });
         page.update(cx, |page, cx| {
-            assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 4);
+            let last = |page: &RepositoryPage| {
+                page.pulls_model().unwrap().last().map(PullPageCursor::page)
+            };
+            assert_eq!(last(page), Some(initial));
             page.go_to_pull_page(first, cx);
-            assert_eq!(
-                page.pulls_model().unwrap().last().unwrap().page(),
-                first_last
-            );
+            assert_eq!(last(page), first_last);
             page.go_to_pull_page(second, cx);
             assert_eq!(page.pulls_model().unwrap().history.current(), second);
-            assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 3);
-            assert!(page.pulls.prefetch.get(4).is_none());
-            page.go_to_pull_page(4, cx);
-            assert_eq!(page.pulls_model().unwrap().history.current(), second);
+            assert_eq!(last(page), Some(newer));
+            if !next_only {
+                assert!(page.pulls.prefetch.get(4).is_none());
+                page.go_to_pull_page(4, cx);
+                assert_eq!(page.pulls_model().unwrap().history.current(), second);
+            }
             assert!(!page.pulls.busy());
         });
+        frames(cx);
+        assert_eq!(cx.debug_bounds("pager-page-6").is_some(), next_only);
         assert_eq!(fixture.transport.count("&page=2"), 1);
         assert_eq!(fixture.transport.count("&page=3"), 1);
     }

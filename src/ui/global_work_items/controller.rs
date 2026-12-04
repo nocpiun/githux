@@ -159,7 +159,6 @@ impl Controller {
             return;
         }
         if let Some(last) = &first.last {
-            self.history.set_page_limit(Some(last.page() as usize));
             self.eligible_continuations
                 .extend(self.continuations.iter().filter_map(|(&page, next)| {
                     (page > 1 && self.history.contains(page) && next.page() <= last.page())
@@ -386,17 +385,13 @@ impl Controller {
                         self.partial.push(reason);
                     }
                 }
-                if let Some(cursor) = page.last.as_ref().or(page.next.as_ref())
-                    && !self.history.allows(cursor.page() as usize)
-                {
-                    self.history.set_page_limit(None);
-                }
                 if let Some(next) = &page.next {
                     self.continuations.insert(number, next.clone());
                     self.eligible_continuations.insert(number);
                 } else {
                     self.eligible_continuations.remove(&number);
                 }
+                let had_last = self.last.is_some();
                 if self
                     .partial
                     .iter()
@@ -405,12 +400,24 @@ impl Controller {
                     self.last = None;
                 } else if let Some(last) = page.last {
                     self.last = Some(last);
-                } else if page.next.is_none() {
+                } else if let Some(next) = &page.next {
+                    self.last = self.last.take().filter(|last| next.page() <= last.page());
+                } else {
                     self.last = self
                         .last
                         .take()
                         .filter(|_| has_rows)
                         .map(|last| last.for_page(page.page));
+                }
+                if had_last
+                    || self.last.is_some()
+                    || page
+                        .next
+                        .as_ref()
+                        .is_some_and(|next| !self.history.allows(next.page() as usize))
+                {
+                    self.history
+                        .set_page_limit(self.last.as_ref().map(|last| last.page() as usize));
                 }
                 self.next = page.next;
                 self.total_count = Some(page.total_count);

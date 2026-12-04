@@ -493,7 +493,7 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_range_last: Mutex<Option<u32>>,
     #[cfg(test)]
-    pub pull_range_overrides: Mutex<BTreeMap<u32, u32>>,
+    pub pull_range_overrides: Mutex<BTreeMap<u32, (u32, bool)>>,
     #[cfg(test)]
     pub pull_next_only: Mutex<bool>,
     #[cfg(test)]
@@ -1353,13 +1353,13 @@ impl FixtureTransport {
             && let Some(last) = *self.pull_range_last.lock().unwrap()
             && let Some(number) = page.and_then(|page| page.parse::<u32>().ok())
         {
-            let last = self
+            let (last, next_only) = self
                 .pull_range_overrides
                 .lock()
                 .unwrap()
                 .get(&number)
                 .copied()
-                .unwrap_or(last);
+                .unwrap_or_else(|| (last, *self.pull_next_only.lock().unwrap()));
             let body = if number <= last {
                 serde_json::json!([pulled(100 + number, "open", false, None)])
             } else {
@@ -1378,7 +1378,7 @@ impl FixtureTransport {
                     )
                 };
                 let next = link(number + 1, "next");
-                let links = if *self.pull_next_only.lock().unwrap() {
+                let links = if next_only {
                     next
                 } else {
                     format!("{next}, {}", link(last, "last"))

@@ -237,21 +237,24 @@ pub(crate) fn pager(
     );
     if !all_known_are_visible {
         controls = controls.child(
-            div().w(gpui::px(100.0)).child(
-                Select::new(
-                    "pager-known",
-                    eligible()
-                        .map(|(page, _)| Choice::new(page.to_string(), format!("Page {page}"))),
-                )
-                .selected(current.to_string())
-                .size(ControlSize::Sm)
-                .disabled(busy)
-                .on_change(move |value, window, cx| {
-                    if let Ok(page) = value.parse() {
-                        navigate(page, window, cx);
-                    }
-                }),
-            ),
+            div()
+                .debug_selector(|| "pager-known".into())
+                .w(gpui::px(100.0))
+                .child(
+                    Select::new(
+                        "pager-known",
+                        eligible()
+                            .map(|(page, _)| Choice::new(page.to_string(), format!("Page {page}"))),
+                    )
+                    .selected(current.to_string())
+                    .size(ControlSize::Sm)
+                    .disabled(busy)
+                    .on_change(move |value, window, cx| {
+                        if let Ok(page) = value.parse() {
+                            navigate(page, window, cx);
+                        }
+                    }),
+                ),
         );
     }
     let coverage = partial.then_some("Partial results");

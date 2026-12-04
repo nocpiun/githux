@@ -602,22 +602,30 @@ fn wait_for_neighbors(view: &Entity<WorkItemsView>, cx: &mut VisualTestContext, 
     }
 }
 
+fn mount_search<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &FixtureRuntime,
+    kind: WorkItemKind,
+) -> (Entity<WorkItemsView>, &'a mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            kind,
+            window,
+            cx,
+        )
+        .unwrap()
+    })
+}
+
 #[gpui::test]
 fn both_global_lists_warm_only_the_active_window_and_reuse_ready_pages(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
         let fixture = FixtureRuntime::new(Scene::Long);
-        cx.update(ely_core::init_for_tests);
-        let (view, window) = cx.add_window_view(|window, cx| {
-            WorkItemsView::new(
-                fixture.accounts.repo_service(),
-                fixture.executor.clone(),
-                kind,
-                window,
-                cx,
-            )
-            .unwrap()
-        });
+        let (view, window) = mount_search(cx, &fixture, kind);
         wait_for_neighbors(&view, window, 1);
         assert_eq!(search_pages(&fixture), [1, 2, 3, 4]);
         view.update(window, |view, cx| {
@@ -647,19 +655,8 @@ fn both_global_lists_warm_only_the_active_window_and_reuse_ready_pages(cx: &mut 
 fn an_unsolicited_global_failure_is_quiet_and_selection_retries_the_same_page(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
-    cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::AppendFailure);
-    let (view, window) = cx.add_window_view(|window, cx| {
-        WorkItemsView::new(
-            fixture.accounts.repo_service(),
-            fixture.executor.clone(),
-            WorkItemKind::Issue,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
     wait_for_neighbors(&view, window, 1);
     assert_eq!(search_pages(&fixture), [1, 2]);
     assert!(view.read_with(window, |view, _| view.controller.error.is_none()));
@@ -670,19 +667,8 @@ fn an_unsolicited_global_failure_is_quiet_and_selection_retries_the_same_page(
 
 #[gpui::test]
 fn a_fresh_search_range_retires_conflicting_ready_neighbors(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
-    let (view, window) = cx.add_window_view(|window, cx| {
-        WorkItemsView::new(
-            fixture.accounts.repo_service(),
-            fixture.executor.clone(),
-            WorkItemKind::Issue,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
     wait_for_neighbors(&view, window, 1);
     view.read_with(window, |view, _| {
         assert!(view.prefetch.get(2).is_some());
@@ -731,21 +717,10 @@ fn next_only_search_reuses_its_continuation_after_shrinking_and_regrowing(cx: &m
 }
 
 fn check_next_only_search_reread(cx: &mut TestAppContext, cases: &[(u32, Option<u32>)]) {
-    cx.executor().allow_parking();
-    cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
     fixture.transport.mark_page_no_store(1);
     fixture.transport.omit_last_link();
-    let (view, window) = cx.add_window_view(|window, cx| {
-        WorkItemsView::new(
-            fixture.accounts.repo_service(),
-            fixture.executor.clone(),
-            WorkItemKind::Issue,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
     wait_for_neighbors(&view, window, 1);
     view.update(window, |view, cx| view.go_to_page(2, cx));
     wait_for_neighbors(&view, window, 2);
@@ -820,21 +795,62 @@ fn check_next_only_search_reread(cx: &mut TestAppContext, cases: &[(u32, Option<
 }
 
 #[gpui::test]
+fn accepted_search_last_controls_numbered_buttons_and_the_retained_picker(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    window.update(|window, _| window.activate_window());
+    let click = |window: &mut VisualTestContext, selector: &'static str| {
+        let target = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(target.center(), Modifiers::none());
+    };
+    wait_for_neighbors(&view, window, 1);
+    click(window, "pager-page-5");
+    wait_for_neighbors(&view, window, 5);
+    assert!(window.debug_bounds("work-item-10121").is_some());
+
+    fixture.transport.set_total_count(90);
+    fixture.transport.set_page_total(2, 120);
+    click(window, "pager-page-1");
+    wait_for_work_list_page(&view, window, 1);
+    assert!(window.debug_bounds("pager-page-3").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    click(window, "pager-page-2");
+    wait_for_neighbors(&view, window, 2);
+    assert!(window.debug_bounds("pager-page-4").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    assert!(window.debug_bounds("pager-known").is_none());
+    fixture.transport.set_total_count(120);
+    click(window, "pager-page-4");
+    wait_for_work_list_page(&view, window, 4);
+    assert!(window.debug_bounds("work-item-10091").is_some());
+
+    fixture.transport.set_total_count(180);
+    click(window, "pager-page-1");
+    wait_for_neighbors(&view, window, 1);
+    assert!(window.debug_bounds("pager-page-6").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    let page_five_reads = || {
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&page| page == 5)
+            .count()
+    };
+    let before = page_five_reads();
+    click(window, "pager-known");
+    window.run_until_parked();
+    assert!(window.debug_bounds("option-list").is_some());
+    window.simulate_keystrokes("end enter");
+    wait_for_work_list_page(&view, window, 5);
+    assert!(window.debug_bounds("work-item-10121").is_some());
+    assert_eq!(page_five_reads(), before);
+}
+
+#[gpui::test]
 fn search_reloads_active_only_rows_after_page_and_tab_navigation(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
     fixture.transport.mark_page_no_store(2);
-    let (view, window) = cx.add_window_view(|window, cx| {
-        WorkItemsView::new(
-            fixture.accounts.repo_service(),
-            fixture.executor.clone(),
-            WorkItemKind::Issue,
-            window,
-            cx,
-        )
-        .unwrap()
-    });
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
     wait_for_neighbors(&view, window, 1);
     assert_eq!(search_pages(&fixture), [1, 2]);
     view.update(window, |view, cx| {
@@ -874,20 +890,9 @@ fn search_reloads_active_only_rows_after_page_and_tab_navigation(cx: &mut TestAp
 
 #[gpui::test]
 fn a_current_sso_observation_discards_unseen_warmed_search_pages(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    cx.update(ely_core::init_for_tests);
     for promoted in [false, true] {
         let fixture = FixtureRuntime::new(Scene::Mixed);
-        let (view, window) = cx.add_window_view(|window, cx| {
-            WorkItemsView::new(
-                fixture.accounts.repo_service(),
-                fixture.executor.clone(),
-                WorkItemKind::Issue,
-                window,
-                cx,
-            )
-            .unwrap()
-        });
+        let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
         wait_for_neighbors(&view, window, 1);
         let release = fixture.transport.hold_next_page(5);
         fixture.transport.set_scene(Scene::Partial);

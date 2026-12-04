@@ -50,6 +50,8 @@ struct FixtureState {
     #[cfg(test)]
     total_count: Option<u32>,
     #[cfg(test)]
+    page_total: Option<(u32, u32)>,
+    #[cfg(test)]
     held_page: Option<(u32, tokio::sync::oneshot::Receiver<()>)>,
 }
 /// Deterministic RFC3339 timestamps for the preview and tests: minutes, an
@@ -94,6 +96,8 @@ impl FixtureTransport {
                 #[cfg(test)]
                 total_count: None,
                 #[cfg(test)]
+                page_total: None,
+                #[cfg(test)]
                 held_page: None,
             }),
         }
@@ -117,6 +121,10 @@ impl FixtureTransport {
     #[cfg(test)]
     pub fn set_total_count(&self, total: u32) {
         self.state.lock().unwrap().total_count = Some(total);
+    }
+    #[cfg(test)]
+    pub fn set_page_total(&self, page: u32, total: u32) {
+        self.state.lock().unwrap().page_total = Some((page, total));
     }
     #[cfg(test)]
     pub fn hold_next_page(&self, page: u32) -> tokio::sync::oneshot::Sender<()> {
@@ -179,7 +187,12 @@ impl FixtureTransport {
             _ => 123,
         };
         #[cfg(test)]
-        let total = state.total_count.unwrap_or(total);
+        let total = state
+            .page_total
+            .filter(|&(target, _)| page == target)
+            .map(|(_, total)| total)
+            .or(state.total_count)
+            .unwrap_or(total);
         let start = (page - 1) * per_page;
         let count = if scene == Scene::Partial {
             0

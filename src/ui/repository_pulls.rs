@@ -372,10 +372,10 @@ impl Drop for PullListModel {
     }
 }
 
-/// Latest global range evidence. A newer reply can leave the end unknown.
+/// Latest definitive bound or withdrawal. A Next link can disprove the end on its own.
 #[derive(Default)]
 struct PullRange {
-    order: u64,
+    bound_order: u64,
     end: Option<u32>,
     last: Option<PullPageCursor>,
 }
@@ -510,7 +510,7 @@ impl PullListModel {
             if page >= end {
                 return None;
             }
-            if continuation.is_none_or(|link| link.order < self.range.order)
+            if continuation.is_none_or(|link| link.order < self.range.bound_order)
                 && let Some(last) = self.last()
             {
                 return Some(last.for_page(page as u32 + 1));
@@ -934,8 +934,7 @@ impl PullListModel {
             .end
             .zip(page.next.as_ref())
             .is_some_and(|(end, next)| next.page() > end);
-        let revises_range =
-            end.is_some() || !complete_range || page.next.is_none() || extends_past_end;
+        let revises_bound = end.is_some() || !complete_range || page.next.is_none();
         // A newer page-specific link can disprove an older global end, even when it
         // provides no Last of its own.
         let contradicted = end.is_some_and(|end| {
@@ -943,13 +942,22 @@ impl PullListModel {
                 link.order > order && link.next.as_ref().is_some_and(|next| next.page() > end)
             })
         });
-        if order >= self.range.order && revises_range && !contradicted {
-            let last = end.and_then(|end| {
-                page.last
-                    .clone()
-                    .or_else(|| self.last().map(|last| last.for_page(end)))
-            });
-            self.range = PullRange { order, end, last };
+        if order >= self.range.bound_order && !contradicted {
+            if revises_bound {
+                let last = end.and_then(|end| {
+                    page.last
+                        .clone()
+                        .or_else(|| self.last().map(|last| last.for_page(end)))
+                });
+                self.range = PullRange {
+                    bound_order: order,
+                    end,
+                    last,
+                };
+            } else if extends_past_end {
+                self.range.end = None;
+                self.range.last = None;
+            }
             self.history.set_page_limit(self.verified_end());
         }
         let number = page.page as usize;

@@ -19,3 +19,5 @@ Files changed 的邻页适配、测试和文档已移交为独立任务，完整
 Search 首屏重读继续沿用仍可达的已访问页 Next。仓库 Pull requests 复用预取行时，使用前台已确认的 Last 和页码范围。失败的首屏刷新在重入标签时继续保留相应 Retry。[后续审查](https://github.com/nocpiun/githux/pull/195#issuecomment-7415492813)
 
 Search 首屏重读按完整总数、每页条数和已验证链接重算可达范围。缩小时隐藏越界页及续链，保留访问过的行和滚动位置，增长后可复用续链。仓库 Pull requests 在实际读取发出时记录顺序，提升在途请求或复用暂存回复沿用原顺序。新 Last 与可信末页约束页码。若 Next 超出旧 Last，则撤销旧范围；若旧末页返回空页，则保留其他页各自已验证的 Next。[分页复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7416994471) · [堆叠 PR 复核](https://github.com/nocpiun/githux/pull/208#issuecomment-7417158586)
+
+Pull requests 的 Next 只能撤销与其矛盾的旧末页，兼容的 Last 仍按原读取顺序采纳。Search 用接受的 Last 同时更新页码和已访问页选择器的范围，保留越界页的行供范围恢复后复用。[后续复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7417964917)
