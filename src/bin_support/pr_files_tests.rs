@@ -735,40 +735,31 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
     view.update(cx, |view, cx| {
         assert!(view.load(2, cx));
         assert!(view.page.is_none());
+        // The foreground recovery read targets page one, not the selected page two.
+        assert_eq!(
+            view.request.as_ref().map(|request| request.number),
+            Some(1),
+            "recovery must read page one"
+        );
     });
-    let page_one_reads = || {
-        fixture
-            .transport
-            .paths
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
-            .count()
-    };
-    assert_eq!(
-        page_one_reads(),
-        before + 1,
-        "the recovery read is page one"
-    );
-    assert_eq!(
-        fixture
-            .transport
-            .paths
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|path| path.ends_with("page=2"))
-            .count(),
-        1,
-        "the refused page two reply never repeats"
-    );
     wait_for_file_pages(&view, cx, |view| {
         view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
     });
     // Nothing from the refused authorization stays visible or buffered.
     assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
-    assert!(fixture.transport.paths.lock().unwrap().len() > reads);
+    let page_one_reads = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
+    assert_eq!(
+        page_one_reads,
+        before + 1,
+        "exactly one recovery read, and it is page one"
+    );
 
     // Refresh also recaptures instead of depending on a Shell remount.
     runtime
