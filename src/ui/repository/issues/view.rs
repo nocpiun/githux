@@ -26,6 +26,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.withdraw_rejected_online_issues(cx);
         let filter = self.issues.filter;
         let busy = self.issues.busy();
         let filters = [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed];

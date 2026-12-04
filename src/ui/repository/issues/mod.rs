@@ -11,6 +11,7 @@ use std::{
 use gpui::{Context, FocusHandle, UniformListScrollHandle, Window};
 
 use super::{PageAction, RepositoryPage, RepositoryTab};
+use crate::data::RepositoryReadContext;
 use crate::data::page_cache::{
     CachedPageReadSession, CollectionGeneration, PageCacheError, new_collection_generation,
 };
@@ -68,6 +69,7 @@ struct PrefetchedIssuePage {
 
 pub(super) struct Issues {
     repository: Option<RepositoryIdentity>,
+    online_context: Option<RepositoryReadContext>,
     filter: IssueFilter,
     rows: Vec<IssueRow>,
     seen: HashSet<u64>,
@@ -103,6 +105,7 @@ impl Issues {
         let motion = scroll::Motion::new(list_scroll.0.borrow().base_handle.clone());
         Self {
             repository: None,
+            online_context: None,
             filter: IssueFilter::Open,
             rows: Vec::new(),
             seen: HashSet::new(),
@@ -583,6 +586,9 @@ impl RepositoryPage {
             let (store, scope) = binding.into_parts();
             CachedPageReadSession::new(session.clone(), store, scope).ok()
         });
+        if first && self.cache_binding.is_none() && self.issues.online_context.is_none() {
+            self.issues.online_context = Some(session.context().clone());
+        }
         let (token, cancel) = CancellationToken::new();
         let collection = if first {
             new_collection_generation()
@@ -703,6 +709,7 @@ impl RepositoryPage {
             || self.tab != RepositoryTab::Issues
             || !self.cache_allowed()
             || !self.issues.current()
+            || !self.online_issue_access_current()
             || self.issues.busy()
             || self.issues.warming.is_some()
             || self.issues.historical
@@ -783,7 +790,27 @@ impl RepositoryPage {
         self.prefetch_issue_next();
     }
 
+    fn online_issue_access_current(&self) -> bool {
+        self.issues.online_context.as_ref().is_none_or(|context| {
+            self.services
+                .accounts
+                .repo_service()
+                .can_publish_repository_list(context)
+        })
+    }
+
+    fn withdraw_rejected_online_issues(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.online_issue_access_current() {
+            return false;
+        }
+        self.deny_issue_access(&PageCacheError::Context(GitHubError::Unauthorized), cx);
+        true
+    }
+
     pub(super) fn settle_issue_denial(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.withdraw_rejected_online_issues(cx) {
+            return true;
+        }
         if !self.issues.current() {
             return false;
         }
@@ -825,6 +852,9 @@ impl RepositoryPage {
     }
 
     pub(super) fn drain_issues(&mut self, cx: &mut Context<Self>) {
+        if self.withdraw_rejected_online_issues(cx) {
+            return;
+        }
         self.sync_issues(cx);
         let Some(mut request) = self.issues.request.take() else {
             self.drain_issue_prefetch(cx);
@@ -1052,7 +1082,7 @@ async fn read_online(
             .await;
     }
     session
-        .repository_issues_with_reuse(repository, filter, cursor, token)
+        .repository_issues_online_only(repository, filter, cursor, token)
         .await
         .map(|result| result.value)
         .map_err(PageCacheError::Read)

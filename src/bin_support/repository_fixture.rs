@@ -450,6 +450,9 @@ enum ArmedFailure {
     IssuePage,
 }
 
+#[cfg(test)]
+type IssueRefusalGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 /// A deterministic, request-addressed repository.
 ///
 /// `execute` answers by identity: the same request returns the same response as
@@ -477,6 +480,8 @@ pub struct FixtureTransport {
     pub issue_page_one_status: Mutex<Option<u16>>,
     #[cfg(test)]
     pub issue_page_two_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub issue_refusal_gate: Mutex<Option<IssueRefusalGate>>,
     #[cfg(test)]
     pub issue_retry_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
@@ -507,6 +512,8 @@ impl FixtureTransport {
             issue_page_one_status: Mutex::new(None),
             #[cfg(test)]
             issue_page_two_status: Mutex::new(None),
+            #[cfg(test)]
+            issue_refusal_gate: Mutex::new(None),
             #[cfg(test)]
             issue_retry_reply: Mutex::new(None),
             #[cfg(test)]
@@ -1897,6 +1904,17 @@ impl Transport for FixtureTransport {
                 }
             }
             let response = self.answer(&request)?;
+            #[cfg(test)]
+            if response.status == 401 {
+                let gate = self.issue_refusal_gate.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    entered.send(()).unwrap();
+                    // Hold this poll so cancellation cannot preempt delivery of the reply.
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+            }
             #[cfg(test)]
             if self.scene() == Scene::IssuePageFailure && response.status == 503 {
                 let hold = self.issue_retry_reply.lock().unwrap().take();

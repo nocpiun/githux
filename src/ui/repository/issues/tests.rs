@@ -144,6 +144,73 @@ fn repository_issue_denials_settle_before_numbered_and_section_navigation(cx: &m
 }
 
 #[gpui::test]
+fn cancelled_issue_prefetch_with_wire_401_withdraws_online_only_rows(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssues);
+    let (entered, reading) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *fixture.transport.issue_page_two_status.lock().unwrap() = Some(401);
+    *fixture.transport.issue_refusal_gate.lock().unwrap() = Some((entered, held));
+    page.update(cx, |page, cx| {
+        assert!(page.cache_binding.is_none());
+        page.select_tab(RepositoryTab::Issues, cx);
+    });
+    settle(&page, cx, |page| {
+        page.issues.loaded && page.issues.warming.is_some()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-284").is_some());
+    reading
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let result = page.update(cx, |page, cx| {
+        // Observe the worker's result without leaving the view a receiver to drain.
+        let (_, disconnected) = mpsc::channel();
+        let result = std::mem::replace(
+            &mut page.issues.warming.as_mut().unwrap().network,
+            disconnected,
+        );
+        page.select_tab(RepositoryTab::Code, cx);
+        assert!(page.issues.warming.is_none());
+        result
+    });
+    release.send(()).unwrap();
+    assert!(matches!(
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        Err(PageCacheError::Read(RepositoryError::GitHub(
+            GitHubError::Cancelled
+        )))
+    ));
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    page.update_in(cx, |page, window, cx| {
+        let opened = opened.clone();
+        page.on_action(Rc::new(move |action, _, _| {
+            opened.borrow_mut().push(action)
+        }));
+        page.select_tab(RepositoryTab::Issues, cx);
+        page.open_issue(IssueFilter::Open, 284, window, cx);
+    });
+    assert!(
+        opened.borrow().is_empty(),
+        "a retained Issue could still be opened"
+    );
+    frames(cx);
+    assert!(cx.debug_bounds("repository-issue-title-284").is_none());
+    page.read_with(cx, |page, _| {
+        assert!(page.issues.rows.is_empty() && page.issues.failure.is_some());
+        assert!(page.details().is_some());
+    });
+    assert_eq!(issue_reads(&fixture), [1, 2]);
+    *fixture.transport.issue_page_two_status.lock().unwrap() = None;
+    click(cx, "repository-issues-retry");
+    settle(&page, cx, |page| {
+        page.issues.loaded && page.issues.warming.is_none()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-284").is_some());
+}
+
+#[gpui::test]
 fn repository_issue_no_store_keeps_the_cursor_but_reloads_the_rows(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
     fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssues);

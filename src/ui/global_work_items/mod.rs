@@ -641,10 +641,9 @@ impl WorkItemsView {
                     .filter(|warm| warm.page() == page)
                     .and_then(|warm| warm.cursor.clone())
             })
+            && let Some(request) = self.controller.begin_cursor(cursor)
         {
-            if let Some(request) = self.controller.begin_cursor(cursor) {
-                self.dispatch(request, cx);
-            }
+            self.dispatch(request, cx);
         }
     }
     fn navigate(&self, navigation: RepositoryNavigation, window: &mut Window, cx: &mut App) {
