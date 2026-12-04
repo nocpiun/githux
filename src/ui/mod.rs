@@ -527,6 +527,7 @@ impl Shell {
             scroll::cancel_region(&mut self.repo_bars, &self.repo_smooth);
             self.repo_scroll
                 .set_offset(gpui::Point::new(gpui::Pixels::ZERO, gpui::Pixels::ZERO));
+            self.refresh_palette_repository_rows();
         }
         self.account_state = snapshot;
         self.pages_dirty = true;
@@ -908,6 +909,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// Replaces the open palette's copied repository rows after the sidebar's authorized list
+    /// changed.
+    ///
+    /// `palette::Session` copies the rows when it opens, so every place that publishes a new list
+    /// has to refresh them; otherwise a credential rejection would clear the sidebar while an
+    /// already-open palette kept drawing the revoked private names.
+    fn refresh_palette_repository_rows(&mut self) {
+        if let Some(session) = self.palette.as_mut() {
+            session.sync_repositories(&self.repositories);
+        }
+    }
+
     fn reset_sidebar_motion_for_repository_order(&self, rows: &[RepoSummary]) {
         if self
             .repositories
@@ -932,6 +945,7 @@ impl Shell {
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
         self.revealed_row = None;
+        self.refresh_palette_repository_rows();
         cx.notify();
     }
 
@@ -1959,12 +1973,7 @@ impl Shell {
             .as_ref()
             .and_then(|weak| weak.upgrade())
             .and_then(|accounts| accounts.read(cx).services());
-        let mut session = palette::Session::new(
-            window,
-            cx,
-            palette::commands(&self.repositories, &open),
-            services,
-        );
+        let mut session = palette::Session::new(window, cx, &self.repositories, &open, services);
         let input = session.input.clone();
         session.changed = Some(cx.subscribe(&input, |shell, _, event: &InputEvent, cx| {
             if *event == InputEvent::Changed

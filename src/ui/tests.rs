@@ -656,6 +656,64 @@ fn the_palette_does_not_offer_another_accounts_open_tabs(cx: &mut TestAppContext
     assert_eq!(view.read_with(cx, |shell, _| shell.tab_count()), 1);
 }
 
+/// A credential rejection retires the sidebar's repository rows. The palette copied those rows
+/// when it opened, so the names must leave the open palette too, and Enter on the position that
+/// held one must not open the repository.
+#[gpui::test]
+fn a_revoked_repository_list_retires_the_open_palettes_copied_rows(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    let revoked = view.read_with(cx, |shell, _| shell.repositories()[0].clone());
+    click("search-entry", cx);
+    cx.simulate_input(revoked.full_name.as_str());
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test(revoked.full_name.as_str(), cx)),
+        "the repository is a palette result while it is in the sidebar list"
+    );
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.palette_cursor()),
+        0,
+        "the only result is the highlighted one Enter would run"
+    );
+
+    // The controller publishes this exact projection when a credential rejection retires the rows
+    // (`Accounts::clear_revoked_repositories`): the account stays, the repository rows do not.
+    view.update(cx, |shell, cx| shell.set_repositories(Vec::new(), cx));
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test(revoked.full_name.as_str(), cx)),
+        "a revoked repository name must not stay in the already-open palette"
+    );
+
+    // Enter at that position no longer opens the repository.
+    assert!(
+        view.read_with(cx, |shell, _| shell.palette_open()),
+        "the palette is refreshed, not retired, by a repository-list change"
+    );
+    press("enter", cx);
+    assert_ne!(route(&view, cx), Route::repository(&revoked));
+
+    // Page rows are unrelated to the repository list and keep working after the refresh.
+    press("escape", cx);
+    click("search-entry", cx);
+    cx.simulate_input("settings");
+    cx.run_until_parked();
+    press("enter", cx);
+    assert_eq!(route(&view, cx), Route::Settings);
+
+    // Activation is resolved against the live list, so even a forced `repo:` value cannot reopen
+    // a repository the sidebar no longer offers.
+    let tabs = view.read_with(cx, |shell, _| shell.tab_count());
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.run_command(&format!("repo:{}", revoked.full_name), window, cx);
+    });
+    cx.run_until_parked();
+    assert_ne!(route(&view, cx), Route::repository(&revoked));
+    assert_eq!(view.read_with(cx, |shell, _| shell.tab_count()), tabs);
+}
+
 #[gpui::test]
 fn the_palette_footer_has_no_stray_separator_before_its_hints(cx: &mut TestAppContext) {
     let (_, cx) = shell(cx);

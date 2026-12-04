@@ -397,6 +397,9 @@ pub(super) struct Session {
     pub bars: scroll::Bars,
     pub cursor: usize,
     pub commands: Vec<Command>,
+    /// The open tabs the local rows were built from, so the repository rows can be rebuilt when the
+    /// authorized list changes under an open palette.
+    open: Vec<OpenTab>,
     pub search: search::Search,
     /// The query the highlight was last reset for.
     pub last_query: String,
@@ -410,7 +413,8 @@ impl Session {
     pub(super) fn new(
         window: &mut Window,
         cx: &mut App,
-        commands: Vec<Command>,
+        repositories: &[RepoSummary],
+        open: &[OpenTab],
         services: Option<AccountServices>,
     ) -> Self {
         let input =
@@ -428,12 +432,24 @@ impl Session {
             smooth,
             bars: scroll::Bars::new(),
             cursor: 0,
-            commands,
+            commands: commands(repositories, open),
+            open: open.to_vec(),
             search: search::Search::new(services),
             last_query: String::new(),
             changed: None,
             keys: None,
         }
+    }
+
+    /// Rebuilds the copied local rows against the authorized repository list after it changed.
+    ///
+    /// The palette copies its rows when it opens. A credential rejection retires the sidebar rows,
+    /// so without this the open palette would keep drawing private repository names it can no
+    /// longer open. Page and open-tab rows are rebuilt unchanged; the highlight is clamped because
+    /// rows may have disappeared under it.
+    pub(super) fn sync_repositories(&mut self, repositories: &[RepoSummary]) {
+        self.commands = commands(repositories, &self.open);
+        self.cursor = self.cursor.min(self.commands.len().saturating_sub(1));
     }
 
     pub(super) fn query(&self, cx: &App) -> String {
