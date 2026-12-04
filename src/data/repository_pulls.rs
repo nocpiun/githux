@@ -11,6 +11,7 @@
 mod tests;
 
 use super::{RepoService, RepositoryReadContext, RepositorySession};
+use crate::domain::error::GitHubError;
 use crate::domain::repository::{RepositoryError, RepositoryIdentity};
 use crate::domain::repository_pulls::{PullFilter, PullListPage, PullListQuery, PullPageCursor};
 use crate::github::{
@@ -120,6 +121,9 @@ impl PullListSession {
         let result = self
             .repository
             .read(cancel, async move |pat, cancel| {
+                if !self.can_publish_online() {
+                    return Err(GitHubError::Unauthorized.into());
+                }
                 repository_pulls::fetch_page(
                     &client,
                     &pat,

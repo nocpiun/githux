@@ -838,7 +838,12 @@ impl RepositoryPage {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         self.check_authorization(cx);
-        if !self.active || self.settle_pull_denial(cx) || self.tab != RepositoryTab::PullRequests {
+        if !self.active
+            || self.history.open
+            || self.numbered_prefetch_suspended
+            || self.tab != RepositoryTab::PullRequests
+            || self.settle_pull_denial(cx)
+        {
             return None;
         }
         let model = self.pulls_model()?;

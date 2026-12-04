@@ -298,6 +298,33 @@ fn a_pull_success_delivered_after_comment_refusal_cannot_publish_or_start_anothe
     }
 }
 
+fn click_previous_pull_frame(
+    position: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    // Dispatch both events without parking the executor or rendering another frame.
+    window.dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            position,
+            modifiers: Modifiers::none(),
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
 #[gpui::test]
 fn a_painted_pull_author_link_rechecks_access_before_activating(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
@@ -332,31 +359,59 @@ fn a_painted_pull_author_link_rechecks_access_before_activating(cx: &mut TestApp
         assert!(!model.online_access_current());
         assert!(model.rows().iter().any(|row| row.number == 12));
     });
-    // Send both events through the previous frame before the executor can render again.
-    cx.update(|window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                position,
-                modifiers: Modifiers::none(),
-                button: gpui::MouseButton::Left,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        window.dispatch_event(
-            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                position,
-                modifiers: Modifiers::none(),
-                button: gpui::MouseButton::Left,
-                click_count: 1,
-            }),
-            cx,
-        );
-    });
+    cx.update(|window, cx| click_previous_pull_frame(position, window, cx));
     assert!(actions.borrow().is_empty());
     assert_eq!(row_count(&page, cx), 0);
     assert!(page.read_with(cx, |page, _| page.pulls_failed().unwrap().0));
+}
+
+#[gpui::test]
+fn previous_frame_pull_links_ignore_history_and_workspace_suspension(cx: &mut TestAppContext) {
+    for open_history in [true, false] {
+        let (_fixture, page, cx) = normal(cx);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        page.update(cx, |page, _| {
+            let actions = actions.clone();
+            page.on_action(Rc::new(move |action, _, _| {
+                actions.borrow_mut().push(action)
+            }));
+        });
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_none()
+        });
+        let author = cx
+            .debug_bounds("repository-pull-12-author")
+            .unwrap()
+            .center();
+        let title = cx
+            .debug_bounds("repository-pull-title-12")
+            .unwrap()
+            .center();
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                if open_history {
+                    page.open_commit_history(cx);
+                    assert!(page.history.open);
+                } else {
+                    page.suspend(cx);
+                    assert!(page.numbered_prefetch_suspended);
+                }
+                assert!(page.active);
+                assert_eq!(page.tab, RepositoryTab::PullRequests);
+                let model = page.pulls_model().unwrap();
+                assert!(model.verify() && model.online_access_current());
+                assert!(
+                    model.rows()[model.history.range()]
+                        .iter()
+                        .any(|row| row.number == 12)
+                );
+            });
+            click_previous_pull_frame(author, window, cx);
+            click_previous_pull_frame(title, window, cx);
+        });
+        assert!(actions.borrow().is_empty(), "open history: {open_history}");
+    }
 }
 
 #[gpui::test]
