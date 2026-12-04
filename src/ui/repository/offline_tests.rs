@@ -2610,6 +2610,40 @@ fn a_code_retry_under_a_failed_summary_verifies_the_repository_first(cx: &mut Te
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
+/// The same Code Retry without a saved branch intent leaves selection to the refreshed branch
+/// list, so a repository that gained its first usable branch still leaves the loading panel.
+#[gpui::test]
+fn a_code_retry_without_a_saved_intent_uses_the_refreshed_branch_list(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, _| page.intent.branch = None);
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| page.retry(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the refreshed branch list supplied the branch"
+    );
+}
+
 /// A second failed summary during that Code Retry keeps every branch and ref read offline: the
 /// deferred mode comes from this summary's own verification result, not an earlier session read.
 #[gpui::test]
@@ -2620,33 +2654,76 @@ fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext)
     settle(&page, cx, |page| {
         page.reader_status() == &ReaderStatus::Showing
     });
+    // Every dependent read a snapshot-only summary must not fetch online: ref, expanded
+    // directories, file/README content and the branch picker.
     let live_reads = |fixture: &CachedFixture| {
         fixture
             .transport
             .recorded()
             .iter()
-            .filter(|url| url.contains("/commits/") || url.contains("/branches?"))
+            .filter(|url| {
+                url.contains("/commits/")
+                    || url.contains("/branches?")
+                    || url.contains("/git/trees")
+                    || url.contains("/contents/")
+                    || url.contains("/readme")
+            })
             .count()
     };
 
+    // One directory expansion is already open before the refresh, so the retained snapshot owns
+    // both a loaded expansion and the missing README discovery.
+    page.update(cx, |page, cx| page.toggle_directory("src", cx));
+    settle(&page, cx, |page| page.tree("src").is_some());
+
     fixture.transport.fail_repository_details(503);
-    page.update(cx, |page, cx| page.refresh_repository(cx));
+    // Drive the visible refresh control, not the internal method.
+    let refresh = cx.debug_bounds("repository-refresh-all").unwrap();
+    cx.simulate_click(refresh.center(), Modifiers::none());
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_some()
     });
+
+    // Baseline after the first settled failure, before the Retry can add anything of its own.
     let before = live_reads(&fixture);
-    // The retry itself falls back to the saved summary again.
-    page.update(cx, |page, cx| page.retry(cx));
+
+    // The Retry itself falls back to the saved summary again. The injected 503 answers before the
+    // recording transport, so count the held parent request to prove this click really ran.
+    let retry = cx.debug_bounds("repository-refresh").unwrap();
+    fixture.transport.hold_repository_details(true);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |_| {
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+    });
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "the visible Retry issued exactly one parent read"
+    );
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_some()
     });
+
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
     frames(cx);
     assert_eq!(
         live_reads(&fixture),
         before,
-        "an unverified summary never resolves the branch online"
+        "an unverified summary never continues online"
     );
-    // The retained Code pane stays readable with its own settled failure.
     assert!(cx.debug_bounds("repository-tree-viewport").is_some());
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }

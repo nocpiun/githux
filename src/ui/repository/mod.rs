@@ -543,6 +543,10 @@ pub struct RepositoryPage {
     /// A Code Retry is revalidating the summary. Its settled result must resolve the branch even
     /// when no explicit `pending_branch` was claimed, so the Code pane leaves its loader.
     code_retry_pending: bool,
+    /// Set while a deferred summary read (a first-visit resume or a Code Retry) only fell back to
+    /// its authorized snapshot. Every dependent read then stays on snapshots until a later summary
+    /// is genuinely verified online. A plain refresh is unaffected: only its own result decides.
+    repository_reads_snapshot_only: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -671,6 +675,7 @@ impl RepositoryPage {
             pending_branch: None,
             branch_owned_by_summary: false,
             code_retry_pending: false,
+            repository_reads_snapshot_only: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -822,6 +827,7 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.repository_reads_snapshot_only = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.cursor = None;
@@ -942,6 +948,7 @@ impl RepositoryPage {
         self.error = None;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.repository_reads_snapshot_only = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.authorization_lost = false;
@@ -964,12 +971,10 @@ impl RepositoryPage {
             // through its one owner and let its continuation resolve the retained branch intent,
             // so a reused owner/name cannot attach the replacement's commit to the old identity.
             // `retry_repository_summary` already refuses a second activation while the read runs.
-            let intent = self.intent.branch.clone().or_else(|| {
-                self.details
-                    .as_ref()
-                    .and_then(|details| details.default_branch.as_ref())
-                    .map(|reference| reference.as_str().to_string())
-            });
+            // Only a saved intent is queued here. Without one the branch list is the authority,
+            // so `apply_branches` chooses from the refreshed summary instead of guessing the old
+            // default (which may no longer exist).
+            let intent = self.intent.branch.clone();
             self.retry_repository_summary(cx);
             if self.repository_summary_pending {
                 self.code_retry_pending = true;
@@ -1282,6 +1287,7 @@ impl RepositoryPage {
 
     /// Retries one failed directory only.
     pub fn retry_directory(&mut self, path: &str, cx: &mut Context<Self>) {
+        let mode = self.current_read_mode();
         let Some(branch) = self.branch.as_mut() else {
             return;
         };
@@ -1301,16 +1307,14 @@ impl RepositoryPage {
                 return;
             }
         };
-        branch
-            .tree
-            .begin_load(path, RepositoryCacheMode::OnlinePreferred);
+        branch.tree.begin_load(path, mode);
         self.invalidate_rows();
         self.spawn_job(Job::Directory {
             branch: branch_name,
             commit,
             path: path.to_string(),
             handle,
-            mode: RepositoryCacheMode::OnlinePreferred,
+            mode,
         });
         cx.notify();
     }
@@ -1874,6 +1878,12 @@ impl RepositoryPage {
     }
 
     pub(super) fn current_read_mode(&self) -> RepositoryCacheMode {
+        if self.repository_reads_snapshot_only {
+            // The summary only had its authorized snapshot, so later dependent reads (missing
+            // root/README, expanded directories, content, revision) stay on those snapshots until a
+            // later summary is genuinely verified online.
+            return RepositoryCacheMode::OfflineOnly;
+        }
         if self.online_verified {
             // The commit on screen was verified online, so a read the user starts now prefers the
             // network rather than repeating the cache-only pass.
@@ -2134,6 +2144,7 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.repository_reads_snapshot_only = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.cursor = None;
@@ -2364,6 +2375,7 @@ impl RepositoryPage {
                     self.reset_authorization();
                     self.invalidate_rows();
                 }
+                let had_summary_failure = self.repository_summary_error.is_some();
                 self.details = Some(details);
                 let revalidation_failed =
                     provenance.as_ref().is_some_and(|p| p.revalidation_failed);
@@ -2393,13 +2405,24 @@ impl RepositoryPage {
                 // under an identity this summary actually verified online; otherwise it replays
                 // authorized snapshots. `current_read_mode()` cannot answer that: it also trusts
                 // a revision verified earlier in the session.
-                let deferred = resume_releases || pending_branch.is_some();
+                // Only a deferred summary (first-visit resume / Code Retry) leaves that flag
+                // behind: a plain refresh keeps its long-standing behaviour, while a verified
+                // deferred read restores online dependent reads.
+                let deferred = resume_releases || pending_branch.is_some() || code_retry;
+                // A retry of an already failed summary (`repository-refresh` calls the plain
+                // refresh, not `retry`) may only fall back to the saved snapshot again: that is a
+                // confirmation of the same unverified state, so dependent reads stay on snapshots.
+                if deferred || (had_summary_failure && revalidation_failed) {
+                    self.repository_reads_snapshot_only = !network_verified;
+                } else if network_verified {
+                    self.repository_reads_snapshot_only = false;
+                }
+                // This pass's own result decides its dependent jobs; the persistent flag below
+                // governs reads started later.
                 let mode = if network_verified {
                     RepositoryCacheMode::OnlinePreferred
-                } else if deferred {
-                    RepositoryCacheMode::OfflineOnly
                 } else {
-                    self.current_read_mode()
+                    RepositoryCacheMode::OfflineOnly
                 };
                 self.spawn_job(Job::Branches {
                     identity: identity.clone(),
@@ -2415,17 +2438,9 @@ impl RepositoryPage {
                     // fresh Overview and, when Releases is active, its first list again.
                     self.start_overview(identity.clone(), false, window, cx);
                 }
-                let retained_branch = self.intent.branch.clone().or_else(|| {
-                    self.details
-                        .as_ref()
-                        .and_then(|details| details.default_branch.as_ref())
-                        .map(|reference| reference.as_str().to_string())
-                });
-                let branch = pending_branch.or_else(|| {
-                    // A Code Retry without an explicit intent still owns the retained default
-                    // branch; resolving it here is what ends the pane's loading state.
-                    code_retry.then_some(retained_branch).flatten()
-                });
+                // A Code Retry without a saved intent leaves selection to the branch list, so
+                // nothing is queued and the normal picker path runs (its mode is already settled).
+                let branch = pending_branch;
                 if let Some(branch) = branch {
                     // One continuation, with the identity and mode this summary actually settled.
                     self.branch_owned_by_summary = true;
@@ -2443,6 +2458,11 @@ impl RepositoryPage {
             Err(error) => {
                 // An `OfflineOnly` revision still resolves the ref online when no cache adapter
                 // exists, so replay only when this page really has one and the failure allows it.
+                // A deferred summary that could not re-confirm the repository keeps its dependent
+                // reads on the authorized snapshots until a later summary verifies online.
+                if resume_releases || pending_branch.is_some() || code_retry {
+                    self.repository_reads_snapshot_only = true;
+                }
                 let replayable = self.cached_session.is_some() && !error.denied;
                 if let Some(branch) = pending_branch
                     && replayable
@@ -2495,13 +2515,17 @@ impl RepositoryPage {
         // A summary or branch list this pass read from the network proves the network is reachable,
         // so a still-cached revision is revalidated instead of staying offline-only. The branch list
         // may itself have fallen back to a cached picker while the summary was verified online.
-        let network_verified = provenance
-            .as_ref()
-            .is_none_or(|value| value.origin == RepositoryCacheOrigin::Network)
-            || self
-                .details_provenance
+        // `provenance == None` means this branch read failed, not that it reached the network, and
+        // the summary that owns the identity may itself have only replayed its snapshot. In that
+        // case this reply must not turn into a live revision request either.
+        let network_verified = !self.repository_reads_snapshot_only
+            && (provenance
                 .as_ref()
-                .is_some_and(|value| value.origin == RepositoryCacheOrigin::Network);
+                .is_none_or(|value| value.origin == RepositoryCacheOrigin::Network)
+                || self
+                    .details_provenance
+                    .as_ref()
+                    .is_some_and(|value| value.origin == RepositoryCacheOrigin::Network));
         if outcome.is_some() {
             self.branches_provenance = provenance;
             self.branches = outcome.clone();
@@ -2551,6 +2575,9 @@ impl RepositoryPage {
                         // identities, so the reader's callbacks stay valid) while it revalidates.
                         Some(displayed) if chosen == displayed => {
                             self.intent.branch = Some(displayed);
+                            // This reply is itself the verified online confirmation that the
+                            // displayed commit must now be re-resolved; do not re-derive the mode
+                            // from the old snapshot provenance.
                             self.spawn_job(Job::Revision {
                                 branch: chosen,
                                 request: self.branch_request,
@@ -2746,7 +2773,9 @@ impl RepositoryPage {
                     self.reader_status = ReaderStatus::Loading;
                 }
                 if let Some((missing_root, missing_readme)) = missing {
-                    let mode = RepositoryCacheMode::OnlinePreferred;
+                    // Never re-fetch a missing part online when the summary only fell back to its
+                    // authorized snapshot.
+                    let mode = self.current_read_mode();
                     if missing_root {
                         self.spawn_job(Job::Root {
                             branch: branch.clone(),
