@@ -231,6 +231,83 @@ fn explicit_revocation_clears_one_repository_and_invalidates_old_permission_tick
 }
 
 #[test]
+fn conditional_entry_invalidation_retires_only_the_observed_representations() {
+    let dir = TempDir::new().unwrap();
+    let store = CacheStore::open(config(&dir)).unwrap();
+    let scope = store.saved_account(account(1)).unwrap();
+    let complete = key(1, "list");
+    let partial = key(1, "list-partial");
+    put(&store, &scope, &complete, b"old complete");
+    put(&store, &scope, &partial, b"old partial");
+    let (complete_revision, complete_validator, _) =
+        store.entry_revision(&scope, &complete).unwrap().unwrap();
+    let (partial_revision, _, _) = store.entry_revision(&scope, &partial).unwrap().unwrap();
+    assert_eq!(complete_validator.as_deref(), Some("etag"));
+
+    // A replacement publishes the complete slot after the denial captured it.
+    put(&store, &scope, &complete, b"new complete");
+    store
+        .invalidate_entries(
+            &scope,
+            &[
+                (complete.clone(), complete_revision),
+                (partial.clone(), partial_revision),
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(value(&store, &scope, &complete), b"new complete");
+    miss(&store, &scope, &partial, CacheMiss::NotCached);
+}
+
+#[test]
+fn a_retired_row_is_a_plain_miss_for_new_reads_and_leases() {
+    let dir = TempDir::new().unwrap();
+    let store = CacheStore::open(config(&dir)).unwrap();
+    let scope = store.saved_account(account(1)).unwrap();
+    let retired = key(1, "list-complete");
+    let fallback = key(1, "list-partial");
+    put(&store, &scope, &retired, b"denied");
+    put(&store, &scope, &fallback, b"fallback");
+    let lease = hit(&store, &scope, &retired);
+    let (revision, _, _) = store.entry_revision(&scope, &retired).unwrap().unwrap();
+    store
+        .retire_entries(&scope, &[(retired.clone(), Some(revision))])
+        .unwrap();
+
+    // The read must not try to delete the retired row again; a plain miss keeps the
+    // caller free to fall back to the other stored representation.
+    miss(&store, &scope, &retired, CacheMiss::NotCached);
+    assert!(lease.snapshot().unwrap().is_none());
+    assert!(store.entry_revision(&scope, &retired).unwrap().is_none());
+    assert_eq!(value(&store, &scope, &fallback), b"fallback");
+
+    // A repository revalidation cannot make the retired rows readable again.
+    revalidate(&store, &scope, 1);
+    miss(&store, &scope, &retired, CacheMiss::NotCached);
+
+    store.recover().unwrap();
+    miss(&store, &scope, &retired, CacheMiss::NotCached);
+    put(&store, &scope, &retired, b"fresh");
+    assert_eq!(value(&store, &scope, &retired), b"fresh");
+}
+
+#[test]
+fn an_unobserved_retirement_blocks_the_key_without_touching_its_write_slot() {
+    let dir = TempDir::new().unwrap();
+    let store = CacheStore::open(config(&dir)).unwrap();
+    let scope = store.saved_account(account(1)).unwrap();
+    let k = key(1, "list");
+    put(&store, &scope, &k, b"denied");
+    let ticket = store.begin_write(&scope, &k).unwrap();
+    store.retire_entries(&scope, &[(k.clone(), None)]).unwrap();
+    miss(&store, &scope, &k, CacheMiss::NotCached);
+    // The live replacement read keeps its ticket and can publish over the retired row.
+    store.put(ticket, b"replacement", metadata()).unwrap();
+    assert_eq!(value(&store, &scope, &k), b"replacement");
+}
+
+#[test]
 fn no_store_invalidates_previous_bytes_and_empty_partial_and_miss_remain_distinct() {
     let dir = TempDir::new().unwrap();
     let cfg = config(&dir);

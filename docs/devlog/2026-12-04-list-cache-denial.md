@@ -1,0 +1,57 @@
+# 仓库列表缓存明确 SSO 拒绝
+
+- 日期：2026-12-04；任务 ID：`list-cache-denial`；执行者：基层 Agent。
+- 目标与状态：实现中（本地验证完成，PR/CI/审查待交付）。修正 main 上仓库 Issues/Pull requests 列表在普通前台重读或用户选择续页时，明确 SSO 拒绝后仍可回放旧首屏的缓存行为；不做邻页预取、UI 或新的持久化子系统。
+
+## 问题与触发条件
+
+`CachedPageReadSession` 在在线列表读取失败时只把 401 映射为账户级凭据拒绝，其他读取错误直接返回。因此：
+
+1. 已保存仓库/筛选的首屏。
+2. 前台刷新首屏，或用户选择 Next 读取续页。
+3. GitHub 返回 `403` + `X-GitHub-SSO`（适配器分类为 `GitHubError::SsoRequired`，GraphQL 路径也可能返回 `RepositoryError::SsoPartial`）。
+4. 该次失败没有写入新内容，旧首屏仍留在缓存；后续离线恢复或重启恢复继续回放它。
+
+这与 C4 冲突：明确的仓库 SSO 拒绝属于已确认的范围性拒绝；普通 403/404 仍是模糊失败，5xx/超时/断网也不是撤权证据。main 的 `only_confirmed_pull_continuation_denial_forgets_the_saved_first_page` 只存在于邻页预取分支，本次没有直接搬运其实现或依赖新的 revision/retirement 表。
+
+先在未修改的基线补三条只经 main reader（`repository_pulls_online` / `repository_issues_online` / `repository_pulls_restore` / `repository_issues_restore`）的回归，确认失败：
+
+- `a_confirmed_sso_denial_on_a_pull_continuation_forgets_only_that_saved_list`
+- `a_confirmed_sso_denial_on_a_pull_reread_forgets_the_previous_first_page`
+- `a_confirmed_sso_denial_on_an_issue_continuation_forgets_only_that_saved_list`
+
+基线运行 `2b753f9d-…`/`03a5ddde-…` 显示 SSO 后 `restore` 仍为 `Some`；其中 Issue 用例最初还暴露了测试 fixture 的仓库 id 不匹配，已改为按仓库 id 生成响应。
+
+## 改动与决定
+
+- 在 `src/data/page_cache.rs` 增加模块内 `list_sso_denied`（仅 `GitHubError::SsoRequired` 与 `RepositoryError::SsoPartial`，不把成功的 REST `partial-results` 当成拒绝）。Issues 与 Pull requests 的在线首屏读取、续页读取及无代次直读回退都在 SSO 拒绝时清除对应列表首屏；401 仍走账户级 `CredentialRejected`，普通 403/404/5xx/超时/断网不清除。缓存键按数字仓库 id 与筛选隔离，其他仓库不受影响。
+- 首屏参数提取为 `issue_first_parameters` / `pull_first_parameters`，读写使用同一键形状，避免失效键与实际快照键漂移。
+- 首轮审查指出三处缺口，已按同一简单方向修正：
+  1. 历史 Issues 分页会经 `repository_issues_cached_page` 直接读取旧游标/代次的续页；现在先确认同代次首屏仍存在，否则返回 `None`。
+  2. 失效先通过 `CacheStore::entry_revision` 捕获首屏条目 id，再对同一代次的两个键调用一次事务内的 `CacheStore::invalidate_entries`；只删除被观察到的旧条目，不删除新条目的写槽，避免延迟清理擦掉替换快照或让其写票据变 `Stale`。
+  3. 两个 variant 在同一事务中提交；失败时只重试同一批捕获 id，不再用无条件 `invalidate` 删除更新的替换条目。
+- 第二轮审查指出续页拒绝还要处理另一 slot 的旧 fallback：一次 partial 成功后，新的 complete 刷新只写自己的 slot，续页拒绝若只删 complete，离线恢复会退回更旧的 partial。现在 `entry_revision` 一并返回 `fetched_at_ms`；续页拒绝以被服务代次的条目时间为界，捕获同代次及更旧的 variant，保留更晚发布的替换。
+- 第三轮审查再指出两条关键问题，已修正：
+  1. 先提交 durable retirement 标记（只标捕获 id；若某个键的 id 无法读取，则以无 revision 形式标该键，宁可多取一次也不留下可回放内容），再尝试物理删除。`read` 直接跳过标记行，所以删除持续失败时新读取仍是干净 miss，不会因重试删除而报存储错误，也不会阻止回退到另一 slot 的合法内容；已发出的 lease 仍由 `load` 的标记检查拦住。
+  2. 删除“关闭仓库门禁”的回退，因为它不改动行内容：随后一次 Branches 刷新即可通过 `permission_confirmed` 重新开门，让被拒绝的列表再次可离线读取。现在标记也提交不了时向调用方返回缓存错误，不假装 SSO 已生效；`recover` 负责最终清理。
+  3. 与 #195 合入后的真实 main（`6621d24`）集成：冲突只在 `src/data/page_cache/repository_pulls.rs` 的两处返回路径与 `docs/repository-pull-requests.md` 的缓存段落。解决后同时保留 #195 的 `PullPageRead { reusable, persisted }` 元数据与 `repository_issues_online` 的 `expected_count` 参数，以及本实现的按条件 SSO 拒绝退休；Issues 侧合并后出现的重复 `issue_first_parameters` 定义已删除。
+  4. 本轮反馈（7423618299）指出离线 `replay_legacy_repository_issues` 的旧 REST 首批没有 collection validator，会被当成“更新的替换”而漏清。现在无代次验证器的可读 slot 也纳入退休；新增回归在同一仓库/筛选下先存旧 REST 首批，再由 GraphQL 续页遇明确 SSO，断言重启后无法恢复该旧页、其他仓库不受影响且恢复不发起请求。
+  5. 第四次审查指出无法读取 id 的 slot 会被续页的时间过滤丢掉。现在捕获阶段保留查询错误，`select_first_page_entries` 把不可读 slot 与可读 slot 分开处理：不可读 slot 一律以无 revision 形式退休；能识别被服务代次时只退休该代次与更旧 fallback，保留更新的替换；识别不了被服务代次时退休全部已存 slot，因为本次读取期间发布的新首屏不可能晚于一个身份未知的首屏。未存内容的键（干净 miss）仍不参与。
+- 未改公共接口、未新增存储表；`entry_revision`/`invalidate_entries`/`retire_entries` 复用现有 entries id、metadata 与事务。没有引入邻页预取分支的预取机制或它的独立清单表。
+
+## 验证
+
+- 与真实 main 集成后：`cargo test --locked --bins page_cache`（run `269a5ad8-…`）45 passed，含 `denial_capture_retires_unreadable_slots_and_older_fallbacks_only` 与 `an_issue_continuation_denial_retires_a_legacy_rest_first_page_too`；`storage::cache`（run `1d5f466f-…`）27 passed；`repository_issue`（run `11282ca3-…`）21 passed；`repository_pull`（run `6f7b1940-…`）53 passed；`repository_pulls`（run `9874107e-…`）52 passed；`cargo clippy --locked --all-targets -- -D warnings`（run `f086e1db-…`）通过。合并前基线的同类结果见下方旧记录。，包含三轮 SSO 回归：续页/首屏重读明确 SSO 后 `restore` 为 `None`，普通 403/404/503 保留，其他仓库仍可恢复，恢复过程不新增请求；直接 Issues 续页在首屏失效后返回 `None`；延迟清理不删除替换首屏；完整续页拒绝清除更旧 partial fallback。
+- `cargo test --locked --bins storage::cache`（run `ac4f45f3-…`）：27 passed。新增 `a_retired_row_is_a_plain_miss_for_new_reads_and_leases`（标记行是普通 miss、lease 失效、仓库重新验证后仍不可读、`recover` 后恢复）与 `an_unobserved_retirement_blocks_the_key_without_touching_its_write_slot`。
+- `cargo test --locked --bins repository_pull`（run `309eb8be-…`）：48 passed。
+- `cargo test --locked --bins repository_issue`（run `506c4d07-…`）：16 passed。
+- `cargo fmt --all`（run `725371aa-…`）与 `cargo clippy --locked --all-targets -- -D warnings`（run `09648f47-…`）通过；clippy 曾因三处 `redundant_closure` 与测试内 `type_complexity` 失败，已分别改为函数指针与类型别名后重跑通过。
+- 以上均为离线缓存层测试；真实窗口、真实账户、真实 SSO 挑战与重启组合未在本任务复测。
+
+## 后续
+
+- 文档同步在 [缓存策略](../cache-strategy.md) C4、[仓库浏览](../repository-browser.md) 的 Issues 缓存说明与 [Pull requests 阅读](../repository-pull-requests.md) 的缓存/验证段落：明确 SSO 清除对应仓库与筛选的列表快照，模糊 403/404 与瞬态失败保留。
+- 邻页预取分支若合入，其 revision 感知的清理应与本实现的条目 id 条件失效保持一致；合并时以“只删除本次观察到的首屏代次，保留并发写入的新代次”为准。
+- 协调者的三方只读对比（2026-12-04，本分支 `2c598df` 对 #195 候选）预期两处文本冲突集中在 `src/data/page_cache/repository_pulls.rs`：无首屏代次时的直读回退分支（本实现先在 `denied_entries` 处捕获，再在该分支按 SSO 拒绝清理）与读取末尾的返回分支（本实现的清理检查位于 401 处理之后）。解决时同时保留本实现的“条件式 SSO 快照退休”（按条目 id 与代次捕获、durable retirement、只清同代次及更旧 fallback）与 #195 的 `PullPageRead { reusable, persisted }` 元数据契约，不要用旧的 `Result<PullListPage, _>` 形状覆盖任一方的语义。第三处是 `docs/repository-pull-requests.md` 的缓存段落：合并双方文字，保留本实现的 SSO 清除范围与 #195 的邻页/已读页描述，并继续区分 `RepositoryError::SsoPartial`（拒绝）与成功 REST `partial-results`（不完整页）。
+- 按协调者指示，本次不为该提示单独 rebase；若 #195 先合入 main，则在实际 main 上解决上述冲突并重新验证；若本 PR 先合入，同样的证据交协调者转给 #195。
+- 明确 SSO 的清除范围目前限定在对应仓库与筛选的列表首屏，不扩大到仓库范围的 README、详情或其他资源。

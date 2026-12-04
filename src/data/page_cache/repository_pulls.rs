@@ -78,6 +78,15 @@ impl CachedPageReadSession {
         } else {
             collection
         };
+        let collection_filter = if first { None } else { generation };
+        let denied_entries = self
+            .list_first_page_entries(
+                repository.id(),
+                "repository-pulls",
+                pull_first_parameters(repository, filter, limits),
+                collection_filter,
+            )
+            .await;
         let cached = if first {
             self.repository_pulls(
                 PageReadMode::Online,
@@ -107,6 +116,11 @@ impl CachedPageReadSession {
                 .session
                 .repository_pulls(repository, filter, cursor, limits, cancel)
                 .await;
+            if result.as_ref().is_err_and(super::list_sso_denied)
+                && let Err(error) = self.forget_denied_list(denied_entries).await
+            {
+                return Err(PageCacheError::Cache(error));
+            }
             return result
                 .map(|value| PullPageRead {
                     page: value.value,
@@ -136,6 +150,12 @@ impl CachedPageReadSession {
             }) => {}
             Err(PageCacheError::Cache(error))
                 if !matches!(error, CacheError::AccessDenied | CacheError::Stale) => {}
+            Err(PageCacheError::Read(error)) if super::list_sso_denied(&error) => {
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    return Err(PageCacheError::Cache(cleanup));
+                }
+                return Err(PageCacheError::Read(error));
+            }
             Err(error) => return Err(error),
         }
         self.guard(&cancel)?;
@@ -151,6 +171,11 @@ impl CachedPageReadSession {
                 store.access_event(&scope, AccessEvent::CredentialRejected)
             })
             .await?;
+        }
+        if result.as_ref().is_err_and(super::list_sso_denied)
+            && let Err(error) = self.forget_denied_list(denied_entries).await
+        {
+            return Err(PageCacheError::Cache(error));
         }
         // A fallback read does not carry the cache policy. It can serve the
         // requesting page immediately, but is ineligible for speculative reuse.
