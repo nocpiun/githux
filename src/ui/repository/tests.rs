@@ -954,6 +954,19 @@ fn a_complete_empty_branch_list_offers_no_commit(cx: &mut TestAppContext) {
     assert!(error.title.contains("No branch"));
     assert!(page.read_with(cx, |page, _| page.selected_branch().is_none()));
     assert!(page.read_with(cx, |page, _| page.rows().is_empty()));
+
+    // The repository summary succeeded, so Releases must not inherit Code's branch error as its
+    // own parent Retry (only the summary owns that). The default fixture list is still readable.
+    assert!(page.read_with(cx, |page, _| page.repository_summary_error().is_none()));
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.releases.busy() && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
 }
 
 #[gpui::test]

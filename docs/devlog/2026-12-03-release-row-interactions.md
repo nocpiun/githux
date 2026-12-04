@@ -61,13 +61,13 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 ## Release Retry 只取仓库摘要结果
 
-`RepositoryPage` 新增 `repository_summary_error`，只由仓库摘要读取的成功/失败/重置写入；Code 自己的“No branch could be selected.”仍写共享 `error`，但不再成为 Releases 的父级 Retry 来源。`a_code_only_branch_error_is_not_reported_as_a_release_failure` 用 `NoBranches` 场景走真实 Code 失败后进入 Releases；首次进入用例按 `recorded()` 顺序断言 repository 先于 `per_page=10` 的首屏列表读取。
+`RepositoryPage` 新增 `repository_summary_error`，只由仓库摘要读取的成功/失败/重置写入；Code 自己的“No branch could be selected.”仍写共享 `error`，但不再成为 Releases 的父级 Retry 来源。`a_complete_empty_branch_list_offers_no_commit` 在真实 `NoBranches` Code 失败后进入 Releases，断言正常行、无 Cached 且无父级 Retry；首次进入用例按 `recorded()` 顺序断言 repository 先于 `per_page=10` 的首屏列表读取。
 
 ## 验证
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `e281f46`（含 #186、#196 与 #200）组合后：`cargo fmt --all`（`fa04269b`）、`cargo test --locked --bin githux ui::repository` 271 passed（`a45554e8`，含暖缓存 503、显式父错误、首次进入与 Code-only 错误回归）、`cargo clippy --locked --all-targets -- -D warnings`（`2be4107c`）。
+- 与真实 main `e281f46`（含 #186、#196 与 #200）组合后：`cargo fmt --all`（`bce4c6bc`）、`cargo test --locked --bin githux ui::repository` 270 passed（`cb7a07f2`，含暖缓存 503、显式父错误、首次进入与真实 NoBranches 回归）、`cargo clippy --locked --all-targets -- -D warnings`（`9342ca72`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

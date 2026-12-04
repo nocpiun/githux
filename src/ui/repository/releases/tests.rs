@@ -1196,35 +1196,6 @@ fn a_successful_repository_and_list_show_no_release_failure_feedback(cx: &mut Te
 }
 
 #[gpui::test]
-fn a_code_only_branch_error_is_not_reported_as_a_release_failure(cx: &mut TestAppContext) {
-    let (_, page, cx) = ready(cx, Scene::OverviewLong);
-    settle(&page, cx, |page| !page.is_refreshing());
-    // The summary succeeded; only Code's own selection failed and wrote the shared page error.
-    page.update(cx, |page, _| {
-        page.error = Some(PageError::new(
-            "No branch could be selected.",
-            Some(
-                "GitHub returned a complete, empty branch list, so there is no commit to browse."
-                    .into(),
-            ),
-            true,
-        ));
-    });
-    assert!(page.read_with(cx, |page, _| page.repository_summary_error().is_none()));
-    click(cx, "repository-tab-releases");
-    settle(&page, cx, |page| {
-        page.releases.list.is_some() && !page.releases.busy() && !page.is_refreshing()
-    });
-    assert!(cx.debug_bounds("release-row-501").is_some());
-    assert!(
-        cx.debug_bounds("releases-repository-unavailable").is_none(),
-        "a Code-only branch error must not retry the repository from Releases"
-    );
-    assert!(cx.debug_bounds("releases-cached").is_none());
-    assert!(cx.debug_bounds("releases-retry").is_none());
-}
-
-#[gpui::test]
 fn an_sso_repository_denial_clears_release_content(cx: &mut TestAppContext) {
     let (_, page, cx) = ready(cx, Scene::OverviewLong);
     click(cx, "repository-tab-releases");

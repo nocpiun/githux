@@ -396,6 +396,11 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(super) fn has_list(&self) -> bool {
+        self.list.is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn has_selection(&self) -> bool {
         self.selection.is_some()
     }
