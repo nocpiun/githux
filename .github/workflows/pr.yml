@@ -56,9 +56,10 @@ jobs:
                 throw new Error(`PR ${key} is missing or invalid.`);
               }
             }
+            const limit = 5000;
             const failures = [];
             for (const key of ['additions', 'deletions']) {
-              if (pr[key] > 20000) failures.push(`${key}: ${pr[key]} exceeds 20000 lines.`);
+              if (pr[key] > limit) failures.push(`${key}: ${pr[key]} exceeds ${limit} lines.`);
             }
-            core.info(`PR #${context.issue.number}: +${pr.additions} / -${pr.deletions} (each limit: 20000).`);
+            core.info(`PR #${context.issue.number}: +${pr.additions} / -${pr.deletions} (each limit: ${limit}).`);
             if (failures.length) core.setFailed(failures.join('\n'));
