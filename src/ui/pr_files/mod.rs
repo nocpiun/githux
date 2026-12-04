@@ -146,6 +146,11 @@ impl FilesView {
             self.cancel();
             if self.page.as_ref().is_some_and(|page| !page.reusable) {
                 self.reopen_page = self.page.take().unwrap().number;
+                if self.failure.as_ref().is_some_and(|(failed, error)| {
+                    *failed != self.reopen_page && !error.denies_read()
+                }) {
+                    self.failure = None;
+                }
                 self.reset_selection(cx);
             }
         } else if self.page.is_none() && self.failure.is_none() {

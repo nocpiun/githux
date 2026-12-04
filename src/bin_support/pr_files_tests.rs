@@ -350,6 +350,46 @@ fn files_changed_reads_an_active_only_patch_again_after_leaving(cx: &mut TestApp
     );
 }
 
+#[gpui::test]
+fn files_reopens_the_active_only_page_after_next_fails(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, std::sync::atomic::Ordering::Release);
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, std::sync::atomic::Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    view.update(cx, |view, cx| assert!(view.load(3, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 3)
+    });
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    assert!(view.read_with(cx, |view, _| view.failure.is_none()));
+}
+
 fn wait_for_file_pages(
     view: &gpui::Entity<FilesView>,
     cx: &mut gpui::VisualTestContext,

@@ -162,6 +162,79 @@ fn a_pull_prefetch_denial_retires_visible_rows_and_retries_from_page_one(cx: &mu
 }
 
 #[gpui::test]
+fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppContext) {
+    for status in [200, 403, 503] {
+        let (fixture, page, cx) = normal(cx);
+        let (release, held) = tokio::sync::oneshot::channel();
+        *fixture.transport.pull_page_three_hold.lock().unwrap() = Some(held);
+        *fixture.transport.pull_page_three_status.lock().unwrap() = Some(status);
+        *fixture.transport.pull_page_two_no_store.lock().unwrap() = status == 503;
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls_model().is_some_and(|model| model.loaded())
+                && if status == 503 {
+                    page.pulls.warming.is_none()
+                } else {
+                    page.pulls.prefetch.get(2).is_some()
+                        && page
+                            .pulls
+                            .warming
+                            .as_ref()
+                            .is_some_and(|warm| warm.request.page() == 3)
+                }
+        });
+        page.update(cx, |page, cx| page.go_to_pull_page(2, cx));
+        settle(&page, cx, |page| {
+            page.pulls_model()
+                .is_some_and(|model| model.history.current() == 2)
+                && page
+                    .pulls
+                    .warming
+                    .as_ref()
+                    .is_some_and(|warm| warm.request.page() == 3)
+        });
+        assert!(!page.read_with(cx, |page, _| page.pulls.busy()));
+        if status == 503 {
+            page.update(cx, |page, cx| {
+                page.go_to_pull_page(3, cx);
+                assert!(page.pulls.busy());
+                page.select_tab(RepositoryTab::Code, cx);
+            });
+        }
+        release.send(()).unwrap();
+        settle(&page, cx, |page| {
+            !page.pulls.busy() && page.pulls.warming.is_none()
+        });
+        assert_eq!(fixture.transport.count("&page=3"), 1);
+        match status {
+            200 => page.update(cx, |page, cx| {
+                assert!(page.pulls.prefetch.get(3).is_some());
+                page.go_to_pull_page(3, cx);
+                assert!(!page.pulls.busy());
+                assert_eq!(page.pulls_model().unwrap().history.current(), 3);
+            }),
+            403 => {
+                assert_eq!(row_count(&page, cx), 0);
+                assert!(page.read_with(cx, |page, _| page.pulls_failed().unwrap().0));
+                assert!(cx.debug_bounds("repository-pull-title-10").is_none());
+            }
+            _ => {
+                *fixture.transport.pull_page_three_status.lock().unwrap() = None;
+                open_tab(&page, cx);
+                settle(&page, cx, |page| {
+                    page.pulls_model().is_some_and(|model| {
+                        model.history.current() == 2
+                            && model.error().is_none()
+                            && model.history.contains(2)
+                    })
+                });
+                assert!(cx.debug_bounds("repository-pull-title-10").is_some());
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn pull_prefetch_does_not_buffer_pages_served_with_no_store(cx: &mut TestAppContext) {
     for queued in [false, true] {
         let (fixture, page, cx) = normal(cx);

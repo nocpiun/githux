@@ -54,6 +54,17 @@ impl PageHistory {
         self.expired.contains(&page)
     }
 
+    pub(crate) fn retain_expired(&mut self, mut retain: impl FnMut(usize) -> bool) {
+        self.expired.retain(|&page| {
+            if retain(page) {
+                true
+            } else {
+                self.ranges.remove(&page);
+                false
+            }
+        });
+    }
+
     pub(crate) fn current(&self) -> usize {
         self.current
     }

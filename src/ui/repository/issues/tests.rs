@@ -269,8 +269,58 @@ fn repository_issue_no_store_keeps_the_cursor_but_reloads_the_rows(cx: &mut Test
 }
 
 #[gpui::test]
+fn online_issues_reopens_an_active_only_page_after_next_fails(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssueJumpFailure);
+    *fixture.transport.issue_page_two_no_store.lock().unwrap() = true;
+    let (release, held) = tokio::sync::oneshot::channel();
+    *fixture.transport.issue_retry_reply.lock().unwrap() = Some(held);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.loaded && page.issues.warming.is_none()
+    });
+    page.update(cx, |page, cx| page.go_to_issue_page(2, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && page.issues.warming.is_some()
+    });
+    page.update(cx, |page, cx| page.go_to_issue_page(3, cx));
+    release.send(()).unwrap();
+    settle(&page, cx, |page| {
+        !page.issues.busy()
+            && page
+                .issues
+                .failure
+                .as_ref()
+                .is_some_and(|(target, _)| *target == 3)
+    });
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_tab(RepositoryTab::Issues, cx);
+        assert_eq!(page.issues.request.as_ref().unwrap().target, 2);
+    });
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy() && page.issues.failure.is_none()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-224").is_some());
+}
+
+#[gpui::test]
 fn offline_issue_selection_uses_the_other_verified_address_after_a_cache_miss(
     cx: &mut TestAppContext,
+) {
+    offline_issue_selection_uses_the_other_verified_address(cx, false);
+}
+
+#[gpui::test]
+fn offline_issue_selection_uses_the_other_verified_address_after_a_count_change(
+    cx: &mut TestAppContext,
+) {
+    offline_issue_selection_uses_the_other_verified_address(cx, true);
+}
+
+fn offline_issue_selection_uses_the_other_verified_address(
+    cx: &mut TestAppContext,
+    stale_forward: bool,
 ) {
     use crate::storage::cache::{CacheConfig, CacheStore};
 
@@ -328,6 +378,21 @@ fn offline_issue_selection_uses_the_other_verified_address_after_a_cache_miss(
         assert_eq!(forward.page(), 3);
         assert_eq!(backward.page(), 3);
         assert_ne!(forward, backward);
+        if stale_forward {
+            *fixture.transport.issue_page_three_count.lock().unwrap() = Some(113);
+            cached
+                .repository_issues_online(
+                    &repository,
+                    filter,
+                    Some(&forward),
+                    generation,
+                    None,
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            *fixture.transport.issue_page_three_count.lock().unwrap() = None;
+        }
         cached
             .repository_issues_online(
                 &repository,
@@ -347,20 +412,21 @@ fn offline_issue_selection_uses_the_other_verified_address_after_a_cache_miss(
     let scope = store.saved_account(account).unwrap();
     let cached = CachedPageReadSession::new(session, store.clone(), scope.clone()).unwrap();
     runtime.block_on(async {
-        assert!(
-            cached
-                .repository_issues_cached_page(
-                    &repository,
-                    filter,
-                    &forward,
-                    generation,
-                    Some(112),
-                    cancel.clone()
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let forward_reply = cached
+            .repository_issues_cached_page(
+                &repository,
+                filter,
+                &forward,
+                generation,
+                Some(112),
+                cancel.clone(),
+            )
+            .await;
+        if stale_forward {
+            assert!(issue_count_error(&forward_reply.unwrap_err()));
+        } else {
+            assert!(forward_reply.unwrap().is_none());
+        }
         assert!(
             cached
                 .repository_issues_cached_page(

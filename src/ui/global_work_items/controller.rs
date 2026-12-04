@@ -153,13 +153,13 @@ impl Controller {
         true
     }
 
-    pub fn expire_transient(&mut self) {
-        self.history.expire_transient(&mut self.rows);
+    pub fn expire_transient(&mut self) -> bool {
+        self.history.expire_transient(&mut self.rows)
     }
 
     pub fn begin_page(&mut self, page: usize) -> Option<Request> {
         if page == 1 && self.history.is_expired(page) {
-            return self.begin(RequestMode::Replace);
+            return self.begin_read(RequestMode::Append, None);
         }
         let cursor = self.page_cursor(page)?;
         self.begin_read(RequestMode::Append, Some(cursor))
@@ -199,7 +199,8 @@ impl Controller {
     pub fn begin(&mut self, mode: RequestMode) -> Option<Request> {
         let cursor = match mode {
             RequestMode::Replace => None,
-            RequestMode::Append => Some(self.failed_cursor.clone().or_else(|| self.next.clone())?),
+            RequestMode::Append if self.failed_mode == Some(mode) => self.failed_cursor.clone(),
+            RequestMode::Append => Some(self.next.clone()?),
         };
         self.begin_read(mode, cursor)
     }
@@ -299,7 +300,16 @@ impl Controller {
                 }
                 let has_rows = !page.items.is_empty();
                 let number = page.page as usize;
+                let rereading_first = number == 1 && self.history.is_expired(1);
                 self.expire_transient();
+                if rereading_first {
+                    // Replace addresses and bounds while keeping the visited rows.
+                    self.last = None;
+                    self.partial.clear();
+                    self.continuations.clear();
+                    self.transient_cursors.clear();
+                    self.history.retain_expired(|page| page == 1);
+                }
                 if page.reusable {
                     self.transient_cursors.remove(&number);
                     let mut seen: std::collections::HashSet<_> =

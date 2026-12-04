@@ -73,6 +73,8 @@ pub struct FilesTransport {
     pub next_files_status: std::sync::atomic::AtomicU16,
     #[cfg(test)]
     pub next_files_no_store: AtomicBool,
+    #[cfg(test)]
+    pub third_files_failure: AtomicBool,
 }
 
 impl FilesTransport {
@@ -151,7 +153,25 @@ impl FilesTransport {
                         "patch": format!("@@ -0,0 +1,2 @@\n+{}\n+{} {LONG_LINE_SUFFIX}", "a".repeat(500), "\u{202e}".repeat(100)),
                     }])
                     .to_string();
+                    #[cfg(test)]
+                    if self.third_files_failure.load(Ordering::Acquire) {
+                        let mut files: Vec<serde_json::Value> =
+                            serde_json::from_str(&response.body).unwrap();
+                        files.extend((1..30).map(|index| serde_json::json!({
+                            "filename": format!("docs/second-page-{index}.md"), "status": "added",
+                            "additions": 1, "deletions": 0, "changes": 1,
+                            "patch": "@@ -0,0 +1 @@\n+Notes",
+                        })));
+                        response.body = serde_json::to_string(&files).unwrap();
+                        response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=3>; rel=\"next\"".into()));
+                    }
                 }
+            }
+            #[cfg(test)]
+            ("/repos/example/project/pulls/1/files", Some("per_page=30&page=3"))
+                if self.third_files_failure.load(Ordering::Acquire) =>
+            {
+                response.status = 503;
             }
             ("/repos/example/project/pulls/2/files", Some("per_page=30&page=1")) => {
                 response.status = 200;
@@ -381,6 +401,8 @@ impl Fixture {
             next_files_status: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
             next_files_no_store: AtomicBool::new(false),
+            #[cfg(test)]
+            third_files_failure: AtomicBool::new(false),
         });
         let executor = Arc::new(BackgroundExecutor::new(4));
         let accounts = AccountService::open(

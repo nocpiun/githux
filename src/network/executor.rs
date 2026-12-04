@@ -18,10 +18,10 @@
 //! [`tokio::sync::Semaphore`]; see the data layer for the single owner.
 
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
@@ -41,6 +41,49 @@ thread_local! {
 
 /// Monotonic id source used to give each network thread a distinct name.
 static NEXT_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tracks accepted work that must finish before the application exits, even while other
+/// services hold executor references. RAII releases the count on completion or cancellation.
+pub(crate) struct ExitDrain;
+
+static EXIT_DRAIN: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+impl ExitDrain {
+    fn gate() -> &'static (Mutex<usize>, Condvar) {
+        EXIT_DRAIN.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    pub(crate) fn begin() -> Self {
+        let (pending, _) = Self::gate();
+        *pending.lock().expect("exit gate") += 1;
+        Self
+    }
+
+    /// Bound the wait so a stuck credential or disk operation cannot hang exit forever.
+    pub(crate) fn wait() {
+        let (pending, signal) = Self::gate();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut count = pending.lock().expect("exit gate");
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            count = signal
+                .wait_timeout(count, deadline - now)
+                .expect("exit gate")
+                .0;
+        }
+    }
+}
+
+impl Drop for ExitDrain {
+    fn drop(&mut self) {
+        let (pending, signal) = Self::gate();
+        *pending.lock().expect("exit gate") -= 1;
+        signal.notify_all();
+    }
+}
 
 /// Error returned when spawning on an executor whose shutdown has begun.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -128,6 +171,18 @@ pub struct BackgroundExecutor {
 }
 
 impl BackgroundExecutor {
+    /// Register an accepted cache write before it can race with account or process shutdown.
+    pub(crate) fn submit_cache_write(&self, write: impl FnOnce() + Send + 'static) {
+        let drain = ExitDrain::begin();
+        let _ = self.handle().spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _drain = drain;
+                write();
+            })
+            .await;
+        });
+    }
+
     /// Create a background executor whose shared semaphore allows up to
     /// `max_concurrency` simultaneous requests.
     pub fn new(max_concurrency: usize) -> Self {

@@ -669,11 +669,122 @@ fn an_unsolicited_global_failure_is_quiet_and_selection_retries_the_same_page(
 }
 
 #[gpui::test]
+fn a_fresh_search_range_retires_conflicting_ready_neighbors(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (view, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(view.prefetch.get(2).is_some());
+        assert_eq!(view.controller.last.as_ref().unwrap().page(), 5);
+    });
+    fixture.transport.set_scene(Scene::Long);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    view.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_none());
+        view.go_to_page(1, cx);
+        view.go_to_page(2, cx);
+    });
+    wait_for_work_list_page(&view, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&page| page == 2)
+            .count(),
+        2
+    );
+    assert_eq!(
+        view.read_with(window, |view, _| view
+            .controller
+            .last
+            .as_ref()
+            .unwrap()
+            .page()),
+        34
+    );
+}
+
+#[gpui::test]
+fn rereading_the_active_only_first_search_page_keeps_visited_rows_and_offsets(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    let (view, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    let row_ids = |view: &WorkItemsView| {
+        view.controller.rows[view.controller.history.range()]
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    let second_page = view.read_with(window, |view, _| row_ids(view));
+    view.update(window, |view, cx| {
+        view.list.scroll_to(gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: px(2.0),
+        });
+        cx.notify();
+    });
+    window.run_until_parked();
+    let saved = view.read_with(window, |view, _| view.list.logical_scroll_top());
+    assert!(saved.item_ix > 0 || saved.offset_in_item > px(0.0));
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_neighbors(&view, window, 3);
+    let third_page = view.read_with(window, |view, _| row_ids(view));
+    assert_eq!(view.read_with(window, |view, _| view.offsets[&2]), saved);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    let before = search_pages(&fixture);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    window.run_until_parked();
+    view.read_with(window, |view, _| {
+        assert_eq!(view.list.logical_scroll_top(), saved);
+        assert_eq!(row_ids(view), second_page);
+    });
+    view.update(window, |view, cx| {
+        view.go_to_page(3, cx);
+        assert_eq!(view.controller.history.current(), 3);
+        assert_eq!(row_ids(view), third_page);
+        assert!(!view.is_refreshing());
+    });
+    let after = search_pages(&fixture);
+    for number in [2, 3] {
+        let count = |pages: &[usize]| pages.iter().filter(|&&page| page == number).count();
+        assert_eq!(count(&before), count(&after));
+    }
+}
+
+#[gpui::test]
 fn search_reloads_active_only_rows_after_page_and_tab_navigation(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
-    fixture.transport.mark_second_page_no_store();
+    fixture.transport.mark_page_no_store(2);
     let (view, window) = cx.add_window_view(|window, cx| {
         WorkItemsView::new(
             fixture.accounts.repo_service(),

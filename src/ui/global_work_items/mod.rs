@@ -265,7 +265,12 @@ impl WorkItemsView {
     }
     fn shutdown_activity(&mut self) {
         self.controller.cancel();
-        self.controller.expire_transient();
+        if self.controller.expire_transient() {
+            self.offsets.insert(
+                self.controller.history.current(),
+                self.list.logical_scroll_top(),
+            );
+        }
         self.cancel_prefetch();
         self.receiver = None;
         self.time_task = None;
@@ -446,10 +451,18 @@ impl WorkItemsView {
         });
         let restricted = work_items_access_limited(result.as_ref());
         let previous = self.controller.history.current();
+        let previous_last = self.controller.last.clone();
+        let target = request.page();
+        let offset = self
+            .controller
+            .history
+            .is_expired(target)
+            .then(|| self.offsets.get(&target).copied())
+            .flatten();
         if !self.controller.finish(request, result) {
             return false;
         }
-        if restricted {
+        if restricted || self.controller.last != previous_last {
             self.cancel_prefetch();
             self.prefetch = PagePrefetch::default();
         }
@@ -460,11 +473,11 @@ impl WorkItemsView {
             }
             if request.mode == RequestMode::Replace {
                 self.offsets.clear();
-            } else {
+            } else if previous != target {
                 self.offsets
                     .insert(previous, self.list.logical_scroll_top());
             }
-            self.show_page(None);
+            self.show_page(offset);
             self.plan_prefetch(cx);
         }
         cx.notify();

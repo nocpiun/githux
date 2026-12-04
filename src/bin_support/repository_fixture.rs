@@ -489,6 +489,10 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_page_two_status: Mutex<Option<u16>>,
     #[cfg(test)]
+    pub pull_page_three_status: Mutex<Option<u16>>,
+    #[cfg(test)]
+    pub pull_page_three_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
     pub pull_page_two_no_store: Mutex<bool>,
 }
 
@@ -520,6 +524,10 @@ impl FixtureTransport {
             issue_page_two_no_store: Mutex::new(false),
             #[cfg(test)]
             pull_page_two_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_page_three_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_page_three_hold: Mutex::new(None),
             #[cfg(test)]
             pull_page_two_no_store: Mutex::new(false),
         }
@@ -1318,6 +1326,10 @@ impl FixtureTransport {
                 "updated_at": "2026-11-01T12:00:00Z"
             })
         };
+        #[cfg(test)]
+        let page_three_status = *self.pull_page_three_status.lock().unwrap();
+        #[cfg(not(test))]
+        let page_three_status: Option<u16> = None;
         let (rows, next) = match (state, page, scene) {
             // A page with no pull requests at all proves a real empty result.
             (_, _, Scene::NoPulls) => (vec![], None),
@@ -1334,7 +1346,15 @@ impl FixtureTransport {
                 ],
                 Some(2),
             ),
-            (Some("open"), Some("2"), _) => (vec![pulled(10, "open", false, None)], None),
+            (Some("open"), Some("2"), _) => (
+                vec![pulled(10, "open", false, None)],
+                page_three_status.map(|_| 3),
+            ),
+            (Some("open"), Some("3"), _) => match page_three_status {
+                Some(200) => (vec![pulled(6, "open", false, None)], None),
+                Some(status) => return json_response(status, "{}"),
+                None => return self.mismatch(url),
+            },
             (Some("closed"), Some("1"), _) => (
                 vec![
                     pulled(9, "closed", false, Some("2026-10-30T12:00:00Z")),
@@ -1905,6 +1925,16 @@ impl Transport for FixtureTransport {
             }
             let response = self.answer(&request)?;
             #[cfg(test)]
+            if request.url.contains("/pulls?") && request.url.ends_with("&page=3") {
+                let hold = self.pull_page_three_hold.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    tokio::select! {
+                        _ = cancel.clone().cancelled() => return Err(TransportError::Cancelled),
+                        _ = hold => {}
+                    }
+                }
+            }
+            #[cfg(test)]
             if response.status == 401 {
                 let gate = self.issue_refusal_gate.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
@@ -1916,7 +1946,11 @@ impl Transport for FixtureTransport {
                 }
             }
             #[cfg(test)]
-            if self.scene() == Scene::IssuePageFailure && response.status == 503 {
+            if matches!(
+                self.scene(),
+                Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure
+            ) && response.status == 503
+            {
                 let hold = self.issue_retry_reply.lock().unwrap().take();
                 if let Some(hold) = hold {
                     tokio::select! {

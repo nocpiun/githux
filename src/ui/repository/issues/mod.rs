@@ -473,16 +473,19 @@ impl RepositoryPage {
             && !self.numbered_prefetch_suspended
             && !self.history.open
             && !self.issues.busy()
-            && self.issues.failure.is_none()
         {
-            if !self.issues.loaded {
-                self.request_issues(cx);
-            } else if self
-                .issues
-                .history
-                .is_expired(self.issues.history.current())
+            let current = self.issues.history.current();
+            if self.issues.history.is_expired(current)
+                && self
+                    .issues
+                    .failure
+                    .as_ref()
+                    .is_none_or(|(failed, _)| *failed > 1 && *failed != current)
+                && (current == 1 || self.issues.position_for(current).is_some())
             {
-                self.request_issue_page(self.issues.history.current(), cx);
+                self.request_issue_page(current, cx);
+            } else if !self.issues.loaded && self.issues.failure.is_none() {
+                self.request_issues(cx);
             }
         }
     }
@@ -634,7 +637,7 @@ impl RepositoryPage {
                     (Some(cached), Some(cursor)) => {
                         let mut result = Ok(None);
                         for address in std::iter::once(cursor).chain(&cached_alternates) {
-                            result = cached
+                            let reply = cached
                                 .repository_issues_cached_page(
                                     &worker_repository,
                                     filter,
@@ -644,8 +647,13 @@ impl RepositoryPage {
                                     token.clone(),
                                 )
                                 .await;
-                            if !matches!(result, Ok(None)) {
-                                break;
+                            match reply {
+                                Ok(None) => {}
+                                Err(ref error) if issue_count_error(error) => result = reply,
+                                _ => {
+                                    result = reply;
+                                    break;
+                                }
                             }
                         }
                         result

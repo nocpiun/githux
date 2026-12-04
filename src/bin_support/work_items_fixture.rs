@@ -44,7 +44,7 @@ struct FixtureState {
     armed: bool,
     requests: Vec<String>,
     #[cfg(test)]
-    no_store_second: bool,
+    no_store_page: Option<u32>,
     #[cfg(test)]
     held_page: Option<(u32, tokio::sync::oneshot::Receiver<()>)>,
 }
@@ -84,7 +84,7 @@ impl FixtureTransport {
                 armed: true,
                 requests: Vec::new(),
                 #[cfg(test)]
-                no_store_second: false,
+                no_store_page: None,
                 #[cfg(test)]
                 held_page: None,
             }),
@@ -99,8 +99,8 @@ impl FixtureTransport {
         state.armed = true;
     }
     #[cfg(test)]
-    pub fn mark_second_page_no_store(&self) {
-        self.state.lock().unwrap().no_store_second = true;
+    pub fn mark_page_no_store(&self, page: u32) {
+        self.state.lock().unwrap().no_store_page = Some(page);
     }
     #[cfg(test)]
     pub fn hold_next_page(&self, page: u32) -> tokio::sync::oneshot::Sender<()> {
@@ -198,7 +198,7 @@ impl FixtureTransport {
             ));
         }
         #[cfg(test)]
-        if page == 2 && state.no_store_second {
+        if state.no_store_page == Some(page) {
             response.headers.extend([
                 ("cache-control".into(), "private".into()),
                 ("Cache-Control".into(), "no-store".into()),

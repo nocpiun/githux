@@ -272,13 +272,11 @@ impl RepositoryPage {
         {
             match self.pulls.model.as_ref() {
                 None => self.request_pulls(true, cx),
-                Some(model) if model.error().is_none() => {
-                    let current = model.history.current();
-                    if !model.loaded() {
-                        self.request_pulls(true, cx);
-                    } else if model.history.is_expired(current) {
-                        self.go_to_pull_page(current, cx);
-                    }
+                Some(model) if model.can_reopen_page(model.history.current()) => {
+                    self.go_to_pull_page(model.history.current(), cx);
+                }
+                Some(model) if !model.loaded() && model.error().is_none() => {
+                    self.request_pulls(true, cx);
                 }
                 Some(_) => {}
             }
@@ -383,15 +381,19 @@ impl RepositoryPage {
         if request.page() == 1 {
             self.pulls.cancel_prefetch();
             self.pulls.prefetch = PagePrefetch::default();
-        } else if let Some((_, page)) = self.pulls.prefetch.take(request.page() as usize) {
+        } else if let Some((cursor, page)) = self.pulls.prefetch.take(request.page() as usize)
+            && Some(&cursor) == request.cursor()
+        {
             self.apply_pull_page(&request, Ok(page), true, cx);
             return;
-        } else if self
-            .pulls
-            .warming
-            .as_ref()
-            .is_some_and(|warm| warm.request.cursor() == request.cursor())
-        {
+        } else if self.pulls.warming.as_ref().is_some_and(|warm| {
+            warm.request.cursor() == request.cursor()
+                && self
+                    .pulls
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.accepts_delivery(&warm.request, true))
+        }) {
             let mut warm = self.pulls.warming.take().unwrap();
             match warm.try_result().unwrap() {
                 Err(TryRecvError::Empty) => {
@@ -520,7 +522,7 @@ impl RepositoryPage {
                 .pulls
                 .model
                 .as_ref()
-                .is_some_and(|model| model.accepts_delivery(&warm.request))
+                .is_some_and(|model| model.accepts_delivery(&warm.request, true))
             {
                 self.pulls.cancel_prefetch();
                 return;
@@ -563,11 +565,15 @@ impl RepositoryPage {
             .pulls
             .request
             .iter_mut()
-            .chain(self.pulls.warming.iter_mut())
-            .filter(|pending| {
-                model.accepts_delivery(pending.promoted.as_ref().unwrap_or(&pending.request))
+            .map(|pending| (pending, false))
+            .chain(self.pulls.warming.iter_mut().map(|pending| (pending, true)))
+            .filter(|(pending, speculative)| {
+                model.accepts_delivery(
+                    pending.promoted.as_ref().unwrap_or(&pending.request),
+                    *speculative,
+                )
             })
-            .find_map(|pending| {
+            .find_map(|(pending, _)| {
                 queued_denial(
                     pending.results.as_ref(),
                     &mut pending.delivered,
@@ -697,9 +703,7 @@ impl RepositoryPage {
                 model.expire_transient();
             }
             if persisted && let Some(visit) = request.accept_visit() {
-                let _ = self.services.executor.handle().spawn(async move {
-                    let _ = tokio::task::spawn_blocking(visit).await;
-                });
+                self.services.executor.submit_cache_write(visit);
             }
             if complete {
                 self.pulls

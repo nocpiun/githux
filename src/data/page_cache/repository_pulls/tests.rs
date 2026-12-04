@@ -193,6 +193,7 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
         .await
         .unwrap();
     let last = first.last.unwrap();
+    let mut visits = Vec::new();
     for cursor in [last.for_page(3), last] {
         fixture
             .mock
@@ -202,8 +203,8 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
                 None,
             )))
             .await;
-        cached
-            .repository_pulls_online(
+        let reply = cached
+            .repository_pulls_read(
                 &repository,
                 PullFilter::Open,
                 &limits,
@@ -213,7 +214,45 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
             )
             .await
             .unwrap();
+        assert!(reply.persisted);
+        visits.push(
+            cached
+                .accept_pull_visit(
+                    &repository,
+                    PullFilter::Open,
+                    &limits,
+                    generation,
+                    cursor.page(),
+                )
+                .unwrap(),
+        );
     }
+    let executor = crate::network::executor::BackgroundExecutor::new(1);
+    let (release, held) = std::sync::mpsc::channel();
+    executor.submit_cache_write(move || {
+        held.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        for visit in visits {
+            visit();
+        }
+    });
+    let (finished, waited) = std::sync::mpsc::channel();
+    let exit = std::thread::spawn(move || {
+        crate::network::executor::ExitDrain::wait();
+        finished.send(()).unwrap();
+    });
+    assert!(
+        waited
+            .recv_timeout(std::time::Duration::from_millis(30))
+            .is_err()
+    );
+    release.send(()).unwrap();
+    waited
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    exit.join().unwrap();
+    // Keep the executor alive through the exit wait, as an outstanding read would.
+    drop(executor);
     drop(cached);
     drop(store);
     let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(

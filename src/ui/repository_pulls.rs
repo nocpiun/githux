@@ -835,14 +835,32 @@ impl PullListModel {
         true
     }
 
-    pub(crate) fn accepts_delivery(&self, request: &PullListRequest) -> bool {
+    pub(crate) fn accepts_delivery(&self, request: &PullListRequest, speculative: bool) -> bool {
         self.verify()
             && request.session.verify()
             && !request.cancel.is_cancelled()
             && request.session.context() == self.session.context()
+            && request.session.identity() == self.session.identity()
             && request.filter == self.filter
-            && request.generation == self.generation
-            && (request.mode == PullRequestMode::Replace || request.collection == self.collection)
+            && if speculative {
+                request.mode == PullRequestMode::Append && request.collection == self.collection
+            } else {
+                request.generation == self.generation
+                    && (request.mode == PullRequestMode::Replace
+                        || request.collection == self.collection)
+            }
+    }
+
+    pub(crate) fn can_reopen_page(&self, page: usize) -> bool {
+        self.history.is_expired(page)
+            && self.error.as_ref().is_none_or(|error| {
+                !error.access_failure()
+                    && self
+                        .failed_cursor
+                        .as_ref()
+                        .map_or(1, |cursor| cursor.page() as usize)
+                        != page
+            })
     }
 
     pub(crate) fn deny_access(&mut self, error: PullListError) {
@@ -897,7 +915,7 @@ impl PullListModel {
         if !current {
             return PullFinish::Rejected;
         }
-        if !request.session.verify() || request.session.context() != self.session.context() {
+        if !self.accepts_delivery(request, false) {
             self.flight = None;
             self.busy = None;
             return PullFinish::Rejected;
