@@ -449,6 +449,35 @@ impl IssueDetailSession {
         }
         let issue = response?.value.value;
         let (repository, identity_no_store) = self.confirm_repository(locator, cancel).await?;
+        #[cfg(test)]
+        if identity_no_store
+            && let Some(probe) = self.repository.service().take_reading_cleanup_probe()
+        {
+            let _ = tokio::task::spawn_blocking(move || probe.pause()).await;
+        }
+        if identity_no_store && repository.is_none() {
+            // The identity reply already said not to store. The account and authorization
+            // checks still apply, but the reader's cancellation must not keep the previous
+            // body and activity available offline.
+            if !self.verify() {
+                return Err(GitHubError::StaleContext.into());
+            }
+            if write
+                .authorization
+                .as_ref()
+                .is_some_and(|auth| !auth.is_current())
+            {
+                return Err(GitHubError::StaleContext.into());
+            }
+            self.discard_reading(write).await;
+            self.check(cancel)?;
+            return Ok(LiveIssue {
+                issue,
+                repository,
+                scope: None,
+                authorization: None,
+            });
+        }
         self.check(cancel)?;
         if write
             .authorization
@@ -458,9 +487,6 @@ impl IssueDetailSession {
             return Err(GitHubError::StaleContext.into());
         }
         let Some(repository_id) = repository else {
-            if identity_no_store {
-                self.discard_reading(write).await;
-            }
             self.check(cancel)?;
             return Ok(LiveIssue {
                 issue,

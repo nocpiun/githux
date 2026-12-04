@@ -569,6 +569,55 @@ async fn cancelled_no_store_activity_refresh_still_clears_saved_comments() {
 }
 
 #[tokio::test]
+async fn identity_no_store_clears_the_reading_after_the_reader_leaves() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    transport.push(
+        "/repos/acme/widgets",
+        response_with_headers(
+            200,
+            &json!({
+                "id": 30, "name": "widgets", "owner": {"id": 1, "login": "acme"},
+                "private": true, "fork": false, "archived": false
+            })
+            .to_string(),
+            &[("cache-control", "no-store")],
+        ),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+                .result
+        }
+    });
+    entered.await.unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    assert!(pending.await.unwrap().unwrap_err().is_cancelled());
+    assert!(
+        cached(&session, &target).await.is_none(),
+        "an identity no-store reading must not stay offline after the reader leaves"
+    );
+}
+
+#[tokio::test]
 async fn in_flight_issue_cannot_restore_a_snapshot_after_concurrent_denial() {
     let temp = tempfile::tempdir().unwrap();
     let transport = ScriptedTransport::new();

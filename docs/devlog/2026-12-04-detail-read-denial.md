@@ -40,12 +40,13 @@
 
 ## 首轮审查后的修正（2026-12-04）
 
-PR #204 的首轮自动审查提出两条非阻塞但成立的意见，均已修正：
+PR #204 的首轮自动审查提出三条非阻塞但成立的行内意见，均已修正（15:10 的 Proval 正文总结的是同窗口合入的 #206 改动，等待器标为 `unverified_bot_message`，未当作本 PR 的通过依据）：
 
 1. **账号上下文检查**：`pr_conversation::refresh_comments` 的失效分支只看了授权戳，丢掉了 `session.check` 里的当前账号校验。现在与 `forget_route`、`issue_detail::cache_commit` 一样，在 `credential_commit` 锁内先 `verify()`，并把锁保持到丢弃完成；切换账号（选择代次变化）不再删除仍授权的旧分区 route。
 2. **活动 `no-store` 清理**：Issue 详情活动的取消绕行只覆盖了整页拒绝，没有覆盖 `no-store` 的“清空已存活动”。`cache_commit` 的失效绕行标志现为 `invalidate || no_store`，闭包里仍只在 `invalidate` 时丢弃整个读取。
+3. **身份读取 `no-store`**：`confirm_repository` 之后先检查取消，再执行身份 `no-store` 的丢弃；取消会跳过这次清理，旧正文与活动仍可离线重放。现在身份 `no-store` 的丢弃放在取消检查之前，仍要求当前账户与授权戳有效，之后照旧报告取消。
 
-补充回归：`account_selection_change_keeps_the_previous_partition_reading`（清理期间切到另一账号，切回后旧分区正文与活动仍可重放）与 `cancelled_no_store_activity_refresh_still_clears_saved_comments`（取消的 503 `no-store` 活动刷新仍清空旧活动、正文保留）。
+补充回归：`account_selection_change_keeps_the_previous_partition_reading`（清理期间切到另一账号，切回后旧分区正文与活动仍可重放）、`cancelled_no_store_activity_refresh_still_clears_saved_comments`（取消的 503 `no-store` 活动刷新仍清空旧活动、正文保留）与 `identity_no_store_clears_the_reading_after_the_reader_leaves`（身份 `no-store` 已观察后取消仍清除正文与活动）。身份用例在修正前的探针布置下运行 `dec2b584-5c54-4f03-a838-70c547d6bfbd` 失败于“仍可重放”断言，修正后 `393a3b3a-97f7-4192-9306-f9b497f6dd95` 通过。
 
 | 内容 | 运行 | 结果 |
 | --- | --- | --- |
@@ -53,6 +54,11 @@ PR #204 的首轮自动审查提出两条非阻塞但成立的意见，均已修
 | 修正后格式 | `447e50c6-0115-465f-bd23-7130991ce287`、`bbd4a2df-2c4d-4d2d-ad27-f7cef5af71d2` | `cargo fmt --all` 与 `--check` 均通过 |
 | 修正后全目标 Clippy | `a0326f1c-d253-4f23-9619-0ae458c0dc27` | 通过 |
 | 合入 `main@5db3bbd` 后的全量应用测试 | `7ba2ccb6-a463-43c4-8ae9-a4d0b2a3fb2d` | 1,933 项通过、9 项忽略、0 项失败 |
+| 身份 `no-store` 回归（修正前） | `dec2b584-5c54-4f03-a838-70c547d6bfbd` | 失败，旧正文仍可离线重放 |
+| 身份 `no-store` 回归（修正后） | `393a3b3a-97f7-4192-9306-f9b497f6dd95` | 通过 |
+| 第三轮修正后全量应用测试 | `c6dc445f-5eb8-4270-84c2-a8684987fa50` | 1,934 项通过、9 项忽略、0 项失败 |
+| 第三轮修正后全目标 Clippy | `eef61b1f-101d-4ad9-8dc2-894156f4b3e3` | 通过 |
+| 第三轮修正后格式 | `f511327e-f47c-4b05-84ef-9803782eba42` | `cargo fmt --all` 通过 |
 
 四个回归分别覆盖：PR Conversation 正文、PR Conversation 活动、Issue 正文、Issue 活动。PR 正文用例还断言同一账户中另一个 PR 的已授权正文仍可离线重放；Issue 正文用例断言同一仓库另一个 Issue 不受影响。
 
