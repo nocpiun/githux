@@ -285,7 +285,7 @@ impl ConversationSession {
                 if (no_store || access_denied(&error))
                     && let Some(write) = write
                 {
-                    self.forget_route(write, cancel.clone()).await;
+                    self.forget_route(write).await;
                 }
                 Err(error)
             }
@@ -321,7 +321,7 @@ impl ConversationSession {
         cancel: &CancellationToken,
     ) -> Result<Option<ReadingScope>, GitHubError> {
         let Some(repository) = repository.filter(|_| !no_store) else {
-            self.forget_route(write, cancel.clone()).await;
+            self.forget_route(write).await;
             return Ok(None);
         };
         self.check(cancel)?;
@@ -359,12 +359,12 @@ impl ConversationSession {
                 Ok(Some(ticket)) => (scope, ticket),
                 Ok(None) => {
                     if repository_changed {
-                        self.forget_route(write, cancel.clone()).await;
+                        self.forget_route(write).await;
                     }
                     return Ok(None);
                 }
                 Err(error) => {
-                    self.forget_route(write, cancel.clone()).await;
+                    self.forget_route(write).await;
                     return Err(error);
                 }
             }
@@ -441,14 +441,29 @@ impl ConversationSession {
         Ok(begin_write().await.ok().and_then(Result::ok))
     }
 
-    async fn forget_route(&self, write: BodyWrite, cancel: CancellationToken) {
+    /// Persist a confirmed invalidation even when the reader has already moved on.
+    /// Cancellation only means the caller no longer needs the reply; it cannot make a
+    /// denied or `no-store` representation safe to replay. The account context may still
+    /// veto the write, because a selection change or replacement belongs to another
+    /// partition and is not evidence about this resource.
+    async fn forget_route(&self, write: BodyWrite) {
         let session = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if session.check(&cancel).is_ok() {
-                discard(&write.cache, write.route);
-                if let Some(ticket) = write.body {
-                    discard(&write.cache, ticket);
-                }
+            #[cfg(test)]
+            if let Some(probe) = session.session.service().take_reading_cleanup_probe() {
+                probe.pause();
+            }
+            // Selection and replacement serialize on this lock, so the check and the
+            // discards cannot be split by an account change.
+            let Ok(_guard) = session.session.service().credential_commit.lock() else {
+                return;
+            };
+            if !session.verify() {
+                return;
+            }
+            discard(&write.cache, write.route);
+            if let Some(ticket) = write.body {
+                discard(&write.cache, ticket);
             }
         })
         .await;
@@ -540,8 +555,27 @@ impl ConversationSession {
             });
             let session = self.clone();
             let token = cancel.clone();
+            let invalidated = denied || no_store;
             let _ = tokio::task::spawn_blocking(move || {
-                if session.check(&token).is_err() || !stamp.is_current() {
+                #[cfg(test)]
+                if denied
+                    && let Some(probe) = session.session.service().take_reading_cleanup_probe()
+                {
+                    probe.pause();
+                }
+                // Selection and replacement serialize on this lock. A stale context is not
+                // evidence about the resource; deleting while the old partition is still
+                // authorized would lose the reading when the reader switches back.
+                let Ok(_guard) = session.session.service().credential_commit.lock() else {
+                    return;
+                };
+                if !session.verify() || !stamp.is_current() {
+                    return;
+                }
+                // A confirmed denial or `no-store` reply must be persisted even when the
+                // reader switched away; only a cancelled read with nothing to invalidate
+                // is skipped.
+                if !invalidated && session.check(&token).is_err() {
                     return;
                 }
                 if denied {

@@ -309,7 +309,7 @@ impl IssueDetailSession {
         cancel: &CancellationToken,
     ) -> Option<BodyWrite> {
         let locator = locator.clone();
-        self.cache_commit(cancel, move |session, cache| {
+        self.cache_commit(Some(cancel), false, move |session, cache| {
             let route_key = session.key(&locator, None)?;
             let route = cache.store().begin_write(cache.scope(), &route_key).ok()?;
             let old_scope = load::<ReadingScope>(&cache, &route_key);
@@ -337,17 +337,36 @@ impl IssueDetailSession {
 
     /// Serialize the final context check and cache effect with account selection.
     /// Network reads and proof requests run outside the account commit lock.
+    ///
+    /// An invalidation or `no-store` cleanup is not gated on the caller's cancellation
+    /// token: a denial or non-storable reply that already arrived stays true when the
+    /// reader navigates away, and skipping the discard would leave the denied reading
+    /// replayable. The account context and authorization stamp still veto the write.
     async fn cache_commit<T: Send + 'static>(
         &self,
-        cancel: &CancellationToken,
+        cancel: Option<&CancellationToken>,
+        invalidate: bool,
         work: impl FnOnce(&Self, AccountCache) -> T + Send + 'static,
     ) -> Option<T> {
         let cache = self.cache.clone()?;
         let session = self.clone();
-        let cancel = cancel.clone();
+        let cancel = cancel.cloned();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if invalidate
+                && let Some(probe) = session.repository.service().take_reading_cleanup_probe()
+            {
+                probe.pause();
+            }
+            // Selection and replacement serialize on this lock, so the check and the
+            // cache effect cannot be split by an account change.
             let _guard = session.repository.service().credential_commit.lock().ok()?;
-            session.check(&cancel).ok()?;
+            if !session.verify() {
+                return None;
+            }
+            if !invalidate && cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return None;
+            }
             Some(work(&session, cache))
         })
         .await
@@ -355,8 +374,8 @@ impl IssueDetailSession {
         .flatten()
     }
 
-    async fn discard_reading(&self, cancel: &CancellationToken, write: BodyWrite) {
-        self.cache_commit(cancel, move |_, cache| {
+    async fn discard_reading(&self, write: BodyWrite) {
+        self.cache_commit(None, true, move |_, cache| {
             discard(&cache, write.route);
             if let Some(ticket) = write.old_reading {
                 discard(&cache, ticket);
@@ -396,8 +415,8 @@ impl IssueDetailSession {
         no_store: bool,
         cancel: &CancellationToken,
     ) -> Result<LiveIssue, IssueDetailError> {
-        self.check(cancel)?;
         let Some((cache, mut write)) = self.cache.clone().zip(write) else {
+            self.check(cancel)?;
             return response.map(|reply| LiveIssue {
                 issue: reply.value.value,
                 repository: None,
@@ -405,6 +424,12 @@ impl IssueDetailSession {
                 authorization: None,
             });
         };
+        let invalidate = no_store || matches!(&response, Err(error) if error.invalidates_reading());
+        if !invalidate {
+            self.check(cancel)?;
+        } else if !self.verify() {
+            return Err(GitHubError::StaleContext.into());
+        }
         if write
             .authorization
             .as_ref()
@@ -412,8 +437,8 @@ impl IssueDetailSession {
         {
             return Err(GitHubError::StaleContext.into());
         }
-        if no_store || matches!(&response, Err(error) if error.invalidates_reading()) {
-            self.discard_reading(cancel, write).await;
+        if invalidate {
+            self.discard_reading(write).await;
             self.check(cancel)?;
             return response.map(|reply| LiveIssue {
                 issue: reply.value.value,
@@ -424,6 +449,35 @@ impl IssueDetailSession {
         }
         let issue = response?.value.value;
         let (repository, identity_no_store) = self.confirm_repository(locator, cancel).await?;
+        #[cfg(test)]
+        if identity_no_store
+            && let Some(probe) = self.repository.service().take_reading_cleanup_probe()
+        {
+            let _ = tokio::task::spawn_blocking(move || probe.pause()).await;
+        }
+        if identity_no_store && repository.is_none() {
+            // The identity reply already said not to store. The account and authorization
+            // checks still apply, but the reader's cancellation must not keep the previous
+            // body and activity available offline.
+            if !self.verify() {
+                return Err(GitHubError::StaleContext.into());
+            }
+            if write
+                .authorization
+                .as_ref()
+                .is_some_and(|auth| !auth.is_current())
+            {
+                return Err(GitHubError::StaleContext.into());
+            }
+            self.discard_reading(write).await;
+            self.check(cancel)?;
+            return Ok(LiveIssue {
+                issue,
+                repository,
+                scope: None,
+                authorization: None,
+            });
+        }
         self.check(cancel)?;
         if write
             .authorization
@@ -433,9 +487,6 @@ impl IssueDetailSession {
             return Err(GitHubError::StaleContext.into());
         }
         let Some(repository_id) = repository else {
-            if identity_no_store {
-                self.discard_reading(cancel, write).await;
-            }
             self.check(cancel)?;
             return Ok(LiveIssue {
                 issue,
@@ -466,7 +517,7 @@ impl IssueDetailSession {
         let dto = IssueSnapshotDto::from_detail(&issue);
         let auth = authorization.clone();
         let scope = self
-            .cache_commit(cancel, move |_, cache| {
+            .cache_commit(Some(cancel), false, move |_, cache| {
                 if !auth.as_ref()?.is_current() {
                     return None;
                 }
@@ -556,7 +607,7 @@ impl IssueDetailSession {
         let Some(key) = key else { return Ok(None) };
         let begin = || {
             let key = key.clone();
-            self.cache_commit(cancel, move |_, cache| {
+            self.cache_commit(Some(cancel), false, move |_, cache| {
                 cache.store().begin_write(cache.scope(), &key)
             })
         };
@@ -610,7 +661,7 @@ impl IssueDetailSession {
         let requested_scope = scope.cloned();
         let target = locator.clone();
         let work = self
-            .cache_commit(&cancel, move |session, cache| {
+            .cache_commit(Some(&cancel), false, move |session, cache| {
                 let scope = load::<ReadingScope>(&cache, &route?)?;
                 if requested_scope
                     .as_ref()
@@ -648,14 +699,14 @@ impl IssueDetailSession {
         } else {
             collection
         };
+        let invalidate = matches!(&response, Err(error) if error.invalidates_reading());
         let result = self.check(&cancel).and(response);
         if let Some((authorization, key, ticket, persist)) = work {
-            let invalidate = matches!(&result, Err(error) if error.invalidates_reading());
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
             let persisted = self
-                .cache_commit(&cancel, move |_, cache| {
+                .cache_commit(Some(&cancel), invalidate || no_store, move |_, cache| {
                     if !stamp.is_current() {
                         return false;
                     }
