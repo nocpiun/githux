@@ -2311,11 +2311,27 @@ fn a_branch_switch_during_a_held_first_visit_resumes_the_releases_read(cx: &mut 
     assert!(cx.debug_bounds("releases-offline-miss").is_none());
     assert!(cx.debug_bounds("releases-retry").is_none());
 
-    // The branch switch cancels the held summary; Releases must resume a settled read.
+    // The branch switch cancels the held summary; Releases must wait for the repository to
+    // settle (identity included) before it re-reads, and then resume an online child read.
+    let list_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    let before_switch = list_reads(&fixture);
     page.update(cx, |page, cx| {
         page.select_tab(RepositoryTab::Code, cx);
         page.select_branch("feature/docs-polish", cx);
     });
+    frames(cx);
+    assert_eq!(
+        list_reads(&fixture),
+        before_switch,
+        "no Releases page is fetched before the repository summary settles"
+    );
     fixture.transport.hold(false);
     fixture.transport.release_all();
     settle(&page, cx, |page| {
@@ -2406,6 +2422,15 @@ fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestApp
     fixture.transport.hold_repository_details(true);
     page.update(cx, |page, cx| page.refresh_repository(cx));
     settle(&page, cx, |page| page.repository_summary_pending());
+    let by_id_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases/501"))
+            .count()
+    };
+    let before = by_id_reads(&fixture);
     let version = cx.debug_bounds("overview-release-version").unwrap();
     cx.simulate_click(version.center(), Modifiers::none());
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -2418,6 +2443,18 @@ fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestApp
         frames(cx);
         std::thread::sleep(Duration::from_millis(5));
     }
+    // The preview is a cache replay: its own provenance is the saved observation and nothing was
+    // requested from the network while the parent is held.
+    assert!(
+        page.read_with(cx, |page, _| page.releases.detail_feedback().0)
+            .is_some(),
+        "the preview is the saved observation"
+    );
+    assert_eq!(
+        by_id_reads(&fixture),
+        before,
+        "the preview issues no by-ID request while the parent is held"
+    );
     assert!(cx.debug_bounds("release-detail-cached").is_none());
     assert!(cx.debug_bounds("release-retry-501").is_none());
     assert!(cx.debug_bounds("releases-retry").is_none());
@@ -2439,6 +2476,11 @@ fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestApp
     assert!(
         cx.debug_bounds("compact-loading-Loading releases…")
             .is_none()
+    );
+    // The settled parent revalidated the by-ID observation online.
+    assert!(
+        by_id_reads(&fixture) > before,
+        "settling the parent issues the live by-ID read"
     );
 }
 
@@ -2472,8 +2514,12 @@ fn a_held_summary_loads_an_unsaved_overview_release_after_settling(cx: &mut Test
     let version = cx.debug_bounds("overview-release-version").unwrap();
     cx.simulate_click(version.center(), Modifiers::none());
     settle(&page, cx, |page| {
-        page.releases.has_selection() && !page.releases.detail_feedback().2
+        page.releases.has_selection() && !page.releases.busy()
     });
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_pending()),
+        "the parent is still pending when the preview state is asserted"
+    );
     frames(cx);
     assert!(cx.debug_bounds("release-notes-501").is_none());
     assert!(cx.debug_bounds("release-detail-unavailable").is_none());
@@ -2486,24 +2532,53 @@ fn a_held_summary_loads_an_unsaved_overview_release_after_settling(cx: &mut Test
         "an unsaved preview shows the loader, not a cache error"
     );
 
+    // A branch switch before the summary settles: the summary is restarted, and the off-page
+    // by-ID detail must then be revalidated online under the settled result.
+    let by_id_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases/501"))
+            .count()
+    };
+    let before = by_id_reads(&fixture);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
     fixture.transport.hold_repository_details(false);
     fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_none()
     });
-    for _ in 0..600 {
+    // The revalidation is a wire fact, independent of which tab is drawn right now.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while by_id_reads(&fixture) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restarted summary never issued the by-ID read for the off-page release"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
         frames(cx);
-        if cx.debug_bounds("release-notes-501").is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases.detail_feedback().2
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
     assert!(
         cx.debug_bounds("release-notes-501").is_some(),
-        "the settled parent fetches the release without a manual retry"
+        "the settled parent's live by-ID read supplies the off-page release"
     );
     assert!(cx.debug_bounds("release-retry-501").is_none());
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
     assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(
+        by_id_reads(&fixture) > before,
+        "the by-ID read is a live request, not another cache replay"
+    );
 }
 
 /// Scrolling to the end of the saved preview while the summary is held must not claim that the

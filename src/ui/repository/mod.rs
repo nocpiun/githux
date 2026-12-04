@@ -530,6 +530,10 @@ pub struct RepositoryPage {
     /// actually in flight. A cancelled job is dropped with its `Work`, so `stop_work` clears this
     /// together with the cancelled request.
     repository_summary_pending: bool,
+    /// This summary read exists only to re-settle the repository identity after a branch switch
+    /// interrupted it. Its success resumes Releases instead of re-opening the Overview sections
+    /// the switch already settled.
+    repository_summary_resumes_releases: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -653,6 +657,7 @@ impl RepositoryPage {
             cache_failures: [false; 3],
             repository_summary_error: None,
             repository_summary_pending: false,
+            repository_summary_resumes_releases: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -1746,16 +1751,21 @@ impl RepositoryPage {
         };
         self.cancel_reader_interactions(cx);
         // `stop_work` cancels a pending summary read and clears its pending flag, so capture
-        // whether this switch interrupted it. Only a read that would have settled the *first*
-        // parent outcome needs an online resume: with a previously settled failure (the warm 503
-        // path) the interrupted retry's preview is still the retained observation to replay.
-        let interrupted_summary =
-            self.repository_summary_pending && self.repository_summary_error.is_none();
+        // whether this switch interrupted one that had not settled any parent outcome yet: its
+        // preview is not an observation. The summary is restarted instead, so no Releases read is
+        // fetched from a possibly stale identity; it resumes once the new result settles. With a
+        // previously settled failure (the warm 503 path) the interrupted retry's preview is still
+        // the retained observation to replay.
+        let interrupted_summary = self.repository_summary_pending
+            && self.repository_summary_error.is_none()
+            && self.releases.awaiting_parent();
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
         self.interrupt_overview_refresh(cx);
-        self.resume_interrupted_release_refresh(interrupted_summary, cx);
+        if !interrupted_summary {
+            self.resume_interrupted_release_refresh(false, cx);
+        }
         self.work = Some(Work::new());
         self.pending_content = None;
         self.selection_request = self.selection_request.wrapping_add(1);
@@ -1773,6 +1783,21 @@ impl RepositoryPage {
         // earlier request can never be mistaken for the current one even when
         // both name the same branch (A → B → A).
         self.branch_request = self.branch_request.wrapping_add(1);
+        if interrupted_summary {
+            // Re-read the summary first: a delete/recreate at the same path must settle the new
+            // numeric identity before Releases (and its cache writes) resume under it. It is
+            // started after the branch counter moves, so its reply belongs to this generation.
+            self.repository_summary_pending = true;
+            // No cache-first bundle here: it would re-open the Overview's sections and turn their
+            // settled cancellation into a fresh loading state.
+            self.repository_summary_resumes_releases = true;
+            self.spawn_job(Job::Repository {
+                locator: self.locator.clone(),
+                star_write_generation: self.star_write_generation,
+                mode: RepositoryCacheMode::OnlinePreferred,
+                hint: self.cache_hint(),
+            });
+        }
         let request = self.branch_request;
         self.spawn_job(Job::Revision {
             branch: name,
@@ -1891,6 +1916,7 @@ impl RepositoryPage {
         // Cancelling this generation's jobs cancels the summary read too, so it can no longer
         // settle: the last settled failure (if any) is current again.
         self.repository_summary_pending = false;
+        self.repository_summary_resumes_releases = false;
         self.replacement = None;
         if let Some(work) = self.work.take() {
             work.source.cancel();
@@ -2294,11 +2320,18 @@ impl RepositoryPage {
                 } else {
                     self.current_read_mode()
                 };
-                self.spawn_job(Job::Branches {
-                    identity: identity.clone(),
-                    mode,
-                });
-                self.start_overview(identity, false, window, cx);
+                if std::mem::take(&mut self.repository_summary_resumes_releases) {
+                    // Only the identity was in question: re-read the branch picker, then resume
+                    // Releases online and leave the already settled Overview sections alone.
+                    self.spawn_job(Job::Branches { identity, mode });
+                    self.resume_interrupted_release_refresh(true, cx);
+                } else {
+                    self.spawn_job(Job::Branches {
+                        identity: identity.clone(),
+                        mode,
+                    });
+                    self.start_overview(identity, false, window, cx);
+                }
                 if star_request == self.star_request {
                     self.start_star_read(cx);
                 }
