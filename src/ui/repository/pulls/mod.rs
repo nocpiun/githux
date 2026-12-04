@@ -17,7 +17,10 @@ mod pull_offline_tests;
 mod tests;
 mod view;
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    rc::Rc,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 use gpui::{Context, FocusHandle, UniformListScrollHandle, Window};
 
@@ -26,7 +29,7 @@ use crate::data::page_cache::{CachedPageReadSession, CollectionGeneration};
 use crate::data::repository_pulls::PullPageRead;
 use crate::domain::error::GitHubError;
 use crate::domain::repository::{Completeness, RepositoryError};
-use crate::domain::repository_pulls::{PullFilter, PullListPage, PullPageCursor};
+use crate::domain::repository_pulls::{PullFilter, PullListPage, PullPageCursor, PullSummary};
 use crate::github::repository_pulls::PullListLimits;
 use crate::network::page_prefetch::{PagePrefetch, queued_denial};
 use crate::storage::cache::CacheAuthorization;
@@ -34,7 +37,7 @@ use crate::ui::repository_pulls::{
     PullFinish, PullListError, PullListModel, PullListRequest, PullRequestMode, PullScrollAnchor,
 };
 use crate::ui::scroll;
-use crate::ui::work_item_row::WORK_ITEM_ROW_HEIGHT;
+use crate::ui::work_item_row::{RowAction, WORK_ITEM_ROW_HEIGHT};
 
 type PullReadReply = Result<PullPageRead, PullListError>;
 
@@ -218,7 +221,7 @@ impl RepositoryPage {
                     .copied()
                     .unwrap_or(gpui::px(0.0)),
             );
-            self.plan_pull_prefetch();
+            self.plan_pull_prefetch(cx);
             cx.notify();
         } else {
             let cursor = self
@@ -437,7 +440,9 @@ impl RepositoryPage {
         } else {
             self.pulls.cancel_prefetch();
         }
-        let (read_order, results) = self.start_pull_read(&request);
+        let Some((read_order, results)) = self.start_pull_read(&request, cx) else {
+            return;
+        };
         let restore = restore.then(|| {
             let (send, receive) = mpsc::channel();
             let task = request.clone();
@@ -461,7 +466,14 @@ impl RepositoryPage {
         cx.notify();
     }
 
-    fn start_pull_read(&mut self, request: &PullListRequest) -> (u64, Receiver<PullReadReply>) {
+    fn start_pull_read(
+        &mut self,
+        request: &PullListRequest,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, Receiver<PullReadReply>)> {
+        if self.withdraw_rejected_online_pulls(cx) {
+            return None;
+        }
         self.pulls.read_order = self
             .pulls
             .read_order
@@ -472,10 +484,10 @@ impl RepositoryPage {
         let _ = self.services.executor.handle().spawn(async move {
             let _ = send.send(task.read().await);
         });
-        (self.pulls.read_order, results)
+        Some((self.pulls.read_order, results))
     }
 
-    pub(super) fn plan_pull_prefetch(&mut self) {
+    pub(super) fn plan_pull_prefetch(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.pulls.model.as_ref() else {
             return;
         };
@@ -490,10 +502,10 @@ impl RepositoryPage {
         {
             self.pulls.warming = None;
         }
-        self.prefetch_pull_next();
+        self.prefetch_pull_next(cx);
     }
 
-    fn prefetch_pull_next(&mut self) {
+    fn prefetch_pull_next(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.pulls.model.as_ref() else {
             return;
         };
@@ -522,7 +534,9 @@ impl RepositoryPage {
             return;
         };
         let request = model.prefetch(cursor);
-        let (read_order, results) = self.start_pull_read(&request);
+        let Some((read_order, results)) = self.start_pull_read(&request, cx) else {
+            return;
+        };
         self.pulls.warming = Some(PullsRequest {
             results: Some(results),
             read_order,
@@ -549,6 +563,9 @@ impl RepositoryPage {
                 return;
             }
             let warm = self.pulls.warming.take().unwrap();
+            if self.withdraw_rejected_online_pulls(cx) {
+                return;
+            }
             if !self
                 .pulls
                 .model
@@ -583,20 +600,31 @@ impl RepositoryPage {
                 _ => self.pulls.prefetch.stop(),
             }
         }
-        self.prefetch_pull_next();
+        self.prefetch_pull_next(cx);
+    }
+
+    fn withdraw_rejected_online_pulls(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pulls.current()
+            && self.pulls.model.as_ref().is_some_and(|model| {
+                (model.loaded() || model.busy().is_some()) && !model.online_access_current()
+            })
+        {
+            self.deny_pull_access(PullListError::Read(GitHubError::Unauthorized.into()), cx);
+            return true;
+        }
+        false
     }
 
     pub(super) fn settle_pull_denial(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.pulls.current() {
             return false;
         }
+        if self.withdraw_rejected_online_pulls(cx) {
+            return true;
+        }
         let Some(model) = &self.pulls.model else {
             return false;
         };
-        if (model.loaded() || model.busy().is_some()) && !model.online_access_current() {
-            self.deny_pull_access(PullListError::Read(GitHubError::Unauthorized.into()), cx);
-            return true;
-        }
         let denial = self
             .pulls
             .request
@@ -709,6 +737,9 @@ impl RepositoryPage {
         prefetched: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.withdraw_rejected_online_pulls(cx) {
+            return;
+        }
         let Some(model) = self.pulls.model.as_mut() else {
             return;
         };
@@ -751,7 +782,7 @@ impl RepositoryPage {
                 self.pulls.offsets.insert(previous, offset);
             }
             self.pulls.reset_position(gpui::px(0.0));
-            self.plan_pull_prefetch();
+            self.plan_pull_prefetch(cx);
         }
         cx.notify();
     }
@@ -800,6 +831,71 @@ impl RepositoryPage {
         cx.notify();
     }
 
+    fn live_pull_index(
+        &mut self,
+        filter: PullFilter,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.check_authorization(cx);
+        if !self.active || self.settle_pull_denial(cx) || self.tab != RepositoryTab::PullRequests {
+            return None;
+        }
+        let model = self.pulls_model()?;
+        if model.filter() != filter
+            || !self.pulls.current()
+            || self
+                .details()
+                .is_none_or(|details| &details.identity != model.identity())
+        {
+            return None;
+        }
+        model
+            .history
+            .range()
+            .find(|&index| model.rows()[index].number == number)
+    }
+
+    fn pull_author_action(
+        &self,
+        filter: PullFilter,
+        item: &PullSummary,
+        cx: &Context<Self>,
+    ) -> Option<RowAction> {
+        item.metadata.author_login()?;
+        self.on_action.as_ref()?;
+        let number = item.number;
+        let context = self.context.clone()?;
+        let generation = self.generation;
+        let weak = cx.weak_entity();
+        Some(Rc::new(move |window, cx| {
+            let _ = weak.update(cx, |page, cx| {
+                let Some(index) = page.live_pull_index(filter, number, cx) else {
+                    return;
+                };
+                if page.generation != generation || page.context.as_ref() != Some(&context) {
+                    return;
+                }
+                let model = page.pulls_model().unwrap();
+                let Some(login) = model.rows()[index]
+                    .metadata
+                    .author_login()
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                page.emit(
+                    PageAction::OpenWorkItemAuthor {
+                        context: context.clone(),
+                        login,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }))
+    }
+
     pub(super) fn open_pull(
         &mut self,
         filter: PullFilter,
@@ -807,30 +903,10 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.check_authorization(cx);
-        if self.settle_pull_denial(cx) || self.tab != RepositoryTab::PullRequests {
-            return;
-        }
-        let Some(model) = self.pulls.model.as_mut() else {
+        let Some(index) = self.live_pull_index(filter, number, cx) else {
             return;
         };
-        if model.filter() != filter || !model.verify() {
-            return;
-        }
-        let Some(index) = model
-            .history
-            .range()
-            .find(|&index| model.rows()[index].number == number)
-        else {
-            return;
-        };
-        let identity = model.identity().clone();
-        if self
-            .details()
-            .is_none_or(|details| details.identity != identity)
-        {
-            return;
-        }
+        let locator = self.pulls_model().unwrap().identity().locator().clone();
         let Some(context) = self.context.clone() else {
             return;
         };
@@ -840,7 +916,7 @@ impl RepositoryPage {
         self.emit(
             PageAction::OpenPullRequest {
                 context,
-                locator: identity.locator().clone(),
+                locator,
                 number,
             },
             window,

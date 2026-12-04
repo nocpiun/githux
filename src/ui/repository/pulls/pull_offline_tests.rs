@@ -612,7 +612,7 @@ fn queued_pull_denial_during_navigation(leave_list: bool) {
             pending.results = Some(receive);
             if leave_list {
                 page.suspend(cx);
-                page.resume_numbered_prefetch();
+                page.resume_numbered_prefetch(cx);
             } else {
                 page.go_to_pull_page(1, cx);
             }

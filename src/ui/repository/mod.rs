@@ -861,15 +861,15 @@ impl RepositoryPage {
         self.cancel_reader_interactions(cx);
     }
 
-    pub(crate) fn resume_numbered_prefetch(&mut self) {
+    pub(crate) fn resume_numbered_prefetch(&mut self, cx: &mut Context<Self>) {
         self.numbered_prefetch_suspended = false;
-        self.plan_numbered_prefetch();
+        self.plan_numbered_prefetch(cx);
     }
 
-    fn plan_numbered_prefetch(&mut self) {
+    fn plan_numbered_prefetch(&mut self, cx: &mut Context<Self>) {
         match self.tab {
             RepositoryTab::Issues => self.plan_issue_prefetch(),
-            RepositoryTab::PullRequests => self.plan_pull_prefetch(),
+            RepositoryTab::PullRequests => self.plan_pull_prefetch(cx),
             _ => {}
         }
     }
@@ -1103,7 +1103,7 @@ impl RepositoryPage {
         self.enter_releases(cx);
         self.sync_issues(cx);
         self.sync_pulls(cx);
-        self.plan_numbered_prefetch();
+        self.plan_numbered_prefetch(cx);
         if tab != RepositoryTab::Code {
             // Hidden content must not keep a gesture alive.
             self.cancel_reader_interactions(cx);

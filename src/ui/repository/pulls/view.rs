@@ -421,7 +421,7 @@ fn pull_row(
             state_metadata: work_item_row::StateMetadata::Omitted,
             status: status.clone(),
             metadata: &item.metadata,
-            on_author: page.work_item_author_action(&item.metadata, cx),
+            on_author: page.pull_author_action(filter, item, cx),
             number,
             title: display.title.clone(),
             title_tooltip: format!("{}\n{branch}", display.title),

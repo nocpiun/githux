@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::domain::repository_pulls::PullFilter;
-use crate::ui::repository::tests::{frames, normal, settle};
+use crate::ui::repository::tests::{Fixture, frames, normal, settle};
 use crate::ui::work_item_row::{Glyph, WORK_ITEM_ROW_HEIGHT};
 use gpui::{Modifiers, TestAppContext};
 use std::cell::RefCell;
@@ -225,6 +225,138 @@ fn cancelled_online_pull_refusal_retires_visible_rows_and_retry_uses_a_fresh_con
     });
     assert!(cx.debug_bounds("repository-pull-title-12").is_some());
     assert_eq!(fixture.transport.count("/pulls?"), 4);
+}
+
+fn hold_pull_page_with_comment_refusal(fixture: &Fixture) -> tokio::sync::oneshot::Sender<()> {
+    *fixture.transport.pull_comments_refusal.lock().unwrap() = Some(10);
+    *fixture.transport.pull_page_three_status.lock().unwrap() = Some(200);
+    let (release, held) = tokio::sync::oneshot::channel();
+    *fixture.transport.pull_page_hold.lock().unwrap() = Some((2, held));
+    release
+}
+
+fn receive_pull_success_after_refusal(
+    release: tokio::sync::oneshot::Sender<()>,
+    result: Receiver<PullReadReply>,
+) -> PullPageRead {
+    release.send(()).unwrap();
+    let reply = result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.page.page, 2);
+    assert_eq!(reply.page.next.as_ref().unwrap().page(), 3);
+    reply
+}
+
+#[gpui::test]
+fn a_pull_success_delivered_after_comment_refusal_cannot_publish_or_start_another_read(
+    cx: &mut TestAppContext,
+) {
+    for promoted in [false, true] {
+        let (fixture, page, cx) = normal(cx);
+        let release = hold_pull_page_with_comment_refusal(&fixture);
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_some()
+        });
+        let (mut pending, result) = page.update(cx, |page, cx| {
+            assert!(page.pulls_model().unwrap().online_access_current());
+            if promoted {
+                page.go_to_pull_page(2, cx);
+            }
+            let mut pending = if promoted {
+                page.pulls.request.take()
+            } else {
+                page.pulls.warming.take()
+            }
+            .unwrap();
+            let result = pending.results.take().unwrap();
+            (pending, result)
+        });
+        let reply = receive_pull_success_after_refusal(release, result);
+        page.update(cx, |page, cx| {
+            let model = page.pulls_model().unwrap();
+            assert!(!model.online_access_current());
+            assert_eq!(model.history.current(), 1);
+            let read_order = page.pulls.read_order;
+            // Deliver after the earlier drain check, with the wire refusal already recorded.
+            if let Some(foreground) = &pending.promoted {
+                page.apply_pull_page(foreground, Ok(reply), pending.read_order, true, cx);
+            } else {
+                pending.delivered = Some(Ok(reply));
+                page.pulls.warming = Some(pending);
+                page.drain_pull_prefetch(cx);
+            }
+            assert!(page.pulls_model().unwrap().rows().is_empty());
+            assert!(page.pulls_failed().unwrap().0);
+            assert!(page.pulls.prefetch.get(2).is_none());
+            assert!(page.pulls.warming.is_none());
+            assert_eq!(page.pulls.read_order, read_order);
+        });
+        assert_eq!(fixture.transport.count("&page=3"), 0);
+    }
+}
+
+#[gpui::test]
+fn a_painted_pull_author_link_rechecks_access_before_activating(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    page.update(cx, |page, _| {
+        let actions = actions.clone();
+        page.on_action(Rc::new(move |action, _, _| {
+            actions.borrow_mut().push(action)
+        }));
+    });
+    let release = hold_pull_page_with_comment_refusal(&fixture);
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_some()
+    });
+    let position = cx
+        .debug_bounds("repository-pull-12-author")
+        .unwrap()
+        .center();
+    cx.simulate_click(position, Modifiers::none());
+    assert!(
+        matches!(actions.borrow().as_slice(), [PageAction::OpenWorkItemAuthor { login, .. }] if login == "octo")
+    );
+    actions.borrow_mut().clear();
+    let result = page.update(cx, |page, _| {
+        page.pulls.warming.as_mut().unwrap().results.take().unwrap()
+    });
+    receive_pull_success_after_refusal(release, result);
+    page.read_with(cx, |page, _| {
+        let model = page.pulls_model().unwrap();
+        assert!(model.verify());
+        assert!(!model.online_access_current());
+        assert!(model.rows().iter().any(|row| row.number == 12));
+    });
+    // Send both events through the previous frame before the executor can render again.
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                position,
+                modifiers: Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                position,
+                modifiers: Modifiers::none(),
+                button: gpui::MouseButton::Left,
+                click_count: 1,
+            }),
+            cx,
+        );
+    });
+    assert!(actions.borrow().is_empty());
+    assert_eq!(row_count(&page, cx), 0);
+    assert!(page.read_with(cx, |page, _| page.pulls_failed().unwrap().0));
 }
 
 #[gpui::test]

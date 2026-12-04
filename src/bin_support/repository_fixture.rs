@@ -491,6 +491,8 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_page_two_status: Mutex<Option<u16>>,
     #[cfg(test)]
+    pub pull_comments_refusal: Mutex<Option<u64>>,
+    #[cfg(test)]
     pub pull_range_last: Mutex<Option<u32>>,
     #[cfg(test)]
     pub pull_range_overrides: Mutex<BTreeMap<u32, (u32, bool)>>,
@@ -534,6 +536,8 @@ impl FixtureTransport {
             pull_page_one_status: Mutex::new(None),
             #[cfg(test)]
             pull_page_two_status: Mutex::new(None),
+            #[cfg(test)]
+            pull_comments_refusal: Mutex::new(None),
             #[cfg(test)]
             pull_range_last: Mutex::new(None),
             #[cfg(test)]
@@ -667,6 +671,12 @@ impl FixtureTransport {
                 let Some(ids) = body["variables"]["ids"].as_array() else {
                     return Ok(self.mismatch(url));
                 };
+                #[cfg(test)]
+                if let Some(number) = *self.pull_comments_refusal.lock().unwrap()
+                    && ids.contains(&serde_json::Value::String(format!("fixture-pull-{number}")))
+                {
+                    return Ok(json_response(401, "{}"));
+                }
                 let nodes: Option<Vec<_>> =
                     ids.iter()
                         .map(|id| {

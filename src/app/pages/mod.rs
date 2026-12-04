@@ -102,7 +102,9 @@ impl MountedPage {
         match self {
             Self::Home(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
             Self::Profile(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
-            Self::Repository { page } => page.update(cx, |page, _| page.resume_numbered_prefetch()),
+            Self::Repository { page } => {
+                page.update(cx, |page, cx| page.resume_numbered_prefetch(cx))
+            }
             Self::Settings(_) => {}
             Self::Notifications(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
             Self::WorkItems(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
