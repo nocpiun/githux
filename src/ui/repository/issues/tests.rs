@@ -267,14 +267,26 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     cx: &mut TestAppContext,
 ) {
     let (fixture, page, cx) = normal(cx);
-    let (disk, online) = page.update(cx, |page, cx| {
-        page.select_tab(RepositoryTab::Issues, cx);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    let (disk, online, continuation) = page.update(cx, |page, cx| {
+        // A stored prefix keeps the continuation for its next page, so its coverage is not a
+        // settled limit while the online verification of page one is still running.
+        let continuation = page
+            .issues
+            .positions
+            .get(&2)
+            .cloned()
+            .expect("the fixture advertises a second issue page");
+        page.request_issues(cx);
         let request = page.issues.request.as_mut().unwrap();
         let (disk, cache) = mpsc::channel();
         let (online, network) = mpsc::channel();
         request.cache = Some(cache);
         request.network = network;
-        (disk, online)
+        (disk, online, continuation)
     });
     disk.send(Some((
         vec![IssuePage {
@@ -287,7 +299,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
                 metadata: Default::default(),
                 updated_at: "2026-11-01T12:00:00Z".into(),
             }],
-            next: None,
+            next: Some(continuation),
             previous: None,
             tail: None,
             total_count: None,
@@ -302,9 +314,17 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     assert!(cx.debug_bounds("repository-issue-title-42").is_some());
     assert!(cx.debug_bounds("repository-issues-cached").is_none());
     assert!(cx.debug_bounds("repository-issues-retry").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading issues…").is_some(),
+        "the held verification keeps compact loading feedback"
+    );
+    assert!(
+        cx.debug_bounds("pager-status").is_none(),
+        "a running read never reports prefix coverage as partial results"
+    );
     assert!(page.read_with(cx, |page, _| page.issues.busy() && page.issues.historical));
     settle(&page, cx, |_| {
-        fixture.transport.count("RepositoryIssueList") == 1
+        fixture.transport.count("RepositoryIssueList") == 2
     });
     online
         .send(Err(PageCacheError::Read(
@@ -316,6 +336,10 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     assert!(cx.debug_bounds("repository-issue-title-42").is_some());
     assert!(page.read_with(cx, |page, _| !page.issues.busy()
         && page.issues.failure.is_some()));
+    assert!(
+        cx.debug_bounds("pager-status").is_some(),
+        "a stopped read keeps its settled coverage"
+    );
     for width in [640.0, 1200.0] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(650.0)));
         frames(cx);

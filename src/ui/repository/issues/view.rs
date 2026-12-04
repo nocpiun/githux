@@ -181,12 +181,15 @@ impl RepositoryPage {
             .filter(|count| *count > 0 && !self.issues.historical)
             .map(|count| format!("{count} matches"));
         let can_seek = !busy || !self.issues.historical;
+        // Coverage is a settled completion fact, never progress: while a read is in flight
+        // the compact loader above is the only feedback (UI design §11, LESSONS L037).
+        let coverage = partial && !busy;
         body.children(work_list_pager::pager(
             &self.issues.history,
             PagerOptions {
                 next: can_seek && self.issues.next_page(),
                 last: self.issues.last_page().filter(|_| can_seek),
-                partial,
+                partial: coverage,
                 busy: busy && !self.issues.historical,
                 summary,
             },
