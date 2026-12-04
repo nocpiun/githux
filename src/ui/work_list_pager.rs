@@ -159,6 +159,33 @@ pub(crate) fn pager(
     numbered_pager(current, pages, options, cx, navigate)
 }
 
+/// A range whose endpoints and intermediate pages are all immediately addressable.
+pub(crate) fn range_pager(
+    current: usize,
+    last: usize,
+    busy: bool,
+    cx: &App,
+    navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    numbered_pager(
+        current,
+        PageNumbers::Direct {
+            last,
+            visited_beyond_end: Vec::new(),
+        },
+        PagerOptions {
+            next: false,
+            last: None,
+            additional_pages: Vec::new(),
+            busy,
+            loading: busy,
+            summary: None,
+        },
+        cx,
+        navigate,
+    )
+}
+
 const CONTROL_SIZE: ControlSize = ControlSize::Md;
 const VERTICAL_PADDING: Rems = rems(0.375);
 const CONTROL_GAP: Pixels = px(4.0);

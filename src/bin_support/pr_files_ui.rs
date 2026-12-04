@@ -15,3 +15,6 @@ pub(crate) mod script_runs;
 pub mod scroll;
 #[path = "../ui/tooltip.rs"]
 mod tooltip;
+#[allow(dead_code)]
+#[path = "../ui/work_list_pager.rs"]
+mod work_list_pager;

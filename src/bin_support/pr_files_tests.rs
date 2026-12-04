@@ -169,7 +169,7 @@ fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
 }
 
 #[gpui::test]
-fn files_changed_promotes_a_pending_neighbor_and_keeps_the_previous_page(cx: &mut TestAppContext) {
+fn numbered_pager_promotes_a_pending_files_page_and_retries_in_place(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let fixture = runtime().block_on(Fixture::new());
     let (release, hold) = tokio::sync::oneshot::channel();
@@ -180,40 +180,48 @@ fn files_changed_promotes_a_pending_neighbor_and_keeps_the_previous_page(cx: &mu
         view.set_active(true, cx);
         view
     });
+    cx.simulate_resize(gpui::size(px(490.), px(640.)));
     wait_for_file_pages(&view, cx, |view| {
         view.request
             .as_ref()
             .is_some_and(|request| request.number == 2)
     });
-    view.update(cx, |view, cx| {
-        assert_eq!(view.page.as_ref().unwrap().number, 1);
-        assert!(!view.is_loading());
-        assert!(view.failure.is_none());
-        assert!(view.load(2, cx));
-        assert!(view.is_loading());
-    });
+    paint(cx);
+    let pager = cx.debug_bounds("work-list-pager").unwrap();
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    assert!(pager.contains(&second.center()));
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    click(cx, "pager-page-2");
+    assert!(view.read_with(cx, |view, _| view.is_loading()));
+    assert!(cx.debug_bounds("pager-loading").is_some());
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
     release.send(()).unwrap();
     wait_for_file_pages(&view, cx, |view| {
         view.failure.is_some() && !view.is_loading()
     });
     assert_eq!(fixture.transport.paths.lock().unwrap().len(), 3);
-    view.update(cx, |view, cx| {
-        assert_eq!(view.page.as_ref().unwrap().number, 1);
-        assert!(view.load(2, cx));
-    });
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    click(cx, "pr-files-retry");
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2)
     });
-    view.update(cx, |view, cx| {
-        assert!(view.load(1, cx));
-        assert!(view.load(2, cx));
-        assert!(!view.is_loading());
-    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_none());
+    click(cx, "pager-previous");
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    click(cx, "pager-page-2");
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
     let requests = fixture.transport.paths.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert!(requests[1].ends_with("page=1"));
     assert_eq!(requests[2], requests[3]);
     assert!(requests[2].ends_with("page=2"));
+    eprintln!("Files changed pager={pager:?}, Page 2={second:?}");
 }
 
 #[gpui::test]
@@ -308,10 +316,13 @@ fn files_changed_reads_an_active_only_patch_again_after_leaving(cx: &mut TestApp
         view.set_active(true, cx);
         view
     });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
     wait_for_file_pages(&view, cx, |view| {
         view.page.is_some() && view.request.is_none()
     });
-    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    click(cx, "pager-page-2");
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2)
     });
@@ -325,15 +336,20 @@ fn files_changed_reads_an_active_only_patch_again_after_leaving(cx: &mut TestApp
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2)
     });
-    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    click(cx, "pager-page-1");
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 1) && view.request.is_none()
     });
-    view.update(cx, |view, cx| {
-        assert!(view.prefetch.get(2).is_none());
-        assert!(view.load(2, cx));
-        assert!(view.is_loading());
-    });
+    assert!(view.read_with(cx, |view, _| view.prefetch.get(2).is_none()));
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    click(cx, "pager-page-2");
+    assert!(view.read_with(cx, |view, _| view.is_loading()));
+    release.send(()).unwrap();
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2)
     });
@@ -924,7 +940,7 @@ fn files_changed_previous_after_a_failed_refresh_keeps_navigation_intent(cx: &mu
     assert!(view.read_with(cx, |view, _| view.refresh_failed));
     paint(cx);
     // The rendered Previous must navigate, not replay that refresh intent.
-    click(cx, "pr-files-prev");
+    click(cx, "pager-previous");
     wait_for_file_pages(&view, cx, |view| {
         view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
     });
@@ -993,6 +1009,69 @@ fn files_changed_selecting_a_file_settles_a_queued_expansion_denial(cx: &mut Tes
     });
     paint(cx);
     assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_rebuilds_the_files_range_only_after_the_refresh_succeeds(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let mut old_page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    old_page.value.number = 4;
+    old_page.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 4, Ok(old_page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    fixture
+        .transport
+        .first_files_status
+        .store(503, std::sync::atomic::Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    let wait_for = |cx: &mut gpui::VisualTestContext, name| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            paint(cx);
+            if cx.debug_bounds(name).is_some() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} did not appear");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(cx, "pr-files-failure-banner");
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    fixture
+        .transport
+        .first_files_status
+        .store(200, std::sync::atomic::Ordering::Release);
+    click(cx, "pr-files-retry");
+    wait_for(cx, "Page 1 · Files 1–30");
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(cx.debug_bounds("pager-page-4").is_none());
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.ends_with("page=1"))
+            .count(),
+        3
+    );
 }
 
 fn paint(cx: &mut gpui::VisualTestContext) {
@@ -1268,8 +1347,7 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     let file_header = cx.debug_bounds("pr-diff-file-header").unwrap();
     let diff_viewport = cx.debug_bounds("pr-diff-viewport").unwrap();
     assert!(cx.debug_bounds("Page 1 · Files 1–9").is_some());
-    assert!(cx.debug_bounds("pr-files-prev").is_none());
-    assert!(cx.debug_bounds("pr-files-next").is_none());
+    assert!(cx.debug_bounds("work-list-pager").is_none());
     assert!(file_header.top() >= toolbar.bottom());
     assert!(diff_viewport.top() >= file_header.bottom());
 

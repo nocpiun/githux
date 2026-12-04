@@ -15,8 +15,9 @@ use crate::network::{
     executor::BackgroundExecutor,
     page_prefetch::PagePrefetch,
 };
-use crate::ui::scroll::{
-    self, Bar, BarId, Motion, OnDragging, Placement, ScrollTarget, Style, WheelAxes,
+use crate::ui::{
+    scroll::{self, Bar, BarId, Motion, OnDragging, Placement, ScrollTarget, Style, WheelAxes},
+    work_list_pager::range_pager,
 };
 use diff::Diff;
 use ely_core::{
@@ -52,6 +53,7 @@ pub struct FilesView {
     active: bool,
     page: Option<Page>,
     reopen_page: u32,
+    reachable_through: u32,
     selected: usize,
     widest_row: Option<usize>,
     widest_text: gpui::Pixels,
@@ -87,6 +89,7 @@ impl FilesView {
             active: false,
             page: None,
             reopen_page: 1,
+            reachable_through: 1,
             selected: 0,
             widest_row: None,
             widest_text: gpui::Pixels::ZERO,
@@ -132,6 +135,7 @@ impl FilesView {
         self.page = None;
         self.reopen_page = 1;
         self.prefetch = PagePrefetch::default();
+        self.reachable_through = 1;
         self.failure = None;
         self.refresh_failed = false;
         self.reset_filter(cx);
@@ -203,6 +207,7 @@ impl FilesView {
         self.prefetch = PagePrefetch::default();
         self.page = None;
         self.reopen_page = 1;
+        self.reachable_through = 1;
         self.refresh_failed = false;
         if !self
             .failure
@@ -228,6 +233,7 @@ impl FilesView {
         self.prefetch = PagePrefetch::default();
         self.page = None;
         self.reopen_page = 1;
+        self.reachable_through = 1;
         self.refresh_failed = false;
         if !self
             .failure
@@ -525,6 +531,11 @@ impl FilesView {
             return;
         }
         self.refresh_failed = false;
+        self.reachable_through = match page.end {
+            PageEnd::More if remember_previous => self.reachable_through.max(page.number + 1),
+            PageEnd::More => page.number + 1,
+            PageEnd::Complete | PageEnd::FileLimit => page.number,
+        };
         self.prefetch
             .observe(page.number as usize, page.end == PageEnd::More);
         let previous = self.page.replace(page);
@@ -589,6 +600,7 @@ impl FilesView {
             self.page = None;
             self.reopen_page = 1;
             self.refresh_failed = false;
+            self.reachable_through = 1;
             self.reset_selection(cx);
         }
         self.failure = Some((number, error));
@@ -799,9 +811,9 @@ impl Render for FilesView {
             window.request_animation_frame();
         }
 
-        // Page-scoped toolbar: file tree visibility on the left, page scope and pagination on the right.
         let mut left_group = div().flex().items_center().gap_2().min_w_0();
         let mut right_group = div().flex().items_center().flex_wrap().gap_2().min_w_0();
+        let mut pager = None;
 
         if let Some(page) = &self.page {
             if !page.files.is_empty() {
@@ -825,7 +837,10 @@ impl Render for FilesView {
                 );
             }
 
-            let multi_page = page.number > 1 || page.end != PageEnd::Complete;
+            let last = self
+                .reachable_through
+                .max(page.number + u32::from(page.end == PageEnd::More));
+            let multi_page = last > 1 || page.end == PageEnd::FileLimit;
             let mut page_selector = format!("Page {}", page.number);
             if !page.files.is_empty() {
                 page_selector.push_str(&format!(
@@ -836,12 +851,21 @@ impl Render for FilesView {
             }
 
             if multi_page {
+                let weak = cx.weak_entity();
+                pager = range_pager(
+                    page.number as usize,
+                    last as usize,
+                    self.is_loading(),
+                    cx,
+                    move |page, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.load(page as u32, cx));
+                    },
+                );
                 let range_label = if page.files.is_empty() {
-                    format!("Page {}", page.number)
+                    "0 files".into()
                 } else {
                     format!(
-                        "Page {} · {}–{}",
-                        page.number,
+                        "Files {}–{}",
                         page.offset() + 1,
                         page.offset() + page.files.len() as u32
                     )
@@ -866,46 +890,13 @@ impl Render for FilesView {
                             .child(format!("Limit: {FILE_LIMIT} files")),
                     );
                 }
-                right_group = right_group
-                    .child(
-                        div()
-                            .debug_selector(move || page_selector.clone())
-                            .text_size(text_xs)
-                            .text_color(colors.fg_muted)
-                            .child(range_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div().debug_selector(|| "pr-files-prev".into()).child(
-                                    page_button(
-                                        "pr-files-prev",
-                                        "Previous",
-                                        page.number.saturating_sub(1).max(1),
-                                        self.is_loading() || page.number <= 1,
-                                        cx,
-                                    )
-                                    .icon(IconName::ChevronLeft)
-                                    .variant(ButtonVariant::Ghost),
-                                ),
-                            )
-                            .child(
-                                div().debug_selector(|| "pr-files-next".into()).child(
-                                    page_button(
-                                        "pr-files-next",
-                                        "Next",
-                                        page.number + 1,
-                                        self.is_loading() || page.end != PageEnd::More,
-                                        cx,
-                                    )
-                                    .trailing_icon(IconName::ChevronRight)
-                                    .variant(ButtonVariant::Ghost),
-                                ),
-                            ),
-                    );
+                right_group = right_group.child(
+                    div()
+                        .debug_selector(move || page_selector.clone())
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child(range_label),
+                );
             } else if !page.files.is_empty() {
                 let count_label = if page.files.len() == 1 {
                     "1 file on this page".to_string()
@@ -929,7 +920,7 @@ impl Render for FilesView {
                 );
             }
         }
-        if self.is_loading() {
+        if self.is_loading() && pager.is_none() {
             left_group = left_group.child(Spinner::new("pr-files-loading"));
         }
 
@@ -948,6 +939,7 @@ impl Render for FilesView {
             .border_b_1()
             .border_color(colors.border)
             .child(left_group)
+            .children(pager.map(|pager| div().flex_1().min_w(px(60.0)).child(pager)))
             .child(right_group);
 
         let failure_banner = self.failure.as_ref().map(|(_, error)| {
@@ -1235,21 +1227,6 @@ fn worker_closed() -> RepositoryError {
         message: "files request worker unavailable".into(),
     }
     .into()
-}
-
-fn page_button(
-    id: &'static str,
-    label: &'static str,
-    number: u32,
-    disabled: bool,
-    cx: &mut Context<FilesView>,
-) -> Button {
-    Button::new(id, label)
-        .size(ControlSize::Sm)
-        .disabled(disabled)
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.load(number, cx);
-        }))
 }
 
 fn status(status: &Status) -> &'static str {
