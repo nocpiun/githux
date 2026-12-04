@@ -844,6 +844,13 @@ fn files_changed_does_not_publish_a_page_read_before_a_credential_rejection(
     let runtime = runtime();
     let fixture = runtime.block_on(Fixture::new());
     let session = fixture.session(FIRST);
+    // The held page two answers 200 with 30 files and a page-three link, so this
+    // covers a genuinely successful reply and the prefetch it would chain.
+    fixture.transport.allow_first_next_page();
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, std::sync::atomic::Ordering::Release);
     let (release, hold) = tokio::sync::oneshot::channel();
     *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
     cx.update(ely_core::init_for_tests);
@@ -870,8 +877,8 @@ fn files_changed_does_not_publish_a_page_read_before_a_credential_rejection(
     wait_for_file_pages(&view, cx, |view| {
         view.request.is_none() && !view.can_publish_pages()
     });
-    // The successful background reply is retired instead of buffered, and no
-    // further speculative read is scheduled.
+    // The reusable reply is retired instead of buffered, so its page-three link
+    // never schedules another speculative read.
     assert!(view.read_with(cx, |view, _| view.prefetch.values().next().is_none()));
     let reads = fixture.transport.paths.lock().unwrap().len();
     paint(cx);
@@ -879,6 +886,16 @@ fn files_changed_does_not_publish_a_page_read_before_a_credential_rejection(
     paint(cx);
     assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
     assert!(view.read_with(cx, |view, _| view.page.is_none()));
+    assert!(
+        !fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("/pulls/1/files") && path.ends_with("page=3")),
+        "a retired reply must not chain a page-three prefetch"
+    );
 }
 
 #[gpui::test]

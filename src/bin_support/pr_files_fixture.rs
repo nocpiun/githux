@@ -85,6 +85,13 @@ pub struct FilesTransport {
 }
 
 impl FilesTransport {
+    /// Let the first page-two read succeed, so a test can hold a reusable reply
+    /// with a page-three link instead of the default one-shot 503.
+    #[cfg(test)]
+    pub fn allow_first_next_page(&self) {
+        self.fail_next_page.store(false, Ordering::Release);
+    }
+
     fn respond(&self, request: &HttpRequest) -> HttpResponse {
         let mut response = HttpResponse {
             status: 599,
