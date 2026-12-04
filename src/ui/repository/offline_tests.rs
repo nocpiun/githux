@@ -2600,12 +2600,55 @@ fn a_code_retry_under_a_failed_summary_verifies_the_repository_first(cx: &mut Te
         summary_reads(&fixture) > summary_before,
         "the single parent read recovered the page"
     );
-    assert!(
-        count(&fixture, "/commits/") > commits_before,
-        "the settled identity resolves the retained branch exactly then"
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        commits_before + 1,
+        "the settled identity resolves the retained branch exactly once"
     );
     assert!(cx.debug_bounds("repository-tree-viewport").is_some());
     assert!(cx.debug_bounds("repository-error").is_none());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// A second failed summary during that Code Retry keeps every branch and ref read offline: the
+/// deferred mode comes from this summary's own verification result, not an earlier session read.
+#[gpui::test]
+fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let live_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/") || url.contains("/branches?"))
+            .count()
+    };
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    let before = live_reads(&fixture);
+    // The retry itself falls back to the saved summary again.
+    page.update(cx, |page, cx| page.retry(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    frames(cx);
+    assert_eq!(
+        live_reads(&fixture),
+        before,
+        "an unverified summary never resolves the branch online"
+    );
+    // The retained Code pane stays readable with its own settled failure.
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
 /// A miss under an unverified summary keeps the child's own message but hands its one Retry to the

@@ -540,6 +540,9 @@ pub struct RepositoryPage {
     /// That continuation already owns the explicit branch resolution, so a branch-list reply may
     /// only update the picker instead of starting a second revision read.
     branch_owned_by_summary: bool,
+    /// A Code Retry is revalidating the summary. Its settled result must resolve the branch even
+    /// when no explicit `pending_branch` was claimed, so the Code pane leaves its loader.
+    code_retry_pending: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -666,6 +669,7 @@ impl RepositoryPage {
             repository_summary_resumes_releases: false,
             pending_branch: None,
             branch_owned_by_summary: false,
+            code_retry_pending: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -947,6 +951,9 @@ impl RepositoryPage {
                     .map(|reference| reference.as_str().to_string())
             });
             self.retry_repository_summary(cx);
+            if self.repository_summary_pending {
+                self.code_retry_pending = true;
+            }
             if self.repository_summary_pending
                 && let Some(branch) = intent
             {
@@ -1955,6 +1962,7 @@ impl RepositoryPage {
         self.repository_summary_pending = false;
         self.repository_summary_resumes_releases = false;
         self.branch_owned_by_summary = false;
+        self.code_retry_pending = false;
         self.replacement = None;
         if let Some(work) = self.work.take() {
             work.source.cancel();
@@ -2301,6 +2309,7 @@ impl RepositoryPage {
         // Deferred continuations belong to this reply: take them before the identity-reset path
         // below stops work (which would otherwise drop them).
         let resume_releases = std::mem::take(&mut self.repository_summary_resumes_releases);
+        let code_retry = std::mem::take(&mut self.code_retry_pending);
         let pending_branch = self.pending_branch.take();
         match result {
             Ok((details, provenance)) => {
@@ -2359,11 +2368,14 @@ impl RepositoryPage {
                     .as_ref()
                     .is_none_or(|value| value.origin == RepositoryCacheOrigin::Network);
                 self.details_provenance = provenance;
+                // A deferred continuation (a first-visit resume or a Code Retry) may only write
+                // under an identity this summary actually verified online; otherwise it replays
+                // authorized snapshots. `current_read_mode()` cannot answer that: it also trusts
+                // a revision verified earlier in the session.
+                let deferred = resume_releases || pending_branch.is_some();
                 let mode = if network_verified {
                     RepositoryCacheMode::OnlinePreferred
-                } else if resume_releases {
-                    // The interrupted identity check only had its saved snapshot: replaying
-                    // authorized snapshots is the only safe read until it verifies online.
+                } else if deferred {
                     RepositoryCacheMode::OfflineOnly
                 } else {
                     self.current_read_mode()
@@ -2382,7 +2394,18 @@ impl RepositoryPage {
                     // fresh Overview and, when Releases is active, its first list again.
                     self.start_overview(identity.clone(), false, window, cx);
                 }
-                if let Some(branch) = pending_branch {
+                let retained_branch = self.intent.branch.clone().or_else(|| {
+                    self.details
+                        .as_ref()
+                        .and_then(|details| details.default_branch.as_ref())
+                        .map(|reference| reference.as_str().to_string())
+                });
+                let branch = pending_branch.or_else(|| {
+                    // A Code Retry without an explicit intent still owns the retained default
+                    // branch; resolving it here is what ends the pane's loading state.
+                    code_retry.then_some(retained_branch).flatten()
+                });
+                if let Some(branch) = branch {
                     // One continuation, with the identity and mode this summary actually settled.
                     self.branch_owned_by_summary = true;
                     self.spawn_job(Job::Revision {
@@ -2462,6 +2485,14 @@ impl RepositoryPage {
             self.branches_provenance = provenance;
             self.branches = outcome.clone();
         }
+        if self.branch_owned_by_summary {
+            // The settled-summary continuation already resolves the branch this switch selected
+            // (including an already loaded snapshot), so this reply only refreshed the picker and
+            // must not queue a second resolution of the same ref.
+            self.snapshot_preliminary = false;
+            cx.notify();
+            return;
+        }
         if self.branch.is_some() {
             // Retrying enumeration updates only the picker, never the loaded snapshot.
             //
@@ -2526,12 +2557,6 @@ impl RepositoryPage {
                 self.snapshot_preliminary = false;
                 self.settle_snapshot_offline(cx);
             }
-            cx.notify();
-            return;
-        }
-        if self.branch_owned_by_summary {
-            // The settled-summary continuation already resolves the branch this switch selected;
-            // this reply only refreshes the picker.
             cx.notify();
             return;
         }

@@ -75,6 +75,8 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 只有在摘要真的在线核实身份（`network_verified`）时，Releases 才做在线首读（首页与所选 off-page by-ID 详情）；摘要回退到已保存快照时，Releases 与延后的分支都只重放已授权快照，并保留父 Retry，绝不在未核实的数字身份下写入。摘要失败时只有在确有 scoped cache 且失败允许重放（非拒绝）时才安排延后的 `OfflineOnly` revision，否则不发送在线 ref 请求，Code 保持普通 settled 状态。
 
+延后读取（首次访问续读或 Code Retry）的读取模式只取本次摘要的核实结果：`network_verified` 才在线，否则一律 `OfflineOnly`，不再用会信任会话早期 revision 的 `current_read_mode()`。Code Retry 即使没有显式 `pending_branch`，也由 settled 摘要解析保留的分支（`code_retry_pending`），从而结束加载态；`branch_owned_by_summary` 的排他判定移到了 picker 更新之后、预览快照重验之前，并同时结算 `snapshot_preliminary`，保证同一 ref 只解析一次，普通首次 cache-first 重验和未选分支路径不变。
+
 Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败，也改由 `retry_repository_summary`（同一 pending 守卫、拒绝重复激活）先核实身份，并在摘要 settle 后由续读解析保留的分支意图；普通 `retry_branches` 与已渲染的 Code 内容不变。Releases 在保留列表与 featured by-ID 同时失败时仍只显示一个父级 Retry，各条失败说明保持可读。
 
 未核实时列表或 by-ID 的子级 miss 仍显示自己的真实文案，但它的唯一 Retry 改由摘要提供（`releases-repository-retry`），点击先重新核实身份再读取子级；已保留摘要失败（parent）与真正在线的子级失败路径不变。若摘要发现同路径的数字仓库已更换，`identity_changed` 让它走常规 `start_overview` 初始化新的 Overview 与当前 Releases 列表，而不是使用已清空的等待标志。Code-only 的 Overview 取消路径与其 Retry 不受影响。
@@ -89,7 +91,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 283 passed（`40d290c4`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`a29b5118`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 284 passed（`002c394c`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`e9cd3e63`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
