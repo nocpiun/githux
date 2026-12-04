@@ -2976,6 +2976,362 @@ fn a_401_is_not_shown_as_offline_history(cx: &mut TestAppContext) {
     );
 }
 
+/// Revalidate from Settings is a second path into the account lifecycle. When the confirmation is a
+/// 401 but the durable rejection journal cannot be written, the in-memory rejection must already
+/// count: online-only mode has no cache gate to fall back on, so the private list that was on screen
+/// must not be restored after the failed mutation.
+#[gpui::test]
+fn settings_revalidate_with_a_failed_rejection_journal_does_not_restore_the_private_list(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("accounts.sqlite3");
+    let mock = Arc::new(MockTransport::new());
+    let host = host_runtime();
+    let mut private = repos(1, "alice", &["private-old"]);
+    private.body = private.body.replace("\"public\"", "\"private\"");
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(private)).await;
+        // The Settings revalidation itself confirms the 401.
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+        // The automatic read a settled rejection triggers is rejected as well.
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+    });
+    let (runtime, _) = open(
+        &path,
+        Arc::new(InMemoryCredentialStore::new()),
+        mock.clone(),
+    );
+    let service = runtime.accounts.clone();
+    let (view, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    assert_eq!(
+        snapshot(&controller, cx).repositories.rows()[0].name,
+        "private-old"
+    );
+    wait_idle(&controller, cx);
+
+    // Online-only: no business cache was injected, so only in-memory evidence can retire the rows.
+    let repos = service.repo_service();
+    let session = repos.session().unwrap();
+    assert!(repos.cache(session.context()).is_none());
+
+    // Deterministic journal failure: the durable rejection cannot be recorded.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_journal_insert BEFORE INSERT ON cache_recovery
+             BEGIN SELECT RAISE(ABORT, 'synthetic journal failure'); END;",
+        )
+        .unwrap();
+
+    // The Settings row's Revalidate control calls exactly this entry point.
+    controller.update(cx, |accounts, cx| {
+        accounts.revalidate(AccountKey::new(1, HostId::github()), cx)
+    });
+    // Drive the whole settlement, including the automatic read a rejection triggers, and watch
+    // every beat: the revoked private row must not reappear at any point.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut restored_private_rows: Vec<String> = Vec::new();
+    loop {
+        pump(&controller, cx);
+        let state = snapshot(&controller, cx);
+        restored_private_rows.extend(
+            state
+                .repositories
+                .rows()
+                .iter()
+                .filter(|row| row.name == "private-old")
+                .map(|row| row.name.clone()),
+        );
+        let busy = controller.read_with(cx, |accounts, _| accounts.busy());
+        if !busy && !matches!(state.repositories.preview, RepositoryPreview::Loading) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the revalidation did not settle: {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = snapshot(&controller, cx);
+    assert!(
+        restored_private_rows.is_empty(),
+        "a confirmed rejection must not restore rows read under the rejected credential: {state:?}"
+    );
+    assert!(
+        state.repositories.rows().is_empty(),
+        "no repository rows remain readable after the rejection: {state:?}"
+    );
+    assert!(view.read_with(cx, |shell, _| shell.repositories().is_empty()));
+    // The journal failure is the outcome of the action the user took; the automatic read the
+    // rejection triggers reads the same dead credential, and its own error must not replace it.
+    assert!(
+        state
+            .status
+            .as_ref()
+            .is_some_and(|status| status.tone == StatusTone::Error
+                && status
+                    .text
+                    .contains("private cache authorization update failed")),
+        "the Settings revalidation keeps its own journal failure: {state:?}"
+    );
+    // A failed journal write still commits the runtime evidence: this run must not keep showing the
+    // rejected credential as verified, and the epoch advance is what reloads rather than restores.
+    let summary = state
+        .accounts
+        .iter()
+        .find(|summary| summary.identity.key == AccountKey::new(1, HostId::github()))
+        .expect("the saved account is still listed");
+    assert_eq!(
+        summary.authorization,
+        AuthorizationState::VerificationFailed(GitHubError::Unauthorized),
+        "the confirmed 401 is recorded even though the journal failed"
+    );
+    // Same in-memory evidence the ordinary repository rejection path records.
+    assert!(!repos.can_publish_repository_list(session.context()));
+}
+
+/// With the business cache enabled, a failed rejection journal also leaves cache recovery pending,
+/// which appends a cleanup warning and changes the published tone to `Warning`. The automatic read
+/// the rejection triggers must still not replace that settlement message: the guard classifies the
+/// reply, not the rendered tone.
+#[gpui::test]
+fn settings_revalidate_with_cache_recovery_pending_keeps_its_own_message(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("accounts.sqlite3");
+    let cache = CacheStore::open(CacheConfig::at(temp.path().join("cache"))).unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let host = host_runtime();
+    let mut private = repos(1, "alice", &["private-old"]);
+    private.body = private.body.replace("\"public\"", "\"private\"");
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(private)).await;
+        // The Settings revalidation confirms the 401.
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+        // The automatic read that the rejection triggers is rejected as well.
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+    });
+    let (runtime, _) = open_cached(
+        &path,
+        Arc::new(InMemoryCredentialStore::new()),
+        mock.clone(),
+        cache,
+    );
+    let (view, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    wait_idle(&controller, cx);
+
+    // The cache gate cannot be updated, so the rejection leaves cache recovery pending. The cleanup
+    // warning appended to this settlement is what changes its published tone to `Warning`, which is
+    // exactly why the guard must classify the reply rather than the rendered tone.
+    rusqlite::Connection::open(temp.path().join("cache").join("cache.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_reject BEFORE UPDATE ON scopes
+             BEGIN SELECT RAISE(ABORT, 'synthetic gate failure'); END;",
+        )
+        .unwrap();
+
+    controller.update(cx, |accounts, cx| {
+        accounts.revalidate(AccountKey::new(1, HostId::github()), cx)
+    });
+    wait_idle(&controller, cx);
+    let state = snapshot(&controller, cx);
+    assert!(state.repositories.rows().is_empty(), "{state:?}");
+    assert!(view.read_with(cx, |shell, _| shell.repositories().is_empty()));
+    let status = state.status.as_ref().expect("a settlement message");
+    assert!(
+        status
+            .text
+            .contains("private cache authorization update failed"),
+        "the rejected settlement keeps its own message: {state:?}"
+    );
+    // The automatic read did run and reported its own 401 inline, so the skipped-status guard never
+    // hid the rejection behind an empty or idle sidebar.
+    assert!(
+        matches!(
+            &state.repositories.preview,
+            RepositoryPreview::Failed(message) if message.contains("401")
+        ),
+        "the automatic read's own failure is still shown in the sidebar: {state:?}"
+    );
+    // The directory-level warning is stated once, not once per reply that observed it.
+    assert_eq!(
+        status.text.matches("cleanup remains pending").count(),
+        1,
+        "the pending-recovery warning is appended exactly once: {state:?}"
+    );
+    // That appended warning is what makes this a `Warning`; the automatic read's own 401 must not
+    // replace the settlement the user just triggered.
+    assert_eq!(
+        status.tone,
+        StatusTone::Warning,
+        "the settlement keeps its warning tone: {state:?}"
+    );
+}
+
+/// A transient Settings revalidation failure is not revocation evidence: the rows read under the
+/// still-valid credential stay on screen and remain publishable.
+#[gpui::test]
+fn settings_revalidate_transient_failure_keeps_the_authorized_list(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let host = host_runtime();
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["alpha"]))).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 500,
+            headers: Vec::new(),
+            body: "{}".into(),
+        }))
+        .await;
+        // A settled revalidation advances the epoch, so the controller reads the list again. That
+        // automatic read is authorized and succeeds: the transient failure changed no access.
+        mock.enqueue(Ok(repos(1, "alice", &["alpha"]))).await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        mock,
+    );
+    let service = runtime.accounts.clone();
+    let rejections_before = service.rejection_generation_for_test();
+    let (view, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "synthetic");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.repositories.rows().len() == 1
+    });
+    wait_idle(&controller, cx);
+
+    controller.update(cx, |accounts, cx| {
+        accounts.revalidate(AccountKey::new(1, HostId::github()), cx)
+    });
+    wait_idle(&controller, cx);
+    let state = snapshot(&controller, cx);
+    assert_eq!(state.repositories.rows().len(), 1, "{state:?}");
+    assert_eq!(view.read_with(cx, |shell, _| shell.repositories().len()), 1);
+    // A 5xx is not revocation evidence: the rejection generation must not have advanced. A context
+    // captured before the revalidation is stale regardless, because every settled revalidation
+    // advances the authorization epoch; compare the generation itself instead.
+    assert_eq!(
+        service.rejection_generation_for_test(),
+        rejections_before,
+        "a transient failure must not record a credential rejection"
+    );
+}
+
+/// Settings exposes Revalidate on every saved row. Rejecting an inactive row retires that account's
+/// own cache gate but must not blank the active account's list, whose credential was not tested.
+#[gpui::test]
+fn settings_revalidate_of_an_inactive_account_keeps_the_active_list(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let host = host_runtime();
+    host.block_on(async {
+        mock.enqueue(Ok(user(1, "alice"))).await;
+        mock.enqueue(Ok(repos(1, "alice", &["a-repo"]))).await;
+        mock.enqueue(Ok(user(2, "bob"))).await;
+        mock.enqueue(Ok(repos(2, "bob", &["b-repo"]))).await;
+        mock.enqueue(Ok(HttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: r#"{"message":"Bad credentials"}"#.into(),
+        }))
+        .await;
+    });
+    let (runtime, _) = open(
+        &temp.path().join("accounts.sqlite3"),
+        Arc::new(InMemoryCredentialStore::new()),
+        mock,
+    );
+    let repos = runtime.accounts.repo_service();
+    let service = runtime.accounts.clone();
+    let (view, controller, cx) = product_shell(cx, Some(runtime));
+    put_token(&controller, cx, "first");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| state.accounts.len() == 1);
+    wait_idle(&controller, cx);
+    put_token(&controller, cx, "second");
+    submit(&controller, cx);
+    wait_for(&controller, cx, |state| {
+        state.accounts.len() == 2
+            && state
+                .repositories
+                .rows()
+                .first()
+                .is_some_and(|row| row.name == "b-repo")
+    });
+    wait_idle(&controller, cx);
+    let session = repos.session().unwrap();
+    let rejections_before = service.rejection_generation_for_test();
+
+    // Reject the inactive saved account, not the one whose rows are shown.
+    controller.update(cx, |accounts, cx| {
+        accounts.revalidate(AccountKey::new(1, HostId::github()), cx)
+    });
+    wait_idle(&controller, cx);
+    let state = snapshot(&controller, cx);
+    assert_eq!(
+        state
+            .repositories
+            .rows()
+            .first()
+            .map(|row| row.name.as_str()),
+        Some("b-repo"),
+        "the active account's list stays readable: {state:?}"
+    );
+    assert_eq!(view.read_with(cx, |shell, _| shell.repositories().len()), 1);
+    assert!(repos.can_publish_repository_list(session.context()));
+    assert_eq!(
+        service.rejection_generation_for_test(),
+        rejections_before,
+        "rejecting an inactive account must not retire the active list"
+    );
+    assert_eq!(
+        state
+            .accounts
+            .iter()
+            .find(|summary| summary.identity.key == AccountKey::new(1, HostId::github()))
+            .map(|summary| summary.authorization.clone()),
+        Some(AuthorizationState::VerificationFailed(
+            GitHubError::Unauthorized
+        ))
+    );
+}
+
 /// The cache metadata stores milliseconds; the shared relative formatter takes RFC3339.
 #[test]
 fn epoch_milliseconds_convert_to_the_relative_formatter_input() {

@@ -199,6 +199,9 @@ struct OperationControl {
     source: CancellationTokenSource,
 }
 
+const CLEANUP_WARNING: &str =
+    "Retired credential cleanup remains pending for the saved account directory.";
+
 fn control() -> OperationControl {
     let (token, source) = CancellationToken::new();
     OperationControl { token, source }
@@ -305,6 +308,12 @@ pub(crate) struct Accounts {
     /// per settled authorization even though the view repaints, resizes or collapses constantly.
     /// A failed read records its key too, so a broken credential is not retried in a loop.
     loaded: Option<AutoLoadKey>,
+    /// Generation of an automatic read started as the consequence of a settled mutation that had
+    /// already published its own failure. Its own failure must not replace that outcome with a
+    /// second message: the mutation's message is what the user just asked for, and the sidebar
+    /// shows the read failure inline. Set from the reply's result rather than from the rendered
+    /// tone, because a following cleanup warning may still change that tone.
+    keep_settlement_status: Option<u64>,
     receiver_task: Option<Task<()>>,
 }
 
@@ -556,6 +565,7 @@ impl Accounts {
             repository_authorization: None,
             repository_context: None,
             loaded: None,
+            keep_settlement_status: None,
             receiver_task: None,
         };
         this.start_receiver(cx);
@@ -811,7 +821,7 @@ impl Accounts {
         }
         // A restored saved account is only a stored identity. The automatic loader below runs a
         // real credential verification and read, so the user does not have to revalidate first.
-        self.autoload_if_needed(cx);
+        let _ = self.autoload_if_needed(cx);
         // The pending-cleanup journal is a property of the directory, not of one operation, so it
         // is observed separately and reported without rewriting any operation's outcome.
         let inbox = self.inbox.clone();
@@ -955,7 +965,7 @@ impl Accounts {
         });
         // Once every cancelled mutation has settled, load the (now final) authorization's list
         // automatically. The discarded read is not reused: this starts a fresh one.
-        self.autoload_if_needed(cx);
+        let _ = self.autoload_if_needed(cx);
         cx.notify();
     }
 
@@ -1063,7 +1073,7 @@ impl Accounts {
             // list. Clear the load marker and start a fresh read now that this operation is done;
             // otherwise the sidebar would stay on the idle placeholder with no recovery.
             self.loaded = None;
-            self.autoload_if_needed(cx);
+            let _ = self.autoload_if_needed(cx);
             cx.notify();
             return;
         }
@@ -1089,7 +1099,7 @@ impl Accounts {
                 "A repository result for the previous account was discarded.",
             ));
             self.loaded = None;
-            self.autoload_if_needed(cx);
+            let _ = self.autoload_if_needed(cx);
             cx.notify();
             return;
         }
@@ -1098,6 +1108,9 @@ impl Accounts {
         let previous = self.snapshot.active.clone();
         self.refresh_presentation();
         let switched = previous != self.snapshot.active;
+        // Classify from the reply itself, not from the rendered tone: a cleanup warning appended
+        // below may turn this outcome into a `Warning` while it is still a failed mutation.
+        let mutation_failed = reply.operation != Operation::Repositories && reply.result.is_err();
         match reply.result {
             Ok(success) => {
                 // A successful repository read is the automatic consequence of an account action;
@@ -1164,7 +1177,17 @@ impl Accounts {
                 }
             }
             Err(message) => {
-                self.snapshot.status = Some(StatusMessage::new(StatusTone::Error, message));
+                // The automatic read that a failed mutation starts is a consequence of that outcome,
+                // not a new user-visible event: its own failure must not overwrite the message the
+                // mutation just published. The sidebar still shows this read's failure inline, so
+                // nothing is hidden.
+                let keeps_settlement = reply.operation == Operation::Repositories
+                    && self.keep_settlement_status == Some(reply.generation);
+                if keeps_settlement {
+                    self.keep_settlement_status = None;
+                } else {
+                    self.snapshot.status = Some(StatusMessage::new(StatusTone::Error, message));
+                }
                 if reply.operation == Operation::Repositories {
                     self.snapshot.repositories = Repositories {
                         account: reply.for_account.clone(),
@@ -1195,7 +1218,13 @@ impl Accounts {
         // Any settled account mutation (add/select/replace/revalidate) may have changed the current
         // authorization, so the list is loaded once for the resulting settled triple. A completed
         // repository read is a no-op here because its key is already recorded.
-        self.autoload_if_needed(cx);
+        // A failed mutation keeps its own message: the automatic read it starts reports its failure
+        // inline, and a second status line must not replace the outcome the user just triggered.
+        if mutation_failed {
+            self.keep_settlement_status = self.autoload_if_needed(cx);
+        } else {
+            let _ = self.autoload_if_needed(cx);
+        }
         cx.notify();
     }
 
@@ -1298,11 +1327,14 @@ impl Accounts {
             .as_ref()
             .map(|status| status.text.clone())
             .unwrap_or_default();
+        // A settlement keeps its own message while the automatic read it started settles, so both
+        // replies can report the same directory-level condition; state it once.
+        if current.contains(CLEANUP_WARNING) {
+            return;
+        }
         self.snapshot.status = Some(StatusMessage::new(
             StatusTone::Warning,
-            format!(
-                "{current} Retired credential cleanup remains pending for the saved account directory."
-            ),
+            format!("{current} {CLEANUP_WARNING}"),
         ));
     }
 
@@ -1523,6 +1555,8 @@ impl Accounts {
         self.reset_input(window, cx);
         self.generation += 1;
         let generation = self.generation;
+        // Only the settlement that just failed may defer its status line; a new operation replaces it.
+        self.keep_settlement_status = None;
         self.current_operation = Some(operation);
         let control = control();
         self.operation = Some(control.clone());
@@ -1676,21 +1710,17 @@ impl Accounts {
     /// A stored identity is not a verified authorization: when the service has not verified this
     /// credential in this run, the read goes through the normal authenticated path, which loads the
     /// platform credential and fails with the matching recoverable error if it is missing or bad.
-    fn autoload_if_needed(&mut self, cx: &mut Context<Self>) {
+    fn autoload_if_needed(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         // Never interrupt an in-flight operation, and never act while a cancelled mutation is still
         // settling: the authorization evidence it may change is not final yet.
         if self.operation.is_some() || !self.reconciling.is_empty() {
-            return;
+            return None;
         }
-        let Some(runtime) = self.runtime.clone() else {
-            return;
-        };
-        let Some(context) = runtime.accounts.active_context() else {
-            return;
-        };
+        let runtime = self.runtime.clone()?;
+        let context = runtime.accounts.active_context()?;
         let key = AutoLoadKey::of(&context);
         if self.loaded.as_ref() == Some(&key) {
-            return;
+            return None;
         }
         // Mark before starting so a repaint or a second settlement cannot queue a duplicate.
         self.loaded = Some(key);
@@ -1700,6 +1730,9 @@ impl Accounts {
         self.start(Operation::Repositories, cx);
         if self.operation.is_some() {
             self.snapshot.status = previous_status;
+            Some(self.generation)
+        } else {
+            None
         }
     }
 

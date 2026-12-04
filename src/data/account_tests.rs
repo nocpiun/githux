@@ -78,6 +78,68 @@ async fn online_repository_list_keeps_the_401_when_the_rejection_journal_write_f
 }
 
 #[tokio::test]
+async fn revalidating_an_inactive_account_does_not_retire_the_active_accounts_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockTransport::new());
+    let store = Arc::new(crate::auth::memory::InMemoryCredentialStore::new());
+    let service = open(
+        config(&temp),
+        store,
+        mock.clone(),
+        Arc::new(BackgroundExecutor::new(4)),
+    )
+    .await;
+    for id in [1, 2] {
+        user(&mock, id).await;
+        service.login(Pat::from_str("synthetic")).await.unwrap();
+    }
+    assert_eq!(service.active_context().unwrap().account, key(2));
+    let active = service.repo_service().session().unwrap();
+    assert!(service.repo_service().cache(active.context()).is_none());
+    assert!(
+        service
+            .repo_service()
+            .can_publish_repository_list(active.context())
+    );
+
+    // Settings lists every saved row. Rejecting an inactive row is that account's revocation
+    // evidence, not the active account's.
+    mock.enqueue(Ok(HttpResponse {
+        status: 401,
+        headers: vec![],
+        body: "{}".into(),
+    }))
+    .await;
+    assert_eq!(
+        service.revalidate(key(1)).await,
+        Err(LoginError::GitHub(GitHubError::Unauthorized))
+    );
+    assert!(
+        service
+            .repo_service()
+            .can_publish_repository_list(active.context())
+    );
+
+    // Rejecting the active account still retires the list read under that credential.
+    mock.enqueue(Ok(HttpResponse {
+        status: 401,
+        headers: vec![],
+        body: "{}".into(),
+    }))
+    .await;
+    assert_eq!(
+        service.revalidate(key(2)).await,
+        Err(LoginError::GitHub(GitHubError::Unauthorized))
+    );
+    assert!(
+        !service
+            .repo_service()
+            .can_publish_repository_list(active.context())
+    );
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn restart_restores_directory_explicit_selection_and_removal_without_secret_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let cfg = config(&temp);

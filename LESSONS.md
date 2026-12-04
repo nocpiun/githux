@@ -281,3 +281,10 @@
 - **原因** Home 把结果覆盖范围作为 `Partial result` 文案写进列表，Profile 仓库在缓存首屏仍等待网络时就标为 `Cached`。侧栏曾用是否已有行判断加载状态，缓存一到就丢失加载反馈。
 - **证据** Home 的回归用保留的四条结果和搜索上限触发旧文案。Profile 和侧栏的门闩场景覆盖已有行、请求中、失败和恢复。见[开发日志](docs/devlog/2026-12-03-quiet-loading-feedback.md)。
 - **范围** 页面和区块的首屏、刷新、分页和离线回退。完整性、缓存来源与请求状态继续在模型中分别记录。[UI 设计标准 §11](docs/ui-design.md#11-异步加载缓存与错误处理)
+
+## L038：拒绝证据要先进进程内状态，再写可能失败的持久记录
+
+- **规则** 同一类拒绝（明确的 401 凭据拒绝）在多条入口都要先推进**注册表的进程内拒绝代次**（`AccountRegistry::record_credential_rejection`，参与 `RepositoryReadContext` 的发布判定），再去写可能失败的持久记录（`cache_recovery` journal 与缓存门禁）。两者不是同一个东西：`CacheAuthorization` token 只是进程内、不可持久化的展示代次，用来让消费方已经复制出来的 UI 值失效；真正的存储访问限制由持久 gate 与 scope 代次执行：`check_access` 管持久私有读取，`check_local_access` 管进程内 suspension。没有缓存绑定、或 journal 写不进去时，两者都不替注册表说话。写入失败可以报告错误，但不能成为“本次拒绝未发生”的依据。推进范围要跟被拒主体匹配：只有被拒账户仍是活动账户时才让屏幕上的列表失效，非活动账户的重验不能清空当前列表。
+- **原因** 普通仓库读取路径一直先 `record_credential_rejection` 再写 journal，而 Settings 的 `AccountService::revalidate()` 只在缓存门禁成功时间接推进代次。在线-only 会话（缓存打开失败的回退或 `AccountService::open`）没有缓存门禁，journal 写入失败时注册表代次不变，控制器于是按“未切换账户”恢复上一份列表，把被拒凭据下的私有仓库重新显示出来，同时还显示错误状态。
+- **证据** 2026-12-05 `settings-rejection-journal` 在未改动的 `41df318` 上用真实 Settings 控制器 + 在线-only 服务 + 注入的 `cache_recovery` 写入失败复现 `Ready([alice/private-old])`（run `1fb05f23`）；修复后同一用例逐帧断言私有行不再出现（run `c4d29661`）。把活动账户条件改成对所有账户推进时，拒绝非活动账户会清空当前列表（run `fccde6ad`）；恢复后通过（run `115c63eb`）。见[开发日志](docs/devlog/2026-12-05-settings-rejection-journal.md)与[账户目录](docs/account-persistence.md)。
+- **范围** 凭据拒绝、撤权、登出等“先记证据再写持久状态”的多入口安全操作。补充 L021（跨存储屏障）与 L022（撤权令牌），不要求把非安全语义的写失败也按拒绝处理。
