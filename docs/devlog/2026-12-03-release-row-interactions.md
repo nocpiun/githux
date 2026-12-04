@@ -55,11 +55,15 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 `settle_releases_after_repository_error` 现在把传入的 `PageError` 标题保留为父级失败（`Failure::parent`），与暖缓存回退使用同一个父级 Retry：先重新请求 repository，再让不在列表里的按 ID 详情按 `detail_needs_refresh` 重新读取。`a_by_id_detail_keeps_its_own_feedback_through_a_parent_failure` 用点击前后 `recorded()` 的后缀断言 repository GET 先于 `/releases/501`，避免依赖短暂的 busy 状态。
 
+## 首次进入 Releases 的父级 Retry
+
+在 Code 上刷新失败、Releases 从未请求时，列表本身仍可能实时成功。此时不再把父错误复制到列表反馈里：`settle_releases_after_repository_error` 在 Releases 没有任何自身数据时直接返回，由 `render_release_list` 从页面现有的 `self.error` 推导一个“仓库不可用 + 局部 Retry”；实时成功的列表因此不带 Cached，重试走父级刷新。`a_first_releases_visit_keeps_the_repository_retry_without_marking_the_list_cached` 与 `a_successful_repository_and_list_show_no_release_failure_feedback` 覆盖首次进入、请求顺序与无失败对照。
+
 ## 验证
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `155a9a2`（含 #186 与 #196）组合后：`cargo fmt --all`（`c4ea44a0`）、`cargo test --locked --bin githux ui::repository` 268 passed（`373f3511`，含暖缓存 503 与显式父错误回归）、`cargo clippy --locked --all-targets -- -D warnings`（`e9685538`）。
+- 与真实 main `e281f46`（含 #186、#196 与 #200）组合后：`cargo fmt --all`（`f8fc6f04`）、`cargo test --locked --bin githux ui::repository` 270 passed（`85d90769`，含暖缓存 503、显式父错误与首次进入回归）、`cargo clippy --locked --all-targets -- -D warnings`（`1433605d`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

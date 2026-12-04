@@ -1123,6 +1123,72 @@ fn a_by_id_detail_keeps_its_own_feedback_through_a_parent_failure(cx: &mut TestA
 }
 
 #[gpui::test]
+fn a_first_releases_visit_keeps_the_repository_retry_without_marking_the_list_cached(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = ready(cx, Scene::OverviewLong);
+    settle(&page, cx, |page| {
+        !page.is_refreshing()
+            && page.reader_status() == &crate::ui::repository::ReaderStatus::Showing
+    });
+    // On Code, the repository refresh fails while Releases was never opened.
+    fixture.transport.fail_next_repository_summary();
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.error().is_some()
+    });
+    assert!(page.read_with(cx, |page, _| !page.releases.requested));
+
+    // First visit: the list read itself succeeds, so it is live data, never a cache fallback.
+    let before = fixture.transport.recorded().len();
+    click(cx, "repository-tab-releases");
+    settle(&page, cx, |page| {
+        page.releases.list.is_some() && !page.releases.busy() && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "a live list must not be marked cached"
+    );
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
+    assert!(cx.debug_bounds("releases-repository-retry").is_some());
+
+    // That single parent Retry revalidates the repository before any further list read.
+    fixture.transport.clear_recorded();
+    click(cx, "releases-repository-retry");
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.error().is_none()
+    });
+    let issued = fixture.transport.recorded();
+    let repository = issued
+        .iter()
+        .position(|url| url.trim_end_matches('/').ends_with("/repos/octo/ledger"))
+        .unwrap_or_else(|| panic!("the retry must re-request the repository: {issued:?}"));
+    assert!(
+        issued[repository].contains("/repos/octo/ledger"),
+        "repository first: {issued:?}"
+    );
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    let _ = before;
+}
+
+#[gpui::test]
+fn a_successful_repository_and_list_show_no_release_failure_feedback(cx: &mut TestAppContext) {
+    let (_, page, cx) = ready(cx, Scene::OverviewLong);
+    settle(&page, cx, |page| !page.is_refreshing());
+    click(cx, "repository-tab-releases");
+    settle(&page, cx, |page| {
+        page.releases.list.is_some() && !page.releases.busy() && !page.is_refreshing()
+    });
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+#[gpui::test]
 fn an_sso_repository_denial_clears_release_content(cx: &mut TestAppContext) {
     let (_, page, cx) = ready(cx, Scene::OverviewLong);
     click(cx, "repository-tab-releases");

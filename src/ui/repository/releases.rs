@@ -521,6 +521,8 @@ impl RepositoryPage {
         self.releases.list_failure_provisional = false;
         self.releases.denied_retry = false;
         if !self.releases.requested && !error.denied && !self.releases.denied {
+            // Nothing of Releases' own is on screen. A later first visit derives its parent Retry
+            // from the repository's live error state instead of a second copy of this failure.
             return;
         }
         if !error.retryable || error.denied {

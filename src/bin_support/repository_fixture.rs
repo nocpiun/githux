@@ -436,6 +436,7 @@ enum ArmedFailure {
     ReleasesSummary,
     ReleasesPage,
     ReleasesDetail,
+    RepositoryDetails,
     Branches,
     Root,
     Directory,
@@ -530,6 +531,11 @@ impl FixtureTransport {
     /// Makes the next by-ID latest release read fail once.
     pub fn fail_next_release_detail(&self) {
         *self.armed.lock().unwrap() = Some(ArmedFailure::ReleasesDetail);
+    }
+
+    /// Makes the next repository details read fail once.
+    pub fn fail_next_repository_summary(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::RepositoryDetails);
     }
 
     pub fn star_method_count(&self, method: crate::network::transport::HttpMethod) -> usize {
@@ -704,6 +710,10 @@ impl FixtureTransport {
             {
                 Ok(json_response(503, "{}"))
             }
+            "" if self.take_armed(ArmedFailure::RepositoryDetails) => Ok(json_response(
+                503,
+                r#"{"message":"synthetic repository failure"}"#,
+            )),
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
             "/license" if matches!(scene, Scene::OverviewLong | Scene::OverviewNoDependents) => {
                 Ok(json_response(

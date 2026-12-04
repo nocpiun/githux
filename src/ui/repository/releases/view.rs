@@ -1,6 +1,6 @@
 mod assets;
 
-use super::{DefaultRelease, Failure, FailureKind, RepositoryPage, Request};
+use super::{DefaultRelease, Failure, FailureKind, PageError, RepositoryPage, Request};
 use crate::content::PreparedBody;
 use crate::domain::repository_extras::{ExtrasCompleteness, ExtrasIncompleteReason, Release};
 use crate::ui::{
@@ -209,24 +209,24 @@ impl RepositoryPage {
         if pending_first_page || parent_pending {
             content = content.child(loading(cx));
         }
+        // The repository error is the page's own state; Releases data cannot re-confirm it. Show
+        // exactly one parent Retry while it is live, whether or not a list is already on screen.
+        let repository_failure = settled
+            .then(|| self.error.clone())
+            .flatten()
+            .filter(|_| self.releases.list_error.is_none());
         let Some(list) = &self.releases.list else {
             if settled && self.releases.list_error.is_none() && !busy {
-                content = if let Some(error) = self.error() {
-                    // A repository-level failure still offers a Releases-local retry that
-                    // refreshes the repository, not a disabled placeholder.
-                    content
-                        .child(status_text(
-                            "releases-repository-unavailable",
-                            error.title.clone(),
-                            cx,
-                        ))
-                        .child(retry_repository(cx))
-                } else {
-                    content.child(loading(cx))
+                content = match repository_failure {
+                    Some(error) => content.child(repository_failure_row(&error, cx)),
+                    None => content.child(loading(cx)),
                 };
             }
             return content.into_any_element();
         };
+        if let Some(error) = repository_failure {
+            content = content.child(repository_failure_row(&error, cx));
+        }
         // A cached list only earns its badge after a confirmed failed refresh. While the
         // current request is pending (or once it succeeds) nothing is marked Cached.
         let cached = (settled && self.releases.list_failure_confirmed && !busy)
@@ -943,6 +943,21 @@ fn status_text(
 
 fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
     compact_status::loading("releases-loading", "Loading releases…", cx)
+}
+
+fn repository_failure_row(error: &PageError, cx: &Context<RepositoryPage>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(status_text(
+            "releases-repository-unavailable",
+            error.title.clone(),
+            cx,
+        ))
+        .child(retry_repository(cx))
+        .into_any_element()
 }
 
 fn retry(request: Request, cx: &Context<RepositoryPage>) -> AnyElement {
