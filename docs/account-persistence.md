@@ -30,6 +30,8 @@ SQLite v1 只有账户顺序、HostId + 十进制 u64 数字账户 ID、显示�
 
 `revalidate(key)` 读取该引用并重新请求 GET /user，要求稳定 key 一致。返回前检查引用与 epoch；旧成功、旧错误均为 `StaleContext`。重验结果推进 runtime epoch，使更早请求失效；显示资料刷新留到显式 login/replace。RepoService 保持原读取语义，可以对恢复账户发起真实请求，但读取成功本身不把整个授权状态改为 Verified。
 
+明确 401 走与 `RepoService::credential_rejected` 相同的拒绝屏障。区别在于 Settings 行可对任意已保存账户重验，而屏幕上显示的列表只属于活动账户，因此只有被拒账户仍是活动账户时才推进注册表的进程内拒绝代次；拒绝非活动账户只退役该账户自己的缓存门禁，不清空当前列表。推进在持久恢复记录写入之前完成：在线-only 会话没有缓存门禁可回落，即使 `cache_recovery` 写入失败、调用方收到 `CredentialSave` 错误，已读到的私有列表也不能在该凭据下继续可发布。同一顺序也适用于运行时状态：`VerificationFailed(Unauthorized)` 与 epoch 推进先于 journal 错误返回，所以本次运行不会继续把被拒凭据显示为 Verified，控制器据新 epoch 重读而不是恢复旧列表。这次自动重读由失败操作触发，其自身的失败只填侧栏内联错误，不改写该操作刚发布的状态行（`Accounts::keep_settlement_status`）。网络、超时、5xx、限流与模糊 403/404 不推进代次。
+
 ## 跨存储提交与失败契约
 
 SQLite 与系统凭据不是一个事务。添加/替换采用独立 UUID revision 凭据槽，永不先覆盖旧 PAT：
