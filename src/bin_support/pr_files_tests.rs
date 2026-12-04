@@ -723,7 +723,6 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
         std::thread::yield_now();
     }
     assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
-    let reads = fixture.transport.paths.lock().unwrap().len();
 
     // A same-account 401 confirmed elsewhere retires the captured authorization
     // without switching accounts, so the session still reports a current context.

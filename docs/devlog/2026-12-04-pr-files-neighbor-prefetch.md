@@ -1,7 +1,7 @@
 # PR Files changed 邻页预取拆分
 
 - 日期：2026-12-04（Asia/Shanghai）；任务 ID：`pr-files-neighbor-prefetch`；执行者：基层 Agent；状态：已重定位到真实 main，等待该 head 的 CI/Proval 与合并。
-- 基线：`main@5db3bbd` 建立，先在 #195 收窄分支上堆叠；#195 squash 合入 `main@6621d24` 后，本任务的提交已重定位到真实 main，并随 #207 等后续合入再次重定位到 `main@9571410`；PR [#208](https://github.com/nocpiun/githux/pull/208) 目标分支为 `main`，只含 9 个 Files changed 文件。工作源为 `5d70992`，不是已被取代的 `9bfd639`。
+- 基线：`main@5db3bbd` 建立，先在 #195 收窄分支上堆叠；#195 squash 合入 `main@6621d24` 后重定位到真实 main，并随 #207、#197 合入依次重定位到 `main@9571410` 与 `main@ffc3a35`；PR [#208](https://github.com/nocpiun/githux/pull/208) 目标分支为 `main`。工作源为 `5d70992`，不是已被取代的 `9bfd639`。
 
 ## 改动与决定
 
@@ -24,6 +24,10 @@
 - 回归：`files_changed_never_shows_a_warmed_page_after_a_credential_rejection` 改为通过渲染控制/`refresh` 恢复，不再直接 `rebind`；新增 `files_changed_does_not_publish_a_page_read_before_a_credential_rejection` 覆盖“第一页仍在显示、第二页在途时记录拒绝”的成功回复被废弃且不继续预取。
 - 第七轮审查修正（Proval 7425759941）：① 恢复路径在采用新授权前先退役旧补丁、预取缓存与选中项，替换读取即使暂时失败也不再露出已退役的私有补丁；② `recapture` 现在把新捕获的 `RepositoryReadContext` 与原 context 比较，账户切换后拒绝返回旧 PR 标签的会话（`StaleContext`）；③ `load` 的退役与恢复合并为一次动作并固定重新读取第一页，不再停留在空面板或旧页码。Proval 附加建议也一并处理：持有第二页的回归改为返回可复用的 200 加第三页链接，实际覆盖成功回复被退役且不再链式预取。
 - 本轮验证：基于 `main@9571410` 重定位后 `files_changed_` 33 项通过（run `fd8d321e-1a0e-43e6-9451-df567d6ff2ca`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `45d9d7b3-2d23-49a3-b66c-49f9837f5469`）。
+- 最终接线（协调者指派）：#197 合入 `main@ffc3a35` 后，本分支重定位到该 main 并 cherry-pick `0a73fd7`（`feat(pr-files): use responsive numbered pagination`，五个文件 +177/-92），把 Files changed 的 Previous/Next 换成共享的响应式编号页码；`docs/pr-files-changed.md` 的页码描述、页码相关回归（`numbered_pager_*`）与 `src/bin_support/pr_files_ui.rs`、`src/ui/work_list_pager.rs::range_pager` 一并纳入。此前协调者的联合预览验证（Windows 40/40、`31acd6a1`）已确认两功能组合后的生产字节一致。本轮还同步修正恢复请求断言的竞态（在 `view.update` 内断言恢复前台请求为第 1 页，结算后再计数），并清理未使用变量。
+- 该 head 验证：`files_changed_` 32 项与 `numbered_pager` 8 项共 40 项通过（run `db89853e-94cc-4fa9-8f2c-e346703b2166`、run `17a2153e-9548-46ad-af18-90fe0eceae12`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `c905d8cc-dc9a-4768-b112-ef99204b48b7`）；`cargo fmt --check` 通过（run `d16b9532-c74c-4b26-b579-86fc5ca536df`）。
+- 最终接线（协调者指派）：#197 合入 `main@ffc3a35` 后，本分支重定位到该 main 并 cherry-pick `0a73fd7`（`feat(pr-files): use responsive numbered pagination`，五个文件 +177/-92），把 Files changed 的 Previous/Next 换成共享的响应式编号页码；`docs/pr-files-changed.md` 的页码描述、页码回归（`numbered_pager_*`）与 `src/bin_support/pr_files_ui.rs`、`src/ui/work_list_pager.rs::range_pager` 一并纳入。此前协调者的联合预览验证（Windows 40/40、`31acd6a1`）已确认两功能组合后的生产字节一致。
+- 本轮 head 验证：`files_changed_` 32 项与 `numbered_pager` 8 项共 40 项通过（run `db89853e-94cc-4fa9-8f2c-e346703b2166`、run `17a2153e-9548-46ad-af18-90fe0eceae12`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `c905d8cc-dc9a-4768-b112-ef99204b48b7`）；`cargo fmt --check` 通过（run `d16b9532-c74c-4b26-b579-86fc5ca536df`）。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证
