@@ -764,7 +764,10 @@ fn a_confirmed_repository_fallback_offers_a_local_retry(cx: &mut TestAppContext)
         page.releases.list = None;
         page.releases.list_error = None;
         // The summary read is the only source that owns the Releases parent retry.
-        page.repository_summary_error = Some("Repository unavailable.".into());
+        page.repository_summary_error = Some(RepositorySummaryFailure {
+            title: "Repository unavailable.".into(),
+            retryable: true,
+        });
     });
     frames(cx);
     assert!(cx.debug_bounds("releases-repository-unavailable").is_some());

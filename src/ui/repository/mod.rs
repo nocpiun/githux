@@ -494,6 +494,13 @@ impl Role {
 }
 
 /// The page view.
+/// A settled repository-summary failure, kept separately from Code's own `PageError` writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RepositorySummaryFailure {
+    pub title: String,
+    pub retryable: bool,
+}
+
 pub struct RepositoryPage {
     services: RepositoryPageServices,
     extras: extras::Extras,
@@ -515,7 +522,7 @@ pub struct RepositoryPage {
     cache_failures: [bool; 3],
     /// The last repository-summary read outcome. Releases uses this — not the shared `error`,
     /// which Code also writes for its own selection failures — to offer its parent retry.
-    repository_summary_error: Option<String>,
+    repository_summary_error: Option<RepositorySummaryFailure>,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -1008,6 +1015,9 @@ impl RepositoryPage {
         self.snapshot_preliminary = self.branch.is_some();
         self.branches_loading = true;
         self.branches_error = None;
+        // The previous summary outcome is stale the moment a new refresh starts; a failure or
+        // success below publishes the next one. This also disables the Retry while it is running.
+        self.repository_summary_error = None;
         self.error = None;
         if let Some(reader) = self.reader.clone() {
             self.bind_reader_actions(&reader, cx);
@@ -1271,7 +1281,7 @@ impl RepositoryPage {
 
     /// The repository-summary failure that should own Releases' parent Retry, if any. Code's own
     /// selection errors deliberately do not appear here.
-    pub(super) fn repository_summary_error(&self) -> Option<String> {
+    pub(super) fn repository_summary_error(&self) -> Option<RepositorySummaryFailure> {
         self.repository_summary_error.clone()
     }
 
@@ -2218,7 +2228,10 @@ impl RepositoryPage {
             Err(error) => {
                 // No branch reply will arrive to release the manual-refresh loading gate.
                 self.cache_failures[0] = true;
-                self.repository_summary_error = error.retryable.then(|| error.title.clone());
+                self.repository_summary_error = Some(RepositorySummaryFailure {
+                    title: error.title.clone(),
+                    retryable: error.retryable,
+                });
                 self.branches_loading = false;
                 self.settle_releases_after_repository_error(&error);
                 self.settle_after_refresh_error(&error, cx);

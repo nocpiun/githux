@@ -1,6 +1,8 @@
 mod assets;
 
-use super::{DefaultRelease, Failure, FailureKind, RepositoryPage, Request};
+use super::{
+    DefaultRelease, Failure, FailureKind, RepositoryPage, RepositorySummaryFailure, Request,
+};
 use crate::content::PreparedBody;
 use crate::domain::repository_extras::{ExtrasCompleteness, ExtrasIncompleteReason, Release};
 use crate::ui::{
@@ -218,14 +220,14 @@ impl RepositoryPage {
         let Some(list) = &self.releases.list else {
             if settled && self.releases.list_error.is_none() && !busy {
                 content = match repository_failure {
-                    Some(title) => content.child(repository_failure_row(&title, cx)),
+                    Some(failure) => content.child(repository_failure_row(&failure, cx)),
                     None => content.child(loading(cx)),
                 };
             }
             return content.into_any_element();
         };
-        if let Some(title) = repository_failure {
-            content = content.child(repository_failure_row(&title, cx));
+        if let Some(failure) = repository_failure {
+            content = content.child(repository_failure_row(&failure, cx));
         }
         // A cached list only earns its badge after a confirmed failed refresh. While the
         // current request is pending (or once it succeeds) nothing is marked Cached.
@@ -945,7 +947,10 @@ fn loading(cx: &Context<RepositoryPage>) -> AnyElement {
     compact_status::loading("releases-loading", "Loading releases…", cx)
 }
 
-fn repository_failure_row(title: &str, cx: &Context<RepositoryPage>) -> AnyElement {
+fn repository_failure_row(
+    failure: &RepositorySummaryFailure,
+    cx: &Context<RepositoryPage>,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -953,10 +958,10 @@ fn repository_failure_row(title: &str, cx: &Context<RepositoryPage>) -> AnyEleme
         .gap_2()
         .child(status_text(
             "releases-repository-unavailable",
-            title.to_string(),
+            failure.title.clone(),
             cx,
         ))
-        .child(retry_repository(cx))
+        .children(failure.retryable.then(|| retry_repository(cx)))
         .into_any_element()
 }
 

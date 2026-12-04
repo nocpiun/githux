@@ -5,7 +5,9 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use super::{PageError, RepositoryPage, RepositoryTab, Work, format_sync_age};
+use super::{
+    PageError, RepositoryPage, RepositorySummaryFailure, RepositoryTab, Work, format_sync_age,
+};
 use crate::data::page_cache::{
     CachedPageReadSession, CollectionGeneration, PageCacheError, PageOrigin, PageReadMode,
     PageValue, metadata_feed_collection, new_collection_generation,

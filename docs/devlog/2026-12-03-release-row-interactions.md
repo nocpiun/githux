@@ -43,7 +43,7 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 - 刷新只保留展开/附件选择，不保留已经离开当前列表的 `ReaderView`（但保留仍展开且可见的行与选中详情）；`prune_readers` 按当前列表、可见 Featured 与选中的详情裁剪，返回该页时按同一数据重建 reader。
 - 反馈判定拆成两件事：`settled`（无 Releases 子请求且父刷新已结束）决定是否显示真实的 list_error/Retry 与终态限制说明；`Cached` 还要求 `list_failure_confirmed` 且确有缓存值。无缓存或静态上限路径在 settled 下仍显示具体原因，旧 denial/uncached 正例保留。
 - by-ID 详情在父级确认失败时获得自己的 `detail_failure_confirmed` 与 `detail_error`，因此保留正文同时显示 `release-detail-cached` 与 `release-retry-ID`（而不是列表 Retry）；`a_by_id_detail_keeps_its_own_feedback_through_a_parent_failure` 覆盖失败、等待与恢复，`a_parent_refresh_hides_release_failure_feedback_until_it_settles` 覆盖列表失败后的全页重试。
-- `reading_detail_tests::work_references_from_a_review_open_native_tabs_and_respect_account_switches` 在真实 BackgroundExecutor 完成别的线程后唤醒测试执行器，补 `cx.executor().allow_parking()`（与相邻真实集成测试一致，仅测试夹具，不改生产代码）。
+- `reading_detail_tests` 的唤醒修复已由 #201 在 main 完成；本分支不再保留额外的 `allow_parking()`，该文件与 main 完全一致。
 - 父刷新与 Cached 反馈：`awaiting_repository` 视为刷新在途，列表/详情立即隐藏旧的 Cached/Retry 并显示加载标记；父读取成功但只是历史快照（`revalidation_failed` / `cache_failures[0]`）时，列表或详情自身回放缓存仍应视为已确认失败并保留局部 Retry。`a_hot_cached_release_detail_has_no_cached_mark_while_the_parent_refresh_is_held` 与 `a_parent_refresh_hides_release_failure_feedback_until_it_settles` 覆盖热缓存预览、父刷新开始、再次失败恢复、重试与成功持续隐藏。
 - 新 head 的审查补充：仓库级失败先取消在途 Releases 读取（推进 serial），晚到的 preliminary cache hit 无法越过已结算的拒绝；可重试的仓库失败保留页并把它切换为缓存续页模式，避免把远端新序的下一页接到旧首屏后。`a_repository_denial_cancels_pending_release_work` 与 `a_retained_first_page_continues_from_the_saved_generation` 覆盖这两条；直接构造状态的两个用例在 `page.update` 内调用真实的 `cx.notify()` 后再断言几何。
 
@@ -63,11 +63,15 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 `RepositoryPage` 新增 `repository_summary_error`，只由仓库摘要读取的成功/失败/重置写入；Code 自己的“No branch could be selected.”仍写共享 `error`，但不再成为 Releases 的父级 Retry 来源。`a_complete_empty_branch_list_offers_no_commit` 在真实 `NoBranches` Code 失败后进入 Releases，断言正常行、无 Cached 且无父级 Retry；首次进入用例按 `recorded()` 顺序断言 repository 先于 `per_page=10` 的首屏列表读取。
 
+## 冷启动摘要失败与 Retry 在途
+
+`repository_summary_error` 现在保留完整的摘要结果（标题 + 是否可重试），并在新的摘要请求开始时清除；终端 404 在 Releases 中显示标题但没有 Retry，settled 503 显示标题和唯一 Retry，重试在途只显示加载图标，重复点击不会重启父请求。`a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit` 与 `a_repository_retry_hides_itself_while_its_summary_request_is_pending` 覆盖；重试测试用 `held_path` 计数确认真实只发出一次父 GET，并用 generation 断言第二次 UI 点击不重启刷新。
+
 ## 验证
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `e281f46`（含 #186、#196 与 #200）组合后：`cargo fmt --all`（`bce4c6bc`）、`cargo test --locked --bin githux ui::repository` 270 passed（`cb7a07f2`，含暖缓存 503、显式父错误、首次进入与真实 NoBranches 回归）、`cargo clippy --locked --all-targets -- -D warnings`（`9342ca72`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`bb5b088c`）、`cargo test --locked --bin githux ui::repository` 272 passed（`46afefd8`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches 与冷启动摘要回归）、`cargo clippy --locked --all-targets -- -D warnings`（`c92bc1db`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

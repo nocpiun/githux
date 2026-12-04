@@ -3319,9 +3319,6 @@ mod shaped_subject_fonts {
 fn work_references_from_a_review_open_native_tabs_and_respect_account_switches(
     cx: &mut TestAppContext,
 ) {
-    // A real BackgroundExecutor finishes the work-reference reads on another thread; allow the
-    // test scheduler to park while those completions wake the GPUI test executor.
-    cx.executor().allow_parking();
     let transport = Arc::new(ReadingDetailTransport {
         work_references: Some(ReferenceFixtures::default()),
         ..ReadingDetailTransport::new()

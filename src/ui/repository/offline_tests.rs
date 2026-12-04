@@ -2266,6 +2266,129 @@ fn warm_cache_repository_503_keeps_a_working_by_id_retry(cx: &mut TestAppContext
     assert!(cx.debug_bounds("release-retry-501").is_none());
 }
 
+/// Cold start with an empty cache: a terminal repository 404 must stay visible in Releases instead
+/// of an endless spinner, and must not offer a Retry that cannot succeed.
+#[gpui::test]
+fn a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    fixture.transport.fail_repository_details(404);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| !page.is_refreshing());
+    assert!(page.read_with(cx, |page, _| {
+        page.repository_summary_error()
+            .is_some_and(|failure| !failure.retryable)
+    }));
+
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
+    assert!(
+        cx.debug_bounds("releases-repository-retry").is_none(),
+        "a terminal refusal must not offer a Retry"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none(),
+        "no request is alive, so no spinner"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+}
+
+/// Cold start: after a retryable repository failure, the Retry hides itself while the next summary
+/// request is pending so a second activation cannot cancel and restart it.
+#[gpui::test]
+fn a_repository_retry_hides_itself_while_its_summary_request_is_pending(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| !page.is_refreshing());
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
+    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+
+    fixture.transport.fail_repository_details(0);
+    // `held_requests` is only counted for a `held_path` match; use the real parent URL.
+    *fixture.transport.held_path.lock().unwrap() = Some("/repos/octo/ledger".into());
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-repository-retry").is_none(),
+        "the Retry is hidden while the next summary request is pending"
+    );
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the active parent read keeps a spinner"
+    );
+    for _ in 0..600 {
+        frames(cx);
+        if fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "the Retry issued exactly one parent request"
+    );
+
+    // Whether the worker is starting or already held, a second activation would bump the page
+    // generation. Clicking the former Retry position must not.
+    let generation = page.read_with(cx, |page, _| page.generation);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.generation),
+        generation,
+        "a click during the pending parent read must not restart it"
+    );
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1
+    );
+
+    *fixture.transport.held_path.lock().unwrap() = None;
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    frames(cx);
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_error().is_none()),
+        "the single held parent request recovered the repository"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
+}
+
 #[gpui::test]
 fn cached_complete_empty_releases_never_paint_the_group(cx: &mut TestAppContext) {
     let mut fixture = CachedFixture::new(Scene::OverviewZero);
