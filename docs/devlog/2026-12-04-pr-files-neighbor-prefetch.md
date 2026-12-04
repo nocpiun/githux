@@ -1,7 +1,7 @@
 # PR Files changed 邻页预取拆分
 
-- 日期：2026-12-04（Asia/Shanghai）；任务 ID：`pr-files-neighbor-prefetch`；执行者：基层 Agent；状态：待 #195 合入 main 后的重建与最终审查。
-- 基线：`main@5db3bbd` 建立，作为单个提交堆叠在 #195 收窄分支上，当前父提交为 `c177bcd`；分支 `feat/pr-files-neighbor-prefetch`，PR [#208](https://github.com/nocpiun/githux/pull/208)。工作源为 `5d70992`，不是已被取代的 `9bfd639`。
+- 日期：2026-12-04（Asia/Shanghai）；任务 ID：`pr-files-neighbor-prefetch`；执行者：基层 Agent；状态：已重定位到真实 main，等待该 head 的 CI/Proval 与合并。
+- 基线：`main@5db3bbd` 建立，先在 #195 收窄分支上堆叠；#195 squash 合入 `main@6621d24` 后，本任务的五个提交已重定位到该 main，PR [#208](https://github.com/nocpiun/githux/pull/208) 目标分支改为 `main`。工作源为 `5d70992`，不是已被取代的 `9bfd639`。
 
 ## 改动与决定
 
@@ -30,6 +30,6 @@
 
 ## 后续
 
-- 依赖：`src/network/page_prefetch.rs`、`src/network/mod.rs` 的模块声明、`RepositoryError::denies_read`/`sso_restricted`、`HttpResponse::prohibits_storage` 由 #195 提供，在 `03208d3` 已就位；#195 后续只前进父提交时不再为未变更的 Files 代码重推，等合入真实 main 后再统一重建。
-- #195 squash 合入真实 main 后，把本任务提交重定位到 main 并把 PR 目标改为 `main`；不得把本分支合入 feature 分支。若 #195 的共享 API 在收窄时改名或调整窗口规则，本任务的消费代码需随之重新对齐，不能自行复制 helper 或另建第五套窗口实现。
-- 文档整合：`03208d3` 的[仓库浏览 · 邻页预取](../repository-browser.md#邻页预取)段落已把 Files changed 从共用路线的列举中去掉（该段属 #195 范围，本堆叠 PR 不改）。本页已在 `docs/pr-files-changed.md` 内联窗口大小，保持自足；抬到真实 main 时需把该段落重新列入 Files changed，否则两处描述不一致。
+- 依赖已落地：`src/network/page_prefetch.rs`、`RepositoryError::denies_read`/`sso_restricted`、`HttpResponse::prohibits_storage` 随 #195 的 squash 进入 `main@6621d24`，本任务只保留消费代码，不复制 helper。
+- 重定位后验证：`node scripts/verify.mjs -- cargo test --locked --bin githux files_changed_` 30 项通过（run `87921cd4-00b0-4edc-a680-5b751857aa03`）；该 head 的 CI 与 Proval 按最新提交重新核对，不在本地日志推断通过。
+- 文档整合交接：`6621d24` 的[仓库浏览 · 邻页预取](../repository-browser.md#邻页预取)共用路线列表只列仓库 Issues / Pull requests，尚未列入 PR Files changed。该段属共享文档且与协调者并行进行的 pager 文档改动相邻，本任务按派发给定的 9 文件范围未修改它；本页 `docs/pr-files-changed.md` 已内联窗口大小，保持自足。待协调者整合时把该段落补上 Files changed 及其“已确认文件页 + 连续 Next”的游标来源，避免两处描述不一致。
