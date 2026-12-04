@@ -386,6 +386,11 @@ impl State {
         )
     }
 
+    /// Whether Releases' current read (or first preview) is waiting for the repository summary.
+    pub(super) fn awaiting_parent(&self) -> bool {
+        self.awaiting_repository
+    }
+
     /// Whether the displayed list came from a retained snapshot rather than a live read.
     #[cfg(test)]
     pub(super) fn list_is_retained(&self) -> Option<bool> {
@@ -522,10 +527,30 @@ impl RepositoryPage {
         self.releases.cancel_read();
     }
 
-    pub(super) fn resume_interrupted_release_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.releases.awaiting_repository {
-            self.sync_releases(false, cx);
+    /// Resumes the Releases read a refresh/retry started and something else interrupted.
+    ///
+    /// `revalidate_online` is set when the interrupted request was the repository summary read
+    /// itself: its preview is therefore not a settled observation, and the resumed child must ask
+    /// the network under the same authorization/denial guards rather than replay the cache again.
+    pub(super) fn resume_interrupted_release_refresh(
+        &mut self,
+        revalidate_online: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.releases.awaiting_parent() {
+            return;
         }
+        if !revalidate_online {
+            self.sync_releases(false, cx);
+            return;
+        }
+        if self.releases.denied || !self.can_refresh() || !self.cache_allowed() {
+            // The read cannot run under the current authorization. Stop waiting so the settled
+            // denial/failure (not a spinner) is what the tab shows.
+            self.releases.awaiting_repository = false;
+            return;
+        }
+        self.request_releases(Request::List(1), false, true, cx);
     }
 
     pub(super) fn settle_releases_after_repository_error(&mut self, error: &PageError) {
@@ -634,6 +659,9 @@ impl RepositoryPage {
         if self.releases.authorization.is_none() {
             self.releases.authorization = self.current_authorization(repository.id());
         }
+        // A provisional first preview is waiting for the summary read: record that, so a
+        // cancellation resumes a settled read instead of leaving the tab on a stale preview.
+        let waiting_for_parent = preliminary && self.repository_summary_pending();
         let state = &mut self.releases;
         let preview = matches!(request, Request::List(1)) && !offline && state.list.is_none();
         state.cancel_read();
@@ -642,7 +670,7 @@ impl RepositoryPage {
             Request::List(1) => {
                 state.list_error = None;
                 state.list_failure_confirmed = false;
-                state.awaiting_repository &= preliminary;
+                state.awaiting_repository = waiting_for_parent;
                 state.invalidate_featured_detail();
             }
             Request::List(_) => state.continuation_error = None,
@@ -787,6 +815,10 @@ impl RepositoryPage {
                         if let Some(error) = self.error.clone() {
                             self.settle_releases_after_repository_error(&error);
                         }
+                        // A provisional first-page miss is not an outcome. The selected release
+                        // may still have its own saved by-ID observation, and the settled parent
+                        // read issues the real lookup either way.
+                        self.ensure_release_detail(cx);
                         cx.notify();
                         continue;
                     }
@@ -943,6 +975,19 @@ impl RepositoryPage {
                             failure.is_some() || parent_failed.is_some();
                         self.releases.detail_error = failure;
                         self.releases.detail = Some(value);
+                    }
+                    Err(error)
+                        if reply.preliminary
+                            && error.kind != FailureKind::Denied
+                            && self.releases_parent_pending() =>
+                    {
+                        // A preview miss says nothing about the release yet: keep the detail
+                        // empty (loading) and let the settled parent read re-issue the lookup.
+                        self.releases.detail = None;
+                        self.releases.detail_error = None;
+                        self.releases.detail_failure_confirmed = false;
+                        self.releases.detail_needs_refresh = true;
+                        cx.notify();
                     }
                     Err(error) => {
                         if error.kind != FailureKind::Retryable {

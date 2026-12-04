@@ -1305,6 +1305,14 @@ impl RepositoryPage {
         self.repository_summary_pending
     }
 
+    /// The one parent lifecycle Releases depends on: a child read is either waiting for the
+    /// summary to settle/cancel, or the summary read itself is live. Entering the tab, resuming
+    /// after a cancellation, rendering missing list/detail states and scheduling continuations
+    /// all use this instead of one flag at a time.
+    pub(super) fn releases_parent_pending(&self) -> bool {
+        self.repository_summary_pending || self.releases.awaiting_parent()
+    }
+
     /// The settled parent-summary failure that may confirm a *retained* Releases observation as a
     /// failed refresh. `retained` is the observation's own provenance, so a live child never
     /// borrows it. `repository_summary_error()` is already empty while a replacement read is
@@ -1737,11 +1745,17 @@ impl RepositoryPage {
             return;
         };
         self.cancel_reader_interactions(cx);
+        // `stop_work` cancels a pending summary read and clears its pending flag, so capture
+        // whether this switch interrupted it. Only a read that would have settled the *first*
+        // parent outcome needs an online resume: with a previously settled failure (the warm 503
+        // path) the interrupted retry's preview is still the retained observation to replay.
+        let interrupted_summary =
+            self.repository_summary_pending && self.repository_summary_error.is_none();
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
         self.interrupt_overview_refresh(cx);
-        self.resume_interrupted_release_refresh(cx);
+        self.resume_interrupted_release_refresh(interrupted_summary, cx);
         self.work = Some(Work::new());
         self.pending_content = None;
         self.selection_request = self.selection_request.wrapping_add(1);

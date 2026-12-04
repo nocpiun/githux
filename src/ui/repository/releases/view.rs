@@ -185,7 +185,7 @@ impl RepositoryPage {
         if self.tab != RepositoryTab::Releases
             || state.selection.is_some()
             || state.busy()
-            || state.awaiting_repository
+            || self.releases_parent_pending()
             || state.continuation_error.is_some()
         {
             return None;
@@ -199,7 +199,7 @@ impl RepositoryPage {
         let pending_first_page = matches!(self.releases.work, Some((Request::List(1), _)));
         // While the repository summary read is still in flight, the previous failure feedback
         // must not keep claiming `Cached`/Retry and no cache miss/empty state is settled yet.
-        let parent_pending = self.releases.awaiting_repository || self.repository_summary_pending();
+        let parent_pending = self.releases_parent_pending();
         // `settled` only means "no Releases child and no parent read is in flight". It never
         // implies a failure: a cache-first preview or a successful refresh is settled too.
         let settled =
@@ -538,12 +538,14 @@ impl RepositoryPage {
     ) -> AnyElement {
         let mut content = column().debug_selector(|| "repository-release-detail".into());
         let Some((release, cached)) = self.releases.selected_release() else {
-            let status = if let Some(error) = &self.releases.detail_error {
+            let status = if self.releases.busy() || self.releases_parent_pending() {
+                // Nothing settled for this release yet: while the parent lifecycle is live the
+                // only truthful content is the active read, never a cache miss or Retry.
+                loading(cx)
+            } else if let Some(error) = &self.releases.detail_error {
                 self.release_failure(error, Request::Detail(id), cx)
             } else if let Some(error) = &self.releases.list_error {
                 self.release_failure(error, Request::List(1), cx)
-            } else if self.releases.busy() || self.releases.awaiting_repository {
-                loading(cx)
             } else {
                 status_text(
                     "release-detail-unavailable",
@@ -560,10 +562,7 @@ impl RepositoryPage {
         let pending_detail =
             matches!(self.releases.work, Some((Request::Detail(work), _)) if work == id);
         let pending_list = matches!(self.releases.work, Some((Request::List(1), _)));
-        let refreshing = pending_detail
-            || pending_list
-            || self.releases.awaiting_repository
-            || self.repository_summary_pending();
+        let refreshing = pending_detail || pending_list || self.releases_parent_pending();
         if refreshing {
             content = content.child(loading(cx));
         }
