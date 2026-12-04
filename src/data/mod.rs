@@ -110,6 +110,26 @@ pub struct RepoService {
     database: accounts::Database,
     #[cfg(test)]
     rejection_probe: Arc<std::sync::Mutex<Option<account_cache::RejectionProbe>>>,
+    #[cfg(test)]
+    reading_cleanup_probe: Arc<std::sync::Mutex<Option<ReadingCleanupProbe>>>,
+}
+
+/// Pauses a detail-reading invalidation on the blocking worker so a regression can
+/// cancel the reader after the denial is classified but before the cache write.
+#[cfg(test)]
+pub(super) struct ReadingCleanupProbe {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ReadingCleanupProbe {
+    pub(super) fn pause(self) {
+        let _ = self.entered.send(());
+        self.resume
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("release reading cleanup worker");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +206,8 @@ impl AccountService {
             database: self.database.clone(),
             #[cfg(test)]
             rejection_probe: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            reading_cleanup_probe: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -306,6 +328,33 @@ impl AccountService {
 }
 
 impl RepoService {
+    /// Arm a one-shot gate inside the detail readers' invalidation worker. The
+    /// session shares this slot with this service, so a test can cancel the
+    /// reading token after the denial is known and before the discard runs.
+    #[cfg(test)]
+    pub(super) fn pause_reading_cleanup(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *self
+            .reading_cleanup_probe
+            .lock()
+            .expect("reading cleanup probe") = Some(ReadingCleanupProbe { entered, resume });
+        (ready, release)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_reading_cleanup_probe(&self) -> Option<ReadingCleanupProbe> {
+        self.reading_cleanup_probe
+            .lock()
+            .expect("reading cleanup probe")
+            .take()
+    }
+
     /// Fetch repositories for the active account with an ignorable-by-default
     /// cancellation token. Returns `StaleContext` if the authorization context
     /// changed during the request.
