@@ -397,6 +397,15 @@ pub(super) struct Session {
     pub bars: scroll::Bars,
     pub cursor: usize,
     pub commands: Vec<Command>,
+    /// The open tabs the local rows were built from, so the repository rows can be rebuilt when the
+    /// authorized list changes under an open palette.
+    open: Vec<OpenTab>,
+    /// The actions the last drawn frame listed, in order, and the highlight it resolved for them
+    /// (the stored cursor clamped to that count). Enter resolves its row here, not in the live
+    /// results, so a change between the frame and the keypress cannot run a different row than the
+    /// one the user saw highlighted.
+    pub rendered: Vec<Action>,
+    pub rendered_cursor: usize,
     pub search: search::Search,
     /// The query the highlight was last reset for.
     pub last_query: String,
@@ -410,7 +419,8 @@ impl Session {
     pub(super) fn new(
         window: &mut Window,
         cx: &mut App,
-        commands: Vec<Command>,
+        repositories: &[RepoSummary],
+        open: &[OpenTab],
         services: Option<AccountServices>,
     ) -> Self {
         let input =
@@ -428,12 +438,26 @@ impl Session {
             smooth,
             bars: scroll::Bars::new(),
             cursor: 0,
-            commands,
+            commands: commands(repositories, open),
+            open: open.to_vec(),
+            rendered: Vec::new(),
+            rendered_cursor: 0,
             search: search::Search::new(services),
             last_query: String::new(),
             changed: None,
             keys: None,
         }
+    }
+
+    /// Rebuilds the copied local rows against the authorized repository list after it changed.
+    ///
+    /// The palette copies its rows when it opens. A credential rejection retires the sidebar rows,
+    /// so without this the open palette would keep drawing private repository names it can no
+    /// longer open. Page and open-tab rows are rebuilt unchanged. The highlight is left alone:
+    /// render and pick clamp it to the rows they draw, and a GitHub category's hits are unaffected
+    /// by the repository list, so its selection must not move.
+    pub(super) fn sync_repositories(&mut self, repositories: &[RepoSummary]) {
+        self.commands = commands(repositories, &self.open);
     }
 
     pub(super) fn query(&self, cx: &App) -> String {
@@ -480,8 +504,8 @@ impl Session {
             .into_iter()
             .map(|index| self.commands[index].clone())
             .collect();
-        if self.search.authorized()
-            && let Some(repo) = repository_locator(&query)
+        if let Some(repo) = repository_locator(&query)
+            && self.search.can_offer_repository()
         {
             let name = format!("{}/{}", repo.owner(), repo.name());
             if !rows
@@ -532,6 +556,16 @@ impl Session {
         self.smooth.cancel();
         self.scroll.scroll_to_item(child);
     }
+}
+
+/// The row a drawn action still names in the results that are offered now.
+///
+/// A click or Enter names the action the user saw. A refresh between the frame and the input can
+/// remove it; then nothing may run, or the row that moved into its position would run instead.
+pub(super) fn still_offered<'a>(expected: &Action, rows: &'a [Command]) -> Option<&'a Action> {
+    rows.iter()
+        .find(|row| &row.action == expected)
+        .map(|row| &row.action)
 }
 
 /// One frame's card.
@@ -1118,5 +1152,39 @@ mod tests {
                 "accepted malformed value {value:?}"
             );
         }
+    }
+
+    /// A frame's highlighted action must not resolve to whatever row moved into its index when the
+    /// results changed under it.
+    #[test]
+    fn a_drawn_action_that_left_the_results_does_not_resolve_to_its_replacement() {
+        let typed = Action::Open(Target::Repository(
+            repository_locator("lin-dev/outside").expect("a typed repository locator"),
+        ));
+        let replacement = Command {
+            action: Action::Local("repo:lin-dev/outside-tools".into()),
+            label: "lin-dev/outside-tools".into(),
+            group: "Repositories",
+            icon: IconName::Folder,
+        };
+        assert_eq!(still_offered(&typed, &[replacement]), None);
+
+        // The same action found lower in a changed list still resolves to itself, not to the row
+        // that took over its old position.
+        let rows = vec![
+            Command {
+                action: Action::Local("nav:home".into()),
+                label: "Go to Home".into(),
+                group: "Pages",
+                icon: IconName::House,
+            },
+            Command {
+                action: typed.clone(),
+                label: "lin-dev/outside".into(),
+                group: "Open repository",
+                icon: IconName::Folder,
+            },
+        ];
+        assert_eq!(still_offered(&typed, &rows), Some(&typed));
     }
 }

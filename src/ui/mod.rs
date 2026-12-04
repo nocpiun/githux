@@ -527,6 +527,7 @@ impl Shell {
             scroll::cancel_region(&mut self.repo_bars, &self.repo_smooth);
             self.repo_scroll
                 .set_offset(gpui::Point::new(gpui::Pixels::ZERO, gpui::Pixels::ZERO));
+            self.refresh_palette_repository_rows();
         }
         self.account_state = snapshot;
         self.pages_dirty = true;
@@ -908,6 +909,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// Replaces the open palette's copied repository rows after the sidebar's authorized list
+    /// changed.
+    ///
+    /// `palette::Session` copies the rows when it opens, so every place that publishes a new list
+    /// has to refresh them; otherwise a credential rejection would clear the sidebar while an
+    /// already-open palette kept drawing the revoked private names.
+    fn refresh_palette_repository_rows(&mut self) {
+        if let Some(session) = self.palette.as_mut() {
+            session.sync_repositories(&self.repositories);
+        }
+    }
+
     fn reset_sidebar_motion_for_repository_order(&self, rows: &[RepoSummary]) {
         if self
             .repositories
@@ -932,6 +945,7 @@ impl Shell {
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
         self.revealed_row = None;
+        self.refresh_palette_repository_rows();
         cx.notify();
     }
 
@@ -1959,12 +1973,7 @@ impl Shell {
             .as_ref()
             .and_then(|weak| weak.upgrade())
             .and_then(|accounts| accounts.read(cx).services());
-        let mut session = palette::Session::new(
-            window,
-            cx,
-            palette::commands(&self.repositories, &open),
-            services,
-        );
+        let mut session = palette::Session::new(window, cx, &self.repositories, &open, services);
         let input = session.input.clone();
         session.changed = Some(cx.subscribe(&input, |shell, _, event: &InputEvent, cx| {
             if *event == InputEvent::Changed
@@ -1994,12 +2003,16 @@ impl Shell {
         let Some(session) = self.palette.as_ref() else {
             return;
         };
-        let cursor = session.cursor;
         let key = &event.keystroke.key;
         if session.composing(window, cx) {
             return;
         }
         let input_focused = session.input.read(cx).focus_handle(cx).is_focused(window);
+        // The highlight the last frame drew (it clamps the stored cursor) and the action it listed
+        // there. Enter only runs that row, so a change between the frame and the keypress cannot
+        // run another one.
+        let highlighted = session.rendered_cursor;
+        let rendered = session.rendered.get(highlighted).cloned();
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt
             && !modifiers.control
@@ -2026,7 +2039,7 @@ impl Shell {
             }
             "enter" if input_focused => {
                 cx.stop_propagation();
-                self.pick_palette(cursor, None, window, cx);
+                self.pick_palette(highlighted, rendered.as_ref(), window, cx);
             }
             _ => {}
         }
@@ -2074,15 +2087,20 @@ impl Shell {
             return;
         };
         let rows = session.shown(cx);
-        let position = if expected.is_none() {
-            position.min(rows.len().saturating_sub(1))
-        } else {
-            position
+        // A click or Enter names the action the user saw. Resolve that identity in the current
+        // results so a refresh between the frame and the input cannot run a different row; once
+        // the action is gone, nothing runs instead of whatever moved into its place.
+        let action = match expected {
+            Some(expected) => match palette::still_offered(expected, &rows) {
+                Some(action) => Some(action),
+                // The row the frame highlighted is gone. Run nothing and leave the palette open so
+                // the next frame can show the refreshed results.
+                None => return,
+            },
+            None => rows
+                .get(position.min(rows.len().saturating_sub(1)))
+                .map(|row| &row.action),
         };
-        let action = rows.get(position).map(|row| &row.action);
-        if expected.is_some() && expected != action {
-            return;
-        }
         match action {
             Some(palette::Action::Local(value)) => self.run_command(value, window, cx),
             Some(palette::Action::Open(target)) => {
@@ -3432,6 +3450,11 @@ impl Shell {
                 });
             })
         };
+        let rows = session.shown(cx);
+        // Remember what this frame draws, including the highlight it resolves for the stored
+        // cursor: Enter may only run a row the user could see.
+        session.rendered_cursor = session.cursor.min(rows.len().saturating_sub(1));
+        session.rendered = rows.iter().map(|row| row.action.clone()).collect();
         let view = palette::View {
             input: session.input.clone(),
             focus: session.focus.clone(),
@@ -3439,7 +3462,7 @@ impl Shell {
             scroll: session.scroll.clone(),
             smooth: session.smooth.clone(),
             cursor: session.cursor,
-            commands: session.shown(cx),
+            commands: rows,
             category: session.search.category,
             status: session
                 .search
