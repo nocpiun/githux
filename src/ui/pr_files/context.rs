@@ -66,19 +66,28 @@ impl Expansion {
 
     /// Stops the expansion, keeping a denial the worker already delivered so
     /// replacing it cannot leave refused patch content on screen.
+    ///
+    /// Cancellation and delivery happen under the worker's publication lock: a
+    /// reply the worker already stored is returned, and a reply that arrives
+    /// after cancellation observes the cancelled token and is not stored.
     pub(super) fn settle(&mut self) -> Option<RepositoryError> {
-        let denial = self.take_completed().and_then(|result| match result {
-            Err(ContextError::AccessDenied(error)) => Some(error),
-            _ => None,
-        });
-        self.cancel();
+        let Some(completed) = self.completed.clone() else {
+            self.cancel();
+            return None;
+        };
+        let denial = {
+            let mut delivery = completed.lock().unwrap();
+            if let Some((_, source)) = self.request.take() {
+                source.cancel();
+            }
+            delivery.take().and_then(|result| match result {
+                Err(ContextError::AccessDenied(error)) => Some(error),
+                _ => None,
+            })
+        };
+        self.receiver = None;
+        self.completed = None;
         denial
-    }
-
-    fn take_completed(&mut self) -> Option<ContextResult> {
-        self.completed
-            .as_ref()
-            .and_then(|completed| completed.lock().unwrap().take())
     }
 
     /// Whether the worker already delivered a refusal this view has not shown yet.

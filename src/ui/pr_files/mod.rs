@@ -59,6 +59,8 @@ pub struct FilesView {
     prefetch: PagePrefetch<Page>,
     receiver: Option<Task<()>>,
     failure: Option<(u32, RepositoryError)>,
+    /// The current failure came from an explicit Refresh rather than page navigation.
+    refresh_failed: bool,
     diff_scroll: UniformListScrollHandle,
     file_scroll: ScrollHandle,
     diff_motion: Motion<ScrollHandle>,
@@ -92,6 +94,7 @@ impl FilesView {
             prefetch: PagePrefetch::default(),
             receiver: None,
             failure: None,
+            refresh_failed: false,
             diff_scroll,
             file_scroll,
             diff_motion,
@@ -130,6 +133,7 @@ impl FilesView {
         self.reopen_page = 1;
         self.prefetch = PagePrefetch::default();
         self.failure = None;
+        self.refresh_failed = false;
         self.reset_filter(cx);
         self.reset_selection(cx);
         if self.active {
@@ -148,7 +152,9 @@ impl FilesView {
             if self.page.as_ref().is_some_and(|page| !page.reusable) {
                 self.reopen_page = self.page.take().unwrap().number;
                 if self.failure.as_ref().is_some_and(|(failed, error)| {
-                    *failed != self.reopen_page && *failed != 1 && !error.denies_read()
+                    *failed != self.reopen_page
+                        && !(self.refresh_failed && *failed == 1)
+                        && !error.denies_read()
                 }) {
                     self.failure = None;
                 }
@@ -185,6 +191,7 @@ impl FilesView {
         }
         self.prefetch = PagePrefetch::default();
         self.failure = None;
+        self.refresh_failed = false;
         self.diff.context.cancel();
         self.start_page_read(1, true, true, cx);
         cx.notify();
@@ -240,6 +247,11 @@ impl FilesView {
                 {
                     self.show_page(scoped.value, true, cx);
                     self.prefetch_next(cx);
+                }
+                // The refusal arrived after the first check, so honour it here
+                // instead of retrying a page this token may no longer read.
+                Err(error) if error.denies_read() => {
+                    self.apply_queued_denial(Some(error), cx);
                 }
                 _ => self.start_page_read(number, true, false, cx),
             }
@@ -343,7 +355,9 @@ impl FilesView {
             }
             return;
         }
+        let refresh_failed = request.refresh && result.is_err();
         self.apply_page(number, result, !request.refresh, cx);
+        self.refresh_failed = refresh_failed;
         self.prefetch_next(cx);
     }
 
@@ -393,6 +407,7 @@ impl FilesView {
         if self.settle_context_denial(cx) {
             return;
         }
+        self.refresh_failed = false;
         self.prefetch
             .observe(page.number as usize, page.end == PageEnd::More);
         let previous = self.page.replace(page);
@@ -531,11 +546,15 @@ impl FilesView {
     }
 
     fn reset_selection(&mut self, cx: &mut Context<Self>) {
-        self.select_file(0);
+        self.select_file(0, cx);
         self.reset_navigator(cx);
     }
 
-    fn select_file(&mut self, index: usize) {
+    fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        // Choosing a file replaces the expansion view without a page transition.
+        if self.settle_context_denial(cx) {
+            return;
+        }
         self.selected = index;
         self.reset_diff();
     }

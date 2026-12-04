@@ -560,6 +560,100 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn files_changed_reopens_the_stored_page_after_a_failed_previous(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    // A Previous failure is not a Refresh: returning must reopen page two.
+    fixture
+        .transport
+        .first_files_status_once
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| {
+        view.prefetch = PagePrefetch::default();
+        assert!(view.load(1, cx));
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+}
+
+#[gpui::test]
+fn files_changed_selecting_a_file_settles_a_queued_expansion_denial(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(ONE_PAGE), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| view.page.is_some());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_context_once.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .context_status_once
+        .store(403, Ordering::Release);
+    fixture
+        .transport
+        .files_status_once
+        .store(403, Ordering::Release);
+    wait_for_context(cx, |cx| cx.debug_bounds("pr-expand-context-11").is_some());
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |_| {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("/git/blobs/"))
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !view.diff.context.denial_queued() {
+            assert!(Instant::now() < deadline, "expansion denial did not arrive");
+            std::thread::yield_now();
+        }
+        view.select_file(1, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+}
+
 fn paint(cx: &mut gpui::VisualTestContext) {
     for _ in 0..3 {
         cx.update(|window, cx| window.simulate_next_frame(cx));
@@ -742,7 +836,7 @@ fn files_changed_wraps_long_lines_and_keeps_large_patch_selection_on_scroll(
     view.update(cx, |view, cx| {
         view.active = true;
         view.finish(&session, &CancellationToken::default(), 1, page, cx);
-        view.select_file(8);
+        view.select_file(8, cx);
         cx.notify();
     });
     paint(cx);
