@@ -246,6 +246,7 @@ pub(crate) fn pager(
         controls = controls.child(
             div()
                 .id("pager-status")
+                .debug_selector(|| "pager-status".into())
                 .min_w_0()
                 .truncate()
                 .text_size(cx.theme().text_size(TextSize::Xs))
