@@ -143,11 +143,12 @@ impl FilesView {
         self.active = active;
         if !active {
             self.cancel_transition_read(cx);
+            self.settle_context_denial(cx);
             self.cancel();
             if self.page.as_ref().is_some_and(|page| !page.reusable) {
                 self.reopen_page = self.page.take().unwrap().number;
                 if self.failure.as_ref().is_some_and(|(failed, error)| {
-                    *failed != self.reopen_page && !error.denies_read()
+                    *failed != self.reopen_page && *failed != 1 && !error.denies_read()
                 }) {
                     self.failure = None;
                 }
@@ -179,6 +180,9 @@ impl FilesView {
         if self.cancel_transition_read(cx) {
             return false;
         }
+        if self.settle_context_denial(cx) {
+            return false;
+        }
         self.prefetch = PagePrefetch::default();
         self.failure = None;
         self.diff.context.cancel();
@@ -191,7 +195,7 @@ impl FilesView {
         if !self.active || self.is_loading() || !self.is_current() {
             return false;
         }
-        if self.settle_page_denial(cx) {
+        if self.settle_page_denial(cx) || self.settle_context_denial(cx) {
             return false;
         }
         if number == 1
@@ -211,24 +215,43 @@ impl FilesView {
             self.prefetch_next(cx);
         } else {
             self.diff.context.cancel();
-            if let Some(request) = self.request.as_mut().filter(|request| {
-                request.number == number
-                    && !request
-                        .completed
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|result| {
-                            result.as_ref().is_ok_and(|reply| !reply.value.reusable)
-                        })
-            }) {
-                request.foreground = true;
-            } else if !self.cancel_transition_read(cx) {
-                self.start_page_read(number, true, false, cx);
-            }
+            self.select_ready_or_read(number, cx);
         }
         cx.notify();
         true
+    }
+
+    /// Selects a reply the worker already queued, promotes a live request to
+    /// foreground, or starts a fresh read. A completed background failure is not
+    /// promoted: it would surface as a Retry banner for a page nobody reread.
+    fn select_ready_or_read(&mut self, number: u32, cx: &mut Context<Self>) {
+        let queued = self
+            .request
+            .as_ref()
+            .filter(|request| request.number == number)
+            .and_then(|request| request.completed.lock().unwrap().take());
+        if let Some(result) = queued {
+            self.cancel_transition_read(cx);
+            match result {
+                Ok(scoped)
+                    if &scoped.context == self.session.context()
+                        && scoped.value.number == number
+                        && scoped.value.reusable =>
+                {
+                    self.show_page(scoped.value, true, cx);
+                    self.prefetch_next(cx);
+                }
+                _ => self.start_page_read(number, true, false, cx),
+            }
+        } else if let Some(request) = self
+            .request
+            .as_mut()
+            .filter(|request| request.number == number)
+        {
+            request.foreground = true;
+        } else if !self.cancel_transition_read(cx) {
+            self.start_page_read(number, true, false, cx);
+        }
     }
 
     fn start_page_read(
@@ -366,6 +389,10 @@ impl FilesView {
     }
 
     fn show_page(&mut self, page: Page, remember_previous: bool, cx: &mut Context<Self>) {
+        // A denied expansion may have completed before this page replaced its view.
+        if self.settle_context_denial(cx) {
+            return;
+        }
         self.prefetch
             .observe(page.number as usize, page.end == PageEnd::More);
         let previous = self.page.replace(page);
@@ -466,6 +493,21 @@ impl FilesView {
             && self.is_current()
         {
             self.fail_page(1, error, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// An expansion refusal refuses this list too. Settle it before the reply that
+    /// carries it is dropped by a page or file transition.
+    fn settle_context_denial(&mut self, cx: &mut Context<Self>) -> bool {
+        let error = self.diff.context.settle();
+        if let Some(error) = error
+            && self.is_current()
+        {
+            let page = self.page.as_ref().map_or(1, |page| page.number);
+            self.fail_page(page, error, cx);
             cx.notify();
             return true;
         }

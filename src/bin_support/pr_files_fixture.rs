@@ -22,6 +22,9 @@ pub const LONG_LINE_SUFFIX: &str = "end_of_long_line";
 pub const FIRST: u64 = 1;
 pub const EMPTY: u64 = 2;
 pub const ONE_PAGE: u64 = 5;
+/// Two pages whose first page carries an expandable context patch.
+#[cfg(test)]
+pub const TWO_PAGES_WITH_CONTEXT: u64 = 6;
 pub const CONTEXT_LINE: &str = "pub mod issue_detail;";
 
 fn context_fixture() -> (String, String, String) {
@@ -66,6 +69,8 @@ pub struct FilesTransport {
     #[cfg(test)]
     pub files_status_once: std::sync::atomic::AtomicU16,
     #[cfg(test)]
+    pub first_files_status_once: std::sync::atomic::AtomicU16,
+    #[cfg(test)]
     pub hold_context_once: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     pub hold_next_files_page: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -107,6 +112,14 @@ impl FilesTransport {
                 .into();
             }
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=1")) => {
+                #[cfg(test)]
+                {
+                    let status = self.first_files_status_once.swap(200, Ordering::AcqRel);
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
                 response.status = 200;
                 let mut files: Vec<serde_json::Value> = serde_json::from_str(FILES).unwrap();
                 let mut large_patch = format!(
@@ -193,6 +206,50 @@ impl FilesTransport {
                 response.status = 200;
                 response.body = FILES.into();
                 response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/2/files?per_page=30&page=2>; rel=\"next\"".into()));
+            }
+            // Two-page PR whose first page carries the expandable context patch, so
+            // cached navigation and an expansion denial can be combined in one view.
+            ("/repos/example/project/pulls/6/files", Some("per_page=30&page=1")) => {
+                #[cfg(test)]
+                {
+                    let status = self.files_status_once.swap(200, Ordering::AcqRel);
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
+                let (_, patch, sha) = context_fixture();
+                let mut files = vec![serde_json::json!({
+                    "filename": "src/ui/pr_files/mod.rs",
+                    "status": "modified",
+                    "sha": sha,
+                    "additions": 15,
+                    "deletions": 0,
+                    "changes": 15,
+                    "patch": patch
+                })];
+                files.extend((1..30).map(|index| {
+                    serde_json::json!({
+                        "filename": format!("docs/second-page-{index}.md"),
+                        "status": "added",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -0,0 +1 @@\n+Notes",
+                    })
+                }));
+                response.status = 200;
+                response.body = serde_json::to_string(&files).unwrap();
+                response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/6/files?per_page=30&page=2>; rel=\"next\"".into()));
+            }
+            ("/repos/example/project/pulls/6/files", Some("per_page=30&page=2")) => {
+                response.status = 200;
+                response.body = serde_json::json!([{
+                    "filename": "docs/page-two.md", "status": "added",
+                    "additions": 1, "deletions": 0, "changes": 1,
+                    "patch": "@@ -0,0 +1 @@\n+Notes",
+                }])
+                .to_string();
             }
             (path, None) if path.starts_with("/repos/example/project/git/blobs/") => {
                 let (text, _, sha) = context_fixture();
@@ -393,6 +450,8 @@ impl Fixture {
             context_status_once: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
             files_status_once: std::sync::atomic::AtomicU16::new(200),
+            #[cfg(test)]
+            first_files_status_once: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
             hold_context_once: std::sync::Mutex::new(None),
             #[cfg(test)]

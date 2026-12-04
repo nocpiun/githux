@@ -14,13 +14,18 @@ use gpui::{
     AnyElement, Context, FocusHandle, MouseButton, Pixels, Role, ScrollStrategy, Task, div,
     prelude::*,
 };
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, sync::Arc, sync::Mutex};
+
+type ContextResult = Result<Scoped<Source>, ContextError>;
 
 #[derive(Default)]
 pub(super) struct Expansion {
     source: Option<Source>,
     request: Option<(usize, CancellationTokenSource)>,
     receiver: Option<Task<()>>,
+    // The worker's last word, so a reply the scheduler has not delivered yet is
+    // still inspected when navigation replaces this expansion.
+    completed: Option<Arc<Mutex<Option<ContextResult>>>>,
     pub(super) failures: HashMap<usize, RepositoryError>,
     line_failures: HashMap<(usize, Direction), RepositoryError>,
     pub(super) focus: RefCell<HashMap<usize, GapFocus>>,
@@ -56,6 +61,36 @@ impl Expansion {
             source.cancel();
         }
         self.receiver = None;
+        self.completed = None;
+    }
+
+    /// Stops the expansion, keeping a denial the worker already delivered so
+    /// replacing it cannot leave refused patch content on screen.
+    pub(super) fn settle(&mut self) -> Option<RepositoryError> {
+        let denial = self.take_completed().and_then(|result| match result {
+            Err(ContextError::AccessDenied(error)) => Some(error),
+            _ => None,
+        });
+        self.cancel();
+        denial
+    }
+
+    fn take_completed(&mut self) -> Option<ContextResult> {
+        self.completed
+            .as_ref()
+            .and_then(|completed| completed.lock().unwrap().take())
+    }
+
+    /// Whether the worker already delivered a refusal this view has not shown yet.
+    #[cfg(test)]
+    pub(super) fn denial_queued(&self) -> bool {
+        self.completed.as_ref().is_some_and(|completed| {
+            completed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|result| matches!(result, Err(ContextError::AccessDenied(_))))
+        })
     }
 }
 
@@ -229,21 +264,31 @@ impl FilesView {
         let session = self.session.clone();
         let (token, source) = CancellationToken::new();
         let worker_token = token.clone();
+        let completed = Arc::new(Mutex::new(None));
+        let delivery = completed.clone();
         let worker = self.executor.handle().spawn(async move {
-            session
-                .context_source(page, &sha, &rows, worker_token)
-                .await
+            let result = session
+                .context_source(page, &sha, &rows, worker_token.clone())
+                .await;
+            let mut delivery = delivery.lock().unwrap();
+            if !worker_token.is_cancelled() {
+                *delivery = Some(result);
+            }
         });
         match worker {
             Ok(worker) => {
                 self.diff.context.request = Some((gap.id, source));
+                self.diff.context.completed = Some(completed.clone());
                 self.diff.context.receiver = Some(cx.spawn(async move |view, cx| {
-                    let result = worker
-                        .await
-                        .unwrap_or_else(|_| Err(ContextError::Unavailable(worker_closed())));
-                    let _ = view.update(cx, |view, cx| {
-                        view.finish_context(reveal, &token, result, cx);
-                    });
+                    let result = match worker.await {
+                        Ok(()) => completed.lock().unwrap().take(),
+                        Err(_) => Some(Err(ContextError::Unavailable(worker_closed()))),
+                    };
+                    if let Some(result) = result {
+                        let _ = view.update(cx, |view, cx| {
+                            view.finish_context(reveal, &token, result, cx);
+                        });
+                    }
                 }));
             }
             Err(_) => {
@@ -261,11 +306,14 @@ impl FilesView {
         cx: &mut Context<Self>,
     ) {
         // Selection, refresh, rebind, and deactivation cancel this exact token.
+        // A refusal that completed before the transition is settled from the queued
+        // slot by that transition, so it is not lost either way.
         if token.is_cancelled() || !self.active || !self.is_current() {
             return;
         }
         let gap = reveal.gap;
         self.diff.context.request = None;
+        self.diff.context.completed = None;
         match result {
             Ok(source) if &source.context == self.session.context() => {
                 self.diff.context.source = Some(source.value);

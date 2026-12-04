@@ -3,7 +3,7 @@ use crate::auth::token::Pat;
 use gpui::TestAppContext;
 #[path = "pr_files_fixture.rs"]
 pub(crate) mod fixture;
-use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE};
+use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE, TWO_PAGES_WITH_CONTEXT};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -351,7 +351,7 @@ fn files_changed_reads_an_active_only_patch_again_after_leaving(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn files_reopens_the_active_only_page_after_next_fails(cx: &mut TestAppContext) {
+fn files_changed_reopens_the_active_only_page_after_next_fails(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let fixture = runtime().block_on(Fixture::new());
     fixture
@@ -401,6 +401,163 @@ fn wait_for_file_pages(
         assert!(Instant::now() < deadline, "files view did not settle");
         std::thread::yield_now();
     }
+}
+
+#[gpui::test]
+fn files_changed_cached_navigation_settles_a_queued_expansion_denial(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(
+            fixture.session(TWO_PAGES_WITH_CONTEXT),
+            fixture.executor.clone(),
+        );
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.prefetch.get(2).is_some()
+    });
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_context_once.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .context_status_once
+        .store(403, Ordering::Release);
+    // The context source asks /files again after a rejected blob; that second
+    // refusal is what turns the failure into an access denial.
+    fixture
+        .transport
+        .files_status_once
+        .store(403, Ordering::Release);
+    wait_for_context(cx, |cx| cx.debug_bounds("pr-expand-context-11").is_some());
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |_| {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("/git/blobs/"))
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !view.diff.context.denial_queued() {
+            assert!(Instant::now() < deadline, "expansion denial did not arrive");
+            std::thread::yield_now();
+        }
+        // Selecting the warmed page must not drop the completed refusal.
+        assert!(!view.load(2, cx));
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+}
+
+#[gpui::test]
+fn files_changed_starts_a_fresh_read_after_a_completed_background_failure(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while view
+            .request
+            .as_ref()
+            .is_none_or(|request| request.completed.lock().unwrap().is_none())
+        {
+            assert!(Instant::now() < deadline, "background reply did not settle");
+            std::thread::yield_now();
+        }
+        // The queued background failure is not the answer to this selection.
+        assert!(view.load(2, cx));
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.failure.is_none()));
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("page=2"))
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    fixture
+        .transport
+        .first_files_status_once
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    let requests = fixture.transport.paths.lock().unwrap().len();
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+        assert!(!view.is_loading());
+    });
+    // Returning must not silently reread the page the failed refresh replaced.
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), requests);
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+    // The banner's Retry rereads page one rather than the discarded stored page.
+    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 1) && view.failure.is_none()
+    });
 }
 
 fn paint(cx: &mut gpui::VisualTestContext) {
