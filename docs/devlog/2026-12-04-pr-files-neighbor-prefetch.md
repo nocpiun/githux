@@ -13,6 +13,8 @@
 - 测试过滤修正：`files_reopens_the_active_only_page_after_next_fails` 改名为 `files_changed_reopens_the_active_only_page_after_next_fails`，使文档中的 `files_changed_` 过滤真正覆盖它。
 - 第二轮审查修正（Proval 7418633843）：① `select_ready_or_read` 在取得已完成的背景回复时先把明确拒绝交给现有拒绝路径，不再当成可重试的普通失败；② `Expansion::settle` 在同一发布锁下取消并取走结果，关闭“取槽后才取消”的窗口；③ 失败状态记录 `PageRequest::refresh` 意图，只有 Refresh 的第一页失败会在离开标签后保留 Retry，失败的 Previous 仍清除并且重开旧 `no-store` 页；④ 文件导航器选择文件时也先结算已到达的展开拒绝。
 - 对应回归：`files_changed_reopens_the_stored_page_after_a_failed_previous`、`files_changed_selecting_a_file_settles_a_queued_expansion_denial`，并保留第一轮的三个用例。
+- 第三轮审查修正（Proval 7419277882）：Retry 按失败操作本身分派。`load(1)` 在存在第一页失败时不再一律调用 `refresh()`：显式 Refresh 失败继续重发刷新并保留 `refresh_failed`，Previous 等页导航失败走 `retry_page` 重发普通页读取，因此第二次 Previous 失败仍按导航失败处理。fixture 的第一页故障改为持久 `first_files_status`（测试结束时复位），避免推测性预热请求吃掉前台失败；Previous 场景改为“失败 → 点击渲染的 Retry 再次失败 → 只离开/返回一次并重开第二页”，Refresh 场景保留连续两次失败后仍保留第一页 Retry。
+- 该轮回归证据：最终用例与全部过滤用例在修正后通过（单测 run `ec62a3e0-7a63-4766-83f6-304e91914566`，全部 29 项 run `06ae4bfc-0554-4775-9ecd-84fc887027b0`）；中间版本的重试用例在旧 `load(1)` 实现上超时（run `d3b5f77b-ba75-4e4f-85ed-66ccaa8de067`），最终用例未再重复长时间红编译。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证

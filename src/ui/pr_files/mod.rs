@@ -211,12 +211,20 @@ impl FilesView {
                 .as_ref()
                 .is_some_and(|(failed, _)| *failed == 1)
         {
-            return self.refresh(cx);
+            // Retry repeats the operation that failed. Only an explicit Refresh
+            // reissues the refresh; a Previous read stays a page read so a second
+            // failure behaves like the first one.
+            return if self.refresh_failed {
+                self.refresh(cx)
+            } else {
+                self.retry_page(number, cx)
+            };
         }
         if self.page.as_ref().is_some_and(|page| page.number == number) {
             return false;
         }
         self.failure = None;
+        self.refresh_failed = false;
         if let Some(page) = self.prefetch.take(number as usize) {
             self.show_page(page, true, cx);
             self.prefetch_next(cx);
@@ -224,6 +232,20 @@ impl FilesView {
             self.diff.context.cancel();
             self.select_ready_or_read(number, cx);
         }
+        cx.notify();
+        true
+    }
+
+    /// Reissues a plain page read for a failed navigation, keeping its intent so
+    /// repeated failures stay navigation failures.
+    fn retry_page(&mut self, number: u32, cx: &mut Context<Self>) -> bool {
+        if self.cancel_transition_read(cx) || self.settle_context_denial(cx) {
+            return false;
+        }
+        self.failure = None;
+        self.refresh_failed = false;
+        self.diff.context.cancel();
+        self.start_page_read(number, true, false, cx);
         cx.notify();
         true
     }
@@ -307,7 +329,10 @@ impl FilesView {
                     }
                 }));
             }
-            Err(_) if foreground => self.failure = Some((number, worker_closed())),
+            Err(_) if foreground => {
+                self.failure = Some((number, worker_closed()));
+                self.refresh_failed = refresh;
+            }
             Err(_) => self.prefetch.stop(),
         }
     }
@@ -395,7 +420,8 @@ impl FilesView {
                     RepositoryError::InvalidResponse {
                         message: "unexpected pull request files page identity".into(),
                     },
-                ))
+                ));
+                self.refresh_failed = false;
             }
             Err(error) => self.fail_page(number, error, cx),
         }
@@ -467,6 +493,7 @@ impl FilesView {
             self.prefetch = PagePrefetch::default();
             self.page = None;
             self.reopen_page = 1;
+            self.refresh_failed = false;
             self.reset_selection(cx);
         }
         self.failure = Some((number, error));
@@ -850,8 +877,10 @@ impl Render for FilesView {
                         .child(error_message(error)),
                 )
                 .child(
-                    page_button("pr-files-retry", "Retry", *page_num, false, cx)
-                        .variant(ButtonVariant::Outline),
+                    div().debug_selector(|| "pr-files-retry".into()).child(
+                        page_button("pr-files-retry", "Retry", *page_num, false, cx)
+                            .variant(ButtonVariant::Outline),
+                    ),
                 )
         });
 

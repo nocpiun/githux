@@ -68,8 +68,10 @@ pub struct FilesTransport {
     pub context_status_once: std::sync::atomic::AtomicU16,
     #[cfg(test)]
     pub files_status_once: std::sync::atomic::AtomicU16,
+    /// Stays armed until reset so a speculative page-one read cannot consume
+    /// the foreground failure a test is about to inject.
     #[cfg(test)]
-    pub first_files_status_once: std::sync::atomic::AtomicU16,
+    pub first_files_status: std::sync::atomic::AtomicU16,
     #[cfg(test)]
     pub hold_context_once: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
@@ -114,7 +116,7 @@ impl FilesTransport {
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=1")) => {
                 #[cfg(test)]
                 {
-                    let status = self.first_files_status_once.swap(200, Ordering::AcqRel);
+                    let status = self.first_files_status.load(Ordering::Acquire);
                     if status != 200 {
                         response.status = status;
                         return response;
@@ -451,7 +453,7 @@ impl Fixture {
             #[cfg(test)]
             files_status_once: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
-            first_files_status_once: std::sync::atomic::AtomicU16::new(200),
+            first_files_status: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
             hold_context_once: std::sync::Mutex::new(None),
             #[cfg(test)]

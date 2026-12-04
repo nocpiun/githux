@@ -535,7 +535,7 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
     });
     fixture
         .transport
-        .first_files_status_once
+        .first_files_status
         .store(503, Ordering::Release);
     view.update(cx, |view, cx| assert!(view.refresh(cx)));
     wait_for_file_pages(&view, cx, |view| {
@@ -553,11 +553,35 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
     assert_eq!(fixture.transport.paths.lock().unwrap().len(), requests);
     paint(cx);
     assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
-    // The banner's Retry rereads page one rather than the discarded stored page.
+
+    // A repeated failure from the same Retry control keeps the refresh intent.
+    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.refresh_failed));
+    let requests = fixture.transport.paths.lock().unwrap().len();
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+        assert!(!view.is_loading());
+    });
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), requests);
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+
+    // Only a fresh read that succeeds ends the sequence.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
     view.update(cx, |view, cx| assert!(view.load(1, cx)));
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 1) && view.failure.is_none()
     });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
 }
 
 #[gpui::test]
@@ -582,18 +606,51 @@ fn files_changed_reopens_the_stored_page_after_a_failed_previous(cx: &mut TestAp
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
     });
-    // A Previous failure is not a Refresh: returning must reopen page two.
+    // Keep page one out of the speculative buffer so both failures below come
+    // from the foreground reads a Previous and its Retry actually issue.
+    view.update(cx, |view, _| view.prefetch = PagePrefetch::default());
     fixture
         .transport
-        .first_files_status_once
+        .first_files_status
         .store(503, Ordering::Release);
-    view.update(cx, |view, cx| {
-        view.prefetch = PagePrefetch::default();
-        assert!(view.load(1, cx));
-    });
+    let attempts = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
+
+    // Previous fails, then the rendered Retry fails the same way.
+    view.update(cx, |view, cx| assert!(view.load(1, cx)));
     wait_for_file_pages(&view, cx, |view| {
         view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
     });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+    paint(cx);
+    click(cx, "pr-files-retry");
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+            .count(),
+        attempts + 2
+    );
+
+    // Leaving once after the repeated Previous failure must reopen page two.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
     view.update(cx, |view, cx| {
         view.set_active(false, cx);
         view.set_active(true, cx);
