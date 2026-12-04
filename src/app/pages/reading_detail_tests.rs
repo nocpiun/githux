@@ -26,6 +26,7 @@ struct ReadingDetailTransport {
 #[derive(Default)]
 struct ReferenceFixtures {
     same_repo_reads: AtomicUsize,
+    release_first_lookup: tokio::sync::Notify,
     retry_reads: AtomicUsize,
     held_reads: AtomicUsize,
     held_finished: AtomicUsize,
@@ -148,7 +149,9 @@ impl Transport for ReadingDetailTransport {
                     return Ok(json(200, serde_json::json!([])));
                 }
                 let number = if path.ends_with("/repos/alice/demo/issues/610") {
-                    references.same_repo_reads.fetch_add(1, Ordering::AcqRel);
+                    if references.same_repo_reads.fetch_add(1, Ordering::AcqRel) == 0 {
+                        references.release_first_lookup.notified().await;
+                    }
                     Some(610)
                 } else if path.ends_with("/repos/alice/demo/issues/611") {
                     if references.retry_reads.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -164,13 +167,19 @@ impl Transport for ReadingDetailTransport {
                     None
                 };
                 if let Some(number) = number {
-                    return Ok(json(
+                    let mut response = json(
                         200,
                         serde_json::json!({
                             "number": number, "repository_url": "https://api.github.com/repos/alice/demo",
                             "pull_request": {"url": format!("https://api.github.com/repos/alice/demo/pulls/{number}")}
                         }),
-                    ));
+                    );
+                    if number == 611 {
+                        response
+                            .headers
+                            .push(("cache-control".into(), "no-store".into()));
+                    }
+                    return Ok(response);
                 }
             }
             if request.url.contains("/pulls/5/files") {
@@ -3330,24 +3339,36 @@ fn work_references_from_a_review_open_native_tabs_and_respect_account_switches(
         });
         wait_for_bounds(cx, "markdown-work-reference-#610");
     };
-    let await_route = |cx: &mut VisualTestContext, target: Route| {
-        for _ in 0..600 {
-            pump(&accounts, cx);
-            if shell.read_with(cx, |shell, _| shell.route()) == target {
-                return;
+    let await_resolution =
+        |cx: &mut VisualTestContext, target: Route, status: Option<&'static str>| {
+            for _ in 0..600 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                if status.is_some() {
+                    cx.update(|window, _| window.refresh());
+                }
+                pump(&accounts, cx);
+                if shell.read_with(cx, |shell, _| shell.route()) == target
+                    && status.is_none_or(|selector| cx.debug_bounds(selector).is_some())
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        panic!(
-            "expected {target:?}, got {:?}",
-            shell.read_with(cx, |shell, _| shell.route())
-        );
-    };
+            panic!(
+                "expected {target:?} with status {status:?}, got {:?}",
+                shell.read_with(cx, |shell, _| shell.route())
+            );
+        };
+    let await_route = |cx: &mut VisualTestContext, target| await_resolution(cx, target, None);
     review(cx);
     assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 0);
     assert_eq!(references.retry_reads.load(Ordering::Acquire), 0);
 
     click_selector(cx, "markdown-work-reference-#610");
+    // The click has drained runnable foreground tasks, but the network reply is still held.
+    wait_for_bounds(cx, "compact-loading-Opening reference");
+    assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr(28));
+    references.release_first_lookup.notify_one();
     await_route(cx, pr(610));
     wait_for_bounds(cx, "pr-conversation-body");
     let opened = shell.read_with(cx, |shell, _| shell.active_tab_id());
@@ -3382,11 +3403,20 @@ fn work_references_from_a_review_open_native_tabs_and_respect_account_switches(
 
     review(cx);
     click_selector(cx, "markdown-work-reference-#611");
-    wait_for_bounds(cx, "work-reference-retry");
-    assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr(28));
+    await_resolution(cx, pr(28), Some("work-reference-retry"));
     click_selector(cx, "work-reference-retry");
     await_route(cx, pr(611));
     assert_eq!(references.retry_reads.load(Ordering::Acquire), 2);
+
+    // Once the destination closes, a no-store reply must trigger another lookup.
+    let retried = shell.read_with(cx, |shell, _| shell.active_tab_id());
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.close_tab(retried, window, cx)
+    });
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#611");
+    await_route(cx, pr(611));
+    assert_eq!(references.retry_reads.load(Ordering::Acquire), 3);
 
     review(cx);
     click_selector(cx, "markdown-work-reference-#612");
@@ -3413,6 +3443,23 @@ fn work_references_from_a_review_open_native_tabs_and_respect_account_switches(
     click_selector(cx, "markdown-work-reference-#610");
     await_route(cx, pr(610));
     assert_eq!(references.same_repo_reads.load(Ordering::Acquire), 2);
+
+    review(cx);
+    click_selector(cx, "markdown-work-reference-#612");
+    wait_until(&accounts, cx, |_| {
+        references.held_reads.load(Ordering::Acquire) == 2
+    });
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(pr(610), window, cx);
+    });
+    wait_until(&accounts, cx, |_| {
+        references.held_finished.load(Ordering::Acquire) == 2
+    });
+    assert_eq!(shell.read_with(cx, |shell, _| shell.route()), pr(610));
+    assert!(
+        cx.debug_bounds("compact-loading-Opening reference")
+            .is_none()
+    );
 }
 
 #[gpui::test]
