@@ -59,6 +59,24 @@ impl Search {
         self.binding.as_ref().is_some_and(PageReadSession::verify)
     }
 
+    /// True when the authorization the palette captured may still offer a repository to open.
+    ///
+    /// `authorized` only proves the account context is current. A confirmed credential rejection
+    /// keeps that context and retires what it captured instead, so the typed `owner/repo`
+    /// fallback must also require that no rejection advanced the credential generation since this
+    /// session was built. A palette opened after the rejection captures the new generation: it is
+    /// a fresh attempt, and its own classified result is what the app shows.
+    pub fn can_offer_repository(&self) -> bool {
+        let (Some(services), Some(binding)) = (self.services.as_ref(), self.binding.as_ref())
+        else {
+            return false;
+        };
+        binding.verify()
+            && services
+                .repositories()
+                .can_publish_repository_list(binding.context())
+    }
+
     pub fn retired(&self) -> bool {
         self.binding.is_some() && !self.authorized()
     }

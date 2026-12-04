@@ -714,6 +714,267 @@ fn a_revoked_repository_list_retires_the_open_palettes_copied_rows(cx: &mut Test
     assert_eq!(view.read_with(cx, |shell, _| shell.tab_count()), tabs);
 }
 
+/// A sidebar refresh rebuilds only the Local rows. A GitHub category's hits and the highlight on
+/// them must not move, or Enter would run a different result than the one under the cursor.
+#[gpui::test]
+fn a_repository_list_refresh_does_not_move_a_github_results_highlight(cx: &mut TestAppContext) {
+    use crate::github::search::Category;
+    let (view, cx) = shell(cx);
+    click("search-entry", cx);
+    // The offline shell cannot run an authorized GitHub search, so place the session in the state
+    // such a search leaves: a category with hits and a highlight deep in its list.
+    view.update(cx, |shell, cx| {
+        let session = shell.palette.as_mut().expect("the palette is open");
+        session.search.category = Some(Category::Repositories);
+        session.cursor = 100;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    view.update(cx, |shell, cx| shell.set_repositories(Vec::new(), cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.palette_cursor()),
+        100,
+        "rebuilding the Local rows must not reselect a GitHub result under the cursor"
+    );
+}
+
+/// Answers the account's `/user` verification and repository list. Once the test records a
+/// credential rejection, every further read is answered 401 like the real service would.
+struct RejectionTransport {
+    rejected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    repositories: String,
+}
+
+impl RejectionTransport {
+    fn json(status: u16, payload: serde_json::Value) -> crate::network::transport::HttpResponse {
+        crate::network::transport::HttpResponse {
+            status,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: payload.to_string(),
+        }
+    }
+}
+
+impl crate::network::transport::Transport for RejectionTransport {
+    fn execute_bounded<'a>(
+        &'a self,
+        request: crate::network::transport::HttpRequest,
+        cancel: crate::network::cancel::CancellationToken,
+        max_body_bytes: usize,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::network::transport::HttpResponse,
+                        crate::network::transport::TransportError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let response = self.execute(request, cancel).await?;
+            if response.body.len() > max_body_bytes {
+                return Err(
+                    crate::network::transport::TransportError::ResponseTooLarge {
+                        limit: max_body_bytes,
+                    },
+                );
+            }
+            Ok(response)
+        })
+    }
+
+    fn execute<'a>(
+        &'a self,
+        request: crate::network::transport::HttpRequest,
+        _cancel: crate::network::cancel::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::network::transport::HttpResponse,
+                        crate::network::transport::TransportError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let url = request.url.as_str();
+            let rejected = self.rejected.load(std::sync::atomic::Ordering::Acquire);
+            if url.ends_with("/user") {
+                if rejected {
+                    return Ok(Self::json(
+                        401,
+                        serde_json::json!({"message": "Bad credentials"}),
+                    ));
+                }
+                return Ok(Self::json(
+                    200,
+                    serde_json::json!({"id": 1, "login": "lin-dev"}),
+                ));
+            }
+            if url.contains("/user/repos") {
+                if rejected {
+                    return Ok(Self::json(
+                        401,
+                        serde_json::json!({"message": "Bad credentials"}),
+                    ));
+                }
+                return Ok(Self::json(
+                    200,
+                    serde_json::from_str(&self.repositories).expect("repository fixture"),
+                ));
+            }
+            Err(crate::network::transport::TransportError::Network {
+                message: "unmodelled test request".to_string(),
+            })
+        })
+    }
+}
+
+/// The real controller retires the sidebar on a confirmed credential rejection. The open palette
+/// must retire its copied names with it, and its typed `owner/repo` fallback must not keep
+/// offering a repository under an authorization that predates the rejection.
+#[gpui::test]
+fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mut TestAppContext) {
+    use crate::app::AccountsHandle;
+    use crate::app::accounts::runtime::AccountRuntime;
+    use crate::auth::InMemoryCredentialStore;
+    use crate::auth::token::Pat;
+    use crate::data::AccountService;
+    use crate::github::{GitHubClient, GitHubConfig};
+    use crate::network::executor::BackgroundExecutor;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        ely_core::init_for_tests(cx);
+        crate::platform::fonts::register(cx).expect("test fonts");
+        crate::app::theme::install(cx);
+        Shell::bind_keys(cx);
+    });
+    let executor = Arc::new(BackgroundExecutor::new(4));
+    let rejected = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(RejectionTransport {
+        rejected: rejected.clone(),
+        repositories: serde_json::json!([{
+            "id": 1,
+            "name": "alpha",
+            "full_name": "lin-dev/alpha",
+            "owner": {"id": 1, "login": "lin-dev"},
+            "visibility": "private"
+        }])
+        .to_string(),
+    });
+    let service = AccountService::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(GitHubClient::new(GitHubConfig::default(), transport)),
+        executor.clone(),
+    );
+    executor
+        .raw_handle()
+        .block_on(service.login(Pat::from_str("synthetic")))
+        .expect("login");
+    let runtime = Arc::new(AccountRuntime::new(service, executor.clone()));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let accounts = cx.new(|cx| crate::app::accounts::Accounts::new(Some(runtime), window, cx));
+        cx.set_global(AccountsHandle(accounts));
+        Shell::new(window, cx)
+    });
+    let controller = cx.read(AccountsHandle::get).expect("installed controller");
+    let beat = |cx: &mut VisualTestContext| {
+        controller.update(cx, |accounts, cx| accounts.drain_for_test(cx));
+        cx.run_until_parked();
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        beat(cx);
+        std::thread::sleep(Duration::from_millis(5));
+        if !view.read_with(cx, |shell, _| shell.repositories().is_empty()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the controller never displayed the authorized repository list"
+        );
+    }
+    let started = route(&view, cx);
+
+    // Both the copied sidebar row and the typed repository outside it are offered while the
+    // palette's captured authorization holds.
+    click("search-entry", cx);
+    let input = view.read_with(cx, |shell, _| shell.palette_input());
+    input.update(cx, |input, cx| input.set_text("lin-dev/alpha", cx));
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test("lin-dev/alpha", cx)),
+        "the sidebar's private repository is a palette row before the rejection"
+    );
+    input.update(cx, |input, cx| input.set_text("lin-dev/outside", cx));
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test("lin-dev/outside", cx)),
+        "the typed repository is offered before the rejection"
+    );
+
+    let services = controller
+        .read_with(cx, |accounts, _| accounts.services())
+        .expect("open runtime services");
+    let binding = services
+        .accounts()
+        .page_session()
+        .expect("the active account's read session");
+    rejected.store(true, Ordering::Release);
+    executor
+        .raw_handle()
+        .block_on(
+            services
+                .repositories()
+                .credential_rejected(binding.context()),
+        )
+        .expect("the rejection is recorded against the captured context");
+    loop {
+        beat(cx);
+        std::thread::sleep(Duration::from_millis(5));
+        if view.read_with(cx, |shell, _| shell.repositories().is_empty()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the confirmed rejection never retired the sidebar rows"
+        );
+    }
+
+    assert!(
+        !view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test("lin-dev/outside", cx)),
+        "the typed fallback must not outlive the authorization that captured it"
+    );
+    input.update(cx, |input, cx| input.set_text("lin-dev/alpha", cx));
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |shell, cx| shell
+            .palette_has_result_for_test("lin-dev/alpha", cx)),
+        "a revoked private repository name must not stay in the opened palette"
+    );
+    input.update(cx, |input, cx| input.set_text("lin-dev/outside", cx));
+    cx.run_until_parked();
+    assert!(
+        view.read_with(cx, |shell, _| shell.palette_open()),
+        "the rejection rebuilds the palette instead of closing it"
+    );
+    press("enter", cx);
+    assert_eq!(route(&view, cx), started, "the retired row opens nothing");
+}
+
 #[gpui::test]
 fn the_palette_footer_has_no_stray_separator_before_its_hints(cx: &mut TestAppContext) {
     let (_, cx) = shell(cx);

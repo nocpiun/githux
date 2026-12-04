@@ -445,11 +445,11 @@ impl Session {
     ///
     /// The palette copies its rows when it opens. A credential rejection retires the sidebar rows,
     /// so without this the open palette would keep drawing private repository names it can no
-    /// longer open. Page and open-tab rows are rebuilt unchanged; the highlight is clamped because
-    /// rows may have disappeared under it.
+    /// longer open. Page and open-tab rows are rebuilt unchanged. The highlight is left alone:
+    /// render and pick clamp it to the rows they draw, and a GitHub category's hits are unaffected
+    /// by the repository list, so its selection must not move.
     pub(super) fn sync_repositories(&mut self, repositories: &[RepoSummary]) {
         self.commands = commands(repositories, &self.open);
-        self.cursor = self.cursor.min(self.commands.len().saturating_sub(1));
     }
 
     pub(super) fn query(&self, cx: &App) -> String {
@@ -496,8 +496,8 @@ impl Session {
             .into_iter()
             .map(|index| self.commands[index].clone())
             .collect();
-        if self.search.authorized()
-            && let Some(repo) = repository_locator(&query)
+        if let Some(repo) = repository_locator(&query)
+            && self.search.can_offer_repository()
         {
             let name = format!("{}/{}", repo.owner(), repo.name());
             if !rows
