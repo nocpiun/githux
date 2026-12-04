@@ -21,4 +21,4 @@ Files changed 的邻页适配由 [#208](https://github.com/nocpiun/githux/pull/2
 
 仓库 Pull requests 在交付回复与发出下一次读取时复核在线凭据代次。即使评论补充返回 401 后主列表请求仍成功，旧回复也不能发布或续发请求。作者链接与标题使用同一实时行检查，点击时从当前可见条目获取作者。[交付复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7419918856)
 
-在线专用的 Pull requests 工作者取得网络许可后、调用读取前再次复核凭据代次。上次绘制的作者与标题链接只在列表仍可见时响应，提交历史打开或工作区标签挂起时保留原列表内容。[请求与可见性复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7420834895)
+在线专用的 Pull requests 工作者取得网络许可后、调用读取前再次复核凭据代次。读取已观察到的 401 会在释放许可前送达现有凭据拒绝门禁，即使回复交付已取消。上次绘制的作者与标题链接只在列表仍可见时响应，提交历史打开或工作区标签挂起时保留原列表内容。[请求与可见性复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7420834895)

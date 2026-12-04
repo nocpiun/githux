@@ -301,7 +301,8 @@ async fn queued_online_pull_read_checks_rejection_after_the_network_permit() {
     let session = repos
         .pull_list_session(identity("octo", "repo", 42))
         .unwrap();
-    let permit = repos.executor.semaphore().acquire_owned().await.unwrap();
+    let semaphore = repos.executor.semaphore();
+    let permit = semaphore.clone().acquire_owned().await.unwrap();
     let (entered, release) = transport.block(401);
     let rejecting = session.clone();
     let refusal = tokio::spawn(async move {
@@ -315,6 +316,11 @@ async fn queued_online_pull_read_checks_rejection_after_the_network_permit() {
             .await
     });
     ready(entered, "first Pull requests read").await;
+    let (recording, record) = repos.pause_rejection();
+    release.send(()).unwrap();
+    ready(recording, "refusal recording").await;
+    // Before the generation advances, the refusing read must still own its permit.
+    let available_while_recording = semaphore.available_permits();
 
     let limits = PullListLimits::default();
     let queued = session.read(
@@ -325,13 +331,14 @@ async fn queued_online_pull_read_checks_rejection_after_the_network_permit() {
     );
     tokio::pin!(queued);
     assert!(session.can_publish_online());
-    // Poll the second request while the first read and this test hold both permits.
+    // Poll the second request while the refusal is being recorded.
     std::future::poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
         Poll::Ready(())
     })
     .await;
-    release.send(()).unwrap();
+    record.send(()).unwrap();
+    assert_eq!(available_while_recording, 0);
     assert!(matches!(
         refusal.await.unwrap(),
         Err(RepositoryError::GitHub(GitHubError::Unauthorized))

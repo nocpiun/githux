@@ -118,9 +118,9 @@ impl PullListSession {
     ) -> Result<PullPageRead, RepositoryError> {
         let transport = Arc::new(PageTransport::recording(self.client.transport().clone()));
         let client = GitHubClient::new(self.client.config().clone(), transport.clone());
-        let result = self
+        let page = self
             .repository
-            .read(cancel, async move |pat, cancel| {
+            .read_recording_rejection(cancel, &transport, async move |pat, cancel| {
                 if !self.can_publish_online() {
                     return Err(GitHubError::Unauthorized.into());
                 }
@@ -135,18 +135,9 @@ impl PullListSession {
                 )
                 .await
             })
-            .await;
-        // A complete HTTP refusal belongs to this credential even if the caller cancelled
-        // delivery before the result left the read session.
-        if transport.rejected() {
-            let _ = self
-                .repository
-                .service()
-                .credential_rejected(self.context())
-                .await;
-        }
+            .await?;
         Ok(PullPageRead {
-            page: result?.value,
+            page,
             reusable: !transport.no_store(),
             persisted: false,
         })
