@@ -694,6 +694,92 @@ fn conversation_activity_denial_is_persisted_after_the_reader_switches_away() {
 }
 
 #[test]
+fn account_selection_change_keeps_the_previous_partition_reading() {
+    use crate::data::pr_conversation::ConversationSession;
+    use crate::domain::{
+        AccountKey, HostId, issue_detail::IssueLocator, pr_conversation::Target,
+        repository::RepositoryLocator,
+    };
+    use crate::github::issue_detail::IssueDetailLimits;
+
+    let harness = Harness::new();
+    let runtime = harness.service();
+    harness.clock.block_on(async {
+        runtime
+            .accounts
+            .login(Pat::from_str("synthetic-alice-conversation"))
+            .await
+            .unwrap();
+        runtime
+            .accounts
+            .login(Pat::from_str("synthetic-bob-conversation"))
+            .await
+            .unwrap();
+        let alice = AccountKey::new(1, HostId::github());
+        let bob = AccountKey::new(2, HostId::github());
+        runtime.accounts.set_active(alice.clone()).await.unwrap();
+        let repos = runtime.accounts.repo_service();
+        let session = repos.session().unwrap();
+        let repository = RepositoryLocator::new("alice", "demo").unwrap();
+        let locator = IssueLocator::from_repository(repository.clone(), 5).unwrap();
+        let target = Target::new(repository, 5).unwrap();
+        let conversation = ConversationSession::new(session, target.clone(), locator.clone());
+        let limits = IssueDetailLimits::default();
+        let scope = conversation
+            .refresh(CancellationToken::default())
+            .await
+            .result
+            .unwrap()
+            .cache_scope;
+        assert!(
+            conversation
+                .refresh_comments(
+                    scope.clone(),
+                    None,
+                    None,
+                    limits.clone(),
+                    CancellationToken::default(),
+                    true
+                )
+                .await
+                .result
+                .is_ok()
+        );
+
+        // The denial was classified for Alice, but a plain account selection change is not
+        // evidence about her resource. The old partition stays authorized, so its route
+        // must survive for when she is selected again.
+        let (entered, release) = repos.pause_reading_cleanup();
+        harness
+            .transport
+            .mode
+            .store(TIMELINE_DENIED, Ordering::Release);
+        let (cancel, _source) = CancellationToken::new();
+        let reader = conversation.clone();
+        let pending = tokio::spawn(async move {
+            reader
+                .refresh_comments(scope, None, None, limits, cancel, true)
+                .await
+                .result
+        });
+        entered.await.unwrap();
+        runtime.accounts.set_active(bob).await.unwrap();
+        release.send(()).unwrap();
+        assert!(pending.await.unwrap().is_err());
+        runtime.accounts.set_active(alice).await.unwrap();
+        // A selection change advances the session authorization context, so reopen the
+        // reader with a fresh session for the same saved account.
+        let reopened = ConversationSession::new(repos.session().unwrap(), target, locator);
+        let retained = reopened
+            .cached(IssueDetailLimits::default(), CancellationToken::default())
+            .await
+            .expect("the previous account partition must stay replayable");
+        assert_eq!(retained.reading.body.as_deref(), Some("Original PR body"));
+        assert!(retained.comments.is_some());
+    });
+}
+
+#[test]
 fn pr_conversation_replaces_and_invalidates_snapshots_under_the_replay_key() {
     use crate::data::pr_conversation::ConversationSession;
     use crate::domain::{

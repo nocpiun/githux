@@ -338,10 +338,10 @@ impl IssueDetailSession {
     /// Serialize the final context check and cache effect with account selection.
     /// Network reads and proof requests run outside the account commit lock.
     ///
-    /// An invalidation is not gated on the caller's cancellation token: a denial that
-    /// already arrived stays true when the reader navigates away, and skipping the
-    /// discard would leave the denied reading replayable. Only the account context
-    /// may veto it.
+    /// An invalidation or `no-store` cleanup is not gated on the caller's cancellation
+    /// token: a denial or non-storable reply that already arrived stays true when the
+    /// reader navigates away, and skipping the discard would leave the denied reading
+    /// replayable. The account context and authorization stamp still veto the write.
     async fn cache_commit<T: Send + 'static>(
         &self,
         cancel: Option<&CancellationToken>,
@@ -352,15 +352,17 @@ impl IssueDetailSession {
         let session = self.clone();
         let cancel = cancel.cloned();
         tokio::task::spawn_blocking(move || {
-            let _guard = session.repository.service().credential_commit.lock().ok()?;
-            if !session.verify() {
-                return None;
-            }
             #[cfg(test)]
             if invalidate
                 && let Some(probe) = session.repository.service().take_reading_cleanup_probe()
             {
                 probe.pause();
+            }
+            // Selection and replacement serialize on this lock, so the check and the
+            // cache effect cannot be split by an account change.
+            let _guard = session.repository.service().credential_commit.lock().ok()?;
+            if !session.verify() {
+                return None;
             }
             if !invalidate && cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
                 return None;
@@ -678,7 +680,7 @@ impl IssueDetailSession {
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
             let persisted = self
-                .cache_commit(Some(&cancel), invalidate, move |_, cache| {
+                .cache_commit(Some(&cancel), invalidate || no_store, move |_, cache| {
                     if !stamp.is_current() {
                         return false;
                     }

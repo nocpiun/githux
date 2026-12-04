@@ -517,6 +517,58 @@ async fn confirmed_activity_denial_is_persisted_after_the_reader_leaves() {
 }
 
 #[tokio::test]
+async fn cancelled_no_store_activity_refresh_still_clears_saved_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    transport.push(
+        "/repos/acme/widgets/issues/42/timeline",
+        response_with_headers(503, "{}", &[("cache-control", "no-store")]),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            let limits = IssueDetailLimits::default();
+            session
+                .refresh_comments(
+                    &target,
+                    live.scope.as_ref(),
+                    None,
+                    None,
+                    &limits,
+                    cancel,
+                    true,
+                )
+                .await
+        }
+    });
+    entered.await.unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    let refresh = pending.await.unwrap();
+    assert!(refresh.no_store && refresh.result.unwrap_err().is_cancelled());
+    let retained = cached(&session, &target).await.unwrap();
+    assert!(
+        retained.comments.is_none(),
+        "a cancelled no-store activity reply must still clear the saved activity"
+    );
+    assert_eq!(retained.issue.body.as_deref(), Some("Initial body"));
+}
+
+#[tokio::test]
 async fn in_flight_issue_cannot_restore_a_snapshot_after_concurrent_denial() {
     let temp = tempfile::tempdir().unwrap();
     let transport = ScriptedTransport::new();
