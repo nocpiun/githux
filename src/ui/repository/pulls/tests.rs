@@ -759,42 +759,69 @@ fn a_failed_pull_refresh_keeps_page_one_retry_on_reentry(cx: &mut TestAppContext
 
 #[gpui::test]
 fn pull_prefetch_does_not_buffer_pages_served_with_no_store(cx: &mut TestAppContext) {
-    for queued in [false, true] {
+    enum Delivery {
+        Drained,
+        ChannelReady,
+        AlreadyDelivered,
+    }
+
+    for delivery in [
+        Delivery::Drained,
+        Delivery::ChannelReady,
+        Delivery::AlreadyDelivered,
+    ] {
         let (fixture, page, cx) = normal(cx);
         *fixture.transport.pull_page_two_no_store.lock().unwrap() = true;
-        open_tab(&page, cx);
-        if queued {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !page.update(cx, |page, cx| {
-                page.drain_pulls(cx);
-                page.pulls.warming.is_some()
-            }) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "prefetch never started"
-                );
-                std::thread::yield_now();
-            }
+        let release = if matches!(delivery, Delivery::Drained) {
+            None
         } else {
-            settle(&page, cx, |page| {
-                !page.pulls.busy()
-                    && page.pulls.warming.is_none()
-                    && page.pulls_model().is_some_and(|model| model.loaded())
-            });
-        }
+            let (release, held) = tokio::sync::oneshot::channel();
+            *fixture.transport.pull_page_hold.lock().unwrap() = Some((2, held));
+            Some(release)
+        };
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls_model().is_some_and(|model| model.loaded())
+                && page.pulls.warming.is_some() == release.is_some()
+                && !page.pulls.busy()
+        });
         page.update(cx, |page, cx| {
-            if queued {
+            if let Some(release) = release {
+                release.send(()).unwrap();
                 let pending = page.pulls.warming.as_mut().unwrap();
-                let reply = pending
-                    .results
-                    .as_ref()
-                    .unwrap()
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
+                let reply = match pending.try_result().unwrap() {
+                    Ok(reply) => reply,
+                    Err(TryRecvError::Empty) => pending
+                        .results
+                        .as_ref()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap(),
+                    Err(error) => panic!("prefetch reply unavailable: {error}"),
+                };
                 assert!(!reply.as_ref().unwrap().reusable);
-                let (send, receive) = std::sync::mpsc::channel();
+                let (send, receive) = mpsc::channel();
                 send.send(reply).unwrap();
+                drop(send);
                 pending.results = Some(receive);
+                if matches!(delivery, Delivery::AlreadyDelivered) {
+                    // The denial scan can take a success from the channel before navigation.
+                    assert!(!page.settle_pull_denial(cx));
+                    let pending = page.pulls.warming.as_ref().unwrap();
+                    assert!(
+                        !pending
+                            .delivered
+                            .as_ref()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .reusable
+                    );
+                    assert!(matches!(
+                        pending.results.as_ref().unwrap().try_recv(),
+                        Err(TryRecvError::Disconnected)
+                    ));
+                }
             }
             assert!(page.pulls.prefetch.get(2).is_none());
             page.go_to_pull_page(2, cx);
