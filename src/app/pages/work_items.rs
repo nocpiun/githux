@@ -125,6 +125,8 @@ impl WorkItemsPage {
             } else {
                 "Sign in to refresh Pull requests"
             })
+        } else if view.is_loading_page() {
+            crate::ui::shell_refresh::RefreshState::disabled("Wait for the selected page to load")
         } else if view.is_refreshing() {
             crate::ui::shell_refresh::RefreshState::refreshing(if is_issues {
                 "Refreshing Issues"

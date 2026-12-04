@@ -213,6 +213,10 @@ impl WorkItemsView {
         self.controller.busy.is_some() && self.controller.current()
     }
 
+    pub(crate) fn is_loading_page(&self) -> bool {
+        self.controller.busy == Some(RequestMode::Append) && self.controller.current()
+    }
+
     /// Triggers a replacement refresh if the page is active, current and idle, preserving
     /// displayed rows until the new page settles. Duplicate triggers while busy are ignored.
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
@@ -588,12 +592,13 @@ impl Render for WorkItemsView {
         }
         let colors = cx.theme().colors.clone();
         let busy = self.controller.busy.is_some() && current;
+        let loading_page = self.is_loading_page();
         let (title, retry_scope) = if self.controller.query.kind == WorkItemKind::Issue {
             ("Issues", "issues")
         } else {
             ("Pull requests", "pull requests")
         };
-        let refresh = if busy {
+        let refresh = if busy && !loading_page {
             div()
                 .size(px(28.0))
                 .flex()
@@ -604,7 +609,7 @@ impl Render for WorkItemsView {
         } else {
             IconButton::new("work-refresh", IconName::RotateCw)
                 .size(ControlSize::Sm)
-                .disabled(!current)
+                .disabled(!current || busy)
                 .tooltip(format!("Refresh {retry_scope}"))
                 .on_click(cx.listener(|view, _, _, cx| view.request(RequestMode::Replace, cx)))
                 .into_any_element()
@@ -792,8 +797,9 @@ impl Render for WorkItemsView {
                             .as_ref()
                             .filter(|_| self.controller.error.is_none())
                             .map(|last| last.page() as usize),
-                        partial,
+                        additional_pages: Vec::new(),
                         busy,
+                        loading: loading_page,
                         summary,
                     },
                     cx,

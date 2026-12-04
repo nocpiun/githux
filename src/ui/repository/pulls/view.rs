@@ -36,6 +36,7 @@ impl RepositoryPage {
         self.settle_pull_denial(cx);
         let filter = self.pulls.filter();
         let busy = self.pulls.busy();
+        let partial = self.pulls_model().is_some_and(|model| model.is_partial());
         let controls = SegmentedControl::new("repository-pull-state", filter.api_state())
             .segment("open", PullFilter::Open.label(), None)
             .segment("closed", PullFilter::Closed.label(), None)
@@ -95,7 +96,10 @@ impl RepositoryPage {
                 },
             ));
         }
-        if busy
+        let pager_has_page = self
+            .pulls_model()
+            .is_some_and(|model| model.history.len() > 0);
+        if (busy && !pager_has_page)
             || (self.pulls_model().is_none() && self.details().is_none() && self.error().is_none())
         {
             header = header.child(compact_status::loading(
@@ -105,6 +109,12 @@ impl RepositoryPage {
             ));
         }
 
+        if partial && !busy {
+            header = header.child(work_list_pager::incomplete_pages(
+                "repository-pulls-coverage",
+                cx,
+            ));
+        }
         let mut body = div()
             .id("repository-pulls")
             .debug_selector(|| "repository-pulls".into())
@@ -147,7 +157,6 @@ impl RepositoryPage {
         let visible = model.history.range();
         let historical = model.is_historical();
         let next = model.next().is_some();
-        let partial = model.is_partial();
         if visible.is_empty() {
             let message = if model.history.is_expired(model.history.current()) {
                 None
@@ -195,8 +204,9 @@ impl RepositoryPage {
                     .last()
                     .filter(|_| !historical && !failed_now)
                     .map(|last| last.page() as usize),
-                partial,
+                additional_pages: Vec::new(),
                 busy: busy && !historical,
+                loading: busy,
                 summary: None,
             },
             cx,
