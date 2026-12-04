@@ -555,7 +555,7 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
     assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
 
     // A repeated failure from the same Retry control keeps the refresh intent.
-    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    click(cx, "pr-files-retry");
     wait_for_file_pages(&view, cx, |view| {
         view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
     });
@@ -577,7 +577,7 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
         .transport
         .first_files_status
         .store(200, Ordering::Release);
-    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    click(cx, "pr-files-retry");
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 1) && view.failure.is_none()
     });
@@ -647,6 +647,63 @@ fn files_changed_reopens_the_stored_page_after_a_failed_previous(cx: &mut TestAp
     );
 
     // Leaving once after the repeated Previous failure must reopen page two.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+}
+
+#[gpui::test]
+fn files_changed_previous_after_a_failed_refresh_keeps_navigation_intent(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    // The toolbar Refresh fails and leaves a page-one Retry carrying refresh intent.
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.refresh_failed));
+    paint(cx);
+    // The rendered Previous must navigate, not replay that refresh intent.
+    click(cx, "pr-files-prev");
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+
+    // Leaving once after the failed Previous reopens the stored page two.
     fixture
         .transport
         .first_files_status

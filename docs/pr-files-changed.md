@@ -37,7 +37,7 @@ node scripts/verify.mjs -- cargo test --locked --bin githux files_changed_
 node scripts/verify.mjs -- cargo run --locked --example pr_files_changed
 ```
 
-刷新失败仍停留在旧 `no-store` 页时，离开再返回保留第一页的 Retry，而不是静默重读旧页号；其他导航（如 Previous）失败仍按原规则丢弃旧错误并重开被丢弃的 `no-store` 页。
+失败横幅的 Retry 重放导致失败的操作：Refresh 失败继续刷新并保留第一页 Retry，导航失败（如 Previous）重发该页读取。分页的 Previous/Next/页码始终是导航，不继承先前的刷新意图。刷新失败仍停留在旧 `no-store` 页时，离开再返回保留第一页的 Retry；其他导航失败仍按原规则丢弃旧错误并重开被丢弃的 `no-store` 页。
 
 邻页预取回归覆盖首页后台读取不显示进度、点击接管在途的第二页、预取被明确拒绝时清空可见补丁、`no-store` 页离开后重读、下一跳失败后重开当前页、缓存导航前的已完成展开拒绝、已完成背景失败改为重读，以及离开后保留第一页 Retry。
 

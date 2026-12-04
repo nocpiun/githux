@@ -205,21 +205,8 @@ impl FilesView {
         if self.settle_page_denial(cx) || self.settle_context_denial(cx) {
             return false;
         }
-        if number == 1
-            && self
-                .failure
-                .as_ref()
-                .is_some_and(|(failed, _)| *failed == 1)
-        {
-            // Retry repeats the operation that failed. Only an explicit Refresh
-            // reissues the refresh; a Previous read stays a page read so a second
-            // failure behaves like the first one.
-            return if self.refresh_failed {
-                self.refresh(cx)
-            } else {
-                self.retry_page(number, cx)
-            };
-        }
+        // The pager always navigates. Only the failure banner's Retry replays the
+        // operation that failed, so a Previous click never inherits refresh intent.
         if self.page.as_ref().is_some_and(|page| page.number == number) {
             return false;
         }
@@ -236,14 +223,23 @@ impl FilesView {
         true
     }
 
-    /// Reissues a plain page read for a failed navigation, keeping its intent so
-    /// repeated failures stay navigation failures.
-    fn retry_page(&mut self, number: u32, cx: &mut Context<Self>) -> bool {
+    /// The failure banner's Retry replays the stored failed operation: an explicit
+    /// Refresh reissues the refresh, a failed navigation stays a page read.
+    fn retry_failed(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.active || self.is_loading() || !self.is_current() {
+            return false;
+        }
+        let Some((number, _)) = self.failure.as_ref() else {
+            return false;
+        };
+        let number = *number;
+        if self.refresh_failed {
+            return self.refresh(cx);
+        }
         if self.cancel_transition_read(cx) || self.settle_context_denial(cx) {
             return false;
         }
         self.failure = None;
-        self.refresh_failed = false;
         self.diff.context.cancel();
         self.start_page_read(number, true, false, cx);
         cx.notify();
@@ -781,26 +777,30 @@ impl Render for FilesView {
                             .items_center()
                             .gap_1()
                             .child(
-                                page_button(
-                                    "pr-files-prev",
-                                    "Previous",
-                                    page.number.saturating_sub(1).max(1),
-                                    self.is_loading() || page.number <= 1,
-                                    cx,
-                                )
-                                .icon(IconName::ChevronLeft)
-                                .variant(ButtonVariant::Ghost),
+                                div().debug_selector(|| "pr-files-prev".into()).child(
+                                    page_button(
+                                        "pr-files-prev",
+                                        "Previous",
+                                        page.number.saturating_sub(1).max(1),
+                                        self.is_loading() || page.number <= 1,
+                                        cx,
+                                    )
+                                    .icon(IconName::ChevronLeft)
+                                    .variant(ButtonVariant::Ghost),
+                                ),
                             )
                             .child(
-                                page_button(
-                                    "pr-files-next",
-                                    "Next",
-                                    page.number + 1,
-                                    self.is_loading() || page.end != PageEnd::More,
-                                    cx,
-                                )
-                                .trailing_icon(IconName::ChevronRight)
-                                .variant(ButtonVariant::Ghost),
+                                div().debug_selector(|| "pr-files-next".into()).child(
+                                    page_button(
+                                        "pr-files-next",
+                                        "Next",
+                                        page.number + 1,
+                                        self.is_loading() || page.end != PageEnd::More,
+                                        cx,
+                                    )
+                                    .trailing_icon(IconName::ChevronRight)
+                                    .variant(ButtonVariant::Ghost),
+                                ),
                             ),
                     );
             } else if !page.files.is_empty() {
@@ -847,7 +847,7 @@ impl Render for FilesView {
             .child(left_group)
             .child(right_group);
 
-        let failure_banner = self.failure.as_ref().map(|(page_num, error)| {
+        let failure_banner = self.failure.as_ref().map(|(_, error)| {
             div()
                 .debug_selector(|| "pr-files-failure-banner".into())
                 .flex()
@@ -878,8 +878,12 @@ impl Render for FilesView {
                 )
                 .child(
                     div().debug_selector(|| "pr-files-retry".into()).child(
-                        page_button("pr-files-retry", "Retry", *page_num, false, cx)
-                            .variant(ButtonVariant::Outline),
+                        Button::new("pr-files-retry", "Retry")
+                            .size(ControlSize::Sm)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.retry_failed(cx);
+                            })),
                     ),
                 )
         });
