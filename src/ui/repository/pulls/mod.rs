@@ -540,9 +540,16 @@ impl RepositoryPage {
                             .is_some_and(|model| reply.page.query == model.query()) =>
                 {
                     let number = reply.page.page as usize;
-                    self.pulls
-                        .prefetch
-                        .observe(number, reply.page.next.is_some());
+                    if self
+                        .pulls
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| model.last().is_none())
+                    {
+                        self.pulls
+                            .prefetch
+                            .observe(number, reply.page.next.is_some());
+                    }
                     self.pulls
                         .prefetch
                         .insert(number, (warm.request.cursor().unwrap().clone(), reply));
@@ -706,9 +713,13 @@ impl RepositoryPage {
                 self.services.executor.submit_cache_write(visit);
             }
             if complete {
-                self.pulls
-                    .prefetch
-                    .observe(request.page() as usize, model.next().is_some());
+                if let Some(last) = model.last() {
+                    self.pulls.prefetch.observe(last.page() as usize, false);
+                } else {
+                    self.pulls
+                        .prefetch
+                        .observe(request.page() as usize, model.next().is_some());
+                }
             }
             if request.page() == 1 {
                 self.pulls.offsets.clear();

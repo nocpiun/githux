@@ -18,6 +18,18 @@ impl From<GitHubError> for ContextError {
     }
 }
 
+pub(crate) fn is_files_access_denial(error: &RepositoryError) -> bool {
+    matches!(
+        error,
+        RepositoryError::GitHub(
+            GitHubError::Unauthorized
+                | GitHubError::Forbidden
+                | GitHubError::NotFound
+                | GitHubError::SsoRequired { .. }
+        ) | RepositoryError::SsoPartial { .. }
+    )
+}
+
 #[derive(Clone)]
 pub struct FilesSession {
     repository: RepositorySession,
@@ -73,11 +85,11 @@ impl FilesSession {
                     // removing patch content the token may still be allowed to see.
                     if let Err(denial) =
                         pr_files::fetch_page(client, &pat, &self.target, page, cancel).await
-                        && denial.denies_read()
+                        && is_files_access_denial(&denial)
                     {
                         return Err(ContextError::AccessDenied(denial));
                     }
-                } else if error.denies_read() {
+                } else if is_files_access_denial(&error) {
                     return Err(ContextError::AccessDenied(error));
                 }
                 Err(ContextError::Unavailable(error))

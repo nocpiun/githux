@@ -144,6 +144,33 @@ impl Controller {
         self.failed_cursor = None;
     }
 
+    /// Retain verified continuations that a fresh first page can still reach.
+    fn retain_continuations_after_first_page(&mut self, first: &WorkItemPage) {
+        if first
+            .partial
+            .iter()
+            .any(|reason| *reason != PartialReason::ResultLimit)
+        {
+            self.continuations.clear();
+        } else if let Some(last) = &first.last {
+            self.continuations.retain(|&page, next| {
+                page > 1 && self.history.contains(page) && next.page() <= last.page()
+            });
+        } else {
+            let mut reachable = std::collections::HashSet::new();
+            let mut cursor = first.next.as_ref();
+            while let Some(next) = cursor {
+                let page = next.page() as usize;
+                if !self.history.contains(page) || !reachable.insert(page) {
+                    break;
+                }
+                cursor = self.continuations.get(&page);
+            }
+            self.continuations
+                .retain(|page, _| reachable.contains(page));
+        }
+    }
+
     pub fn select_known(&mut self, page: usize) -> bool {
         if !self.history.select(page) {
             return false;
@@ -306,7 +333,7 @@ impl Controller {
                     // Replace addresses and bounds while keeping the visited rows.
                     self.last = None;
                     self.partial.clear();
-                    self.continuations.clear();
+                    self.retain_continuations_after_first_page(&page);
                     self.transient_cursors.clear();
                     self.history.retain_expired(|page| page == 1);
                 }

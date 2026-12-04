@@ -235,6 +235,75 @@ fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_warmed_pull_page_keeps_the_last_page_verified_in_foreground(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    *fixture.transport.pull_range_last.lock().unwrap() = Some(5);
+    open_tab(&page, cx);
+    settle(&page, cx, |page| page.pulls.prefetch.get(4).is_some());
+    assert_eq!(fixture.transport.count("&page=4"), 1);
+    *fixture.transport.pull_range_last.lock().unwrap() = Some(6);
+    page.update(cx, |page, cx| page.go_to_pull_page(5, cx));
+    settle(&page, cx, |page| {
+        page.pulls_model()
+            .is_some_and(|model| model.history.current() == 5)
+            && page.pulls.warming.is_none()
+    });
+    page.update(cx, |page, cx| {
+        assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 6);
+        assert!(page.pulls.prefetch.get(4).is_some());
+        page.go_to_pull_page(4, cx);
+        let model = page.pulls_model().unwrap();
+        assert_eq!(model.history.current(), 4);
+        assert_eq!(model.rows()[model.history.range()][0].number, 104);
+        assert_eq!(model.last().unwrap().page(), 6);
+        assert!(!page.pulls.busy());
+    });
+    assert_eq!(fixture.transport.count("&page=4"), 1);
+}
+
+#[gpui::test]
+fn a_failed_pull_refresh_keeps_page_one_retry_on_reentry(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    *fixture.transport.pull_page_two_no_store.lock().unwrap() = true;
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_none()
+    });
+    page.update(cx, |page, cx| page.go_to_pull_page(2, cx));
+    settle(&page, cx, |page| {
+        page.pulls_model()
+            .is_some_and(|model| model.history.current() == 2)
+            && !page.pulls.busy()
+    });
+    *fixture.transport.pull_page_one_status.lock().unwrap() = Some(503);
+    page.update(cx, |page, cx| page.request_pulls(true, cx));
+    settle(&page, cx, |page| {
+        page.pulls_failed().is_some_and(|(first, _)| first)
+    });
+    let second_page_reads = fixture.transport.count("&page=2");
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Code, cx));
+    open_tab(&page, cx);
+    frames(cx);
+    page.read_with(cx, |page, _| {
+        assert!(page.pulls_model().unwrap().history.is_expired(2));
+        assert!(page.pulls_failed().unwrap().0);
+        assert!(!page.pulls.busy());
+    });
+    assert_eq!(fixture.transport.count("&page=2"), second_page_reads);
+    *fixture.transport.pull_page_one_status.lock().unwrap() = None;
+    let first_page_reads = fixture.transport.count("&page=1");
+    let retry = cx.debug_bounds("repository-pulls-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.pulls_model()
+            .is_some_and(|model| model.history.current() == 1 && model.error().is_none())
+            && !page.pulls.busy()
+    });
+    assert_eq!(fixture.transport.count("&page=1"), first_page_reads + 1);
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+}
+
+#[gpui::test]
 fn pull_prefetch_does_not_buffer_pages_served_with_no_store(cx: &mut TestAppContext) {
     for queued in [false, true] {
         let (fixture, page, cx) = normal(cx);

@@ -46,6 +46,8 @@ struct FixtureState {
     #[cfg(test)]
     no_store_page: Option<u32>,
     #[cfg(test)]
+    next_only: bool,
+    #[cfg(test)]
     held_page: Option<(u32, tokio::sync::oneshot::Receiver<()>)>,
 }
 /// Deterministic RFC3339 timestamps for the preview and tests: minutes, an
@@ -86,6 +88,8 @@ impl FixtureTransport {
                 #[cfg(test)]
                 no_store_page: None,
                 #[cfg(test)]
+                next_only: false,
+                #[cfg(test)]
                 held_page: None,
             }),
         }
@@ -101,6 +105,10 @@ impl FixtureTransport {
     #[cfg(test)]
     pub fn mark_page_no_store(&self, page: u32) {
         self.state.lock().unwrap().no_store_page = Some(page);
+    }
+    #[cfg(test)]
+    pub fn omit_last_link(&self) {
+        self.state.lock().unwrap().next_only = true;
     }
     #[cfg(test)]
     pub fn hold_next_page(&self, page: u32) -> tokio::sync::oneshot::Sender<()> {
@@ -183,13 +191,20 @@ impl FixtureTransport {
         }).collect();
         let mut response = json_response(200, &json!({"total_count":total,"incomplete_results":scene == Scene::Partial,"items":items}).to_string());
         if count > 0 && start + count < total.min(1000) {
-            response.headers.push((
-                "link".into(),
-                format!(
-                    "<https://api.github.com/search/issues?page={}>; rel=\"next\", <https://api.github.com/search/issues?page={}>; rel=\"last\"",
-                    page + 1, total.min(1000).div_ceil(per_page)
-                ),
-            ));
+            let next = page + 1;
+            let mut link =
+                format!("<https://api.github.com/search/issues?page={next}>; rel=\"next\"");
+            #[cfg(test)]
+            let include_last = !state.next_only;
+            #[cfg(not(test))]
+            let include_last = true;
+            if include_last {
+                let last = total.min(1000).div_ceil(per_page);
+                link.push_str(&format!(
+                    ", <https://api.github.com/search/issues?page={last}>; rel=\"last\""
+                ));
+            }
+            response.headers.push(("link".into(), link));
         }
         if scene == Scene::Partial {
             response.headers.push((

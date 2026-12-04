@@ -67,7 +67,6 @@ pub struct Page {
     pub number: u32,
     pub files: Vec<File>,
     pub end: PageEnd,
-    pub(crate) reusable: bool,
 }
 
 impl Page {
@@ -197,7 +196,6 @@ pub async fn fetch_page(
         number: page,
         files,
         end,
-        reusable: !response.prohibits_storage(),
     })
 }
 

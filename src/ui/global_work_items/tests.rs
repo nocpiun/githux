@@ -723,6 +723,7 @@ fn rereading_the_active_only_first_search_page_keeps_visited_rows_and_offsets(
     cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
     fixture.transport.mark_page_no_store(1);
+    fixture.transport.omit_last_link();
     let (view, window) = cx.add_window_view(|window, cx| {
         WorkItemsView::new(
             fixture.accounts.repo_service(),
@@ -777,6 +778,15 @@ fn rereading_the_active_only_first_search_page_keeps_visited_rows_and_offsets(
         let count = |pages: &[usize]| pages.iter().filter(|&&page| page == number).count();
         assert_eq!(count(&before), count(&after));
     }
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert_eq!(
+            view.controller.next.as_ref().map(WorkItemCursor::page),
+            Some(4)
+        );
+    });
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_work_list_page(&view, window, 4);
 }
 
 #[gpui::test]

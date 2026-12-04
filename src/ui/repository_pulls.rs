@@ -854,12 +854,12 @@ impl PullListModel {
     pub(crate) fn can_reopen_page(&self, page: usize) -> bool {
         self.history.is_expired(page)
             && self.error.as_ref().is_none_or(|error| {
-                !error.access_failure()
+                self.failed_mode == Some(PullRequestMode::Append)
+                    && !error.access_failure()
                     && self
                         .failed_cursor
                         .as_ref()
-                        .map_or(1, |cursor| cursor.page() as usize)
-                        != page
+                        .is_some_and(|cursor| cursor.page() as usize != page)
             })
     }
 
@@ -985,25 +985,32 @@ impl PullListModel {
             }
             self.history.insert_transient(number, self.rows.len());
         }
-        self.continuations.remove(&number);
-        if let Some(next) = &page.next {
-            self.continuations.insert(number, next.clone());
-        }
         if matches!(page.completeness, Completeness::Partial { .. })
             || (request.mode == PullRequestMode::Append
                 && matches!(self.completeness, Some(Completeness::Partial { .. })))
         {
             self.last = None;
-        } else if let Some(last) = page.last {
-            self.last = Some(last);
-        } else if page.next.is_none() {
-            self.last = self
-                .last
-                .take()
-                .filter(|_| has_rows)
-                .map(|last| last.for_page(page.page));
+        } else if !prefetched || self.last.is_none() {
+            if let Some(last) = page.last {
+                self.last = Some(last);
+            } else if page.next.is_none() {
+                self.last = self
+                    .last
+                    .take()
+                    .filter(|_| has_rows)
+                    .map(|last| last.for_page(page.page));
+            }
         }
-        self.next = page.next;
+        // A warmed page can contribute rows after a foreground read has verified a new range.
+        let next = match self.last.as_ref().filter(|_| prefetched) {
+            Some(last) => (page.page < last.page()).then(|| last.for_page(page.page + 1)),
+            None => page.next,
+        };
+        self.continuations.remove(&number);
+        if let Some(cursor) = &next {
+            self.continuations.insert(number, cursor.clone());
+        }
+        self.next = next;
         self.cached_more = false;
         self.historical = false;
         self.restore_generation = None;

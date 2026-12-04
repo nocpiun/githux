@@ -7,10 +7,13 @@ PR #195 在 `8c8e8e3` 上以 `52dda73` 为参考重建。预取调度与访问�
 | 全局 Issues、全局 Pull Requests | 首页 `1, 2, 3, 4`，中间页 `10, 8, 9, 11, 12`，末页 `34, 33, 32, 31`。检查复用、Search 限额、筛选切换和 `no-store`。 |
 | 仓库 Issues | 从 `endCursor` 顺读，尾页用 `startCursor` 反读。显式远跳从已验证的游标串行读取，保留当前行并可被新目标取消。回归覆盖游标方向、总数变化和已缓存的反向地址。 |
 | 仓库 Pull requests | REST 使用原查询参数、Last 或连续 Next。检查后台失败、筛选变化、显式重试和同代次离线回放。 |
-| PR Files changed | 初次进入 Files changed 才读。沿用 30 文件/页与 3,000 文件上限。用挂起的第二页检查后台无 spinner、点击后接管，以及可复用文件页与 `no-store` 补丁的重访。 |
+
+Files changed 的邻页适配、测试和文档已移交为独立任务，完整实现保存在 `5d70992`。
 
 在线专用的仓库 Issues 预取如果已收到完整 HTTP 401，会将凭据拒绝交给已有授权检查，即使工作结果随后为取消。按该凭据代次保留的行和预取回复在回到列表或打开 Issue 前失效。用户可从首屏重试。
 
 账户、筛选、仓库或 PR 变化废弃旧预取。离开列表取消在途预取。缓存授权策略与账户、详情、命令面板的独立工作见 [PR #195](https://github.com/nocpiun/githux/pull/195)；分页契约见[仓库浏览](../repository-browser.md#邻页预取)。
 
 在同一 Pull requests 集合内打开已预取页时，仍位于预取窗口的请求可完成。明确访问过的页的离线索引写入纳入原有退出等待。新的 Search 范围更新邻页缓冲，首屏重读保留已访问页的行和滚动位置。其他页暂时失败后，重新进入列表可恢复已过期的当前页。仓库 Issues 会在缓存计数不符时尝试同代次的已验证备用游标。[分页审查](https://github.com/nocpiun/githux/pull/195#issuecomment-7413441967)
+
+Search 首屏重读继续沿用仍可达的已访问页 Next。仓库 Pull requests 复用预取行时，使用前台已确认的 Last 和页码范围。失败的首屏刷新在重入标签时继续保留相应 Retry。[后续审查](https://github.com/nocpiun/githux/pull/195#issuecomment-7415492813)
