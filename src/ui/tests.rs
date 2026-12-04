@@ -98,6 +98,21 @@ fn press(key: &'static str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// Dispatches Enter through the palette's own key handler without a platform repaint first, so a
+/// test can act on the frame that is currently on screen.
+fn palette_enter(view: &gpui::Entity<Shell>, cx: &mut VisualTestContext) {
+    let enter = gpui::KeystrokeEvent {
+        keystroke: Keystroke::parse("enter").expect("valid keystroke"),
+        input_preference: gpui::InputPreference::KeyBindings,
+        action: None,
+        context_stack: Vec::new(),
+    };
+    cx.update_window_entity(view, |shell, window, cx| {
+        shell.on_palette_key(&enter, window, cx);
+    });
+    cx.run_until_parked();
+}
+
 fn bounds(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
     cx.debug_bounds(selector)
         .unwrap_or_else(|| panic!("{selector} was not drawn"))
@@ -968,16 +983,7 @@ fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mu
     // Dispatch Enter through the palette's own interceptor path without letting the platform
     // repaint first: the frame still shows the typed repository highlighted, while the live rows
     // no longer offer it.
-    let enter = gpui::KeystrokeEvent {
-        keystroke: Keystroke::parse("enter").expect("valid keystroke"),
-        input_preference: gpui::InputPreference::KeyBindings,
-        action: None,
-        context_stack: Vec::new(),
-    };
-    cx.update_window_entity(&view, |shell, window, cx| {
-        shell.on_palette_key(&enter, window, cx);
-    });
-    cx.run_until_parked();
+    palette_enter(&view, cx);
     assert_eq!(
         route(&view, cx),
         started,
@@ -1025,6 +1031,52 @@ fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mu
     );
     press("enter", cx);
     assert_eq!(route(&view, cx), started, "the retired row opens nothing");
+}
+
+/// The frame clamps a stored cursor to the rows it draws. Enter must resolve the row the frame
+/// actually highlighted, not the stored index in whatever results are live when the key arrives.
+#[gpui::test]
+fn enter_uses_the_clamped_highlight_the_frame_drew(cx: &mut TestAppContext) {
+    let (view, cx) = shell(cx);
+    let revoked = view.read_with(cx, |shell, _| shell.repositories()[0].clone());
+    let started = route(&view, cx);
+    click("search-entry", cx);
+    cx.simulate_input(revoked.full_name.as_str());
+    cx.run_until_parked();
+    // An earlier, longer result list can leave the stored cursor past the only remaining row; the
+    // frame highlights the row it actually drew.
+    view.update(cx, |shell, cx| {
+        shell.palette.as_mut().expect("the palette is open").cursor = 7;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell
+            .palette
+            .as_ref()
+            .expect("the palette is open")
+            .rendered_cursor),
+        0,
+        "the frame clamps the highlight to its only row"
+    );
+
+    // The authorized rows change without a repaint, exactly as an authorization generation change
+    // does before the controller publishes it: the frame still lists the repository.
+    view.update(cx, |shell, _| {
+        shell
+            .palette
+            .as_mut()
+            .expect("the palette is open")
+            .sync_repositories(&[]);
+    });
+    palette_enter(&view, cx);
+
+    assert_eq!(
+        route(&view, cx),
+        started,
+        "Enter must not run a row the frame did not highlight"
+    );
+    assert!(view.read_with(cx, |shell, _| shell.palette_open()));
 }
 
 #[gpui::test]

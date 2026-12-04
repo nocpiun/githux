@@ -2003,15 +2003,16 @@ impl Shell {
         let Some(session) = self.palette.as_ref() else {
             return;
         };
-        let cursor = session.cursor;
         let key = &event.keystroke.key;
         if session.composing(window, cx) {
             return;
         }
         let input_focused = session.input.read(cx).focus_handle(cx).is_focused(window);
-        // The action the last frame drew under the highlight. Enter only runs that row, so an
-        // authorization change between the frame and the keypress cannot run another one.
-        let rendered = session.rendered.get(cursor).cloned();
+        // The highlight the last frame drew (it clamps the stored cursor) and the action it listed
+        // there. Enter only runs that row, so a change between the frame and the keypress cannot
+        // run another one.
+        let highlighted = session.rendered_cursor;
+        let rendered = session.rendered.get(highlighted).cloned();
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt
             && !modifiers.control
@@ -2038,7 +2039,7 @@ impl Shell {
             }
             "enter" if input_focused => {
                 cx.stop_propagation();
-                self.pick_palette(cursor, rendered.as_ref(), window, cx);
+                self.pick_palette(highlighted, rendered.as_ref(), window, cx);
             }
             _ => {}
         }
@@ -3450,7 +3451,9 @@ impl Shell {
             })
         };
         let rows = session.shown(cx);
-        // Remember what this frame draws: Enter may only run a row the user could see.
+        // Remember what this frame draws, including the highlight it resolves for the stored
+        // cursor: Enter may only run a row the user could see.
+        session.rendered_cursor = session.cursor.min(rows.len().saturating_sub(1));
         session.rendered = rows.iter().map(|row| row.action.clone()).collect();
         let view = palette::View {
             input: session.input.clone(),

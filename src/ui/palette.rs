@@ -400,10 +400,12 @@ pub(super) struct Session {
     /// The open tabs the local rows were built from, so the repository rows can be rebuilt when the
     /// authorized list changes under an open palette.
     open: Vec<OpenTab>,
-    /// The actions the last drawn frame listed, in order. Enter resolves its row here, not in the
-    /// live results, so an authorization change between the frame and the keypress cannot run a
-    /// different row than the one the user saw highlighted.
+    /// The actions the last drawn frame listed, in order, and the highlight it resolved for them
+    /// (the stored cursor clamped to that count). Enter resolves its row here, not in the live
+    /// results, so a change between the frame and the keypress cannot run a different row than the
+    /// one the user saw highlighted.
     pub rendered: Vec<Action>,
+    pub rendered_cursor: usize,
     pub search: search::Search,
     /// The query the highlight was last reset for.
     pub last_query: String,
@@ -439,6 +441,7 @@ impl Session {
             commands: commands(repositories, open),
             open: open.to_vec(),
             rendered: Vec::new(),
+            rendered_cursor: 0,
             search: search::Search::new(services),
             last_query: String::new(),
             changed: None,

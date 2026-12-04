@@ -24,6 +24,12 @@
 - 反向验证：临时改回 Enter 传 `None` 并恢复 cursor 收敛后，run `81ccdaa2-c9d9-4397-96d2-73afe704a15c` 中 `a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback` 失败于 “Enter must not run the row that moved into the highlighted position”（实际打开了 `lin-dev/outside-tools`），`a_repository_list_refresh_does_not_move_a_github_results_highlight` 失败于高亮从 100 被收敛到 5；恢复修复后 run `35c92fc2-696b-4621-892c-b26c42e517a5` 的 palette 用例全部通过。`ui::palette::tests::a_drawn_action_that_left_the_results_does_not_resolve_to_its_replacement` 单独覆盖“消失的动作不解析成占位行”。
 - 验证边界：测试直接调用 `Shell::on_palette_key` 派发 Enter，以避开测试平台在按键分发前的自动重绘；真实窗口里每次按键前若有待绘帧，GPUI 会先画该帧，那时高亮已经随新结果更新，Enter 执行的仍是屏幕上的那一行。
 
+### 第三轮审查后的修复
+
+- **帧内高亮必须用收敛后的索引**：渲染会把存储 cursor 收敛到当帧结果数（`cursor.min(count - 1)`），但上一版 Enter 按存储 cursor 读取绘制动作；当 cursor 超出帧行数时读不到动作，退回实时索引。审查给出的场景是由此在授权变化后关闭 Local 浮层或执行别的行。现在 `Session::rendered_cursor` 与 `rendered` 在同一帧写入，Enter 只解析帧实际高亮的那一行。
+- 反向验证：把 Enter 改回读取存储 cursor 后，run `01134ee8-b6ed-427a-a614-d74d4f785631` 中 `enter_uses_the_clamped_highlight_the_frame_drew` 失败于浮层被关闭；恢复后 run `8dc2bb18-427b-4c87-b5cf-c173c2839b90` 通过。
+- 验证边界：该用例用 `sync_repositories` 模拟“已授权行改变但尚未重绘”的窗口，再直接派发 Enter；真实重绘时高亮会按新结果更新，Enter 仍执行屏幕上的那一行。
+
 ## 验证
 
 - 先复现：在未修改的 `41df318` 上新增回归 `ui::tests::a_revoked_repository_list_retires_the_open_palettes_copied_rows`，run `2acb2889-855e-4951-bd09-f0cd6d4b3c50` 失败于 “a revoked repository name must not stay in the already-open palette”。
