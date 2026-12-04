@@ -2009,6 +2009,9 @@ impl Shell {
             return;
         }
         let input_focused = session.input.read(cx).focus_handle(cx).is_focused(window);
+        // The action the last frame drew under the highlight. Enter only runs that row, so an
+        // authorization change between the frame and the keypress cannot run another one.
+        let rendered = session.rendered.get(cursor).cloned();
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt
             && !modifiers.control
@@ -2035,7 +2038,7 @@ impl Shell {
             }
             "enter" if input_focused => {
                 cx.stop_propagation();
-                self.pick_palette(cursor, None, window, cx);
+                self.pick_palette(cursor, rendered.as_ref(), window, cx);
             }
             _ => {}
         }
@@ -2083,15 +2086,20 @@ impl Shell {
             return;
         };
         let rows = session.shown(cx);
-        let position = if expected.is_none() {
-            position.min(rows.len().saturating_sub(1))
-        } else {
-            position
+        // A click or Enter names the action the user saw. Resolve that identity in the current
+        // results so a refresh between the frame and the input cannot run a different row; once
+        // the action is gone, nothing runs instead of whatever moved into its place.
+        let action = match expected {
+            Some(expected) => match palette::still_offered(expected, &rows) {
+                Some(action) => Some(action),
+                // The row the frame highlighted is gone. Run nothing and leave the palette open so
+                // the next frame can show the refreshed results.
+                None => return,
+            },
+            None => rows
+                .get(position.min(rows.len().saturating_sub(1)))
+                .map(|row| &row.action),
         };
-        let action = rows.get(position).map(|row| &row.action);
-        if expected.is_some() && expected != action {
-            return;
-        }
         match action {
             Some(palette::Action::Local(value)) => self.run_command(value, window, cx),
             Some(palette::Action::Open(target)) => {
@@ -3441,6 +3449,9 @@ impl Shell {
                 });
             })
         };
+        let rows = session.shown(cx);
+        // Remember what this frame draws: Enter may only run a row the user could see.
+        session.rendered = rows.iter().map(|row| row.action.clone()).collect();
         let view = palette::View {
             input: session.input.clone(),
             focus: session.focus.clone(),
@@ -3448,7 +3459,7 @@ impl Shell {
             scroll: session.scroll.clone(),
             smooth: session.smooth.clone(),
             cursor: session.cursor,
-            commands: session.shown(cx),
+            commands: rows,
             category: session.search.category,
             status: session
                 .search

@@ -400,6 +400,10 @@ pub(super) struct Session {
     /// The open tabs the local rows were built from, so the repository rows can be rebuilt when the
     /// authorized list changes under an open palette.
     open: Vec<OpenTab>,
+    /// The actions the last drawn frame listed, in order. Enter resolves its row here, not in the
+    /// live results, so an authorization change between the frame and the keypress cannot run a
+    /// different row than the one the user saw highlighted.
+    pub rendered: Vec<Action>,
     pub search: search::Search,
     /// The query the highlight was last reset for.
     pub last_query: String,
@@ -434,6 +438,7 @@ impl Session {
             cursor: 0,
             commands: commands(repositories, open),
             open: open.to_vec(),
+            rendered: Vec::new(),
             search: search::Search::new(services),
             last_query: String::new(),
             changed: None,
@@ -548,6 +553,16 @@ impl Session {
         self.smooth.cancel();
         self.scroll.scroll_to_item(child);
     }
+}
+
+/// The row a drawn action still names in the results that are offered now.
+///
+/// A click or Enter names the action the user saw. A refresh between the frame and the input can
+/// remove it; then nothing may run, or the row that moved into its position would run instead.
+pub(super) fn still_offered<'a>(expected: &Action, rows: &'a [Command]) -> Option<&'a Action> {
+    rows.iter()
+        .find(|row| &row.action == expected)
+        .map(|row| &row.action)
 }
 
 /// One frame's card.
@@ -1134,5 +1149,39 @@ mod tests {
                 "accepted malformed value {value:?}"
             );
         }
+    }
+
+    /// A frame's highlighted action must not resolve to whatever row moved into its index when the
+    /// results changed under it.
+    #[test]
+    fn a_drawn_action_that_left_the_results_does_not_resolve_to_its_replacement() {
+        let typed = Action::Open(Target::Repository(
+            repository_locator("lin-dev/outside").expect("a typed repository locator"),
+        ));
+        let replacement = Command {
+            action: Action::Local("repo:lin-dev/outside-tools".into()),
+            label: "lin-dev/outside-tools".into(),
+            group: "Repositories",
+            icon: IconName::Folder,
+        };
+        assert_eq!(still_offered(&typed, &[replacement]), None);
+
+        // The same action found lower in a changed list still resolves to itself, not to the row
+        // that took over its old position.
+        let rows = vec![
+            Command {
+                action: Action::Local("nav:home".into()),
+                label: "Go to Home".into(),
+                group: "Pages",
+                icon: IconName::House,
+            },
+            Command {
+                action: typed.clone(),
+                label: "lin-dev/outside".into(),
+                group: "Open repository",
+                icon: IconName::Folder,
+            },
+        ];
+        assert_eq!(still_offered(&typed, &rows), Some(&typed));
     }
 }

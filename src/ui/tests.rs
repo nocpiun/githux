@@ -863,13 +863,22 @@ fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mu
     let rejected = Arc::new(AtomicBool::new(false));
     let transport = Arc::new(RejectionTransport {
         rejected: rejected.clone(),
-        repositories: serde_json::json!([{
-            "id": 1,
-            "name": "alpha",
-            "full_name": "lin-dev/alpha",
-            "owner": {"id": 1, "login": "lin-dev"},
-            "visibility": "private"
-        }])
+        repositories: serde_json::json!([
+            {
+                "id": 1,
+                "name": "alpha",
+                "full_name": "lin-dev/alpha",
+                "owner": {"id": 1, "login": "lin-dev"},
+                "visibility": "private",
+            },
+            {
+                "id": 2,
+                "name": "outside-tools",
+                "full_name": "lin-dev/outside-tools",
+                "owner": {"id": 1, "login": "lin-dev"},
+                "visibility": "public",
+            }
+        ])
         .to_string(),
     });
     let service = AccountService::new(
@@ -924,6 +933,12 @@ fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mu
             .palette_has_result_for_test("lin-dev/outside", cx)),
         "the typed repository is offered before the rejection"
     );
+    assert_eq!(
+        view.read_with(cx, |shell, cx| shell.palette_result_count(cx)),
+        2,
+        "the typed repository is the highlighted row, with the sidebar's outside-tools below it"
+    );
+    assert_eq!(view.read_with(cx, |shell, _| shell.palette_cursor()), 0);
 
     let services = controller
         .read_with(cx, |accounts, _| accounts.services())
@@ -941,6 +956,43 @@ fn a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback(cx: &mu
                 .credential_rejected(binding.context()),
         )
         .expect("the rejection is recorded against the captured context");
+
+    // The interval the review names: the rejection is recorded, but the controller has not drained
+    // the retirement yet, so the frame the user sees still highlights the typed repository. Enter
+    // must run nothing rather than the row that would shift into that position.
+    assert!(
+        !view.read_with(cx, |shell, _| shell.repositories().is_empty()),
+        "the controller has not retired the sidebar rows yet"
+    );
+    let tabs = view.read_with(cx, |shell, _| shell.tab_count());
+    // Dispatch Enter through the palette's own interceptor path without letting the platform
+    // repaint first: the frame still shows the typed repository highlighted, while the live rows
+    // no longer offer it.
+    let enter = gpui::KeystrokeEvent {
+        keystroke: Keystroke::parse("enter").expect("valid keystroke"),
+        input_preference: gpui::InputPreference::KeyBindings,
+        action: None,
+        context_stack: Vec::new(),
+    };
+    cx.update_window_entity(&view, |shell, window, cx| {
+        shell.on_palette_key(&enter, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        route(&view, cx),
+        started,
+        "Enter must not run the row that moved into the highlighted position"
+    );
+    assert_eq!(
+        view.read_with(cx, |shell, _| shell.tab_count()),
+        tabs,
+        "no tab is opened for a row that is no longer offered"
+    );
+    assert!(
+        view.read_with(cx, |shell, _| shell.palette_open()),
+        "a rejected activation leaves the palette open on the refreshed results"
+    );
+
     loop {
         beat(cx);
         std::thread::sleep(Duration::from_millis(5));

@@ -18,6 +18,12 @@
 - **刷新不得移动 GitHub 结果的选中项**：首版在重建本地行时把 `cursor` 收敛到本地命令数，但激活的 GitHub 类别列表与本地行无关，收敛会让 Enter 改跑另一个搜索结果。现在刷新完全不改 `cursor`；渲染与激活路径本来就按当屏行数收敛，失效的旧位置不会越界。
 - 主题文档：`docs/global-search.md` 补充 Local 列表、输入完整 `owner/repo` 入口与侧栏授权状态的同步关系。
 
+### 第二轮审查后的修复
+
+- **Enter 只执行当前帧高亮行**：首版重建结果时仍按索引激活，审查指出：若 `lin-dev/outside` 位于键入仓库 `lin-dev/outside-tools` 之上，拒绝记录后、控制器尚未回收侧栏行时，`shown()` 已不再给出前者，Enter 会用同一索引执行后者。现在 `palette::Session` 记录每帧实际绘制的动作（`rendered`），Enter 把这一个动作交给点击路径已有的身份校验（`palette::still_offered`）；动作仍在结果中则执行它（即使位置改变），已消失则什么都不执行并保留浮层。没有绘制过该位置的场景仍按索引收敛。
+- 反向验证：临时改回 Enter 传 `None` 并恢复 cursor 收敛后，run `81ccdaa2-c9d9-4397-96d2-73afe704a15c` 中 `a_confirmed_rejection_retires_the_palette_rows_and_the_typed_fallback` 失败于 “Enter must not run the row that moved into the highlighted position”（实际打开了 `lin-dev/outside-tools`），`a_repository_list_refresh_does_not_move_a_github_results_highlight` 失败于高亮从 100 被收敛到 5；恢复修复后 run `35c92fc2-696b-4621-892c-b26c42e517a5` 的 palette 用例全部通过。`ui::palette::tests::a_drawn_action_that_left_the_results_does_not_resolve_to_its_replacement` 单独覆盖“消失的动作不解析成占位行”。
+- 验证边界：测试直接调用 `Shell::on_palette_key` 派发 Enter，以避开测试平台在按键分发前的自动重绘；真实窗口里每次按键前若有待绘帧，GPUI 会先画该帧，那时高亮已经随新结果更新，Enter 执行的仍是屏幕上的那一行。
+
 ## 验证
 
 - 先复现：在未修改的 `41df318` 上新增回归 `ui::tests::a_revoked_repository_list_retires_the_open_palettes_copied_rows`，run `2acb2889-855e-4951-bd09-f0cd6d4b3c50` 失败于 “a revoked repository name must not stay in the already-open palette”。
