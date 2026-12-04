@@ -520,9 +520,16 @@ pub struct RepositoryPage {
     details_provenance: Option<RepositoryCacheProvenance>,
     /// Current activation's summary, branch-list and code-snapshot request failures.
     cache_failures: [bool; 3],
-    /// The last repository-summary read outcome. Releases uses this — not the shared `error`,
-    /// which Code also writes for its own selection failures — to offer its parent retry.
+    /// The last *settled* repository-summary failure. Releases uses this — not the shared
+    /// `error`, which Code also writes for its own selection failures — to offer its parent
+    /// retry. It outlives a replacement read: only an actual success clears it and only an actual
+    /// failure replaces it, so interrupting that read (for example by switching Code's branch)
+    /// reveals the same failure instead of losing the only Retry.
     repository_summary_error: Option<RepositorySummaryFailure>,
+    /// Whether the replacement summary read that would settle `repository_summary_error` is
+    /// actually in flight. A cancelled job is dropped with its `Work`, so `stop_work` clears this
+    /// together with the cancelled request.
+    repository_summary_pending: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -645,6 +652,7 @@ impl RepositoryPage {
             details_provenance: None,
             cache_failures: [false; 3],
             repository_summary_error: None,
+            repository_summary_pending: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -794,6 +802,7 @@ impl RepositoryPage {
         self.readme_path = None;
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
+        self.repository_summary_pending = false;
         self.cursor = None;
         self.invalidate_rows();
         let repo_service = self.services.accounts.repo_service();
@@ -818,6 +827,7 @@ impl RepositoryPage {
         self.error = None;
         self.work = Some(Work::new());
         self.spawn_snapshot();
+        self.repository_summary_pending = true;
         self.spawn_job(Job::Repository {
             locator: self.locator.clone(),
             star_write_generation: self.star_write_generation,
@@ -892,6 +902,7 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.error = None;
         self.repository_summary_error = None;
+        self.repository_summary_pending = false;
         self.authorization_lost = false;
         self.reset_authorization();
         self.cursor = None;
@@ -1015,9 +1026,10 @@ impl RepositoryPage {
         self.snapshot_preliminary = self.branch.is_some();
         self.branches_loading = true;
         self.branches_error = None;
-        // The previous summary outcome is stale the moment a new refresh starts; a failure or
-        // success below publishes the next one. This also disables the Retry while it is running.
-        self.repository_summary_error = None;
+        // The previous summary failure stays as the last settled outcome: an actual success
+        // below clears it and an actual failure replaces it, while an interrupted read reveals it
+        // again. `pending` is what hides the Retry (and a repeat activation) meanwhile.
+        self.repository_summary_pending = true;
         self.error = None;
         if let Some(reader) = self.reader.clone() {
             self.bind_reader_actions(&reader, cx);
@@ -1282,7 +1294,19 @@ impl RepositoryPage {
     /// The repository-summary failure that should own Releases' parent Retry, if any. Code's own
     /// selection errors deliberately do not appear here.
     pub(super) fn repository_summary_error(&self) -> Option<RepositorySummaryFailure> {
-        self.repository_summary_error.clone()
+        (!self.repository_summary_pending)
+            .then(|| self.repository_summary_error.clone())
+            .flatten()
+    }
+
+    /// The Releases parent Retry. A repeat activation is refused at the callback, so a stale row
+    /// cannot cancel and restart the request it is already waiting for.
+    pub(super) fn retry_repository_summary(&mut self, cx: &mut Context<Self>) {
+        if self.repository_summary_pending || !self.active {
+            return;
+        }
+        self.clear_release_feedback();
+        self.refresh_repository(cx);
     }
 
     pub fn branches(&self) -> Option<&BranchesOutcome> {
@@ -1830,6 +1854,9 @@ impl RepositoryPage {
     }
 
     fn stop_work(&mut self) {
+        // Cancelling this generation's jobs cancels the summary read too, so it can no longer
+        // settle: the last settled failure (if any) is current again.
+        self.repository_summary_pending = false;
         self.replacement = None;
         if let Some(work) = self.work.take() {
             work.source.cancel();
@@ -1978,6 +2005,8 @@ impl RepositoryPage {
         self.reader = None;
         self.readme_path = None;
         self.reader_status = ReaderStatus::Loading;
+        self.repository_summary_error = None;
+        self.repository_summary_pending = false;
         self.cursor = None;
         self.invalidate_rows();
         self.error = Some(PageError::new(
@@ -2163,6 +2192,9 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // This reply is the replacement read; whether it is applied or discarded below, it is no
+        // longer pending, so a retained failure becomes current again.
+        self.repository_summary_pending = false;
         if star_write_generation != self.star_write_generation && self.details.is_some() {
             return;
         }
@@ -2199,8 +2231,20 @@ impl RepositoryPage {
                     self.invalidate_rows();
                 }
                 self.details = Some(details);
-                self.cache_failures[0] = provenance.as_ref().is_some_and(|p| p.revalidation_failed);
-                self.repository_summary_error = None;
+                let revalidation_failed =
+                    provenance.as_ref().is_some_and(|p| p.revalidation_failed);
+                self.cache_failures[0] = revalidation_failed;
+                // A cache fallback after a failed live read is a failure with a retained value,
+                // not a success: Releases must still be able to offer its one parent Retry after
+                // an interrupted replacement. Only a genuinely observed summary clears it. The
+                // provenance reports the failure without its message, and `error` is not a
+                // substitute — Code writes its own selection failures there — so the neutral
+                // repository refresh message is used.
+                self.repository_summary_error =
+                    revalidation_failed.then(|| RepositorySummaryFailure {
+                        title: "Could not refresh this repository.".to_string(),
+                        retryable: true,
+                    });
                 self.error = None;
                 // Provenance is applied *before* choosing the next read mode, so a page that was
                 // showing a cached snapshot switches back to `OnlinePreferred` for the dependent
@@ -3668,6 +3712,8 @@ impl RepositoryPage {
             }
         });
         if spawned.is_err() {
+            // A submit failure leaves no live request to settle the retained summary outcome.
+            self.repository_summary_pending = false;
             self.error = Some(PageError::new(
                 "Background services are closing.",
                 Some(

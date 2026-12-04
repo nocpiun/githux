@@ -1025,8 +1025,8 @@ fn retry_link(
         Rc::new(move |_, cx| {
             let _ = owner.update(cx, |page, cx| {
                 if parent {
-                    page.clear_release_feedback();
-                    page.refresh_repository(cx);
+                    // A repeat activation is refused before it can restart the pending read.
+                    page.retry_repository_summary(cx);
                 } else if !page.releases.busy() && page.tab == RepositoryTab::Releases {
                     page.request_releases(request, false, true, cx);
                 }

@@ -25,7 +25,8 @@ use gpui::{
 };
 
 use super::{
-    ReaderStatus, RepositoryNavigation, RepositoryPage, RepositoryPageServices, Selection,
+    ReaderStatus, RepositoryNavigation, RepositoryPage, RepositoryPageServices, RepositoryTab,
+    Selection,
 };
 use super::{frames, locator, setup};
 use crate::auth::InMemoryCredentialStore;
@@ -2264,6 +2265,120 @@ fn warm_cache_repository_503_keeps_a_working_by_id_retry(cx: &mut TestAppContext
     assert!(cx.debug_bounds("release-notes-501").is_some());
     assert!(cx.debug_bounds("release-detail-cached").is_none());
     assert!(cx.debug_bounds("release-retry-501").is_none());
+}
+
+/// Interrupting the Releases parent Retry must not lose the only Retry: the last settled summary
+/// failure survives a cancelled replacement read, so after a branch switch the list can succeed
+/// while Releases still shows exactly one working parent Retry.
+#[gpui::test]
+fn a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional && page.releases.has_list()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.cache_failures[0]
+    });
+    // A retained list plus a confirmed parent failure: one parent-owning Retry.
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-error").is_some());
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    let retry = cx.debug_bounds("releases-retry").unwrap();
+
+    // Start the real parent Retry against a held transport, then interrupt it by switching Code.
+    fixture.transport.fail_repository_details(0);
+    fixture.transport.hold(true);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some()
+    );
+    let failure = page.read_with(cx, |page, _| page.repository_summary_error());
+    assert!(
+        failure.is_none(),
+        "the pending replacement hides the previous failure"
+    );
+    // The callback rendered before this click is still live in the tree; activating its old
+    // position must not cancel and restart the request it already started.
+    let generation = page.read_with(cx, |page, _| page.generation);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.generation),
+        generation,
+        "a stale parent Retry cannot restart the pending refresh"
+    );
+
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    frames(cx);
+    // Cancelling the replacement read makes the last settled failure current again.
+    assert!(page.read_with(cx, |page, _| {
+        page.repository_summary_error()
+            .is_some_and(|failure| failure.retryable)
+    }));
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(
+        cx.debug_bounds("releases-repository-unavailable").is_some(),
+        "the succeeded list read must not hide the unsettled summary failure"
+    );
+    assert!(
+        cx.debug_bounds("releases-repository-retry").is_some(),
+        "exactly one parent Retry remains"
+    );
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "the re-read list is a live observation"
+    );
+
+    // And it still works.
+    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
+    assert!(cx.debug_bounds("release-row-501").is_some());
 }
 
 /// Cold start with an empty cache: a terminal repository 404 must stay visible in Releases instead

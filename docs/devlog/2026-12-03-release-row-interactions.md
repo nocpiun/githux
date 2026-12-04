@@ -65,13 +65,15 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 ## 冷启动摘要失败与 Retry 在途
 
-`repository_summary_error` 现在保留完整的摘要结果（标题 + 是否可重试），并在新的摘要请求开始时清除；终端 404 在 Releases 中显示标题但没有 Retry，settled 503 显示标题和唯一 Retry，重试在途只显示加载图标，重复点击不会重启父请求。`a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit` 与 `a_repository_retry_hides_itself_while_its_summary_request_is_pending` 覆盖；重试测试用 `held_path` 计数确认真实只发出一次父 GET，并用 generation 断言第二次 UI 点击不重启刷新。
+`repository_summary_error` 保留完整的摘要结果（标题 + 是否可重试），`repository_summary_pending` 单独记录替代读取是否真的在途：在途时 Retry 与 Cached 隐藏，且 `retry_repository_summary` 在回调层直接拒绝重复激活；真实成功清除、真实失败替换、被取消的替代读取（例如切到 Code 换分支）让上一份 settled 失败重新可见，子列表成功不会清除它。所有 owner/凭据收尾路径（`activate`、`rebind`、`check_authorization`、`stop_work`）都重置这两项，旧失败不会跨账户泄漏。摘要以缓存回退（`provenance.revalidation_failed`）时按失败处理，标题使用中性的刷新失败文案，不读 `self.error`（Code 的选择错误也会写它）。
+
+`a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit`、`a_repository_retry_hides_itself_while_its_summary_request_is_pending` 与 `a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry` 覆盖冷启动 404/503 与暖缓存 503 → 真实 Retry 在途 → 切 Code 换分支 → 子列表成功 → Releases 仍恰好一个可用父 Retry。重试用真实 `/repos/octo/ledger` `held_path` 门计数（`held(true)` 本身不计数），第二次 UI 点击用 `generation` 断言不重启刷新。
 
 ## 验证
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`bb5b088c`）、`cargo test --locked --bin githux ui::repository` 272 passed（`46afefd8`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches 与冷启动摘要回归）、`cargo clippy --locked --all-targets -- -D warnings`（`c92bc1db`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`eb35a78c`）、`cargo test --locked --bin githux ui::repository` 273 passed（`2ef7b563`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`377708cb`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
