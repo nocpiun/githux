@@ -495,7 +495,7 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_page_three_status: Mutex<Option<u16>>,
     #[cfg(test)]
-    pub pull_page_three_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    pub pull_page_hold: Mutex<Option<(u32, tokio::sync::oneshot::Receiver<()>)>>,
     #[cfg(test)]
     pub pull_page_two_no_store: Mutex<bool>,
 }
@@ -535,7 +535,7 @@ impl FixtureTransport {
             #[cfg(test)]
             pull_page_three_status: Mutex::new(None),
             #[cfg(test)]
-            pull_page_three_hold: Mutex::new(None),
+            pull_page_hold: Mutex::new(None),
             #[cfg(test)]
             pull_page_two_no_store: Mutex::new(false),
         }
@@ -1957,17 +1957,26 @@ impl Transport for FixtureTransport {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                 }
             }
-            let response = self.answer(&request)?;
             #[cfg(test)]
-            if request.url.contains("/pulls?") && request.url.ends_with("&page=3") {
-                let hold = self.pull_page_three_hold.lock().unwrap().take();
-                if let Some(hold) = hold {
+            if request.url.contains("/pulls?")
+                && let Some(page) = request
+                    .url
+                    .rsplit_once("&page=")
+                    .and_then(|(_, page)| page.parse::<u32>().ok())
+            {
+                let hold = self
+                    .pull_page_hold
+                    .lock()
+                    .unwrap()
+                    .take_if(|(number, _)| *number == page);
+                if let Some((_, hold)) = hold {
                     tokio::select! {
                         _ = cancel.clone().cancelled() => return Err(TransportError::Cancelled),
                         _ = hold => {}
                     }
                 }
             }
+            let response = self.answer(&request)?;
             #[cfg(test)]
             if response.status == 401 {
                 let gate = self.issue_refusal_gate.lock().unwrap().take();

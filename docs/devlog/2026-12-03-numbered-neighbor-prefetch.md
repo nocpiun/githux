@@ -17,3 +17,5 @@ Files changed 的邻页适配、测试和文档已移交为独立任务，完整
 在同一 Pull requests 集合内打开已预取页时，仍位于预取窗口的请求可完成。明确访问过的页的离线索引写入纳入原有退出等待。新的 Search 范围更新邻页缓冲，首屏重读保留已访问页的行和滚动位置。其他页暂时失败后，重新进入列表可恢复已过期的当前页。仓库 Issues 会在缓存计数不符时尝试同代次的已验证备用游标。[分页审查](https://github.com/nocpiun/githux/pull/195#issuecomment-7413441967)
 
 Search 首屏重读继续沿用仍可达的已访问页 Next。仓库 Pull requests 复用预取行时，使用前台已确认的 Last 和页码范围。失败的首屏刷新在重入标签时继续保留相应 Retry。[后续审查](https://github.com/nocpiun/githux/pull/195#issuecomment-7415492813)
+
+Search 重读完整首屏时按新总数和每页条数筛掉越界的保留 Next。仓库 Pull requests 在用户选中仍属当前范围的预取页后采纳其分页链接，早于新前台范围的预取页可复用其行。[范围复核](https://github.com/nocpiun/githux/pull/195#issuecomment-7416277149)

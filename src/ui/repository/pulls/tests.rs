@@ -166,7 +166,7 @@ fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppConte
     for status in [200, 403, 503] {
         let (fixture, page, cx) = normal(cx);
         let (release, held) = tokio::sync::oneshot::channel();
-        *fixture.transport.pull_page_three_hold.lock().unwrap() = Some(held);
+        *fixture.transport.pull_page_hold.lock().unwrap() = Some((3, held));
         *fixture.transport.pull_page_three_status.lock().unwrap() = Some(status);
         *fixture.transport.pull_page_two_no_store.lock().unwrap() = status == 503;
         open_tab(&page, cx);
@@ -231,6 +231,55 @@ fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppConte
                 assert!(cx.debug_bounds("repository-pull-title-10").is_some());
             }
         }
+    }
+}
+
+#[gpui::test]
+fn a_current_warmed_pull_reply_expands_the_range_when_selected(cx: &mut TestAppContext) {
+    for promote in [false, true] {
+        let (fixture, page, cx) = normal(cx);
+        let (release, held) = tokio::sync::oneshot::channel();
+        *fixture.transport.pull_page_hold.lock().unwrap() = Some((2, held));
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(2);
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls
+                .warming
+                .as_ref()
+                .is_some_and(|warm| warm.request.page() == 2)
+        });
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(3);
+        page.update(cx, |page, cx| {
+            if promote {
+                page.go_to_pull_page(2, cx);
+                assert!(page.pulls.busy());
+            }
+            let model = page.pulls_model().unwrap();
+            assert_eq!(model.history.current(), 1);
+            assert_eq!(model.last().unwrap().page(), 2);
+        });
+        release.send(()).unwrap();
+        if !promote {
+            settle(&page, cx, |page| page.pulls.prefetch.get(2).is_some());
+            page.update(cx, |page, cx| {
+                assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 2);
+                assert_eq!(fixture.transport.count("&page=3"), 0);
+                page.go_to_pull_page(2, cx);
+                assert!(!page.pulls.busy());
+            });
+        }
+        settle(&page, cx, |page| {
+            page.pulls_model()
+                .is_some_and(|model| model.history.current() == 2)
+                && !page.pulls.busy()
+        });
+        page.read_with(cx, |page, _| {
+            let model = page.pulls_model().unwrap();
+            assert_eq!(model.last().unwrap().page(), 3);
+            assert_eq!(model.next().unwrap().page(), 3);
+        });
+        assert!(cx.debug_bounds("pager-page-3").is_some());
+        assert_eq!(fixture.transport.count("&page=2"), 1);
     }
 }
 

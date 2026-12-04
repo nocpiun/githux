@@ -156,18 +156,27 @@ impl Controller {
             self.continuations.retain(|&page, next| {
                 page > 1 && self.history.contains(page) && next.page() <= last.page()
             });
-        } else {
+        } else if let Some(first_next) = &first.next {
+            let max_page = first.total_count.div_ceil(u64::from(first_next.per_page));
             let mut reachable = std::collections::HashSet::new();
-            let mut cursor = first.next.as_ref();
+            let mut cursor = Some(first_next);
             while let Some(next) = cursor {
                 let page = next.page() as usize;
-                if !self.history.contains(page) || !reachable.insert(page) {
+                if !self.history.contains(page) {
                     break;
                 }
-                cursor = self.continuations.get(&page);
+                cursor = self.continuations.get(&page).filter(|candidate| {
+                    candidate.per_page == first_next.per_page
+                        && u64::from(candidate.page()) <= max_page
+                });
+                if cursor.is_none() || !reachable.insert(page) {
+                    break;
+                }
             }
             self.continuations
                 .retain(|page, _| reachable.contains(page));
+        } else {
+            self.continuations.clear();
         }
     }
 

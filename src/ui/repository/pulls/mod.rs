@@ -73,6 +73,12 @@ impl Drop for PullsRequest {
     }
 }
 
+struct PrefetchedPullPage {
+    cursor: PullPageCursor,
+    request_generation: u64,
+    reply: PullPageRead,
+}
+
 pub(super) struct Pulls {
     /// The tab's selected filter. A view intent: it survives an account change and is
     /// restored when the model is rebuilt under a new session.
@@ -81,7 +87,7 @@ pub(super) struct Pulls {
     selected: Option<usize>,
     request: Option<PullsRequest>,
     warming: Option<PullsRequest>,
-    prefetch: PagePrefetch<(PullPageCursor, PullPageRead)>,
+    prefetch: PagePrefetch<PrefetchedPullPage>,
     /// The cache authorization token captured before the last read. A revocation invalidates
     /// it, and no cached row may stay visible after that.
     authorization: Option<CacheAuthorization>,
@@ -213,7 +219,7 @@ impl RepositoryPage {
                 .pulls
                 .prefetch
                 .get(target)
-                .map(|(cursor, _)| cursor.clone())
+                .map(|page| page.cursor.clone())
                 .or_else(|| {
                     self.pulls
                         .warming
@@ -381,10 +387,10 @@ impl RepositoryPage {
         if request.page() == 1 {
             self.pulls.cancel_prefetch();
             self.pulls.prefetch = PagePrefetch::default();
-        } else if let Some((cursor, page)) = self.pulls.prefetch.take(request.page() as usize)
-            && Some(&cursor) == request.cursor()
+        } else if let Some(page) = self.pulls.prefetch.take(request.page() as usize)
+            && Some(&page.cursor) == request.cursor()
         {
-            self.apply_pull_page(&request, Ok(page), true, cx);
+            self.apply_pull_page(&request, Ok(page.reply), Some(page.request_generation), cx);
             return;
         } else if self.pulls.warming.as_ref().is_some_and(|warm| {
             warm.request.cursor() == request.cursor()
@@ -403,11 +409,11 @@ impl RepositoryPage {
                     return;
                 }
                 Ok(Ok(reply)) if reply.reusable => {
-                    self.apply_pull_page(&request, Ok(reply), true, cx);
+                    self.apply_pull_page(&request, Ok(reply), Some(warm.request.generation()), cx);
                     return;
                 }
                 Ok(Err(error)) if error.access_failure() => {
-                    self.apply_pull_page(&request, Err(error), true, cx);
+                    self.apply_pull_page(&request, Err(error), Some(warm.request.generation()), cx);
                     return;
                 }
                 _ => self.pulls.cancel_prefetch(),
@@ -487,7 +493,7 @@ impl RepositoryPage {
             model.page_cursor(page).or_else(|| {
                 prefetch
                     .get(page - 1)
-                    .and_then(|(_, previous)| previous.page.next.clone())
+                    .and_then(|previous| previous.reply.page.next.clone())
             })
         }) else {
             return;
@@ -550,9 +556,14 @@ impl RepositoryPage {
                             .prefetch
                             .observe(number, reply.page.next.is_some());
                     }
-                    self.pulls
-                        .prefetch
-                        .insert(number, (warm.request.cursor().unwrap().clone(), reply));
+                    self.pulls.prefetch.insert(
+                        number,
+                        PrefetchedPullPage {
+                            cursor: warm.request.cursor().unwrap().clone(),
+                            request_generation: warm.request.generation(),
+                            reply,
+                        },
+                    );
                 }
                 Ok(Err(error)) if error.access_failure() => self.deny_pull_access(error, cx),
                 _ => self.pulls.prefetch.stop(),
@@ -659,7 +670,10 @@ impl RepositoryPage {
             self.apply_pull_page(
                 pending.promoted.as_ref().unwrap_or(&pending.request),
                 result,
-                pending.promoted.is_some(),
+                pending
+                    .promoted
+                    .as_ref()
+                    .map(|_| pending.request.generation()),
                 cx,
             );
         }
@@ -672,7 +686,7 @@ impl RepositoryPage {
         &mut self,
         request: &PullListRequest,
         result: Result<PullPageRead, PullListError>,
-        prefetched: bool,
+        prefetched_generation: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         let Some(model) = self.pulls.model.as_mut() else {
@@ -687,7 +701,7 @@ impl RepositoryPage {
         let previous = model.history.current();
         let reusable = result.as_ref().is_ok_and(|reply| reply.reusable);
         let result = result.map(|reply| reply.page);
-        let applied = model.finish_read(request, result, prefetched, reusable);
+        let applied = model.finish_read(request, result, prefetched_generation, reusable);
         if applied == PullFinish::Rejected && !model.verify() {
             let filter = model.filter();
             self.pulls.clear();

@@ -200,6 +200,10 @@ impl PullListRequest {
         self.cursor.as_ref()
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The page number this request asks for. A reply for another page is rejected.
     pub fn page(&self) -> u32 {
         self.page
@@ -406,6 +410,8 @@ pub struct PullListModel {
     cache_restore_blocked: HashSet<PullFilter>,
     visit_queue: Arc<PullVisits>,
     generation: u64,
+    /// The request generation of the newest pagination accepted into the visible list.
+    pagination_generation: u64,
     flight: Option<PullListRequest>,
     scroll: Option<PullScrollAnchor>,
     limits: PullListLimits,
@@ -436,6 +442,7 @@ impl PullListModel {
             cache_restore_blocked: HashSet::new(),
             visit_queue: Default::default(),
             generation: 0,
+            pagination_generation: 0,
             flight: None,
             scroll: None,
             limits: PullListLimits::default(),
@@ -889,7 +896,7 @@ impl PullListModel {
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
     ) -> PullFinish {
-        self.finish_read(request, result, false, true)
+        self.finish_read(request, result, None, true)
     }
 
     #[cfg(test)]
@@ -898,16 +905,17 @@ impl PullListModel {
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
     ) -> PullFinish {
-        self.finish_read(request, result, true, true)
+        self.finish_read(request, result, Some(request.generation), true)
     }
 
     pub(crate) fn finish_read(
         &mut self,
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
-        prefetched: bool,
+        prefetched_generation: Option<u64>,
         reusable: bool,
     ) -> PullFinish {
+        let prefetched = prefetched_generation.is_some();
         let current = self
             .flight
             .as_ref()
@@ -985,13 +993,16 @@ impl PullListModel {
             }
             self.history.insert_transient(number, self.rows.len());
         }
-        if matches!(page.completeness, Completeness::Partial { .. })
-            || (request.mode == PullRequestMode::Append
-                && matches!(self.completeness, Some(Completeness::Partial { .. })))
+        let next = if prefetched_generation
+            .is_none_or(|generation| generation >= self.pagination_generation)
         {
-            self.last = None;
-        } else if !prefetched || self.last.is_none() {
-            if let Some(last) = page.last {
+            let previous_last = self.last.clone();
+            if matches!(page.completeness, Completeness::Partial { .. })
+                || (request.mode == PullRequestMode::Append
+                    && matches!(self.completeness, Some(Completeness::Partial { .. })))
+            {
+                self.last = None;
+            } else if let Some(last) = page.last {
                 self.last = Some(last);
             } else if page.next.is_none() {
                 self.last = self
@@ -1000,11 +1011,15 @@ impl PullListModel {
                     .filter(|_| has_rows)
                     .map(|last| last.for_page(page.page));
             }
-        }
-        // A warmed page can contribute rows after a foreground read has verified a new range.
-        let next = match self.last.as_ref().filter(|_| prefetched) {
-            Some(last) => (page.page < last.page()).then(|| last.for_page(page.page + 1)),
-            None => page.next,
+            if !prefetched || self.last != previous_last {
+                self.pagination_generation = request.generation;
+            }
+            page.next
+        } else if let Some(last) = &self.last {
+            // Rows from an older window can still be reused within the confirmed range.
+            (page.page < last.page()).then(|| last.for_page(page.page + 1))
+        } else {
+            self.continuations.get(&number).cloned()
         };
         self.continuations.remove(&number);
         if let Some(cursor) = &next {
