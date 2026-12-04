@@ -185,14 +185,15 @@ PR #189 已实现权威 Latest 默认展开、附件单位和本地附件折叠�
 | 模式 | 适用用途与特征 | 页面归属 |
 | --- | --- | --- |
 | **模式 A：触底续读（Continuous Append）** | 连续阅读、时间流或流式发现，用户无需记住“第几页” | **已合入 `main`**：Home Feed（`src/ui/home/mod.rs`）、Notifications（`src/ui/notifications/mod.rs`，#190）、Profile Repositories（`src/ui/profile/owned_repositories.rs`，#190）、Command Palette 远端六类搜索（`src/ui/palette.rs`、`src/ui/palette/search.rs`，#190）、Commit History（`src/ui/repository/history/`，#191，跨页同日无缝合并）。另有 Issue 详情与 PR Conversation 评论活动流（`src/ui/issue_detail/`、`src/ui/pr_conversation/`，#187）、Releases 列表（`src/ui/repository/releases/`，#189）。 |
-| **模式 B：页码分页（Numbered Pagination）** | 需要跨页定位、返回某页、总量庞大或受接口/性能边界约束 | **明确保留页码**：<br>1. **仓库与全局 Issues / PRs 列表**（`src/ui/work_list_pager.rs`，由 `src/ui/global_work_items/`、`src/ui/repository/issues/`、`src/ui/repository/pulls/` 消费）；<br>2. **PR Files changed**（`src/ui/pr_files/`，页作用域工具栏翻页）。 |
+| **模式 B：页码分页（Numbered Pagination）** | 需要跨页定位、返回某页、总量庞大或受接口/性能边界约束 | **明确保留页码**：<br>1. **仓库与全局 Issues / PRs 列表**（`src/ui/work_list_pager.rs`，由 `src/ui/global_work_items/`、`src/ui/repository/issues/`、`src/ui/repository/pulls/` 消费）；<br>2. **PR Files changed**（`src/ui/pr_files/`，页作用域工具栏翻页，共享页码控件待集成）。 |
 
 > **关键语义澄清**：**触底续读绝不是“重载已读内容”**！滚底触发的是向尾部追加下一页，已读条目、选中态、滚动位置与焦点保持不动；主动重载整页仍由顶栏固定工具栏 `tab-refresh`（`src/ui/shell_refresh.rs`）显式触发。
 
 ### 9.2 分页行为与设计要求
 
 - **触底续读护栏（[L015](../LESSONS.md#l015虚拟列表的未知高度不能当成内容耗尽)）**：① 虚拟列表按已测量末行边界或逻辑锚点触发，禁止把未知高度或小 `max_offset` 判为到底；② 首屏不足一屏或筛选未填满视口时有界自动补页；③ 浮层覆盖时暂停自动触发，关闭后复检视口（#190）；④ 追加中尾部显示紧凑 spinner；⑤ 追加失败保留已读内容，仅尾部提供**一次性局部 Retry**（故障恢复，不属于手动 `Load more` 翻页）；⑥ 离线缓存首屏不自动发起联网续读，须先经同代次缓存校验或在线首屏校验。
-- **页码分页护栏（`src/ui/work_list_pager.rs`）**：仅一页且无下一页/摘要时隐藏；翻页期间禁用并发翻页；失败停留当前页保旧数据；切回已访问页命中本地缓冲。页脚的覆盖提示只在读取停止后显示；在途时只用页头的紧凑加载图标，不把待验证的缓存前缀写成 `Partial results`（§11）。
+- **页码分页护栏（`src/ui/work_list_pager.rs`）**。仅一页且无下一页或摘要时隐藏分页控件。翻页失败时留在当前页并保留仍可用的内容，返回已读页时复用本地缓冲。普通翻页请求在途时防止重复提交。仓库 Issues 确认缓存期间保留已可用的页码，远页定位期间仍可改选可达页并取消旧定位。过期请求的成功或失败回复均不得覆盖新选择。
+- **分页加载反馈**。前台读取只显示一个紧凑加载图标。仓库 Issues 首次加载、确认缓存和远页定位时在页头显示图标，常规翻页等待所选页时可在分页栏显示。后台邻页预取保持安静，用户选中仍在读取的页后才显示前台加载反馈。范围提示只表达已确认的限制。仓库 Issues 验证缓存前缀期间隐藏覆盖提示。进度表达遵循 §11。详见[共享页码导航](global-work-items.md#共享页码导航)。
 
 - **分页控件（设计要求）**。根据内容区实测宽度显示页码，省略号打开可滚动的隐藏页菜单。菜单可列出尚未读取的中间页。可选择的范围取决于接口的可达性，即使已有总数也要考虑服务端搜索上限、有效游标和请求额度。可按页寻址或已有缓存的页可直接选择。游标接口从最近的已知位置进行可取消、有界的前台定位，并缓存中间结果。超出可达范围时保留已确认的续页入口，缺少总数时同样按有效链接推进。
 - **邻页预取（设计要求）**。首页向后预取 3 页，末页向前预取 3 页，中间页前后各 2 页，遵守有效范围、游标和请求额度。后台读取保持当前页的行、焦点和滚动位置稳定，只在等待用户选中的页时显示加载图标。成功、失败或取消时结束该图标。

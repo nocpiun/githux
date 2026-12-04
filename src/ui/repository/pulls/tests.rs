@@ -758,6 +758,64 @@ fn a_failed_pull_refresh_keeps_page_one_retry_on_reentry(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn repository_pull_coverage_returns_after_a_failed_refresh_of_partial_rows(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = normal(cx);
+    cx.simulate_resize(gpui::size(gpui::px(420.0), gpui::px(650.0)));
+    *fixture.transport.pull_page_one_bad_link.lock().unwrap() = true;
+    open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.is_partial()) && !page.pulls.busy()
+    });
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    assert!(cx.debug_bounds("repository-pulls-coverage").is_some());
+
+    *fixture.transport.pull_page_one_status.lock().unwrap() = Some(503);
+    let (release, failure) = page.update(cx, |page, cx| {
+        page.request_pulls(true, cx);
+        let request = page.pulls.request.as_mut().unwrap();
+        let failure = request
+            .results
+            .as_ref()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(failure.is_err());
+        let (release, hold) = std::sync::mpsc::channel();
+        request.results = Some(hold);
+        (release, failure)
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_some());
+    assert!(cx.debug_bounds("repository-pulls-coverage").is_none());
+
+    release.send(failure).unwrap();
+    settle(&page, cx, |page| {
+        page.pulls_failed().is_some() && !page.pulls.busy()
+    });
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    let coverage = cx.debug_bounds("repository-pulls-coverage").unwrap();
+    assert!(
+        cx.debug_bounds("repository-pulls")
+            .unwrap()
+            .contains(&coverage.center())
+    );
+
+    *fixture.transport.pull_page_one_status.lock().unwrap() = None;
+    *fixture.transport.pull_page_one_bad_link.lock().unwrap() = false;
+    let retry = cx.debug_bounds("repository-pulls-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.pulls_failed().is_none() && !page.pulls.busy()
+    });
+    assert!(cx.debug_bounds("repository-pull-title-12").is_some());
+    assert!(cx.debug_bounds("repository-pulls-coverage").is_none());
+}
+
+#[gpui::test]
 fn pull_prefetch_does_not_buffer_pages_served_with_no_store(cx: &mut TestAppContext) {
     enum Delivery {
         Drained,

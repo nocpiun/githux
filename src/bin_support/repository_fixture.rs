@@ -489,6 +489,10 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_page_one_status: Mutex<Option<u16>>,
     #[cfg(test)]
+    pub pull_page_one_bad_link: Mutex<bool>,
+    #[cfg(test)]
+    issue_page_holds: Mutex<BTreeMap<String, tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
     pub pull_page_two_status: Mutex<Option<u16>>,
     #[cfg(test)]
     pub pull_comments_refusal: Mutex<Option<u64>>,
@@ -535,6 +539,10 @@ impl FixtureTransport {
             #[cfg(test)]
             pull_page_one_status: Mutex::new(None),
             #[cfg(test)]
+            pull_page_one_bad_link: Mutex::new(false),
+            #[cfg(test)]
+            issue_page_holds: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
             pull_page_two_status: Mutex::new(None),
             #[cfg(test)]
             pull_comments_refusal: Mutex::new(None),
@@ -571,6 +579,29 @@ impl FixtureTransport {
 
     pub fn scene(&self) -> Scene {
         *self.scene.lock().unwrap()
+    }
+
+    /// Delays a numbered Issues fixture reply after the server has logged the request.
+    #[cfg(test)]
+    pub fn hold_numbered_issue_page(&self, page: usize) -> tokio::sync::oneshot::Sender<()> {
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let start = numbered_issue_cursor((page - 1) * 30);
+        self.issue_page_holds.lock().unwrap().insert(start, hold);
+        release
+    }
+
+    #[cfg(test)]
+    fn take_issue_page_hold(
+        &self,
+        response: &HttpResponse,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut holds = self.issue_page_holds.lock().unwrap();
+        if holds.is_empty() {
+            return None;
+        }
+        let body: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+        let start = body["data"]["repository"]["issues"]["pageInfo"]["startCursor"].as_str()?;
+        holds.remove(start)
     }
 
     /// Every request URL the fixture answered, in order.
@@ -1103,7 +1134,7 @@ impl FixtureTransport {
         #[cfg(test)]
         let numbered_total = self.numbered_issue_total.lock().unwrap().or(numbered_total);
         if let (Some(total), Some("OPEN")) = (numbered_total, state) {
-            let cursor = |position| format!("fixture:opaque:{}", position * 7 + 13);
+            let cursor = numbered_issue_cursor;
             let position = |value: &serde_json::Value| {
                 let value = value.as_str()?;
                 (0..total).find(|&index| value == cursor(index))
@@ -1452,10 +1483,18 @@ impl FixtureTransport {
         if let Some(next) = next {
             // The real continuation is rewritten to the repository id and keeps only
             // `state`/`per_page`/`page`; the client must rebuild the rest itself.
+            let repository_id = 42;
+            #[cfg(test)]
+            let repository_id = if page == Some("1") && *self.pull_page_one_bad_link.lock().unwrap()
+            {
+                43
+            } else {
+                repository_id
+            };
             response.headers.push((
                 "link".into(),
                 format!(
-                    "<https://api.github.com/repositories/42/pulls?state=open&per_page=30&page={next}>; rel=\"next\""
+                    "<https://api.github.com/repositories/{repository_id}/pulls?state=open&per_page=30&page={next}>; rel=\"next\""
                 ),
             ));
         }
@@ -2026,14 +2065,19 @@ impl Transport for FixtureTransport {
                 }
             }
             #[cfg(test)]
-            if matches!(
-                self.scene(),
-                Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure
-            ) && response.status == 503
             {
-                let hold = self.issue_retry_reply.lock().unwrap().take();
+                let hold = if matches!(
+                    self.scene(),
+                    Scene::IssuePageFailure | Scene::NumberedIssueJumpFailure
+                ) && response.status == 503
+                {
+                    self.issue_retry_reply.lock().unwrap().take()
+                } else {
+                    self.take_issue_page_hold(&response)
+                };
                 if let Some(hold) = hold {
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return Err(TransportError::Cancelled),
                         _ = hold => {}
                     }
@@ -2059,6 +2103,10 @@ impl Transport for FixtureTransport {
             Ok(response)
         })
     }
+}
+
+fn numbered_issue_cursor(position: usize) -> String {
+    format!("fixture:opaque:{}", position * 7 + 13)
 }
 
 /// One latest-release node in the metadata-only summary shape. The tag differs

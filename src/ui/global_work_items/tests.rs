@@ -380,8 +380,11 @@ fn endpoint_global_footer_spacing_is_preserved(cx: &mut TestAppContext) {
         let first = cx.debug_bounds("work-item-10000").unwrap();
         assert!((footer.bottom() - root.bottom()).abs() < px(0.01));
         assert!((viewport.bottom() - footer.top()).abs() < px(0.01));
-        assert!(footer.size.height < px(40.0));
-        assert!(first.top() >= viewport.top());
+        let current_page = cx.debug_bounds("pager-page-1").unwrap();
+        assert!((current_page.size.height - px(28.0)).abs() < px(0.01));
+        assert!((current_page.top() - footer.top() - px(6.0)).abs() < px(0.01));
+        assert!((footer.bottom() - current_page.bottom() - px(6.0)).abs() < px(0.01));
+        assert!((first.top() - viewport.top() - px(16.0)).abs() < px(0.01));
         view.update(cx, |v, cx| {
             v.list.scroll_to(gpui::ListOffset {
                 item_ix: 12,
@@ -393,9 +396,28 @@ fn endpoint_global_footer_spacing_is_preserved(cx: &mut TestAppContext) {
         assert!(cx.debug_bounds("work-item-10013").is_some());
         assert!(cx.debug_bounds("work-item-10000").is_none());
         cx.simulate_keystrokes("end");
+        view.update(cx, |v, cx| {
+            v.bars.snap(true);
+            cx.notify();
+        });
         cx.run_until_parked();
         let last = cx.debug_bounds("work-item-10029").unwrap();
+        let track = cx.debug_bounds("work-scrollbar").unwrap();
+        let thumb = cx.debug_bounds("work-scrollbar-thumb").unwrap();
         assert!((footer.top() - last.bottom() - px(8.0)).abs() < px(0.02));
+        assert!((track.top() - viewport.top() - px(17.5)).abs() < px(0.02));
+        assert!((footer.top() - track.bottom() - px(9.5)).abs() < px(0.02));
+        assert!(track.top() <= thumb.top());
+        let bottom_gap = (thumb.bottom() - track.bottom()).abs();
+        assert!(
+            bottom_gap <= px(0.02),
+            "End left the thumb bottom at {:?} and the track bottom at {:?} in the {dimensions:?} pane (difference: {bottom_gap:?})",
+            thumb.bottom(),
+            track.bottom(),
+        );
+        eprintln!(
+            "global pane={dimensions:?}, footer={footer:?}, viewport={viewport:?}, track={track:?}, thumb={thumb:?}, bottom difference={bottom_gap:?}"
+        );
     }
 }
 
@@ -578,14 +600,24 @@ fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut Tes
     cx.executor().allow_parking();
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
         let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
+        window.simulate_resize(size(px(360.0), px(620.0)));
+        wait_for_work_list_page(&view, window, 1);
+        assert!(window.debug_bounds("pager-page-3").is_none());
+        let gap = window.debug_bounds("pager-gap-after").unwrap();
+        window.simulate_click(gap.center(), Modifiers::none());
+        window.run_until_parked();
+        let menu = window.debug_bounds("pager-gap-menu").unwrap();
+        let third = window.debug_bounds("pager-menu-page-3").unwrap();
+        assert!(menu.contains(&third.center()));
+        window.simulate_click(third.center(), Modifiers::none());
+        wait_for_work_list_page(&view, window, 3);
+        assert!(window.debug_bounds("pager-gap-menu").is_none());
+
+        window.simulate_resize(size(px(900.0), px(620.0)));
         window.run_until_parked();
         assert!(window.debug_bounds("pager-page-4").is_some());
         assert!(window.debug_bounds("pager-gap").is_none());
-        for (selector, page) in [
-            ("pager-page-3", 3),
-            ("pager-page-1", 1),
-            ("pager-page-5", 5),
-        ] {
+        for (selector, page) in [("pager-page-1", 1), ("pager-page-5", 5)] {
             let control = window.debug_bounds(selector).unwrap();
             window.simulate_click(control.center(), Modifiers::none());
             wait_for_work_list_page(&view, window, page);
