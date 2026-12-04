@@ -1807,13 +1807,28 @@ fn feed_append_failure_shows_warning_and_retries(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("feed-append-failed").is_some());
-    // Click-to-retry re-emits exactly one LoadMoreFeed for the same cursor.
+    assert!(cx.debug_bounds("feed-append-retry").is_some());
+
+    view.update(cx, |view, cx| {
+        assert!(view.set_refreshing(Column::Feed, &binding(), 1, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("feed-append-failed").is_some());
+    assert!(cx.debug_bounds("feed-append-retry").is_none());
+    click("feed-append-failed", cx);
+    assert!(actions.borrow().is_empty());
+
+    view.update(cx, |view, cx| view.finish_refresh(Column::Feed, cx));
+    cx.run_until_parked();
+    // The settled Feed can retry the same page exactly once per activation.
     click("feed-append-retry", cx);
-    assert!(
+    assert_eq!(
         actions
             .borrow()
             .iter()
-            .any(|action| matches!(action, HomeAction::LoadMoreFeed(_)))
+            .filter(|action| matches!(action, HomeAction::LoadMoreFeed(_)))
+            .count(),
+        1
     );
 }
 
