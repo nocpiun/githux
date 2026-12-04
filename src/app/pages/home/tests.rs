@@ -465,6 +465,10 @@ impl Fixture {
     }
 
     async fn warm(&self) {
+        self.warm_with_feed_pages(&[("second", Some(3))]).await;
+    }
+
+    async fn warm_with_feed_pages(&self, older_pages: &[(&str, Option<u32>)]) {
         self.mock
             .enqueue(Ok(response(200, &home("cached home"))))
             .await;
@@ -504,24 +508,28 @@ impl Fixture {
             PageValue::Value { metadata, .. } => metadata_feed_collection(metadata),
             _ => None,
         };
-        self.mock.enqueue(Ok(events("second", Some(3)))).await;
-        self.mock
-            .enqueue(Ok(response(200, r#"[{"id":7,"login":"bob"}]"#)))
-            .await;
-        session
-            .feed_page(
-                PageReadMode::Online,
-                crate::domain::home::FeedSourceCursor { page: 2 },
-                collection,
-                &FeedLimits::default(),
-                &FollowingLimits::default(),
-                &PullRequestDetailLimits::default(),
-                30,
-                &mut Default::default(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
+        for (index, &(id, next)) in older_pages.iter().enumerate() {
+            self.mock.enqueue(Ok(events(id, next))).await;
+            self.mock
+                .enqueue(Ok(response(200, r#"[{"id":7,"login":"bob"}]"#)))
+                .await;
+            session
+                .feed_page(
+                    PageReadMode::Online,
+                    crate::domain::home::FeedSourceCursor {
+                        page: index as u32 + 2,
+                    },
+                    collection,
+                    &FeedLimits::default(),
+                    &FollowingLimits::default(),
+                    &PullRequestDetailLimits::default(),
+                    30,
+                    &mut Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
         self.mock.enqueue(Ok(response(200, r#"{"id":10,"name":"repo","owner":{"id":1,"login":"octo"},"visibility":"public","private":false,"default_branch":"main","fork":false,"archived":false,"stargazers_count":0,"forks_count":0,"open_issues_count":0,"size":1,"description":"saved description","html_url":"https://github.com/octo/repo"}"#))).await;
         session
             .repository_descriptions(
@@ -2118,49 +2126,139 @@ fn a_second_network_refresh_replaces_the_first_network_result(cx: &mut TestAppCo
     });
 }
 
-/// Regression (review finding): a deduplicated snapshot must never shrink an already continued
-/// Feed. `apply_feed_page` only grows the virtual list, so replacing a longer cached collection with
-/// its first page would leave rows pointing past the new content.
 #[gpui::test]
-fn refreshing_an_offline_feed_keeps_its_cached_continuation_pages(cx: &mut TestAppContext) {
+fn offline_feed_refresh_releases_the_cancelled_append(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut fixture = runtime.block_on(Fixture::new(true));
-    runtime.block_on(fixture.warm());
     runtime.block_on(async {
+        fixture
+            .warm_with_feed_pages(&[("second", Some(3)), ("third", None)])
+            .await;
         fixture.network_error().await;
         fixture.network_error().await;
     });
     let (page, cx) = open_page(&mut fixture, cx);
-    settle(&page, cx);
-    // A one-item first Feed page is a "short initial page", so Home may legitimately auto-prefetch
-    // the cached continuation page while the sibling column is still finishing (LESSONS L015).
-    // Accept either shape, then make the continued collection explicit before the refresh.
-    if feed_ids(&page, cx) == ["first"] {
-        cx.update_window_entity(&page, |page, window, cx| {
-            page.load_more_for_test(window, cx)
-        });
-        drive_until(&page, cx, |page, cx| {
-            feed_ids(page, cx) == ["first", "second"]
-        });
-    }
-    assert_eq!(feed_ids(&page, cx), ["first", "second"]);
-
-    // Refresh while still offline: the replay is the same first-page snapshot, which must not
-    // replace the continued collection with a shorter one.
-    runtime.block_on(async {
-        fixture.network_error().await;
+    cx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(180.0)));
+    // Step the reads independently so a drain never consumes the held page-three reply.
+    drive_until(&page, cx, |page, cx| {
+        feed_ids(page, cx) == ["first"] && page.read_with(cx, |page, _| page.work[1].is_none())
     });
     cx.update_window_entity(&page, |page, window, cx| {
-        page.refresh_for_test(Column::Feed, window, cx)
+        page.load_more_for_test(window, cx);
     });
     drive_until(&page, cx, |page, cx| {
-        page.read_with(cx, |page, _| page.work[1].is_none())
+        feed_ids(page, cx) == ["first", "second"]
     });
-    assert_eq!(
-        feed_ids(&page, cx),
-        ["first", "second"],
-        "a deduplicated first page must not drop cached continuation rows"
+    let (inbox, token, published, refresh_inbox) =
+        cx.update_window_entity(&page, |page, window, cx| {
+            page.load_more_for_test(window, cx);
+            page.view
+                .update(cx, |view, cx| view.select(Column::Feed, 1, window, cx));
+            (
+                page.append_inbox.clone(),
+                page.feed_append.as_ref().unwrap().token.clone(),
+                page.published[1].clone(),
+                page.inbox.clone(),
+            )
+        });
+    assert!(matches!(published, PublishMark::Historical { .. }));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("feed-append-loading").is_some());
+    let offset = page.read_with(cx, |page, cx| page.view.read(cx).offset(Column::Feed));
+    assert!(
+        offset.y < gpui::px(0.0),
+        "the reader is scrolled into the Feed"
     );
+    // Keep the successful cache read pending at the foreground boundary, as a response could
+    // already be queued when refresh cancels its owner. Deliver it after the next append starts.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let late_reply = loop {
+        if let Some(reply) = inbox.lock().unwrap().pop_front() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "page three did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(late_reply.result.is_ok());
+
+    fixture.gate.pause_events.store(true, SeqCst);
+    runtime.block_on(fixture.network_error());
+    cx.update_window_entity(&page, |page, window, cx| {
+        page.refresh_for_test(Column::Feed, window, cx);
+    });
+    drive_until(&page, cx, |_, _| fixture.gate.events_entered.load(SeqCst));
+    assert!(token.is_cancelled());
+    assert_eq!(feed_ids(&page, cx), ["first", "second"]);
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("feed-append-loading").is_none());
+    fixture.gate.release_events.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !refresh_inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|reply| reply.column == Column::Feed && !reply.preliminary)
+    {
+        assert!(Instant::now() < deadline, "Feed refresh did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Check the settled fallback before the next render can start a new append.
+    page.update(cx, |page, cx| {
+        page.drain_for_test(cx);
+        let view = page.view.read(cx);
+        assert_eq!(page.published[1], published);
+        assert_eq!(page.feed_next_page.map(|cursor| cursor.page), Some(3));
+        assert!(
+            view.feed_can_load_more(),
+            "cancelled append must release the footer"
+        );
+        assert_eq!(view.offset(Column::Feed), offset);
+        assert_eq!(view.selected(Column::Feed), Some(1));
+    });
+    assert_eq!(feed_ids(&page, cx), ["first", "second"]);
+
+    // A real render emits the continuation. An old reply must leave its work slot and loading
+    // state alone, and the current reply must add the retained cursor's page exactly once.
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(page.feed_append.is_some());
+        page.apply_append(late_reply, cx);
+        assert!(page.feed_append.is_some());
+        assert_eq!(
+            page.view.read(cx).feed_append_state(),
+            &FeedAppendState::Loading
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fixture.executor.in_flight() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "replacement append did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(inbox.lock().unwrap().len(), 1, "one new append completed");
+    page.update(cx, |page, cx| page.drain_for_test(cx));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(cx.debug_bounds("feed-append-loading").is_none());
+    assert_eq!(feed_ids(&page, cx), ["first", "second", "third"]);
+    page.read_with(cx, |page, cx| {
+        assert!(page.feed_append.is_none());
+        assert!(page.feed_next_page.is_none());
+        assert!(!page.view.read(cx).feed_can_load_more());
+    });
 }
 
 /// A network failure after the snapshot painted keeps the readable cached content with its honest

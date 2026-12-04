@@ -1038,6 +1038,19 @@ impl HomeView {
         true
     }
 
+    /// Settles the loading indicator when a replacement read invalidates the append.
+    pub(crate) fn feed_append_cancelled(
+        &mut self,
+        binding: &RequestBinding,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accepts(binding, generation) && self.feed_append == FeedAppendState::Loading {
+            self.feed_append = FeedAppendState::Idle;
+            cx.notify();
+        }
+    }
+
     /// Records a retryable append failure while keeping the visible list intact.
     pub fn feed_append_failed(
         &mut self,
@@ -2061,7 +2074,7 @@ fn feed_append_footer(
                 let binding = binding.clone();
                 move |window: &mut Window, cx: &mut App| {
                     let _ = entity.update(cx, |view, cx| {
-                        view.feed_append = FeedAppendState::Loading;
+                        // The host marks the retry loading when it claims the append slot.
                         view.emit(
                             HomeAction::LoadMoreFeed(RefreshRequest {
                                 column: Column::Feed,
