@@ -41,6 +41,15 @@ impl FilesSession {
         self.repository.verify()
     }
 
+    /// A confirmed credential rejection retires pages read before it, even when the
+    /// session's captured authorization is still the active one. New reads and the
+    /// classified 401 itself keep flowing through [`Self::verify`].
+    pub(crate) fn can_publish_pages(&self) -> bool {
+        self.repository
+            .service()
+            .can_publish_repository_list(self.repository.context())
+    }
+
     pub(crate) async fn context_source(
         &self,
         page: u32,

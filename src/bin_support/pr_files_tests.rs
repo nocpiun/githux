@@ -554,11 +554,24 @@ fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut Te
     paint(cx);
     assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
 
-    // A repeated failure from the same Retry control keeps the refresh intent.
+    // A repeated failure from the same Retry control keeps the refresh intent,
+    // and the click issues exactly one fresh page-one read.
+    let page_one = || {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+            .count()
+    };
+    let before_retry = page_one();
     click(cx, "pr-files-retry");
     wait_for_file_pages(&view, cx, |view| {
         view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
     });
+    assert_eq!(page_one(), before_retry + 1);
     assert!(view.read_with(cx, |view, _| view.refresh_failed));
     let requests = fixture.transport.paths.lock().unwrap().len();
     view.update(cx, |view, cx| {
@@ -660,6 +673,75 @@ fn files_changed_reopens_the_stored_page_after_a_failed_previous(cx: &mut TestAp
     wait_for_file_pages(&view, cx, |view| {
         view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
     });
+}
+
+#[gpui::test]
+fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    // Page one is visible; the warm read for page two is in flight or done.
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let settled = view.read_with(cx, |view, _| {
+            (
+                view.page.as_ref().map(|page| page.number),
+                view.request.as_ref().map(|request| request.number),
+                view.prefetch.get(2).is_some(),
+                view.failure.is_some(),
+            )
+        });
+        if settled.0 == Some(1) && (settled.1.is_none() || settled.1 == Some(2)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "state {settled:?}");
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    let reads = fixture.transport.paths.lock().unwrap().len();
+
+    // A same-account 401 confirmed elsewhere retires the captured authorization
+    // without switching accounts, so the session still reports a current context.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    assert!(view.read_with(cx, |view, _| view.is_current()));
+    assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
+
+    // Selecting the warmed page cannot display it or read it again.
+    view.update(cx, |view, cx| {
+        view.load(2, cx);
+        assert!(view.page.is_none());
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_none());
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_none());
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
+
+    // A fresh authorization recovers normally.
+    let fresh = fixture.session(FIRST);
+    assert!(fresh.can_publish_pages());
+    view.update(cx, |view, cx| {
+        view.rebind(fresh, cx);
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
 }
 
 #[gpui::test]

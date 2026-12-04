@@ -179,6 +179,43 @@ impl FilesView {
             && self.is_current()
     }
 
+    /// True when the captured authorization is still the active one. A confirmed
+    /// credential rejection changes this without changing [`Self::is_current`].
+    fn can_publish_pages(&self) -> bool {
+        self.session.can_publish_pages()
+    }
+
+    /// Drops buffered and visible pages after a confirmed credential rejection so a
+    /// page that was never opened cannot be shown from memory. Returns whether
+    /// anything was retired.
+    fn withdraw_rejected_pages(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.can_publish_pages() {
+            return false;
+        }
+        let retired = self.page.is_some()
+            || self.failure.is_some()
+            || self.request.is_some()
+            || self.prefetch.values().next().is_some();
+        if !retired {
+            return false;
+        }
+        self.cancel_read();
+        self.prefetch = PagePrefetch::default();
+        self.page = None;
+        self.reopen_page = 1;
+        self.refresh_failed = false;
+        if !self
+            .failure
+            .as_ref()
+            .is_some_and(|(_, error)| error.denies_read())
+        {
+            self.failure = None;
+        }
+        self.reset_selection(cx);
+        cx.notify();
+        true
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.active || self.is_loading() || !self.is_current() {
             return false;
@@ -203,6 +240,12 @@ impl FilesView {
             return false;
         }
         if self.settle_page_denial(cx) || self.settle_context_denial(cx) {
+            return false;
+        }
+        // A same-account credential rejection retires every page read before it,
+        // including warmed replies and the page already on screen. Only a fresh
+        // read may run, and it starts from the first page.
+        if self.withdraw_rejected_pages(cx) {
             return false;
         }
         // The pager always navigates. Only the failure banner's Retry replays the
@@ -425,6 +468,11 @@ impl FilesView {
     }
 
     fn show_page(&mut self, page: Page, remember_previous: bool, cx: &mut Context<Self>) {
+        // A retired page must never become visible, even when its reply was
+        // already buffered when the credential rejection was confirmed.
+        if self.withdraw_rejected_pages(cx) {
+            return;
+        }
         // A denied expansion may have completed before this page replaced its view.
         if self.settle_context_denial(cx) {
             return;
@@ -647,6 +695,10 @@ impl Render for FilesView {
                     .text_color(colors.fg_muted)
                     .child("Files are unavailable for the current account."),
             );
+        }
+        // A retired page must not paint between the rejection and the next read.
+        if !self.can_publish_pages() && self.page.is_some() {
+            return root;
         }
         let now = cx.background_executor().now();
         let now_ms = self.now_ms();

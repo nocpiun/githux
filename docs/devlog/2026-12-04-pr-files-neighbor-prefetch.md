@@ -17,6 +17,9 @@
 - 该轮回归证据：最终用例与全部过滤用例在修正后通过（单测 run `ec62a3e0-7a63-4766-83f6-304e91914566`，全部 29 项 run `06ae4bfc-0554-4775-9ecd-84fc887027b0`）；中间版本的重试用例在旧 `load(1)` 实现上超时（run `d3b5f77b-ba75-4e4f-85ed-66ccaa8de067`），最终用例未再重复长时间红编译。
 - 第四轮审查修正（Proval 7421268990）：把失败意图放在 UI 分派边界，而不是 `load` 的状态分支。分页 Previous/Next/页码按钮始终导航（清除失败意图），只有失败横幅的 Retry 调用 `retry_failed` 按存储的失败操作重放（Refresh 重发刷新，导航失败重发普通页读取）。为 Previous/Next 按钮加与 Retry 相同的 `debug_selector` 包装层，供渲染控件回归命中；失败横幅闭包中不再使用的页号改为 `_`。
 - 该轮回归：`files_changed_previous_after_a_failed_refresh_keeps_navigation_intent` 覆盖“no-store 第二页上 Refresh 失败 → 点击渲染的 Previous 再次 503 → 只离开/返回一次并重开第二页”；保留 `files_changed_reopens_the_stored_page_after_a_failed_previous`（渲染 Retry 重放导航失败）与 `files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page`（渲染 Retry 重放 Refresh 失败）。单次过滤运行 30 项通过（run `0de20c5c-805e-441b-988f-4eac10cdddfc`）。
+- 第五轮审查修正（Proval 7424158844）：`FilesSession` 复用 main #195 的列表发布门禁（`RepoService::can_publish_repository_list`），新增 `can_publish_pages`；`FilesView` 在 `load`/`show_page` 前以及绘制已显示页面前检查它，一旦同账户 401 已被记录，就丢弃内存页、预取回复与在途请求并回到第一页，只有新授权才能重新读取。`verify()`/`is_current()` 语义不变，分类后的 401 本身仍可交付，正常恢复路径保留。
+- 回归：`files_changed_never_shows_a_warmed_page_after_a_credential_rejection` 在合成传输上预热第二页、用同一个已捕获 context 记录拒绝，断言 `is_current` 仍为真而发布门禁为假、点击预热页不显示也不发起请求、重新绑定新授权后恢复显示第一页。按 Proval 7422885512 的建议，Refresh Retry 用例还断言该次点击恰好新增一次第一页请求。
+- 本轮验证：`files_changed_` 31 项通过（run `324837d5-d8c8-42e8-983b-cbd21c9542ef`）；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `4bc375a2-3ec8-49ff-91f6-000562978000`）；`cargo fmt` 已运行。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证
