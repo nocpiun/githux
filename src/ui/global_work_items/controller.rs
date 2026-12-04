@@ -63,6 +63,7 @@ pub struct Controller {
     pub next: Option<WorkItemCursor>,
     pub(crate) last: Option<WorkItemCursor>,
     continuations: std::collections::HashMap<usize, WorkItemCursor>,
+    eligible_continuations: std::collections::HashSet<usize>,
     transient_cursors: std::collections::HashMap<usize, WorkItemCursor>,
     failed_cursor: Option<WorkItemCursor>,
     pub partial: Vec<PartialReason>,
@@ -84,6 +85,7 @@ impl Controller {
             next: None,
             last: None,
             continuations: Default::default(),
+            eligible_continuations: Default::default(),
             transient_cursors: Default::default(),
             failed_cursor: None,
             partial: Vec::new(),
@@ -140,25 +142,32 @@ impl Controller {
         self.next = None;
         self.last = None;
         self.continuations.clear();
+        self.eligible_continuations.clear();
         self.transient_cursors.clear();
         self.failed_cursor = None;
     }
 
-    /// Retain verified continuations that a fresh first page can still reach.
-    fn retain_continuations_after_first_page(&mut self, first: &WorkItemPage) {
+    /// Recheck stored links against a fresh first page, keeping them for a later reread.
+    fn update_continuation_eligibility(&mut self, first: &WorkItemPage) {
+        self.eligible_continuations.clear();
+        self.history.set_page_limit(None);
         if first
             .partial
             .iter()
             .any(|reason| *reason != PartialReason::ResultLimit)
         {
-            self.continuations.clear();
-        } else if let Some(last) = &first.last {
-            self.continuations.retain(|&page, next| {
-                page > 1 && self.history.contains(page) && next.page() <= last.page()
-            });
+            return;
+        }
+        if let Some(last) = &first.last {
+            self.history.set_page_limit(Some(last.page() as usize));
+            self.eligible_continuations
+                .extend(self.continuations.iter().filter_map(|(&page, next)| {
+                    (page > 1 && self.history.contains(page) && next.page() <= last.page())
+                        .then_some(page)
+                }));
         } else if let Some(first_next) = &first.next {
             let max_page = first.total_count.div_ceil(u64::from(first_next.per_page));
-            let mut reachable = std::collections::HashSet::new();
+            self.history.set_page_limit(usize::try_from(max_page).ok());
             let mut cursor = Some(first_next);
             while let Some(next) = cursor {
                 let page = next.page() as usize;
@@ -169,14 +178,12 @@ impl Controller {
                     candidate.per_page == first_next.per_page
                         && u64::from(candidate.page()) <= max_page
                 });
-                if cursor.is_none() || !reachable.insert(page) {
+                if cursor.is_none() || !self.eligible_continuations.insert(page) {
                     break;
                 }
             }
-            self.continuations
-                .retain(|page, _| reachable.contains(page));
         } else {
-            self.continuations.clear();
+            self.history.set_page_limit(Some(1));
         }
     }
 
@@ -185,7 +192,14 @@ impl Controller {
             return false;
         }
         self.expire_transient();
-        self.next = self.continuations.get(&page).cloned();
+        self.next = self
+            .continuations
+            .get(&page)
+            .filter(|next| {
+                self.eligible_continuations.contains(&page)
+                    && self.history.allows(next.page() as usize)
+            })
+            .cloned();
         true
     }
 
@@ -201,8 +215,15 @@ impl Controller {
         self.begin_read(RequestMode::Append, Some(cursor))
     }
 
+    pub fn prefetch_end(&self) -> Option<usize> {
+        self.last
+            .as_ref()
+            .map(|cursor| cursor.page() as usize)
+            .or(self.history.page_limit())
+    }
+
     pub fn page_cursor(&self, page: usize) -> Option<WorkItemCursor> {
-        if self.history.contains(page) {
+        if self.history.contains(page) || !self.history.allows(page) {
             return None;
         }
         if let Some(cursor) = self.transient_cursors.get(&page) {
@@ -342,7 +363,7 @@ impl Controller {
                     // Replace addresses and bounds while keeping the visited rows.
                     self.last = None;
                     self.partial.clear();
-                    self.retain_continuations_after_first_page(&page);
+                    self.update_continuation_eligibility(&page);
                     self.transient_cursors.clear();
                     self.history.retain_expired(|page| page == 1);
                 }
@@ -365,9 +386,16 @@ impl Controller {
                         self.partial.push(reason);
                     }
                 }
-                self.continuations.remove(&number);
+                if let Some(cursor) = page.last.as_ref().or(page.next.as_ref())
+                    && !self.history.allows(cursor.page() as usize)
+                {
+                    self.history.set_page_limit(None);
+                }
                 if let Some(next) = &page.next {
                     self.continuations.insert(number, next.clone());
+                    self.eligible_continuations.insert(number);
+                } else {
+                    self.eligible_continuations.remove(&number);
                 }
                 if self
                     .partial

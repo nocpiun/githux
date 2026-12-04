@@ -719,15 +719,18 @@ fn a_fresh_search_range_retires_conflicting_ready_neighbors(cx: &mut TestAppCont
 fn rereading_the_active_only_first_search_page_keeps_visited_rows_and_offsets(
     cx: &mut TestAppContext,
 ) {
-    check_next_only_search_reread(cx, 123);
+    check_next_only_search_reread(cx, &[(123, Some(4))]);
 }
 
 #[gpui::test]
-fn rereading_a_smaller_next_only_search_drops_out_of_range_next(cx: &mut TestAppContext) {
-    check_next_only_search_reread(cx, 90);
+fn next_only_search_reuses_its_continuation_after_shrinking_and_regrowing(cx: &mut TestAppContext) {
+    check_next_only_search_reread(
+        cx,
+        &[(90, None), (123, Some(4)), (90, None), (123, Some(4))],
+    );
 }
 
-fn check_next_only_search_reread(cx: &mut TestAppContext, fresh_total: u32) {
+fn check_next_only_search_reread(cx: &mut TestAppContext, cases: &[(u32, Option<u32>)]) {
     cx.executor().allow_parking();
     cx.update(ely_core::init_for_tests);
     let fixture = FixtureRuntime::new(Scene::Mixed);
@@ -767,48 +770,52 @@ fn check_next_only_search_reread(cx: &mut TestAppContext, fresh_total: u32) {
     wait_for_neighbors(&view, window, 3);
     let third_page = view.read_with(window, |view, _| row_ids(view));
     assert_eq!(view.read_with(window, |view, _| view.offsets[&2]), saved);
-    fixture.transport.set_total_count(fresh_total);
-    view.update(window, |view, cx| view.go_to_page(1, cx));
-    wait_for_neighbors(&view, window, 1);
-    view.read_with(window, |view, _| {
-        assert_eq!(view.controller.total_count, Some(u64::from(fresh_total)));
-        assert_eq!(view.controller.next.as_ref().unwrap().per_page, 30);
-    });
-    let before = search_pages(&fixture);
-    view.update(window, |view, cx| view.go_to_page(2, cx));
-    window.run_until_parked();
-    view.read_with(window, |view, _| {
-        assert_eq!(view.list.logical_scroll_top(), saved);
-        assert_eq!(row_ids(view), second_page);
-    });
-    view.update(window, |view, cx| {
-        view.go_to_page(3, cx);
-        assert_eq!(view.controller.history.current(), 3);
-        assert_eq!(row_ids(view), third_page);
-        assert!(!view.is_refreshing());
-    });
-    let after = search_pages(&fixture);
-    for number in [2, 3] {
-        let count = |pages: &[usize]| pages.iter().filter(|&&page| page == number).count();
-        assert_eq!(count(&before), count(&after));
-    }
-    let next = view.read_with(window, |view, _| {
-        assert!(view.controller.last.is_none());
-        view.controller.next.as_ref().map(WorkItemCursor::page)
-    });
-    if fresh_total == 123 {
-        assert_eq!(next, Some(4));
-        view.update(window, |view, cx| view.go_to_page(4, cx));
-        wait_for_work_list_page(&view, window, 4);
-    } else {
-        assert_eq!(next, None);
-        assert!(window.debug_bounds("pager-page-4").is_none());
+    for &(total, expected_next) in cases {
+        fixture.transport.set_total_count(total);
+        view.update(window, |view, cx| view.go_to_page(1, cx));
+        wait_for_neighbors(&view, window, 1);
+        view.read_with(window, |view, _| {
+            assert_eq!(view.controller.total_count, Some(u64::from(total)));
+            assert_eq!(view.controller.next.as_ref().unwrap().per_page, 30);
+        });
+        let before = search_pages(&fixture);
+        view.update(window, |view, cx| view.go_to_page(2, cx));
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert_eq!(view.list.logical_scroll_top(), saved);
+            assert_eq!(row_ids(view), second_page);
+        });
         view.update(window, |view, cx| {
-            view.go_to_page(4, cx);
+            view.go_to_page(3, cx);
             assert_eq!(view.controller.history.current(), 3);
+            assert_eq!(row_ids(view), third_page);
             assert!(!view.is_refreshing());
         });
-        assert_eq!(search_pages(&fixture), after);
+        let after = search_pages(&fixture);
+        for number in [2, 3] {
+            let count = |pages: &[usize]| pages.iter().filter(|&&page| page == number).count();
+            assert_eq!(count(&before), count(&after));
+        }
+        view.read_with(window, |view, _| {
+            assert!(view.controller.last.is_none());
+            assert_eq!(
+                view.controller.next.as_ref().map(WorkItemCursor::page),
+                expected_next
+            );
+        });
+        if expected_next.is_some() {
+            view.update(window, |view, cx| view.go_to_page(4, cx));
+            wait_for_work_list_page(&view, window, 4);
+        } else {
+            window.run_until_parked();
+            assert!(window.debug_bounds("pager-page-4").is_none());
+            view.update(window, |view, cx| {
+                view.go_to_page(4, cx);
+                assert_eq!(view.controller.history.current(), 3);
+                assert!(!view.is_refreshing());
+            });
+            assert_eq!(search_pages(&fixture), after);
+        }
     }
 }
 

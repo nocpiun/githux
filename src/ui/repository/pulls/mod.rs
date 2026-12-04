@@ -47,6 +47,7 @@ type RestoreReply = Option<(Vec<PullListPage>, Option<CollectionGeneration>)>;
 /// read ends and may settle after it failed.
 struct PullsRequest {
     request: PullListRequest,
+    read_order: u64,
     results: Option<Receiver<PullReadReply>>,
     delivered: Option<PullReadReply>,
     promoted: Option<PullListRequest>,
@@ -75,7 +76,7 @@ impl Drop for PullsRequest {
 
 struct PrefetchedPullPage {
     cursor: PullPageCursor,
-    request_generation: u64,
+    read_order: u64,
     reply: PullPageRead,
 }
 
@@ -88,6 +89,7 @@ pub(super) struct Pulls {
     request: Option<PullsRequest>,
     warming: Option<PullsRequest>,
     prefetch: PagePrefetch<PrefetchedPullPage>,
+    read_order: u64,
     /// The cache authorization token captured before the last read. A revocation invalidates
     /// it, and no cached row may stay visible after that.
     authorization: Option<CacheAuthorization>,
@@ -113,6 +115,7 @@ impl Pulls {
             request: None,
             warming: None,
             prefetch: PagePrefetch::default(),
+            read_order: 0,
             authorization: None,
             offsets: Default::default(),
             pending_offset: None,
@@ -201,6 +204,9 @@ impl RepositoryPage {
         let Some(model) = self.pulls.model.as_mut() else {
             return;
         };
+        if !model.history.allows(target) {
+            return;
+        }
         let current = model.history.current();
         if model.select_known(target) {
             let offset = self.pulls.list_scroll.0.borrow().base_handle.offset().y;
@@ -390,7 +396,7 @@ impl RepositoryPage {
         } else if let Some(page) = self.pulls.prefetch.take(request.page() as usize)
             && Some(&page.cursor) == request.cursor()
         {
-            self.apply_pull_page(&request, Ok(page.reply), Some(page.request_generation), cx);
+            self.apply_pull_page(&request, Ok(page.reply), page.read_order, true, cx);
             return;
         } else if self.pulls.warming.as_ref().is_some_and(|warm| {
             warm.request.cursor() == request.cursor()
@@ -409,11 +415,11 @@ impl RepositoryPage {
                     return;
                 }
                 Ok(Ok(reply)) if reply.reusable => {
-                    self.apply_pull_page(&request, Ok(reply), Some(warm.request.generation()), cx);
+                    self.apply_pull_page(&request, Ok(reply), warm.read_order, true, cx);
                     return;
                 }
                 Ok(Err(error)) if error.access_failure() => {
-                    self.apply_pull_page(&request, Err(error), Some(warm.request.generation()), cx);
+                    self.apply_pull_page(&request, Err(error), warm.read_order, true, cx);
                     return;
                 }
                 _ => self.pulls.cancel_prefetch(),
@@ -421,7 +427,7 @@ impl RepositoryPage {
         } else {
             self.pulls.cancel_prefetch();
         }
-        let results = self.start_pull_read(&request);
+        let (read_order, results) = self.start_pull_read(&request);
         let restore = restore.then(|| {
             let (send, receive) = mpsc::channel();
             let task = request.clone();
@@ -436,6 +442,7 @@ impl RepositoryPage {
         });
         self.pulls.request = Some(PullsRequest {
             request,
+            read_order,
             results: Some(results),
             delivered: None,
             promoted: None,
@@ -444,21 +451,27 @@ impl RepositoryPage {
         cx.notify();
     }
 
-    fn start_pull_read(&self, request: &PullListRequest) -> Receiver<PullReadReply> {
+    fn start_pull_read(&mut self, request: &PullListRequest) -> (u64, Receiver<PullReadReply>) {
+        self.pulls.read_order = self
+            .pulls
+            .read_order
+            .checked_add(1)
+            .expect("pull read order overflow");
         let task = request.clone();
         let (send, results) = mpsc::channel();
         let _ = self.services.executor.handle().spawn(async move {
             let _ = send.send(task.read().await);
         });
-        results
+        (self.pulls.read_order, results)
     }
 
     pub(super) fn plan_pull_prefetch(&mut self) {
         let Some(model) = self.pulls.model.as_ref() else {
             return;
         };
-        let last = model.last().map(|last| last.page() as usize);
-        self.pulls.prefetch.plan(model.history.current(), last);
+        self.pulls
+            .prefetch
+            .plan(model.history.current(), model.verified_end());
         if self
             .pulls
             .warming
@@ -499,8 +512,10 @@ impl RepositoryPage {
             return;
         };
         let request = model.prefetch(cursor);
+        let (read_order, results) = self.start_pull_read(&request);
         self.pulls.warming = Some(PullsRequest {
-            results: Some(self.start_pull_read(&request)),
+            results: Some(results),
+            read_order,
             delivered: None,
             request,
             promoted: None,
@@ -545,22 +560,11 @@ impl RepositoryPage {
                             .as_ref()
                             .is_some_and(|model| reply.page.query == model.query()) =>
                 {
-                    let number = reply.page.page as usize;
-                    if self
-                        .pulls
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| model.last().is_none())
-                    {
-                        self.pulls
-                            .prefetch
-                            .observe(number, reply.page.next.is_some());
-                    }
                     self.pulls.prefetch.insert(
-                        number,
+                        reply.page.page as usize,
                         PrefetchedPullPage {
                             cursor: warm.request.cursor().unwrap().clone(),
-                            request_generation: warm.request.generation(),
+                            read_order: warm.read_order,
                             reply,
                         },
                     );
@@ -670,10 +674,8 @@ impl RepositoryPage {
             self.apply_pull_page(
                 pending.promoted.as_ref().unwrap_or(&pending.request),
                 result,
-                pending
-                    .promoted
-                    .as_ref()
-                    .map(|_| pending.request.generation()),
+                pending.read_order,
+                pending.promoted.is_some(),
                 cx,
             );
         }
@@ -686,22 +688,20 @@ impl RepositoryPage {
         &mut self,
         request: &PullListRequest,
         result: Result<PullPageRead, PullListError>,
-        prefetched_generation: Option<u64>,
+        read_order: u64,
+        prefetched: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(model) = self.pulls.model.as_mut() else {
             return;
         };
         let success = result.is_ok();
-        let complete = result
-            .as_ref()
-            .is_ok_and(|reply| reply.page.completeness == Completeness::Complete);
         let persisted = result.as_ref().is_ok_and(|reply| reply.persisted);
         let was_denied = result.as_ref().is_err_and(|error| error.access_failure());
         let previous = model.history.current();
         let reusable = result.as_ref().is_ok_and(|reply| reply.reusable);
         let result = result.map(|reply| reply.page);
-        let applied = model.finish_read(request, result, prefetched_generation, reusable);
+        let applied = model.finish_read(request, result, read_order, prefetched, reusable);
         if applied == PullFinish::Rejected && !model.verify() {
             let filter = model.filter();
             self.pulls.clear();
@@ -726,15 +726,7 @@ impl RepositoryPage {
             if persisted && let Some(visit) = request.accept_visit() {
                 self.services.executor.submit_cache_write(visit);
             }
-            if complete {
-                if let Some(last) = model.last() {
-                    self.pulls.prefetch.observe(last.page() as usize, false);
-                } else {
-                    self.pulls
-                        .prefetch
-                        .observe(request.page() as usize, model.next().is_some());
-                }
-            }
+            self.pulls.prefetch.set_end(model.verified_end());
             if request.page() == 1 {
                 self.pulls.offsets.clear();
             } else {

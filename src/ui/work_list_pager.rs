@@ -21,6 +21,7 @@ pub(crate) struct PageHistory {
     current: usize,
     transient: Option<usize>,
     expired: BTreeSet<usize>,
+    page_limit: Option<usize>,
 }
 
 impl PageHistory {
@@ -78,8 +79,20 @@ impl PageHistory {
         self.ranges.get(&self.current).cloned().unwrap_or(0..0)
     }
 
+    pub(crate) fn page_limit(&self) -> Option<usize> {
+        self.page_limit
+    }
+
+    pub(crate) fn set_page_limit(&mut self, limit: Option<usize>) {
+        self.page_limit = limit;
+    }
+
+    pub(crate) fn allows(&self, page: usize) -> bool {
+        self.page_limit.is_none_or(|limit| page <= limit)
+    }
+
     pub(crate) fn select(&mut self, page: usize) -> bool {
-        if !self.contains(page) || page == self.current {
+        if !self.allows(page) || !self.contains(page) || page == self.current {
             return false;
         }
         self.current = page;
@@ -109,7 +122,12 @@ pub(crate) fn pager(
         summary,
     } = options;
     let current = history.current();
-    let known = history.len();
+    let eligible = || {
+        history
+            .ranges
+            .range(..=history.page_limit.unwrap_or(usize::MAX))
+    };
+    let known = eligible().take(2).count();
     if known == 0 || (known == 1 && !next && !partial && summary.is_none() && last.is_none()) {
         return None;
     }
@@ -119,8 +137,9 @@ pub(crate) fn pager(
         history
             .ranges
             .range(..current)
-            .next_back()
-            .map(|(page, _)| *page)
+            .rev()
+            .find(|&(&page, _)| history.allows(page))
+            .map(|(&page, _)| page)
     };
     let following_page = if next || last.is_some_and(|last| current < last) {
         Some(current + 1)
@@ -129,8 +148,9 @@ pub(crate) fn pager(
             .ranges
             .range(current.saturating_add(1)..)
             .next()
-            .map(|(page, _)| *page)
-    };
+            .map(|(&page, _)| page)
+    }
+    .filter(|&page| history.allows(page));
     let mut pages = BTreeSet::from([current]);
     if let Some(last) = last {
         if last <= 5 {
@@ -143,10 +163,10 @@ pub(crate) fn pager(
             }
         }
     } else {
-        pages.extend(history.ranges.keys().take(1).copied());
+        pages.extend(eligible().next().map(|(&page, _)| page));
         pages.extend(previous_page);
         pages.extend(following_page);
-        pages.extend(history.ranges.keys().next_back().copied());
+        pages.extend(eligible().next_back().map(|(&page, _)| page));
     }
     let navigate = Rc::new(navigate);
     let previous = navigate.clone();
@@ -173,7 +193,7 @@ pub(crate) fn pager(
                     }),
             ),
         );
-    let all_known_are_visible = history.ranges.keys().all(|page| pages.contains(page));
+    let all_known_are_visible = eligible().all(|(page, _)| pages.contains(page));
     let mut preceding = 0;
     for page in pages {
         if preceding > 0 && page - preceding > 1 {
@@ -220,10 +240,8 @@ pub(crate) fn pager(
             div().w(gpui::px(100.0)).child(
                 Select::new(
                     "pager-known",
-                    history
-                        .ranges
-                        .keys()
-                        .map(|page| Choice::new(page.to_string(), format!("Page {page}"))),
+                    eligible()
+                        .map(|(page, _)| Choice::new(page.to_string(), format!("Page {page}"))),
                 )
                 .selected(current.to_string())
                 .size(ControlSize::Sm)

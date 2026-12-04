@@ -104,11 +104,17 @@ impl<T> PagePrefetch<T> {
     /// Remember a confirmed end without changing the visible pager's metadata.
     pub(crate) fn observe(&mut self, page: usize, has_next: bool) {
         if !has_next {
-            self.observed_end = Some(page);
+            self.set_end(Some(page));
+        } else if self.observed_end.is_some_and(|end| page >= end) {
+            self.set_end(None);
+        }
+    }
+
+    pub(crate) fn set_end(&mut self, end: Option<usize>) {
+        self.observed_end = end;
+        if let Some(page) = end {
             self.wanted.retain(|target| *target <= page);
             self.ready.retain(|target, _| *target <= page);
-        } else if self.observed_end.is_some_and(|end| page >= end) {
-            self.observed_end = None;
         }
     }
 

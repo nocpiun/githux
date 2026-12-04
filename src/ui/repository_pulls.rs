@@ -200,10 +200,6 @@ impl PullListRequest {
         self.cursor.as_ref()
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
     /// The page number this request asks for. A reply for another page is rejected.
     pub fn page(&self) -> u32 {
         self.page
@@ -376,6 +372,20 @@ impl Drop for PullListModel {
     }
 }
 
+/// Latest global range evidence. A newer reply can leave the end unknown.
+#[derive(Default)]
+struct PullRange {
+    order: u64,
+    end: Option<u32>,
+    last: Option<PullPageCursor>,
+}
+
+struct PullContinuation {
+    order: u64,
+    /// An observed end has an entry with no cursor. An unknown Next has no entry.
+    next: Option<PullPageCursor>,
+}
+
 /// The filter, loaded rows, cursors, errors and retained view state of one repository
 /// Pull requests tab.
 pub struct PullListModel {
@@ -387,8 +397,8 @@ pub struct PullListModel {
     rows: Vec<PullSummary>,
     pub(crate) history: PageHistory,
     next: Option<PullPageCursor>,
-    last: Option<PullPageCursor>,
-    continuations: HashMap<usize, PullPageCursor>,
+    range: PullRange,
+    continuations: HashMap<usize, PullContinuation>,
     failed_cursor: Option<PullPageCursor>,
     completeness: Option<Completeness>,
     error: Option<PullListError>,
@@ -410,8 +420,6 @@ pub struct PullListModel {
     cache_restore_blocked: HashSet<PullFilter>,
     visit_queue: Arc<PullVisits>,
     generation: u64,
-    /// The request generation of the newest pagination accepted into the visible list.
-    pagination_generation: u64,
     flight: Option<PullListRequest>,
     scroll: Option<PullScrollAnchor>,
     limits: PullListLimits,
@@ -426,7 +434,7 @@ impl PullListModel {
             rows: Vec::new(),
             history: PageHistory::default(),
             next: None,
-            last: None,
+            range: PullRange::default(),
             continuations: HashMap::new(),
             failed_cursor: None,
             completeness: None,
@@ -442,7 +450,6 @@ impl PullListModel {
             cache_restore_blocked: HashSet::new(),
             visit_queue: Default::default(),
             generation: 0,
-            pagination_generation: 0,
             flight: None,
             scroll: None,
             limits: PullListLimits::default(),
@@ -490,7 +497,26 @@ impl PullListModel {
     }
 
     pub(crate) fn last(&self) -> Option<&PullPageCursor> {
-        self.last.as_ref()
+        self.range.last.as_ref()
+    }
+
+    pub(crate) fn verified_end(&self) -> Option<usize> {
+        self.range.end.map(|page| page as usize)
+    }
+
+    fn next_for_page(&self, page: usize) -> Option<PullPageCursor> {
+        let continuation = self.continuations.get(&page);
+        if let Some(end) = self.verified_end() {
+            if page >= end {
+                return None;
+            }
+            if continuation.is_none_or(|link| link.order < self.range.order)
+                && let Some(last) = self.last()
+            {
+                return Some(last.for_page(page as u32 + 1));
+            }
+        }
+        continuation.and_then(|link| link.next.clone())
     }
 
     pub(crate) fn select_known(&mut self, target: usize) -> bool {
@@ -498,7 +524,7 @@ impl PullListModel {
             return false;
         }
         self.expire_transient();
-        self.next = self.continuations.get(&target).cloned();
+        self.next = self.next_for_page(target);
         true
     }
 
@@ -509,7 +535,7 @@ impl PullListModel {
     fn clear_pages(&mut self) {
         self.history = PageHistory::default();
         self.next = None;
-        self.last = None;
+        self.range = PullRange::default();
         self.continuations.clear();
         self.transient_cursors.clear();
         self.failed_cursor = None;
@@ -642,7 +668,7 @@ impl PullListModel {
     }
 
     pub(crate) fn page_cursor(&self, target: usize) -> Option<PullPageCursor> {
-        if self.history.contains(target) {
+        if self.history.contains(target) || !self.history.allows(target) {
             return None;
         }
         if let Some(cursor) = self.transient_cursors.get(&target) {
@@ -654,8 +680,7 @@ impl PullListModel {
             .filter(|cursor| cursor.page() == number)
             .cloned()
             .or_else(|| {
-                self.last
-                    .as_ref()
+                self.last()
                     .filter(|last| (2..=last.page()).contains(&number))
                     .map(|last| last.for_page(number))
             })
@@ -817,18 +842,25 @@ impl PullListModel {
             }
             history.insert(page.page as usize, rows.len());
             if !partial && let Some(next) = page.next {
-                continuations.insert(page.page as usize, next);
+                continuations.insert(
+                    page.page as usize,
+                    PullContinuation {
+                        order: 0,
+                        next: Some(next),
+                    },
+                );
             }
         }
         self.cached_more = continuations
             .values()
+            .filter_map(|link| link.next.as_ref())
             .any(|cursor| !history.contains(cursor.page() as usize));
         self.rows = rows;
         self.continuations = continuations;
         history.select(1);
         self.history = history;
-        self.next = self.continuations.get(&1).cloned();
-        self.last = None;
+        self.range = PullRange::default();
+        self.next = self.next_for_page(1);
         self.completeness = Some(if partial {
             Completeness::Partial { reasons }
         } else {
@@ -885,6 +917,58 @@ impl PullListModel {
         self.failed_mode = Some(PullRequestMode::Replace);
     }
 
+    fn record_pagination(&mut self, page: &PullListPage, order: u64) {
+        let complete = page.completeness == Completeness::Complete;
+        let complete_range =
+            complete && !matches!(self.completeness, Some(Completeness::Partial { .. }));
+        let end = if complete_range {
+            page.last.as_ref().map(PullPageCursor::page).or_else(|| {
+                (page.next.is_none() && (page.page == 1 || !page.pulls.is_empty()))
+                    .then_some(page.page)
+            })
+        } else {
+            None
+        };
+        let extends_past_end = self
+            .range
+            .end
+            .zip(page.next.as_ref())
+            .is_some_and(|(end, next)| next.page() > end);
+        let revises_range =
+            end.is_some() || !complete_range || page.next.is_none() || extends_past_end;
+        // A newer page-specific link can disprove an older global end, even when it
+        // provides no Last of its own.
+        let contradicted = end.is_some_and(|end| {
+            self.continuations.values().any(|link| {
+                link.order > order && link.next.as_ref().is_some_and(|next| next.page() > end)
+            })
+        });
+        if order >= self.range.order && revises_range && !contradicted {
+            let last = end.and_then(|end| {
+                page.last
+                    .clone()
+                    .or_else(|| self.last().map(|last| last.for_page(end)))
+            });
+            self.range = PullRange { order, end, last };
+            self.history.set_page_limit(self.verified_end());
+        }
+        let number = page.page as usize;
+        if (complete || page.next.is_some())
+            && self
+                .continuations
+                .get(&number)
+                .is_none_or(|link| order >= link.order)
+        {
+            self.continuations.insert(
+                number,
+                PullContinuation {
+                    order,
+                    next: page.next.clone(),
+                },
+            );
+        }
+    }
+
     /// Publish one finished request.
     ///
     /// Success and failure are both checked against the issuing generation and the live
@@ -896,7 +980,7 @@ impl PullListModel {
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
     ) -> PullFinish {
-        self.finish_read(request, result, None, true)
+        self.finish_read(request, result, request.generation, false, true)
     }
 
     #[cfg(test)]
@@ -905,17 +989,17 @@ impl PullListModel {
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
     ) -> PullFinish {
-        self.finish_read(request, result, Some(request.generation), true)
+        self.finish_read(request, result, request.generation, true, true)
     }
 
     pub(crate) fn finish_read(
         &mut self,
         request: &PullListRequest,
         result: Result<PullListPage, PullListError>,
-        prefetched_generation: Option<u64>,
+        read_order: u64,
+        prefetched: bool,
         reusable: bool,
     ) -> PullFinish {
-        let prefetched = prefetched_generation.is_some();
         let current = self
             .flight
             .as_ref()
@@ -946,14 +1030,15 @@ impl PullListModel {
         if page.query != self.query() || page.page != request.page {
             return PullFinish::Rejected;
         }
-        let has_rows = !page.pulls.is_empty();
         self.expire_transient();
+        if request.mode == PullRequestMode::Replace {
+            self.cache_restore_blocked.remove(&self.filter);
+            self.clear_pages();
+            self.completeness = None;
+        }
+        self.record_pagination(&page, read_order);
         match request.mode {
-            PullRequestMode::Replace => {
-                self.cache_restore_blocked.remove(&self.filter);
-                self.clear_pages();
-                self.rows = page.pulls;
-            }
+            PullRequestMode::Replace => self.rows = page.pulls,
             PullRequestMode::Append if !reusable => self.rows.extend(page.pulls),
             PullRequestMode::Append => {
                 // New pull requests shift the server-side pages while the user reads, so a row
@@ -993,39 +1078,7 @@ impl PullListModel {
             }
             self.history.insert_transient(number, self.rows.len());
         }
-        let next = if prefetched_generation
-            .is_none_or(|generation| generation >= self.pagination_generation)
-        {
-            let previous_last = self.last.clone();
-            if matches!(page.completeness, Completeness::Partial { .. })
-                || (request.mode == PullRequestMode::Append
-                    && matches!(self.completeness, Some(Completeness::Partial { .. })))
-            {
-                self.last = None;
-            } else if let Some(last) = page.last {
-                self.last = Some(last);
-            } else if page.next.is_none() {
-                self.last = self
-                    .last
-                    .take()
-                    .filter(|_| has_rows)
-                    .map(|last| last.for_page(page.page));
-            }
-            if !prefetched || self.last != previous_last {
-                self.pagination_generation = request.generation;
-            }
-            page.next
-        } else if let Some(last) = &self.last {
-            // Rows from an older window can still be reused within the confirmed range.
-            (page.page < last.page()).then(|| last.for_page(page.page + 1))
-        } else {
-            self.continuations.get(&number).cloned()
-        };
-        self.continuations.remove(&number);
-        if let Some(cursor) = &next {
-            self.continuations.insert(number, cursor.clone());
-        }
-        self.next = next;
+        self.next = self.next_for_page(number);
         self.cached_more = false;
         self.historical = false;
         self.restore_generation = None;

@@ -507,11 +507,7 @@ impl WorkItemsView {
 
     fn plan_prefetch(&mut self, cx: &mut Context<Self>) {
         self.sync_prefetch_access();
-        let last = self
-            .controller
-            .last
-            .as_ref()
-            .map(|cursor| cursor.page() as usize);
+        let last = self.controller.prefetch_end();
         self.prefetch.plan(self.controller.history.current(), last);
         if self
             .warming
@@ -632,7 +628,11 @@ impl WorkItemsView {
     }
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.sync_prefetch_access();
-        if !self.active || !self.controller.current() || self.controller.busy.is_some() {
+        if !self.active
+            || !self.controller.current()
+            || self.controller.busy.is_some()
+            || !self.controller.history.allows(page)
+        {
             return;
         }
         let previous = self.controller.history.current();

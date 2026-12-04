@@ -493,6 +493,10 @@ pub struct FixtureTransport {
     #[cfg(test)]
     pub pull_range_last: Mutex<Option<u32>>,
     #[cfg(test)]
+    pub pull_range_overrides: Mutex<BTreeMap<u32, u32>>,
+    #[cfg(test)]
+    pub pull_next_only: Mutex<bool>,
+    #[cfg(test)]
     pub pull_page_three_status: Mutex<Option<u16>>,
     #[cfg(test)]
     pub pull_page_hold: Mutex<Option<(u32, tokio::sync::oneshot::Receiver<()>)>>,
@@ -532,6 +536,10 @@ impl FixtureTransport {
             pull_page_two_status: Mutex::new(None),
             #[cfg(test)]
             pull_range_last: Mutex::new(None),
+            #[cfg(test)]
+            pull_range_overrides: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            pull_next_only: Mutex::new(false),
             #[cfg(test)]
             pull_page_three_status: Mutex::new(None),
             #[cfg(test)]
@@ -1345,18 +1353,37 @@ impl FixtureTransport {
             && let Some(last) = *self.pull_range_last.lock().unwrap()
             && let Some(number) = page.and_then(|page| page.parse::<u32>().ok())
         {
-            let body = serde_json::json!([pulled(100 + number, "open", false, None)]);
+            let last = self
+                .pull_range_overrides
+                .lock()
+                .unwrap()
+                .get(&number)
+                .copied()
+                .unwrap_or(last);
+            let body = if number <= last {
+                serde_json::json!([pulled(100 + number, "open", false, None)])
+            } else {
+                serde_json::json!([])
+            };
             let mut response = json_response(200, &body.to_string());
+            if page == Some("2") && *self.pull_page_two_no_store.lock().unwrap() {
+                response
+                    .headers
+                    .push(("cache-control".into(), "no-store".into()));
+            }
             if number < last {
                 let link = |page, relation| {
                     format!(
                         "<https://api.github.com/repositories/42/pulls?state=open&per_page=30&page={page}>; rel=\"{relation}\""
                     )
                 };
-                response.headers.push((
-                    "link".into(),
-                    format!("{}, {}", link(number + 1, "next"), link(last, "last")),
-                ));
+                let next = link(number + 1, "next");
+                let links = if *self.pull_next_only.lock().unwrap() {
+                    next
+                } else {
+                    format!("{next}, {}", link(last, "last"))
+                };
+                response.headers.push(("link".into(), links));
             }
             return response;
         }

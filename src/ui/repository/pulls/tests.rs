@@ -236,7 +236,7 @@ fn a_held_pull_neighbor_stays_owned_after_opening_page_two(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_current_warmed_pull_reply_expands_the_range_when_selected(cx: &mut TestAppContext) {
-    for promote in [false, true] {
+    for (promote, next_only) in [(false, false), (true, false), (false, true), (true, true)] {
         let (fixture, page, cx) = normal(cx);
         let (release, held) = tokio::sync::oneshot::channel();
         *fixture.transport.pull_page_hold.lock().unwrap() = Some((2, held));
@@ -249,6 +249,7 @@ fn a_current_warmed_pull_reply_expands_the_range_when_selected(cx: &mut TestAppC
                 .is_some_and(|warm| warm.request.page() == 2)
         });
         *fixture.transport.pull_range_last.lock().unwrap() = Some(3);
+        *fixture.transport.pull_next_only.lock().unwrap() = next_only;
         page.update(cx, |page, cx| {
             if promote {
                 page.go_to_pull_page(2, cx);
@@ -275,38 +276,129 @@ fn a_current_warmed_pull_reply_expands_the_range_when_selected(cx: &mut TestAppC
         });
         page.read_with(cx, |page, _| {
             let model = page.pulls_model().unwrap();
-            assert_eq!(model.last().unwrap().page(), 3);
+            assert_eq!(
+                model.last().map(PullPageCursor::page),
+                (!next_only).then_some(3)
+            );
             assert_eq!(model.next().unwrap().page(), 3);
         });
         assert!(cx.debug_bounds("pager-page-3").is_some());
+        settle(&page, cx, |page| page.pulls.prefetch.get(3).is_some());
         assert_eq!(fixture.transport.count("&page=2"), 1);
     }
 }
 
 #[gpui::test]
-fn a_warmed_pull_page_keeps_the_last_page_verified_in_foreground(cx: &mut TestAppContext) {
+fn warmed_pull_rows_use_the_latest_available_pagination_evidence(cx: &mut TestAppContext) {
+    for (actual_last, selected, expected_last, expected_next) in
+        [(6, 4, Some(6), 5), (4, 2, None, 3)]
+    {
+        let (fixture, page, cx) = normal(cx);
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(5);
+        open_tab(&page, cx);
+        settle(&page, cx, |page| page.pulls.prefetch.get(4).is_some());
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(actual_last);
+        page.update(cx, |page, cx| page.go_to_pull_page(5, cx));
+        settle(&page, cx, |page| {
+            page.pulls_model()
+                .is_some_and(|model| model.history.current() == 5)
+                && page.pulls.warming.is_none()
+        });
+        page.update(cx, |page, cx| {
+            let model = page.pulls_model().unwrap();
+            assert_eq!(model.last().map(PullPageCursor::page), expected_last);
+            assert_eq!(model.history.range().is_empty(), expected_last.is_none());
+            assert!(page.pulls.prefetch.get(selected).is_some());
+            page.go_to_pull_page(selected, cx);
+            let model = page.pulls_model().unwrap();
+            assert_eq!(model.history.current(), selected);
+            assert_eq!(
+                model.rows()[model.history.range()][0].number,
+                100 + selected as u64
+            );
+            assert_eq!(model.last().map(PullPageCursor::page), expected_last);
+            assert_eq!(model.next().unwrap().page(), expected_next);
+            assert!(!page.pulls.busy());
+            if expected_last.is_none() {
+                assert!(page.pulls.prefetch.get(3).is_some());
+                assert!(page.pulls.prefetch.get(4).is_some());
+                page.go_to_pull_page(3, cx);
+                assert_eq!(page.pulls_model().unwrap().history.current(), 3);
+                assert!(!page.pulls.busy());
+            }
+        });
+        assert_eq!(fixture.transport.count(&format!("&page={selected}")), 1);
+    }
+}
+
+#[gpui::test]
+fn same_window_pull_replies_keep_their_read_order_when_selected(cx: &mut TestAppContext) {
+    for (first, second, first_last) in [(2, 3, 5), (3, 2, 3)] {
+        let (fixture, page, cx) = normal(cx);
+        *fixture.transport.pull_range_last.lock().unwrap() = Some(4);
+        fixture
+            .transport
+            .pull_range_overrides
+            .lock()
+            .unwrap()
+            .extend([(2, 5), (3, 3)]);
+        open_tab(&page, cx);
+        settle(&page, cx, |page| {
+            page.pulls.prefetch.get(2).is_some() && page.pulls.prefetch.get(3).is_some()
+        });
+        page.update(cx, |page, cx| {
+            assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 4);
+            page.go_to_pull_page(first, cx);
+            assert_eq!(
+                page.pulls_model().unwrap().last().unwrap().page(),
+                first_last
+            );
+            page.go_to_pull_page(second, cx);
+            assert_eq!(page.pulls_model().unwrap().history.current(), second);
+            assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 3);
+            assert!(page.pulls.prefetch.get(4).is_none());
+            page.go_to_pull_page(4, cx);
+            assert_eq!(page.pulls_model().unwrap().history.current(), second);
+            assert!(!page.pulls.busy());
+        });
+        assert_eq!(fixture.transport.count("&page=2"), 1);
+        assert_eq!(fixture.transport.count("&page=3"), 1);
+    }
+}
+
+#[gpui::test]
+fn a_reread_keeps_next_from_an_unvisited_warmed_pull_page(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
-    *fixture.transport.pull_range_last.lock().unwrap() = Some(5);
+    *fixture.transport.pull_range_last.lock().unwrap() = Some(4);
+    *fixture.transport.pull_next_only.lock().unwrap() = true;
+    *fixture.transport.pull_page_two_no_store.lock().unwrap() = true;
     open_tab(&page, cx);
+    settle(&page, cx, |page| {
+        page.pulls_model().is_some_and(|model| model.loaded()) && page.pulls.warming.is_none()
+    });
+    page.update(cx, |page, cx| page.go_to_pull_page(2, cx));
     settle(&page, cx, |page| page.pulls.prefetch.get(4).is_some());
-    assert_eq!(fixture.transport.count("&page=4"), 1);
-    *fixture.transport.pull_range_last.lock().unwrap() = Some(6);
-    page.update(cx, |page, cx| page.go_to_pull_page(5, cx));
+    page.update(cx, |page, cx| page.go_to_pull_page(1, cx));
+    settle(&page, cx, |page| page.pulls.warming.is_none());
+    let reads = fixture.transport.count("&page=2");
+    page.update(cx, |page, cx| page.go_to_pull_page(2, cx));
     settle(&page, cx, |page| {
         page.pulls_model()
-            .is_some_and(|model| model.history.current() == 5)
-            && page.pulls.warming.is_none()
+            .is_some_and(|model| model.history.current() == 2)
+            && !page.pulls.busy()
     });
+    assert_eq!(fixture.transport.count("&page=2"), reads + 1);
     page.update(cx, |page, cx| {
-        assert_eq!(page.pulls_model().unwrap().last().unwrap().page(), 6);
+        page.go_to_pull_page(3, cx);
+        let model = page.pulls_model().unwrap();
+        assert!(model.last().is_none());
+        assert_eq!(model.next().unwrap().page(), 4);
         assert!(page.pulls.prefetch.get(4).is_some());
         page.go_to_pull_page(4, cx);
-        let model = page.pulls_model().unwrap();
-        assert_eq!(model.history.current(), 4);
-        assert_eq!(model.rows()[model.history.range()][0].number, 104);
-        assert_eq!(model.last().unwrap().page(), 6);
+        assert_eq!(page.pulls_model().unwrap().history.current(), 4);
         assert!(!page.pulls.busy());
     });
+    assert_eq!(fixture.transport.count("&page=3"), 1);
     assert_eq!(fixture.transport.count("&page=4"), 1);
 }
 
