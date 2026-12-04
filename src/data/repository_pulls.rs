@@ -10,15 +10,24 @@
 #[path = "repository_pulls_tests.rs"]
 mod tests;
 
-use super::{RepoService, RepositoryReadContext, RepositorySession, Scoped};
+use super::{RepoService, RepositoryReadContext, RepositorySession};
+use crate::domain::error::GitHubError;
 use crate::domain::repository::{RepositoryError, RepositoryIdentity};
 use crate::domain::repository_pulls::{PullFilter, PullListPage, PullListQuery, PullPageCursor};
 use crate::github::{
     GitHubClient,
+    home::cache::PageTransport,
     repository_pulls::{self, PullListLimits},
 };
 use crate::network::cancel::CancellationToken;
 use std::sync::Arc;
+
+#[derive(Debug)]
+pub(crate) struct PullPageRead {
+    pub page: PullListPage,
+    pub reusable: bool,
+    pub persisted: bool,
+}
 
 #[derive(Clone)]
 pub struct PullListSession {
@@ -65,18 +74,25 @@ impl PullListSession {
         self.repository.verify()
     }
 
+    pub(crate) fn can_publish_online(&self) -> bool {
+        self.repository
+            .service()
+            .can_publish_repository_list(self.context())
+    }
+
     /// The query for one filter of this session's repository.
     pub fn query(&self, filter: PullFilter) -> PullListQuery {
         PullListQuery::new(self.identity.locator().clone(), filter)
     }
 
+    #[cfg(test)]
     pub async fn page(
         &self,
         filter: PullFilter,
         cursor: Option<&PullPageCursor>,
         limits: &PullListLimits,
         cancel: CancellationToken,
-    ) -> Result<Scoped<PullListPage>, RepositoryError> {
+    ) -> Result<super::Scoped<PullListPage>, RepositoryError> {
         self.repository
             .read(cancel, async move |pat, cancel| {
                 repository_pulls::fetch_page(
@@ -91,5 +107,39 @@ impl PullListSession {
                 .await
             })
             .await
+    }
+
+    pub(crate) async fn read(
+        &self,
+        filter: PullFilter,
+        cursor: Option<&PullPageCursor>,
+        limits: &PullListLimits,
+        cancel: CancellationToken,
+    ) -> Result<PullPageRead, RepositoryError> {
+        let transport = Arc::new(PageTransport::recording(self.client.transport().clone()));
+        let client = GitHubClient::new(self.client.config().clone(), transport.clone());
+        let page = self
+            .repository
+            .read_recording_rejection(cancel, &transport, async move |pat, cancel| {
+                if !self.can_publish_online() {
+                    return Err(GitHubError::Unauthorized.into());
+                }
+                repository_pulls::fetch_page(
+                    &client,
+                    &pat,
+                    &self.identity,
+                    filter,
+                    cursor,
+                    limits,
+                    cancel,
+                )
+                .await
+            })
+            .await?;
+        Ok(PullPageRead {
+            page,
+            reusable: !transport.no_store(),
+            persisted: false,
+        })
     }
 }

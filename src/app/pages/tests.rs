@@ -2488,7 +2488,30 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
         panic!("{selector} did not appear");
     };
     drain_until("repository-pull-title-6", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 1);
+    // Page four starts after the speculative reads of pages two and three settle.
+    let pulls_on_page = |number| {
+        let path = format!(
+            "/repos/alice/demo/pulls?state=open&sort=created&direction=desc&per_page=30&page={number}"
+        );
+        transport
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.ends_with(&path))
+            .count()
+    };
+    for _ in 0..400 {
+        if pulls_on_page(4) > 0 {
+            break;
+        }
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.drain_all_pages_for_test(window, cx)
+        });
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pulls_on_page(4), 1);
     assert!(
         transport.seen("/search/issues") == 0,
         "the repository tab never uses the personal search"
@@ -2503,13 +2526,8 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
     let last = cx.debug_bounds("pager-page-16").unwrap();
     cx.simulate_click(last.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-20", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 3);
-    assert_eq!(
-        transport.seen(
-            "/repos/alice/demo/pulls?state=open&sort=created&direction=desc&per_page=30&page=2"
-        ),
-        0
-    );
+    assert_eq!(pulls_on_page(16), 1);
+    assert_eq!(pulls_on_page(3), 1);
     let first = cx.debug_bounds("pager-page-1").unwrap();
     cx.simulate_click(first.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-6", cx);
@@ -2518,7 +2536,7 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
     let next = cx.debug_bounds("pager-next").unwrap();
     cx.simulate_click(next.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-5", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 4);
+    assert_eq!(pulls_on_page(2), 1);
     assert!(cx.debug_bounds("repository-pull-title-6").is_none());
 
     // Open the real Conversation from the second page.
@@ -2551,7 +2569,7 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
     let first = cx.debug_bounds("pager-page-1").unwrap();
     cx.simulate_click(first.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-6", cx);
-    assert_eq!(transport.seen("/repos/alice/demo/pulls?"), 4);
+    assert_eq!(pulls_on_page(1), 1);
 }
 
 #[gpui::test]

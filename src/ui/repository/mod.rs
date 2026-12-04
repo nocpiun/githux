@@ -551,6 +551,7 @@ pub struct RepositoryPage {
     commit_overview: history::CommitOverview,
     /// True while a browsing generation is running.
     active: bool,
+    numbered_prefetch_suspended: bool,
     /// Set when authorization changed under a running generation.
     authorization_lost: bool,
     /// Shared in-process invalidation tokens retained for the data currently on
@@ -656,6 +657,7 @@ impl RepositoryPage {
             history: history::History::default(),
             commit_overview: history::CommitOverview::default(),
             active: false,
+            numbered_prefetch_suspended: false,
             authorization_lost: false,
             displayed_authorizations: Default::default(),
             tree_scroll,
@@ -846,12 +848,30 @@ impl RepositoryPage {
     /// already verified content stays available; unlike `deactivate`, this is not an authorization
     /// invalidation and does not force a network re-read on reactivation.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
-        self.suspend_pulls();
+        self.numbered_prefetch_suspended = true;
+        self.suspend_interactions(cx);
+    }
+
+    fn suspend_interactions(&mut self, cx: &mut Context<Self>) {
+        self.suspend_issue_pages(cx);
+        self.suspend_pull_pages(cx);
         self.releases.cancel_interactions(cx);
-        self.issues.cancel_seek();
         self.history.cancel_interactions();
         self.cancel_scroll(cx);
         self.cancel_reader_interactions(cx);
+    }
+
+    pub(crate) fn resume_numbered_prefetch(&mut self, cx: &mut Context<Self>) {
+        self.numbered_prefetch_suspended = false;
+        self.plan_numbered_prefetch(cx);
+    }
+
+    fn plan_numbered_prefetch(&mut self, cx: &mut Context<Self>) {
+        match self.tab {
+            RepositoryTab::Issues => self.plan_issue_prefetch(),
+            RepositoryTab::PullRequests => self.plan_pull_prefetch(cx),
+            _ => {}
+        }
     }
 
     /// Replaces the injected capabilities and re-reads the saved navigation
@@ -1075,14 +1095,15 @@ impl RepositoryPage {
             return;
         }
         self.tree_bars.cancel(&self.tree_motion);
+        self.suspend_issue_pages(cx);
+        self.suspend_pull_pages(cx);
         self.issues.cancel_scroll();
-        self.issues.cancel_seek();
-        self.pulls.cancel_scroll();
         self.releases.cancel_interactions(cx);
         self.tab = tab;
         self.enter_releases(cx);
         self.sync_issues(cx);
         self.sync_pulls(cx);
+        self.plan_numbered_prefetch(cx);
         if tab != RepositoryTab::Code {
             // Hidden content must not keep a gesture alive.
             self.cancel_reader_interactions(cx);

@@ -33,6 +33,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.settle_pull_denial(cx);
         let filter = self.pulls.filter();
         let busy = self.pulls.busy();
         let controls = SegmentedControl::new("repository-pull-state", filter.api_state())
@@ -148,7 +149,9 @@ impl RepositoryPage {
         let next = model.next().is_some();
         let partial = model.is_partial();
         if visible.is_empty() {
-            let message = if model.is_empty_result() {
+            let message = if model.history.is_expired(model.history.current()) {
+                None
+            } else if model.is_empty_result() {
                 Some(match filter {
                     PullFilter::Open => "No open pull requests",
                     PullFilter::Closed => "No closed pull requests",
@@ -418,7 +421,7 @@ fn pull_row(
             state_metadata: work_item_row::StateMetadata::Omitted,
             status: status.clone(),
             metadata: &item.metadata,
-            on_author: page.work_item_author_action(&item.metadata, cx),
+            on_author: page.pull_author_action(filter, item, cx),
             number,
             title: display.title.clone(),
             title_tooltip: format!("{}\n{branch}", display.title),

@@ -674,6 +674,72 @@ async fn rows_that_shift_between_pages_are_deduped_by_id() {
     assert_eq!(model.rows()[1].state, PullState::Merged);
 }
 
+#[tokio::test]
+async fn a_warmed_pull_page_only_updates_duplicate_rows_with_a_newer_timestamp() {
+    let fixture = Fixture::new().await;
+    let mut model = fixture.model("octo", "repo", PullFilter::Open);
+    let first = model.begin(PullRequestMode::Replace).unwrap();
+    model.finish(
+        &first,
+        Ok(page(
+            &model.query(),
+            1,
+            vec![
+                summary_with(
+                    30,
+                    30,
+                    PullState::Merged,
+                    "Newer in the visible list",
+                    None,
+                    "2026-11-20T12:00:00Z",
+                ),
+                summary_with(
+                    29,
+                    29,
+                    PullState::Open,
+                    "Older in the visible list",
+                    None,
+                    "2026-11-20T08:00:00Z",
+                ),
+            ],
+            Some(2),
+        )),
+    );
+    let next = model.begin(PullRequestMode::Append).unwrap();
+    model.finish_prefetched(
+        &next,
+        Ok(page(
+            &model.query(),
+            2,
+            vec![
+                summary_with(
+                    30,
+                    30,
+                    PullState::Open,
+                    "Earlier warm result",
+                    None,
+                    "2026-11-20T10:00:00Z",
+                ),
+                summary_with(
+                    29,
+                    29,
+                    PullState::Merged,
+                    "A verified newer result",
+                    None,
+                    "2026-11-20T10:00:00Z",
+                ),
+                summary(28, 28, PullState::Open),
+            ],
+            None,
+        )),
+    );
+    let rows = model.rows();
+    assert_eq!(rows[0].title, "Newer in the visible list");
+    assert_eq!(rows[1].title, "A verified newer result");
+    assert_eq!(rows[2].number, 28);
+    assert_eq!(model.history.range(), 2..3);
+}
+
 #[test]
 fn row_display_fields_cover_state_author_title_and_update_time() {
     let draft = summary_with(1, 11, PullState::Draft, "", None, "1970-01-01T00:01:00Z");
@@ -974,6 +1040,23 @@ async fn a_verified_replacement_installs_its_own_generation_and_a_stored_paint_k
     assert!(model.begin(PullRequestMode::Append).is_none());
 }
 
+#[test]
+fn accepted_pull_visits_keep_their_order_when_the_last_worker_starts_first() {
+    let queue = Arc::new(PullVisits::default());
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<_> = [16, 2, 13, 4]
+        .into_iter()
+        .map(|page| {
+            let recorded = recorded.clone();
+            queue.accept(Box::new(move || recorded.lock().unwrap().push(page)))
+        })
+        .collect();
+    for worker in workers.into_iter().rev() {
+        worker();
+    }
+    assert_eq!(*recorded.lock().unwrap(), [16, 2, 13, 4]);
+}
+
 #[tokio::test]
 async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the_later_fields() {
     let fixture = Fixture::new().await;
@@ -1008,7 +1091,7 @@ async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the
         ],
         Some(2),
     );
-    let second = page(
+    let mut second = page(
         &model.query(),
         2,
         vec![summary_with(
@@ -1019,9 +1102,13 @@ async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the
             Some("reviewer"),
             "2026-11-20T00:00:00Z",
         )],
-        None,
+        Some(3),
     );
-    assert!(model.apply_cached(&request, vec![first, second], None));
+    let mut warmed = second.pulls[0].clone();
+    warmed.title = "Same timestamp, missing detail".into();
+    second.pulls[0].metadata.comments = Some(9);
+    let third = page(&model.query(), 3, vec![warmed], None);
+    assert!(model.apply_cached(&request, vec![first, second, third], None));
     let rows = model.rows();
     assert_eq!(rows.len(), 2, "the duplicate id is folded, not added twice");
     assert_eq!(rows[0].id, 7);
@@ -1033,6 +1120,7 @@ async fn a_duplicate_id_restored_from_two_pages_keeps_its_first_position_and_the
     );
     assert_eq!(rows[0].title, "Merged now");
     assert_eq!(rows[0].metadata.author_login(), Some("reviewer"));
+    assert_eq!(rows[0].metadata.comments, Some(9));
     assert_eq!(rows[1].number, 12);
 
     // The online append honours exactly the same fold.

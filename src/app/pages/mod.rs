@@ -102,11 +102,10 @@ impl MountedPage {
         match self {
             Self::Home(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
             Self::Profile(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
-            Self::Repository { .. } | Self::Settings(_) => {
-                // A still-valid repository session is retained; its own receiver and render check
-                // detect authorization loss. No re-read occurs for ordinary tab activation.
-                // Settings binds to the single app-wide Accounts controller and keeps its state.
+            Self::Repository { page } => {
+                page.update(cx, |page, cx| page.resume_numbered_prefetch(cx))
             }
+            Self::Settings(_) => {}
             Self::Notifications(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
             Self::WorkItems(page) => page.update(cx, |page, cx| page.set_active(true, cx)),
             Self::IssueDetail(page) => page.update(cx, |page, cx| page.set_active(true, cx)),

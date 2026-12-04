@@ -10,7 +10,7 @@ use crate::domain::repository::{
     RepositoryError, RepositoryIdentity, RepositoryLocator, RepositoryResponseMetadata,
     RevisionSpec, SnapshotDirectory,
 };
-use crate::github::{self, GitHubClient, RepositoryLimits};
+use crate::github::{self, GitHubClient, RepositoryLimits, home::cache::PageTransport};
 use crate::network::cancel::CancellationToken;
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 
@@ -122,7 +122,7 @@ impl RepoService {
         F: FnOnce(Pat, CancellationToken) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        self.read_authenticated_with(context, cancel, false, read)
+        self.read_authenticated_with(context, cancel, false, None, read)
             .await
     }
 
@@ -140,7 +140,7 @@ impl RepoService {
         F: FnOnce(Pat, CancellationToken) -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
-        self.read_authenticated_with(context, cancel, true, read)
+        self.read_authenticated_with(context, cancel, true, None, read)
             .await
     }
 
@@ -149,6 +149,7 @@ impl RepoService {
         context: &RepositoryReadContext,
         cancel: CancellationToken,
         local: bool,
+        observed: Option<&PageTransport>,
         read: F,
     ) -> Result<T, E>
     where
@@ -196,7 +197,7 @@ impl RepoService {
                     message: "credential missing".into(),
                 })?;
             // A local (cache replay) read sends nothing, so it must not wait for a network slot.
-            let _permit = if local {
+            let permit = if local {
                 None
             } else {
                 Some(tokio::select! {
@@ -213,11 +214,18 @@ impl RepoService {
             if !self.is_current(context) {
                 return Err(GitHubError::StaleContext.into());
             }
-            tokio::select! {
+            let reply = tokio::select! {
                 biased;
                 _ = cancel.clone().cancelled() => Err(GitHubError::Cancelled.into()),
                 result = read(token, cancel.clone()) => result,
+            };
+            // Recording belongs to the completed wire observation. Keep the slot until it
+            // is published, even when cancellation has already stopped reply delivery.
+            if observed.is_some_and(PageTransport::rejected) {
+                let _ = self.credential_rejected(context).await;
             }
+            drop(permit);
+            reply
         }
         .await;
         // Staleness wins over old success, Unauthorized, missing credentials,
@@ -343,6 +351,22 @@ impl RepositorySession {
             context: self.context.clone(),
             value,
         })
+    }
+
+    /// Network-only read whose transport records completed credential refusals.
+    pub(in crate::data) async fn read_recording_rejection<T, F, Fut>(
+        &self,
+        cancel: CancellationToken,
+        observed: &PageTransport,
+        read: F,
+    ) -> Result<T, RepositoryError>
+    where
+        F: FnOnce(Pat, CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, RepositoryError>>,
+    {
+        self.service
+            .read_authenticated_with(&self.context, cancel, false, Some(observed), read)
+            .await
     }
 
     /// Companion response-metadata path used by the explicit cache adapter.

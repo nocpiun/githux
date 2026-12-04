@@ -193,6 +193,7 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
         .await
         .unwrap();
     let last = first.last.unwrap();
+    let mut visits = Vec::new();
     for cursor in [last.for_page(3), last] {
         fixture
             .mock
@@ -202,8 +203,8 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
                 None,
             )))
             .await;
-        cached
-            .repository_pulls_online(
+        let reply = cached
+            .repository_pulls_read(
                 &repository,
                 PullFilter::Open,
                 &limits,
@@ -213,7 +214,45 @@ async fn nonconsecutive_visited_pull_pages_reopen_without_page_two() {
             )
             .await
             .unwrap();
+        assert!(reply.persisted);
+        visits.push(
+            cached
+                .accept_pull_visit(
+                    &repository,
+                    PullFilter::Open,
+                    &limits,
+                    generation,
+                    cursor.page(),
+                )
+                .unwrap(),
+        );
     }
+    let executor = crate::network::executor::BackgroundExecutor::new(1);
+    let (release, held) = std::sync::mpsc::channel();
+    executor.submit_cache_write(move || {
+        held.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        for visit in visits {
+            visit();
+        }
+    });
+    let (finished, waited) = std::sync::mpsc::channel();
+    let exit = std::thread::spawn(move || {
+        crate::network::executor::ExitDrain::wait();
+        finished.send(()).unwrap();
+    });
+    assert!(
+        waited
+            .recv_timeout(std::time::Duration::from_millis(30))
+            .is_err()
+    );
+    release.send(()).unwrap();
+    waited
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    exit.join().unwrap();
+    // Keep the executor alive through the exit wait, as an outstanding read would.
+    drop(executor);
     drop(cached);
     drop(store);
     let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(
@@ -472,8 +511,8 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
         .headers
         .push(("cache-control".into(), "no-store".into()));
     fixture.mock.enqueue(Ok(no_store)).await;
-    cached
-        .repository_pulls_online(
+    let reply = cached
+        .repository_pulls_read(
             &repository,
             PullFilter::Closed,
             &limits,
@@ -483,6 +522,9 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
         )
         .await
         .unwrap();
+    assert!(!reply.reusable);
+    assert!(!reply.persisted);
+    assert_eq!(reply.page.pulls[0].number, 8);
     assert!(
         cached
             .repository_pulls_restore(
@@ -493,6 +535,122 @@ async fn a_partial_page_stops_the_restored_prefix_and_no_store_invalidates_it() 
             )
             .await
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn prefetched_pages_do_not_take_replay_slots_from_an_explicit_visit() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = identity("first", 12);
+    let limits = PullListLimits::default();
+    let collection = new_collection_generation();
+    let filter = PullFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(1, 1), Some(2))))
+        .await;
+    let first = cached
+        .repository_pulls_read(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(collection),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let first_cursor = first.page.next.unwrap();
+    for number in [2, 3, 4, 16] {
+        fixture
+            .mock
+            .enqueue(Ok(page_response(12, page_rows(u64::from(number), 1), None)))
+            .await;
+        let cursor = first_cursor.for_page(number);
+        let reply = cached
+            .repository_pulls_read(
+                &repository,
+                filter,
+                &limits,
+                Some(&cursor),
+                Some(collection),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(reply.persisted);
+    }
+    // Model a quit after the UI accepts page 16 but before its disk write starts.
+    let visit = cached
+        .accept_pull_visit(&repository, filter, &limits, collection, 16)
+        .unwrap();
+    fixture.service.close().await.unwrap();
+    tokio::task::spawn_blocking(visit).await.unwrap();
+    let reopened = Fixture::new().await;
+    let (pages, _) = reopened
+        .cached(&store)
+        .repository_pulls_restore(&repository, filter, &limits, cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        pages.iter().map(|page| page.page).collect::<Vec<_>>(),
+        [1, 16]
+    );
+}
+
+#[tokio::test]
+async fn a_denied_pull_continuation_preserves_the_saved_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = identity("first", 12);
+    let limits = PullListLimits::default();
+    let filter = PullFilter::Open;
+    let collection = new_collection_generation();
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(1, 1), Some(2))))
+        .await;
+    let first = cached
+        .repository_pulls_read(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(collection),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, filter, &limits, cancel.clone())
+            .await
+            .is_some()
+    );
+    fixture.mock.enqueue(Ok(json_response(403, "{}"))).await;
+    assert!(
+        cached
+            .repository_pulls_read(
+                &repository,
+                filter,
+                &limits,
+                first.page.next.as_ref(),
+                Some(collection),
+                cancel.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(&repository, filter, &limits, cancel)
+            .await
+            .is_some()
     );
 }
 

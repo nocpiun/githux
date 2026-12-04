@@ -211,6 +211,7 @@ pub(crate) async fn replay(
         previous: None,
         tail: None,
         total_count: None,
+        reusable: true,
         counts: super::IssueFilterCounts::default(),
     })
 }
