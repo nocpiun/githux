@@ -1,0 +1,331 @@
+use super::*;
+use gpui::{Context, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext, VisualTestContext};
+
+struct Pane {
+    current: usize,
+    last: usize,
+    busy: bool,
+    loading: bool,
+    pane_width: Pixels,
+    targets: Vec<usize>,
+}
+
+impl Render for Pane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = cx.weak_entity();
+        let pager = numbered_pager(
+            self.current,
+            PageNumbers::Direct {
+                last: self.last,
+                visited_beyond_end: Vec::new(),
+            },
+            PagerOptions {
+                next: false,
+                last: None,
+                additional_pages: Vec::new(),
+                busy: self.busy,
+                loading: self.loading,
+                summary: None,
+            },
+            cx,
+            move |page, _, cx| {
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.targets.push(page);
+                    pane.current = page;
+                    cx.notify();
+                });
+            },
+        );
+        div().size_full().flex().items_end().justify_end().child(
+            div()
+                .debug_selector(|| "pager-pane".into())
+                .w(self.pane_width)
+                .overflow_hidden()
+                .child(div().w(px(1200.0)).children(pager)),
+        )
+    }
+}
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector).expect(selector)
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = bounds(cx, selector).center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn activate_focused_button(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+struct ResultRange {
+    history: PageHistory,
+    selected: Option<usize>,
+}
+
+impl Render for ResultRange {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.weak_entity();
+        div().size_full().flex().items_end().children(pager(
+            &self.history,
+            PagerOptions {
+                next: false,
+                last: Some(6),
+                additional_pages: Vec::new(),
+                busy: false,
+                loading: false,
+                summary: Some("150 matches".into()),
+            },
+            cx,
+            move |page, _, cx| {
+                let _ = view.update(cx, |view, _| view.selected = Some(page));
+            },
+        ))
+    }
+}
+
+#[gpui::test]
+fn numbered_pager_keeps_the_new_direct_range_and_the_visited_page_above_it(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| {
+        let mut history = PageHistory::default();
+        history.insert(1, 20);
+        history.insert(10, 30);
+        ResultRange {
+            history,
+            selected: None,
+        }
+    });
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-page-10").is_some());
+    assert!(cx.debug_bounds("pager-page-6").is_some());
+    assert!(cx.debug_bounds("pager-page-7").is_none());
+    assert!(cx.debug_bounds("pager-gap").is_none());
+    click(cx, "pager-page-3");
+    assert_eq!(view.read_with(cx, |view, _| view.selected), Some(3));
+
+    cx.simulate_resize(size(px(110.0), px(420.0)));
+    cx.run_until_parked();
+    let picker = bounds(cx, "pager-page-picker");
+    let summary = bounds(cx, "pager-status");
+    assert!(picker.right() <= summary.left());
+}
+
+#[gpui::test]
+fn numbered_pager_grows_from_a_gap_to_all_sixteen_pages_as_the_pane_widens(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 1,
+        last: 16,
+        busy: false,
+        loading: false,
+        pane_width: px(360.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1200.0), px(420.0)));
+    let selectors = [
+        "pager-page-1",
+        "pager-page-2",
+        "pager-page-3",
+        "pager-page-4",
+        "pager-page-5",
+        "pager-page-6",
+        "pager-page-7",
+        "pager-page-8",
+        "pager-page-9",
+        "pager-page-10",
+        "pager-page-11",
+        "pager-page-12",
+        "pager-page-13",
+        "pager-page-14",
+        "pager-page-15",
+        "pager-page-16",
+    ];
+    let mut counts = Vec::new();
+    for width in [360.0, 650.0, 1050.0] {
+        view.update(cx, |view, cx| {
+            view.pane_width = px(width);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let pane = bounds(cx, "pager-pane");
+        let hit_targets: Vec<_> = selectors
+            .iter()
+            .filter_map(|selector| cx.debug_bounds(selector))
+            .collect();
+        assert!(
+            hit_targets
+                .iter()
+                .all(|target| { target.left() >= pane.left() && target.right() <= pane.right() })
+        );
+        assert_eq!(cx.debug_bounds("pager-gap-after").is_some(), width < 1050.0);
+        assert_eq!(view.read_with(cx, |view, _| view.current), 1);
+        eprintln!(
+            "pane width={width}, visible page hit targets={}",
+            hit_targets.len()
+        );
+        counts.push(hit_targets.len());
+    }
+    assert!(counts[0] < counts[1] && counts[1] < counts[2], "{counts:?}");
+    assert_eq!(counts[2], 16);
+}
+
+#[gpui::test]
+fn numbered_pager_fits_a_resizing_clipped_pane_and_opens_exact_gap_targets(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 320,
+        last: 667,
+        busy: false,
+        loading: false,
+        pane_width: px(730.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    cx.run_until_parked();
+    let pane = bounds(cx, "pager-pane");
+    let prior = bounds(cx, "pager-previous");
+    let after = bounds(cx, "pager-next");
+    let current = bounds(cx, "pager-page-320");
+    assert!(prior.left() >= pane.left() && after.right() <= pane.right());
+    assert!(current.top() - pane.top() >= px(5.0));
+    assert!(pane.bottom() - current.bottom() >= px(5.0));
+    assert!(current.size.height >= px(28.0));
+    eprintln!("wide pane={pane:?}, current hit target={current:?}");
+
+    let left = bounds(cx, "pager-gap-before");
+    click(cx, "pager-gap-before");
+    let popup = bounds(cx, "pager-gap-menu");
+    assert!(popup.top() >= px(8.0) && popup.bottom() <= left.top() - px(3.0));
+    assert!(popup.left() >= px(8.0) && popup.right() < px(1000.0));
+    let second = bounds(cx, "pager-menu-page-2");
+    assert!(popup.contains(&second.center()));
+    assert!(cx.debug_bounds("pager-menu-page-317").is_none());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: popup.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-240.0))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pager-menu-page-2")
+            .is_none_or(|row| !popup.contains(&row.center()))
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    // Escape restores the ellipsis, so Enter opens that same range again.
+    activate_focused_button(cx);
+    assert!(bounds(cx, "pager-gap-menu").contains(&bounds(cx, "pager-menu-page-2").center()));
+
+    let dismiss_at = point(px(950.0), px(30.0));
+    cx.simulate_click(dismiss_at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+
+    click(cx, "pager-gap-after");
+    let popup = bounds(cx, "pager-gap-menu");
+    let first = bounds(cx, "pager-menu-page-323");
+    assert!(popup.contains(&first.center()));
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    let last_hidden = bounds(cx, "pager-menu-page-666");
+    assert!(popup.contains(&last_hidden.center()));
+    assert!(last_hidden.right() >= popup.right() - px(6.0));
+    eprintln!("right menu={popup:?}, scrolled distant target={last_hidden:?}");
+    cx.simulate_click(
+        point(last_hidden.right() - px(2.0), last_hidden.center().y),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
+
+    view.update(cx, |view, cx| {
+        view.pane_width = px(213.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let pane = bounds(cx, "pager-pane");
+    let picker = bounds(cx, "pager-page-picker");
+    assert!(pane.contains(&picker.center()));
+    assert!(cx.debug_bounds("pager-page-1").is_none());
+    // Selection returned focus to the current-page control, which becomes the picker.
+    activate_focused_button(cx);
+    assert!(cx.debug_bounds("pager-gap-menu").is_some());
+    view.update(cx, |view, cx| {
+        view.pane_width = px(85.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let clamped = bounds(cx, "pager-gap-menu");
+    assert!(clamped.right() <= px(992.0), "{clamped:?}");
+    cx.simulate_keystrokes("home down enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666, 2]);
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    eprintln!("clipped narrow pane={pane:?}, picker={picker:?}");
+}
+
+#[gpui::test]
+fn numbered_pager_displays_foreground_loading_independently_of_navigation_lock(
+    cx: &mut TestAppContext,
+) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 320,
+        last: 667,
+        busy: false,
+        loading: false,
+        pane_width: px(730.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    cx.run_until_parked();
+    let current = bounds(cx, "pager-page-320");
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    view.update(cx, |view, cx| {
+        view.busy = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    click(cx, "pager-next");
+    assert!(view.read_with(cx, |view, _| view.targets.is_empty()));
+    view.update(cx, |view, cx| {
+        view.loading = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "pager-loading"), current);
+    view.update(cx, |view, cx| {
+        view.busy = false;
+        view.pane_width = px(85.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(bounds(cx, "pager-loading"), bounds(cx, "pager-page-picker"));
+    click(cx, "pager-page-picker");
+    cx.simulate_keystrokes("end enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [667]);
+    view.update(cx, |view, cx| {
+        view.loading = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-loading").is_none());
+}

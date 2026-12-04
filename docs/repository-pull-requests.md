@@ -64,7 +64,7 @@
 
 - **读取**：`PullListModel` 绑定 `PullListSession`（`RepositorySession` 的凭据、epoch、并发与取消路径）。页面在 Tab 激活、刷新、筛选变化时投递请求；回复经 `mpsc` 回到 GPUI 线程后由模型复核代次、账户上下文、仓库 id、筛选与页号。
 - **呈现**：分段筛选控件 `repository-pull-state`（Open/Closed），条目使用[共享工作条目组件](global-work-items.md#共享工作条目组件)。状态只由行首的彩色 glyph 及其无障碍名称表达，元数据里不再重复 `Open`/`Closed`/`Merged` 文字，也不保留其位置；编号、作者、评论数、相对时间与图标保持。标题 tooltip 与无障碍名称提供 `base ← head`。已合并 PR 优先显示合并时间。评论查询失败时，行和分页仍可用，未知评论数省略。旧快照继续回放，含评论投影的快照可离线显示已保存数值。
-- **分页**：共用紧凑分页栏，每页请求 30 条。已读页和已取得的邻页可直接打开。合法 `rel="last"` 确即可直达范围，五页以内首屏显示全部页码，更长的列表显示首尾、当前页附近的页和省略号。显式跳页定位目标页，随后更新[邻页预取](repository-browser.md#邻页预取)范围。缺少可信范围或响应不完整时，提供已读页及已确认的下一页号码。读取失败保留当前页和游标，Retry 继续同一页。追加页的完整性（SSO/非法分页）与前一页合并，只有成功替换整表时才重置，避免后一页成功把前页缺失“洗掉”。
+- **分页**：每页请求 30 条，复用共享页码导航。已读页和已取得的邻页可直接打开。合法 `rel="last"` 确即可直达范围。显式跳页定位目标页，随后更新预取范围。缺少可信范围或响应不完整时，提供已读页及已确认的下一页号码。读取失败保留当前页和游标，Retry 继续同一页。追加页的完整性（SSO/非法分页）与前一页合并，只有成功替换整表时才重置。[共享页码导航](global-work-items.md#共享页码导航) · [邻页预取](repository-browser.md#邻页预取)
 - **空态**：首屏成功、零行、无续页且完整性为 `Complete` 时显示 “No open pull requests” 或 “No closed pull requests”。失败、SSO/非法分页 partial 与加载中各有自己的呈现，不冒充空结果。
 - **打开**：行或 Enter 产生 `PageAction::OpenPullRequest { context, locator, number }`；宿主在 `RepoService::is_current` 通过后打开应用内 `Route::PullRequest`（Conversation）。同号 Issue 不会被当成 PR，反向亦然。筛选切换、替换页与刷新会清空宿主行选中；Enter 只作用于仍能索引当前行的选中项，过期索引被丢弃而不是打开任意一行。
 - **返回**：仓库页保持挂载，虚拟列表保留自身偏移，模型保留筛选与已加载页；`suspend` 只结束手势并记录锚点，不重读。

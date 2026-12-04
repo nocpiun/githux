@@ -1,17 +1,27 @@
-//! Numbered navigation for lists whose next page is supplied by GitHub.
+//! Numbered navigation for paged reading surfaces.
+#[path = "work_list_pager/menu.rs"]
+mod menu;
+#[cfg(test)]
+#[path = "work_list_pager/tests.rs"]
+mod tests;
+
+use self::menu::{MenuPages, gap_menu};
+use ely_core::{
+    buttons::{Button, ButtonVariant, IconButton},
+    motion::Spinner,
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, ControlSize, IconSize, TextSize},
+};
+use gpui::{
+    AnyElement, App, AvailableSpace, Bounds, Entity, FocusHandle, FontWeight, IntoElement,
+    ParentElement, Pixels, Rems, Role, Styled, UniformListScrollHandle, Window, canvas, div, point,
+    prelude::*, px, rems, size,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     rc::Rc,
 };
-
-use ely_core::{
-    buttons::{Button, ButtonVariant, IconButton},
-    forms::{Choice, Select},
-    primitives::IconName,
-    theme::{ActiveTheme, ControlSize, TextSize},
-};
-use gpui::{AnyElement, App, IntoElement, ParentElement, Styled, Window, div, prelude::*};
 
 /// Page boundaries in a deduplicated row buffer. Only successful reads add pages.
 #[derive(Default)]
@@ -92,9 +102,21 @@ impl PageHistory {
 pub(crate) struct PagerOptions {
     pub next: bool,
     pub last: Option<usize>,
-    pub partial: bool,
+    pub additional_pages: Vec<usize>,
     pub busy: bool,
+    pub loading: bool,
     pub summary: Option<String>,
+}
+
+pub(crate) fn incomplete_pages(id: &'static str, cx: &App) -> AnyElement {
+    super::compact_status::failed(
+        id,
+        "Some pages are unavailable",
+        "The full page range could not be confirmed.",
+        None::<fn(&mut Window, &mut App)>,
+        Some(id),
+        cx,
+    )
 }
 
 pub(crate) fn pager(
@@ -103,164 +125,605 @@ pub(crate) fn pager(
     cx: &App,
     navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Option<AnyElement> {
-    let PagerOptions {
-        next,
-        last,
-        partial,
-        busy,
-        summary,
-    } = options;
     let current = history.current();
-    let eligible = || {
-        history
-            .ranges
-            .range(..=history.page_limit.unwrap_or(usize::MAX))
-    };
-    let known = eligible().take(2).count();
-    if known == 0 || (known == 1 && !next && !partial && summary.is_none() && last.is_none()) {
+    if current == 0 {
         return None;
     }
-    let previous_page = if current > 1 && last.is_some_and(|last| current - 1 <= last) {
-        Some(current - 1)
-    } else {
-        history
-            .ranges
-            .range(..current)
-            .rev()
-            .find(|&(&page, _)| history.allows(page))
-            .map(|(&page, _)| page)
+    // Keep retained rows in history, and offer their pages only while the controller allows them.
+    let limit = history.page_limit().unwrap_or(usize::MAX);
+    let mut reachable: Vec<_> = history
+        .ranges
+        .range(..=limit)
+        .map(|(&page, _)| page)
+        .collect();
+    let next = options.next.then_some(current + 1);
+    for page in options
+        .additional_pages
+        .iter()
+        .copied()
+        .chain(next)
+        .filter(|&page| history.allows(page))
+        .chain([current])
+    {
+        if let Err(index) = reachable.binary_search(&page) {
+            reachable.insert(index, page);
+        }
+    }
+    let pages = match options.last.map(|last| last.min(limit)) {
+        Some(last) if last > 0 => PageNumbers::Direct {
+            last,
+            visited_beyond_end: reachable.into_iter().filter(|&page| page > last).collect(),
+        },
+        _ => PageNumbers::Known(reachable),
     };
-    let following_page = if next || last.is_some_and(|last| current < last) {
-        Some(current + 1)
-    } else {
-        history
-            .ranges
-            .range(current.saturating_add(1)..)
-            .next()
-            .map(|(&page, _)| page)
+    numbered_pager(current, pages, options, cx, navigate)
+}
+
+const CONTROL_SIZE: ControlSize = ControlSize::Md;
+const VERTICAL_PADDING: Rems = rems(0.375);
+const CONTROL_GAP: Pixels = px(4.0);
+const MENU_INSET: Pixels = px(8.0);
+
+/// Keeps the current range addressable and retains previously visited pages if the range shrinks.
+enum PageNumbers {
+    Direct {
+        last: usize,
+        visited_beyond_end: Vec<usize>,
+    },
+    Known(Vec<usize>),
+}
+
+impl PageNumbers {
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct {
+                last,
+                visited_beyond_end,
+            } => *last + visited_beyond_end.len(),
+            Self::Known(pages) => pages.len(),
+        }
     }
-    .filter(|&page| history.allows(page));
-    let mut pages = BTreeSet::from([current]);
-    if let Some(last) = last {
-        if last <= 5 {
-            pages.extend(1..=last);
-        } else {
-            pages.extend([1, last]);
-            pages.extend(current.saturating_sub(1).max(1)..=current.saturating_add(1).min(last));
-            if current == 1 {
-                pages.extend(1..=3);
+
+    fn page(&self, index: usize) -> usize {
+        match self {
+            Self::Direct { last, .. } if index < *last => index + 1,
+            Self::Direct {
+                last,
+                visited_beyond_end,
+            } => visited_beyond_end[index - *last],
+            Self::Known(pages) => pages[index],
+        }
+    }
+
+    fn neighbors(&self, page: usize) -> [Option<usize>; 2] {
+        let index = self.index(page);
+        [
+            index.checked_sub(1).map(|index| self.page(index)),
+            (index + 1 < self.len()).then(|| self.page(index + 1)),
+        ]
+    }
+
+    fn index(&self, page: usize) -> usize {
+        match self {
+            Self::Direct { last, .. } if page <= *last => page - 1,
+            Self::Direct {
+                last,
+                visited_beyond_end,
+            } => {
+                *last
+                    + visited_beyond_end
+                        .binary_search(&page)
+                        .expect("the active page is reachable")
             }
+            Self::Known(pages) => pages
+                .binary_search(&page)
+                .expect("the active page is reachable"),
         }
-    } else {
-        pages.extend(eligible().next().map(|(&page, _)| page));
-        pages.extend(previous_page);
-        pages.extend(following_page);
-        pages.extend(eligible().next_back().map(|(&page, _)| page));
     }
-    let navigate = Rc::new(navigate);
-    let previous = navigate.clone();
-    let following = navigate.clone();
-    let mut controls = div()
-        .id("work-list-pager")
-        .debug_selector(|| "work-list-pager".into())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .py_1()
-        .child(
-            div().debug_selector(|| "pager-previous".into()).child(
-                IconButton::new("pager-previous", IconName::ChevronLeft)
-                    .size(ControlSize::Sm)
-                    .tooltip("Previous page")
-                    .disabled(busy || previous_page.is_none())
-                    .on_click(move |_, window, cx| {
-                        if let Some(page) = previous_page {
-                            previous(page, window, cx);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Gap {
+    Before,
+    After,
+    Compact,
+}
+
+enum Slot {
+    Page(usize),
+    Gap(Gap, Range<usize>),
+}
+
+fn visible_slots(count: usize, current: usize, budget: usize) -> Vec<Slot> {
+    if count <= budget {
+        return (0..count).map(Slot::Page).collect();
+    }
+    // Each side needs at most two slots for its endpoint and the pages between it and the window.
+    let fits = |start: usize, end: usize| {
+        end - start + 1 + start.min(2) + (count - end - 1).min(2) <= budget
+    };
+    if !fits(current, current) {
+        return vec![Slot::Gap(Gap::Compact, 0..count - 1)];
+    }
+
+    let mut start = current;
+    let mut end = current;
+    // Grow outward one page at a time. The loop visits at most as many pages as the rail can show.
+    loop {
+        let left = start.checked_sub(1).filter(|&left| fits(left, end));
+        let right = (end + 1 < count && fits(start, end + 1)).then_some(end + 1);
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                if current - start <= end - current {
+                    start = left;
+                } else {
+                    end = right;
+                }
+            }
+            (Some(left), None) => start = left,
+            (None, Some(right)) => end = right,
+            (None, None) => break,
+        }
+    }
+
+    let mut slots = Vec::new();
+    if start > 0 {
+        slots.push(Slot::Page(0));
+        if let Some(slot) = gap_slot(Gap::Before, 1..start) {
+            slots.push(slot);
+        }
+    }
+    slots.extend((start..=end).map(Slot::Page));
+    if end + 1 < count {
+        if let Some(slot) = gap_slot(Gap::After, end + 1..count - 1) {
+            slots.push(slot);
+        }
+        slots.push(Slot::Page(count - 1));
+    }
+    slots
+}
+
+fn gap_slot(kind: Gap, range: Range<usize>) -> Option<Slot> {
+    match range.len() {
+        0 => None,
+        1 => Some(Slot::Page(range.start)),
+        _ => Some(Slot::Gap(kind, range)),
+    }
+}
+
+type Navigate = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+struct OpenGap {
+    gap: Gap,
+    highlighted: usize,
+    scroll: UniformListScrollHandle,
+}
+
+struct PagerState {
+    current_focus: FocusHandle,
+    before_focus: FocusHandle,
+    after_focus: FocusHandle,
+    menu_focus: FocusHandle,
+    open: Option<OpenGap>,
+}
+
+impl PagerState {
+    fn trigger(&self, gap: Gap) -> &FocusHandle {
+        match gap {
+            Gap::Before => &self.before_focus,
+            Gap::After => &self.after_focus,
+            Gap::Compact => &self.current_focus,
+        }
+    }
+
+    fn dismiss(state: &Entity<Self>, restore_trigger: bool, window: &mut Window, cx: &mut App) {
+        let focus = state.update(cx, |state, _| {
+            let open = state.open.take()?;
+            Some(
+                if restore_trigger {
+                    state.trigger(open.gap)
+                } else {
+                    &state.current_focus
+                }
+                .clone(),
+            )
+        });
+        if let Some(focus) = focus {
+            window.focus(&focus, cx);
+            window.refresh();
+        }
+    }
+}
+
+struct Pager {
+    pages: Rc<PageNumbers>,
+    current: usize,
+    neighbors: [Option<usize>; 2],
+    busy: bool,
+    loading: bool,
+    summary: Option<String>,
+    navigate: Navigate,
+}
+
+fn numbered_pager(
+    current: usize,
+    pages: PageNumbers,
+    options: PagerOptions,
+    cx: &App,
+    navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    if pages.len() == 1 && !options.loading && options.summary.is_none() {
+        return None;
+    }
+    let pager = Pager {
+        current: pages.index(current),
+        neighbors: pages.neighbors(current),
+        pages: Rc::new(pages),
+        busy: options.busy,
+        loading: options.loading,
+        summary: options.summary,
+        navigate: Rc::new(navigate),
+    };
+    Some(
+        div()
+            .id("work-list-pager")
+            .debug_selector(|| "work-list-pager".into())
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .child(
+                canvas(
+                    move |bounds, window, cx| pager.prepaint(bounds, window, cx),
+                    |_, mut row, window, cx| {
+                        if let Some(row) = &mut row {
+                            row.paint(window, cx);
                         }
-                    }),
-            ),
-        );
-    let all_known_are_visible = eligible().all(|(page, _)| pages.contains(page));
-    let mut preceding = 0;
-    for page in pages {
-        if preceding > 0 && page - preceding > 1 {
-            controls = controls.child(div().debug_selector(|| "pager-gap".into()).child("…"));
-        }
-        preceding = page;
-        let select = navigate.clone();
-        controls = controls.child(
-            div()
-                .debug_selector(move || format!("pager-page-{page}"))
-                .child(
-                    Button::new(("pager-page", page), page.to_string())
-                        .name(if page == current {
-                            format!("Page {page}, current page")
-                        } else {
-                            format!("Page {page}")
-                        })
-                        .size(ControlSize::Sm)
-                        .variant(if page == current {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .disabled(busy && page != current)
-                        .on_click(move |_, window, cx| select(page, window, cx)),
-                ),
-        );
-    }
-    controls = controls.child(
-        div().debug_selector(|| "pager-next".into()).child(
-            IconButton::new("pager-next", IconName::ChevronRight)
-                .size(ControlSize::Sm)
-                .tooltip("Next page")
-                .disabled(busy || following_page.is_none())
-                .on_click(move |_, window, cx| {
-                    if let Some(page) = following_page {
-                        following(page, window, cx);
-                    }
-                }),
-        ),
-    );
-    if !all_known_are_visible {
-        controls = controls.child(
-            div().w(gpui::px(100.0)).child(
-                Select::new(
-                    "pager-known",
-                    eligible()
-                        .map(|(page, _)| Choice::new(page.to_string(), format!("Page {page}"))),
+                    },
                 )
-                .selected(current.to_string())
-                .size(ControlSize::Sm)
-                .disabled(busy)
-                .on_change(move |value, window, cx| {
-                    if let Ok(page) = value.parse() {
+                .block()
+                .w_full()
+                .h(cx.theme().control_height(CONTROL_SIZE) + VERTICAL_PADDING * 2.0),
+            )
+            .into_any_element(),
+    )
+}
+
+impl Pager {
+    fn prepaint(
+        self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let state = window.use_keyed_state("pages", cx, |_, cx| PagerState {
+            current_focus: cx.focus_handle().tab_stop(true),
+            before_focus: cx.focus_handle().tab_stop(true),
+            after_focus: cx.focus_handle().tab_stop(true),
+            menu_focus: cx.focus_handle(),
+            open: None,
+        });
+        let visible = bounds.intersect(&window.content_mask().bounds);
+        if visible.is_empty() {
+            PagerState::dismiss(&state, false, window, cx);
+            return None;
+        }
+        let theme = cx.theme();
+        let rem = window.rem_size();
+        // Tabular digits fit with a full em per digit, even with a replacement UI font.
+        let side = theme.control_height(CONTROL_SIZE).to_pixels(rem);
+        let digits = self.pages.page(self.pages.len() - 1).ilog10() + 1;
+        let label = theme.text_size(TextSize::Sm).to_pixels(rem) * digits as f32;
+        let natural_width =
+            side.max(label + theme.control_padding(CONTROL_SIZE).to_pixels(rem) * 2.0 + px(2.0));
+        let width = visible.size.width;
+        let summary_width = self.summary.as_ref().map_or(px(0.0), |_| {
+            (width / 4.0)
+                .min(px(160.0))
+                .min((width / 2.0 - CONTROL_GAP).max(px(0.0)))
+        });
+        let summary_space = if summary_width > px(0.0) {
+            summary_width + CONTROL_GAP
+        } else {
+            px(0.0)
+        };
+        let controls_width = width - summary_space;
+        let slot_width = natural_width.min(controls_width);
+        let budget = ((controls_width + CONTROL_GAP) / (slot_width + CONTROL_GAP)).floor() as usize;
+        let arrows = budget >= 3;
+        let slots = visible_slots(
+            self.pages.len(),
+            self.current,
+            budget.saturating_sub(if arrows { 2 } else { 0 }),
+        );
+        if state.read(cx).open.is_some() && !state.read(cx).menu_focus.is_focused(window) {
+            state.update(cx, |state, _| state.open = None);
+        }
+        let open = state.read(cx).open.as_ref().map(|open| open.gap);
+        let opened = open.and_then(|gap| {
+            slots
+                .iter()
+                .enumerate()
+                .find_map(|(index, slot)| match slot {
+                    Slot::Gap(kind, range) if *kind == gap && !self.busy => {
+                        Some((index + usize::from(arrows), *kind, range.clone()))
+                    }
+                    _ => None,
+                })
+        });
+        if open.is_some() && opened.is_none() {
+            PagerState::dismiss(&state, false, window, cx);
+        }
+        let mut row = div()
+            .w_full()
+            .h_full()
+            .pr(summary_space)
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(CONTROL_GAP);
+        if arrows {
+            row = row.child(self.arrow(self.neighbors[0], false, slot_width));
+        }
+        for slot in slots {
+            let control = match slot {
+                Slot::Page(index) => self.page_button(index, &state, cx).into_any_element(),
+                Slot::Gap(kind, range) => {
+                    self.gap_button(kind, range, &state, cx).into_any_element()
+                }
+            };
+            row = row.child(div().flex_none().w(slot_width).child(control));
+        }
+        if arrows {
+            row = row.child(self.arrow(self.neighbors[1], true, slot_width));
+        }
+        if let Some((index, kind, range)) = opened {
+            let pages = self.pages.clone();
+            let navigate = self.navigate.clone();
+            let state = state.clone();
+            let current = self.current;
+            row = row.on_children_prepainted(move |children, window, cx| {
+                let anchor = children[index].intersect(&window.content_mask().bounds);
+                if anchor.is_empty() {
+                    PagerState::dismiss(&state, false, window, cx);
+                } else {
+                    gap_menu(
+                        anchor,
+                        MenuPages {
+                            pages: pages.clone(),
+                            kind,
+                            range: range.clone(),
+                            current,
+                        },
+                        state.clone(),
+                        navigate.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }
+        if let Some(summary) = self.summary {
+            let status = div()
+                .id("pager-status")
+                .debug_selector(|| "pager-status".into())
+                .role(Role::Group)
+                .aria_label(summary.clone())
+                .tooltip(super::tooltip::ui_tooltip(summary.clone()))
+                .absolute()
+                .right_0()
+                .w(summary_width)
+                .overflow_hidden()
+                .text_color(cx.theme().colors.fg_subtle)
+                .text_size(cx.theme().text_size(TextSize::Xs));
+            let status = if summary_width >= px(52.0) {
+                status.truncate().child(summary)
+            } else {
+                status
+                    .flex()
+                    .justify_end()
+                    .child(Icon::new(IconName::Info).size(IconSize::Xs))
+            };
+            row = row.child(status);
+        }
+        let mut row = row.into_any_element();
+        row.layout_as_root(
+            size(
+                AvailableSpace::Definite(width),
+                AvailableSpace::Definite(bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        row.prepaint_at(point(visible.left(), bounds.top()), window, cx);
+        Some(row)
+    }
+
+    fn page_button(&self, index: usize, state: &Entity<PagerState>, cx: &App) -> impl IntoElement {
+        let current = index == self.current;
+        let page = self.pages.page(index);
+        let name = if current {
+            format!("Page {page}, current page")
+        } else {
+            format!("Page {page}")
+        };
+        let loading = current && self.loading;
+        let disabled = !current && self.busy;
+        let navigate = self.navigate.clone();
+        div()
+            .debug_selector(move || format!("pager-page-{page}"))
+            .when(loading, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .debug_selector(|| "pager-loading".into()),
+                )
+            })
+            .relative()
+            .child(
+                Button::new(("pager-page", page), "")
+                    .name(name)
+                    .full_width()
+                    .size(CONTROL_SIZE)
+                    .variant(if current {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .when(current, |button| {
+                        button.focus_handle(&state.read(cx).current_focus)
+                    })
+                    .loading(loading)
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| navigate(page, window, cx)),
+            )
+            .children((!loading).then(|| number_label(page, disabled, cx)))
+    }
+
+    fn arrow(&self, page: Option<usize>, forward: bool, width: Pixels) -> impl IntoElement {
+        let name = if forward {
+            "pager-next"
+        } else {
+            "pager-previous"
+        };
+        let navigate = self.navigate.clone();
+        div()
+            .debug_selector(move || name.into())
+            .w(width)
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(
+                IconButton::new(
+                    name,
+                    if forward {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronLeft
+                    },
+                )
+                .size(CONTROL_SIZE)
+                .tooltip(if forward {
+                    "Next page"
+                } else {
+                    "Previous page"
+                })
+                .disabled(self.busy || page.is_none())
+                .on_click(move |_, window, cx| {
+                    if let Some(page) = page {
                         navigate(page, window, cx);
                     }
                 }),
-            ),
-        );
+            )
     }
-    let coverage = partial.then_some("Partial results");
-    let status = match (coverage, summary) {
-        (Some(coverage), Some(summary)) => Some(format!("{summary} · {coverage}")),
-        (Some(coverage), None) => Some(coverage.into()),
-        (None, summary) => summary,
-    };
-    if let Some(status) = status {
-        controls = controls.child(
+
+    fn gap_button(
+        &self,
+        kind: Gap,
+        range: Range<usize>,
+        state: &Entity<PagerState>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let id = match kind {
+            Gap::Before => "pager-gap-before",
+            Gap::After => "pager-gap-after",
+            Gap::Compact => "pager-page-picker",
+        };
+        let current_page = self.pages.page(self.current);
+        let compact = kind == Gap::Compact;
+        let loading = self.loading && compact;
+        let (button, title) = if compact {
+            (
+                Button::new("button", "").variant(ButtonVariant::Secondary),
+                format!("Choose a page, current page {current_page}"),
+            )
+        } else {
+            let first = self.pages.page(range.start);
+            let last = self.pages.page(range.end - 1);
+            let title = if first == last {
+                format!("Page {first}")
+            } else {
+                format!("Pages {first}–{last}")
+            };
+            (
+                Button::new("button", "")
+                    .icon(IconName::Ellipsis)
+                    .variant(ButtonVariant::Ghost),
+                title,
+            )
+        };
+        let focus = state.read(cx).trigger(kind).clone();
+        let state = state.clone();
+        div().debug_selector(|| "pager-gap".into()).child(
             div()
-                .id("pager-status")
-                .debug_selector(|| "pager-status".into())
-                .min_w_0()
-                .truncate()
-                .text_size(cx.theme().text_size(TextSize::Xs))
-                .text_color(cx.theme().colors.fg_subtle)
-                .tooltip(ely_core::primitives::Tooltip::text(status.clone()))
-                .child(status),
-        );
+                .id(id)
+                .debug_selector(move || id.into())
+                .relative()
+                .tooltip(super::tooltip::ui_tooltip(title.clone()))
+                .child(
+                    button
+                        .name(title)
+                        .size(CONTROL_SIZE)
+                        .full_width()
+                        .focus_handle(&focus)
+                        .loading(loading && self.busy)
+                        .disabled(self.busy && !loading)
+                        .on_click(move |_, window, cx| {
+                            if state
+                                .read(cx)
+                                .open
+                                .as_ref()
+                                .is_some_and(|open| open.gap == kind)
+                            {
+                                PagerState::dismiss(&state, true, window, cx);
+                                return;
+                            }
+                            let menu_focus = state.update(cx, |state, _| {
+                                state.open = Some(OpenGap {
+                                    gap: kind,
+                                    highlighted: 0,
+                                    scroll: UniformListScrollHandle::new(),
+                                });
+                                state.menu_focus.clone()
+                            });
+                            window.focus(&menu_focus, cx);
+                            window.refresh();
+                        }),
+                )
+                .children((compact && !loading).then(|| number_label(current_page, self.busy, cx)))
+                .when(loading, |trigger| {
+                    trigger.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .debug_selector(|| "pager-loading".into())
+                            .children(
+                                (!self.busy).then(|| {
+                                    Spinner::new("pager-picker-spinner").size(IconSize::Sm)
+                                }),
+                            ),
+                    )
+                }),
+        )
     }
-    Some(controls.into_any_element())
+}
+
+// Ely uses the caption as the accessible name when a Button renders text itself. Render the
+// numeral over a named button so the button can announce the page and its context as one control.
+fn number_label(page: usize, disabled: bool, cx: &App) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(cx.theme().text_size(TextSize::Base))
+        .text_color(cx.theme().colors.fg)
+        .when(disabled, |label| label.opacity(0.45))
+        .child(div().min_w_0().truncate().child(page.to_string()))
 }

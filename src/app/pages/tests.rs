@@ -64,6 +64,7 @@ struct PageTransport {
     starred: Mutex<bool>,
     long_pr_body: bool,
     issue_append_release: Option<tokio::sync::Semaphore>,
+    global_list_release: Option<tokio::sync::Semaphore>,
     empty_home: std::sync::atomic::AtomicBool,
     pr_comments_status: std::sync::atomic::AtomicU16,
     pr_append_status: std::sync::atomic::AtomicU16,
@@ -399,6 +400,10 @@ impl Transport for PageTransport {
                     Some("2") => (vec![pull(5)], Some(3)),
                     Some("3") => (vec![pull(8)], Some(4)),
                     Some("16") => (vec![pull(20)], None),
+                    Some(page) => match page.parse::<u32>() {
+                        Ok(page @ 4..=15) => (vec![pull(100 + page)], Some(page + 1)),
+                        _ => return Ok(json(599, serde_json::json!({}))),
+                    },
                     _ => return Ok(json(599, serde_json::json!({}))),
                 };
                 let mut response = json(200, serde_json::json!(rows));
@@ -517,18 +522,15 @@ impl Transport for PageTransport {
             if url.contains("/search/issues") {
                 // Global work lists use `is:issue`/`is:pr`; Home uses `involves:`. Decode the
                 // query so the two product surfaces never share a response shape.
-                let query = reqwest::Url::parse(url)
-                    .ok()
-                    .and_then(|parsed| {
-                        parsed
-                            .query_pairs()
-                            .find(|(key, _)| key == "q")
-                            .map(|(_, value)| value.into_owned())
-                    })
+                let parsed = reqwest::Url::parse(url).unwrap();
+                let query = parsed
+                    .query_pairs()
+                    .find(|(key, _)| key == "q")
+                    .map(|(_, value)| value.into_owned())
                     .unwrap_or_default();
                 if query.starts_with("is:issue") || query.starts_with("is:pr") {
                     let pr = query.starts_with("is:pr");
-                    let item = if pr {
+                    let mut item = if pr {
                         // Same repository and number as the Feed's merged PR so the global list also
                         // exercises a non-empty Conversation, not only an empty one.
                         serde_json::json!({
@@ -545,12 +547,42 @@ impl Transport for PageTransport {
                             "pull_request": null
                         })
                     };
-                    return Ok(json(
+                    let Some(release) = &self.global_list_release else {
+                        return Ok(json(
+                            200,
+                            serde_json::json!({
+                                "total_count": 1, "incomplete_results": false, "items": [item]
+                            }),
+                        ));
+                    };
+                    tokio::select! {
+                        permit = release.acquire() => permit.unwrap().forget(),
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    }
+                    let second = parsed
+                        .query_pairs()
+                        .any(|(name, value)| name == "page" && value == "2");
+                    if second {
+                        item["id"] = serde_json::json!(if pr { 20002 } else { 10002 });
+                        item["number"] = serde_json::json!(if pr { 6 } else { 22 });
+                    }
+                    let mut response = json(
                         200,
                         serde_json::json!({
-                            "total_count": 1, "incomplete_results": false, "items": [item]
+                            "total_count": 31, "incomplete_results": false, "items": [item]
                         }),
-                    ));
+                    );
+                    if !second {
+                        let mut next = parsed.clone();
+                        next.query_pairs_mut()
+                            .clear()
+                            .extend_pairs(parsed.query_pairs().filter(|(name, _)| name != "page"))
+                            .append_pair("page", "2");
+                        response
+                            .headers
+                            .push(("link".into(), format!(r#"<{next}>; rel="next last""#)));
+                    }
+                    return Ok(response);
                 }
                 if self.empty_home.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(json(
@@ -2453,6 +2485,7 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
 ) {
     let transport = Arc::new(PageTransport::default());
     let (shell, controller, cx) = open_shell(cx, transport.clone());
+    cx.simulate_resize(gpui::size(gpui::px(760.0), gpui::px(620.0)));
     login(&controller, cx);
     wait_until(
         &controller,
@@ -2517,6 +2550,7 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
         "the repository tab never uses the personal search"
     );
     assert!(cx.debug_bounds("pager-gap").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
     let third = cx.debug_bounds("pager-page-3").unwrap();
     cx.simulate_click(third.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-8", cx);
@@ -2570,6 +2604,22 @@ fn repository_pull_list_filters_pages_and_opens_real_pr_conversation_then_return
     cx.simulate_click(first.center(), gpui::Modifiers::none());
     drain_until("repository-pull-title-6", cx);
     assert_eq!(pulls_on_page(1), 1);
+
+    // Select a distant page from the real menu after the cached navigation checks above.
+    assert_eq!(pulls_on_page(12), 0);
+    let gap = cx.debug_bounds("pager-gap-after").unwrap();
+    cx.simulate_click(gap.center(), gpui::Modifiers::none());
+    drain_until("pager-gap-menu", cx);
+    assert!(cx.debug_bounds("pager-page-12").is_none());
+    cx.simulate_keystrokes("end up up up");
+    drain_until("pager-menu-page-12", cx);
+    let distant = cx.debug_bounds("pager-menu-page-12").unwrap();
+    let panel = cx.debug_bounds("pager-gap-menu").unwrap();
+    assert!(panel.contains(&distant.center()));
+    cx.simulate_click(distant.center(), gpui::Modifiers::none());
+    drain_until("repository-pull-title-112", cx);
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    assert_eq!(pulls_on_page(12), 1);
 }
 
 #[gpui::test]
@@ -2708,6 +2758,50 @@ fn global_issues_title_opens_reuses_and_isolates_issue_detail_while_repo_link_st
         issues_tab
     );
     wait_for_bounds(cx, "work-item-10001");
+}
+
+#[gpui::test]
+fn global_lists_use_one_loading_indicator_for_page_reads_and_refreshes(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let transport = Arc::new(PageTransport {
+        global_list_release: Some(tokio::sync::Semaphore::new(0)),
+        ..PageTransport::default()
+    });
+    let (shell, accounts, cx) = open_shell(cx, transport.clone());
+    login(&accounts, cx);
+    let release = transport.global_list_release.as_ref().unwrap();
+
+    for (route, first_row, second_row) in [
+        (Route::Issues, "work-item-10001", "work-item-10002"),
+        (Route::PullRequests, "work-item-20001", "work-item-20002"),
+    ] {
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.navigate(route, window, cx)
+        });
+        wait_for_bounds(cx, "tab-refresh-spinner");
+        assert!(cx.debug_bounds("pager-loading").is_none());
+        release.add_permits(1);
+        wait_for_bounds(cx, first_row);
+
+        let second = cx.debug_bounds("pager-page-2").unwrap();
+        cx.simulate_click(second.center(), gpui::Modifiers::none());
+        wait_for_bounds(cx, "pager-loading");
+        assert!(cx.debug_bounds(first_row).is_some());
+        assert!(cx.debug_bounds("tab-refresh-spinner").is_none());
+        assert!(shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_disabled()));
+        release.add_permits(1);
+        wait_for_bounds(cx, second_row);
+
+        let refresh = cx.debug_bounds("tab-refresh").unwrap();
+        cx.simulate_click(refresh.center(), gpui::Modifiers::none());
+        wait_for_bounds(cx, "tab-refresh-spinner");
+        assert!(cx.debug_bounds("pager-loading").is_none());
+        assert!(cx.debug_bounds("pager-page-2").is_some());
+        assert!(cx.debug_bounds(second_row).is_some());
+        release.add_permits(1);
+        wait_for_bounds(cx, first_row);
+        wait_for_gone(cx, "tab-refresh-spinner");
+    }
 }
 
 /// The global Pull Requests list owns the same title-as-detail contract as Global Issues: the

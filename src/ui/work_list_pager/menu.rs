@@ -1,0 +1,180 @@
+use super::{CONTROL_GAP, Gap, MENU_INSET, Navigate, PageNumbers, PagerState};
+use ely_core::{
+    forms::surface,
+    theme::{ActiveTheme, ControlSize},
+};
+use gpui::{
+    Anchor, App, AvailableSpace, Bounds, Entity, IntoElement, MouseButton, ParentElement, Pixels,
+    Role, ScrollStrategy, Styled, Window, anchored, deferred, div, point, prelude::*, px, size,
+    uniform_list,
+};
+use std::{ops::Range, rc::Rc};
+
+pub(super) struct MenuPages {
+    pub(super) pages: Rc<PageNumbers>,
+    pub(super) range: Range<usize>,
+    pub(super) kind: Gap,
+    pub(super) current: usize,
+}
+
+impl MenuPages {
+    fn page(&self, row: usize) -> usize {
+        let index = self.range.start + row;
+        self.pages
+            .page(index + usize::from(self.kind == Gap::Compact && index >= self.current))
+    }
+}
+
+pub(super) fn gap_menu(
+    anchor: Bounds<Pixels>,
+    pages: MenuPages,
+    state: Entity<PagerState>,
+    navigate: Navigate,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let viewport = window.viewport_size();
+    let top_space = anchor.top() - MENU_INSET;
+    let bottom_space = viewport.height - anchor.bottom() - MENU_INSET;
+    let available = top_space.max(bottom_space) - CONTROL_GAP;
+    let theme = cx.theme();
+    let rem = window.rem_size();
+    let row_height = theme.control_height(ControlSize::Sm).to_pixels(rem);
+    let count = pages.range.len();
+    let border_and_padding = gpui::rems(0.5).to_pixels(rem) + px(2.0);
+    let height = (row_height * count as f32 + border_and_padding)
+        .min(theme.list_max_height().to_pixels(rem))
+        .min(available);
+    let width = px(124.0).min(viewport.width - MENU_INSET * 2.0);
+    if height < row_height + border_and_padding || width <= px(0.0) {
+        PagerState::dismiss(&state, true, window, cx);
+        return;
+    }
+    let up = height > bottom_space - CONTROL_GAP && top_space > bottom_space;
+    let (corner, at) = if up {
+        (
+            Anchor::BottomLeft,
+            point(anchor.left(), anchor.top() - CONTROL_GAP),
+        )
+    } else {
+        (
+            Anchor::TopLeft,
+            point(anchor.left(), anchor.bottom() + CONTROL_GAP),
+        )
+    };
+    let model = state.read(cx);
+    let focus = model.menu_focus.clone();
+    let open = model.open.as_ref().expect("the open gap has been measured");
+    let highlighted = open.highlighted.min(count - 1);
+    let scroll = open.scroll.clone();
+    let colors = theme.colors.clone();
+    let pages = Rc::new(pages);
+    let select = {
+        let state = state.clone();
+        let pages = pages.clone();
+        Rc::new(move |row, window: &mut Window, cx: &mut App| {
+            PagerState::dismiss(&state, false, window, cx);
+            navigate(pages.page(row), window, cx);
+        })
+    };
+    let rows = uniform_list("pager-gap-list", count, {
+        let select = select.clone();
+        move |range, _, _| {
+            range
+                .map(|row| {
+                    let page = pages.page(row);
+                    let select = select.clone();
+                    div()
+                        .id(row)
+                        .role(Role::MenuItem)
+                        .aria_label(format!("Page {page}"))
+                        .debug_selector(move || format!("pager-menu-page-{page}"))
+                        .h(row_height)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .px_2()
+                        .cursor_pointer()
+                        .when(row == highlighted, |item| item.bg(colors.hover))
+                        .hover(|style| style.bg(colors.hover))
+                        .child(page.to_string())
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(move |_, window, cx| select(row, window, cx))
+                })
+                .collect()
+        }
+    })
+    .size_full()
+    .track_scroll(&scroll);
+    let outside = state.clone();
+    let panel = surface("pager-gap-panel", cx)
+        .debug_selector(|| "pager-gap-menu".into())
+        .role(Role::Menu)
+        .aria_label("Choose a page")
+        .track_focus(&focus)
+        .occlude()
+        .w(width)
+        .h(height)
+        .p_1()
+        .on_mouse_down_out(move |event, window, cx| {
+            if !anchor.contains(&event.position) {
+                PagerState::dismiss(&outside, true, window, cx);
+            }
+        })
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let highlighted = state
+                .read(cx)
+                .open
+                .as_ref()
+                .map_or(0, |open| open.highlighted.min(count - 1));
+            let row = match event.keystroke.key.as_str() {
+                "escape" | "tab" => {
+                    PagerState::dismiss(&state, true, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" | "space" if !event.is_held => {
+                    select(highlighted, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => highlighted.saturating_sub(1),
+                "down" => (highlighted + 1).min(count - 1),
+                "home" => 0,
+                "end" => count - 1,
+                _ => return,
+            };
+            state.update(cx, |state, _| {
+                if let Some(open) = state.open.as_mut() {
+                    open.highlighted = row;
+                }
+            });
+            scroll.scroll_to_item(row, ScrollStrategy::Top);
+            window.refresh();
+            cx.stop_propagation();
+        })
+        .child(rows);
+    // Resolve the popup's layout before GPUI prepaints the deferred window overlay.
+    deferred(
+        anchored()
+            .position(at)
+            .anchor(corner)
+            .snap_to_window_with_margin(MENU_INSET)
+            .child(panel),
+    )
+    .with_priority(1)
+    .into_any_element()
+    .prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(viewport.width),
+            AvailableSpace::Definite(viewport.height),
+        ),
+        window,
+        cx,
+    );
+}

@@ -39,7 +39,7 @@ fn issue_page_numbers_open_real_rows_in_bounded_requests(cx: &mut TestAppContext
         });
         assert_eq!(issue_reads(&fixture), [1, 2, 3, 4]);
         assert!(cx.debug_bounds("pager-page-3").is_some());
-        assert_eq!(cx.debug_bounds("pager-page-4").is_some(), last == 5);
+        assert!(cx.debug_bounds("pager-page-4").is_some());
         assert_eq!(cx.debug_bounds("pager-gap").is_some(), last > 5);
         click(cx, destination);
         settle(&page, cx, |page| {
@@ -250,12 +250,13 @@ fn repository_issue_no_store_keeps_the_cursor_but_reloads_the_rows(cx: &mut Test
         .into_iter()
         .filter(|page| *page == 2)
         .count();
-    page.update(cx, |page, cx| {
-        assert!(page.issues.history.is_expired(2));
-        page.go_to_issue_page(2, cx);
-        assert!(page.issues.busy());
-        assert_eq!(page.issues.history.current(), 1);
+    assert!(page.read_with(cx, |page, _| page.issues.history.is_expired(2)));
+    let release = fixture.transport.hold_numbered_issue_page(2);
+    click(cx, "pager-page-2");
+    settle(&page, cx, |page| {
+        page.issues.busy() && page.issues.history.current() == 1
     });
+    release.send(()).unwrap();
     settle(&page, cx, |page| {
         page.issues.history.current() == 2 && !page.issues.busy()
     });
@@ -470,6 +471,90 @@ fn offline_issue_selection_uses_the_other_verified_address(
 }
 
 #[gpui::test]
+fn cached_issue_tail_exposes_each_verified_backward_destination(cx: &mut TestAppContext) {
+    use crate::storage::cache::{CacheConfig, CacheStore};
+
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssues);
+    *fixture.transport.numbered_issue_total.lock().unwrap() = Some(172);
+    let (session, repository) = page.read_with(cx, |page, _| {
+        (
+            page.services.accounts.page_session().unwrap(),
+            page.details().unwrap().identity.clone(),
+        )
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let store = CacheStore::open(CacheConfig::at(directory.path().to_path_buf())).unwrap();
+    let scope = store
+        .saved_account(session.context().auth().account.clone())
+        .unwrap();
+    let cached = CachedPageReadSession::new(session, store.clone(), scope.clone()).unwrap();
+    let generation = new_collection_generation();
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let first = cached
+                .repository_issues_online(
+                    &repository,
+                    filter,
+                    None,
+                    generation,
+                    None,
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            let mut previous = first.tail;
+            for number in (4..=6).rev() {
+                let cursor = previous.take().unwrap();
+                assert_eq!(cursor.page(), number);
+                previous = cached
+                    .repository_issues_online(
+                        &repository,
+                        filter,
+                        Some(&cursor),
+                        generation,
+                        first.total_count,
+                        cancel.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .previous;
+            }
+        });
+    *fixture.transport.issue_page_one_status.lock().unwrap() = Some(503);
+    page.update(cx, |page, cx| {
+        page.cache_binding = Some(crate::data::AccountCache::from_parts_for_test(store, scope));
+        page.select_tab(RepositoryTab::Issues, cx);
+    });
+    cx.simulate_resize(gpui::size(gpui::px(840.0), gpui::px(620.0)));
+    settle(&page, cx, |page| {
+        page.issues.historical && !page.issues.busy()
+    });
+    let online_reads = issue_reads(&fixture);
+    assert!(cx.debug_bounds("pager-page-4").is_none());
+    click(cx, "pager-page-6");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 6 && !page.issues.busy()
+    });
+    click(cx, "pager-page-5");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 5 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    click(cx, "pager-previous");
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 4 && !page.issues.busy()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-164").is_some());
+    assert_eq!(issue_reads(&fixture), online_reads);
+}
+
+#[gpui::test]
 fn issue_seek_reaches_unvisited_page_eight_and_keeps_the_original_rows_until_it_arrives(
     cx: &mut TestAppContext,
 ) {
@@ -519,6 +604,183 @@ fn issue_seek_reaches_unvisited_page_eight_and_keeps_the_original_rows_until_it_
         page.read_with(cx, |page, _| page.issues.history.current()),
         8
     );
+}
+
+#[gpui::test]
+fn numbered_pager_seeks_to_an_unvisited_middle_repository_issue_page(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    cx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(620.0)));
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::SixteenIssuePages);
+    let release_neighbor = fixture.transport.hold_numbered_issue_page(2);
+    let release_destination = fixture.transport.hold_numbered_issue_page(12);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1
+            && page
+                .issues
+                .warming
+                .as_ref()
+                .is_some_and(|request| request.page == 2)
+    });
+    assert!(!page.read_with(cx, |page, _| page.issues.busy()));
+    for selector in [
+        "pager-loading",
+        "compact-loading-Loading issues…",
+        "compact-loading-Loading issue page 2…",
+        "compact-loading-Looking up issue page 2…",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "unexpected background spinner {selector}"
+        );
+    }
+    let original = cx.debug_bounds("repository-issue-title-924").unwrap();
+    release_neighbor.send(()).unwrap();
+    settle(&page, cx, |page| page.issues.warming.is_none());
+    assert_eq!(issue_reads(&fixture), [1, 2, 3, 4]);
+    assert!(!page.read_with(cx, |page, _| page.issues.history.contains(12)));
+    assert!(cx.debug_bounds("pager-page-12").is_none());
+    click(cx, "pager-gap-after");
+    frames(cx);
+    cx.simulate_keystrokes("end up up up");
+    frames(cx);
+    let menu = cx
+        .debug_bounds("pager-gap-menu")
+        .expect("open numbered gap");
+    let number = cx
+        .debug_bounds("pager-menu-page-12")
+        .expect("unvisited page 12");
+    assert!(menu.contains(&number.center()));
+    let menu_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("menu holds focus");
+    click(cx, "pager-menu-page-12");
+    settle(&page, cx, |page| {
+        page.issues
+            .request
+            .as_ref()
+            .is_some_and(|request| request.page == 12)
+    });
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.issues.history.current(), 1);
+        assert!(!page.issues.history.contains(12));
+        assert_eq!(page.issues.request.as_ref().unwrap().target, 12);
+        assert!(page.issues.warming.is_none());
+    });
+    assert_eq!(
+        cx.debug_bounds("repository-issue-title-924"),
+        Some(original)
+    );
+    assert!(cx.debug_bounds("repository-issue-title-264").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading issue page 12…")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    let pager_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("pager regains focus");
+    assert_ne!(pager_focus, menu_focus);
+    release_destination.send(()).unwrap();
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 12 && !page.issues.busy() && page.issues.warming.is_none()
+    });
+    assert!(cx.debug_bounds("repository-issue-title-264").is_some());
+    assert!(cx.debug_bounds("repository-issue-title-924").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading issue page 12…")
+            .is_none()
+    );
+    assert!(cx.update(|window, _| pager_focus.is_focused(window)));
+    assert_eq!(
+        issue_reads(&fixture)
+            .iter()
+            .filter(|&&page| page == 12)
+            .count(),
+        1
+    );
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+}
+
+#[gpui::test]
+fn distant_issue_gap_target_starts_an_opaque_seek_and_can_be_replaced(cx: &mut TestAppContext) {
+    let (fixture, page, cx) = normal(cx);
+    cx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(620.0)));
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::LargeIssueList);
+    let held_cursor = fixture.transport.hold_numbered_issue_page(5);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && page.issues.warming.is_none()
+    });
+    assert_eq!(issue_reads(&fixture), [1, 2, 3, 4]);
+    click(cx, "pager-gap-after");
+    frames(cx);
+    cx.simulate_keystrokes("end");
+    frames(cx);
+    let menu = cx.debug_bounds("pager-gap-menu").unwrap();
+    let last_hidden = cx.debug_bounds("pager-menu-page-666").unwrap();
+    let scroll = last_hidden.size.height * 366.0 + menu.center().y - last_hidden.center().y;
+    cx.simulate_event(gpui::ScrollEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), scroll)),
+        ..Default::default()
+    });
+    frames(cx);
+    let target = cx.debug_bounds("pager-menu-page-300").unwrap();
+    assert!(menu.contains(&target.center()));
+    click(cx, "pager-menu-page-300");
+    settle(&page, cx, |page| {
+        page.issues.seeking() && issue_reads(&fixture).ends_with(&[5])
+    });
+    assert!(
+        cx.debug_bounds("compact-loading-Looking up issue page 300…")
+            .is_some()
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.issues.history.current(), 1);
+        let request = page.issues.request.as_ref().unwrap();
+        assert_eq!((request.page, request.target), (5, 300));
+        assert_eq!(
+            request.cursor.as_ref(),
+            page.issues.position_for(5).as_ref()
+        );
+    });
+    click(cx, "pager-page-2");
+    drop(held_cursor);
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 2 && !page.issues.busy()
+    });
+    assert!(
+        cx.debug_bounds("compact-loading-Looking up issue page 300…")
+            .is_none()
+    );
+    assert_eq!(issue_reads(&fixture), [1, 2, 3, 4, 5]);
+}
+
+#[gpui::test]
+fn numbered_pager_keeps_the_coverage_warning_visible_in_a_narrow_repository_list(
+    cx: &mut TestAppContext,
+) {
+    let (fixture, page, cx) = normal(cx);
+    fixture.switch_scene(crate::repository_modules::fixture::Scene::NumberedIssues);
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Issues, cx));
+    settle(&page, cx, |page| {
+        page.issues.history.current() == 1 && !page.issues.busy()
+    });
+    page.update(cx, |page, cx| {
+        page.issues.partial = true;
+        cx.notify();
+    });
+    for width in [960.0, 320.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(620.0)));
+        frames(cx);
+        let body = cx.debug_bounds("repository-issues").unwrap();
+        let warning = cx.debug_bounds("repository-issues-coverage").unwrap();
+        assert!(warning.left() >= body.left() && warning.right() <= body.right());
+        assert!(cx.debug_bounds("repository-issues-retry").is_none());
+    }
 }
 
 #[gpui::test]
@@ -846,9 +1108,10 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
         "the held verification keeps compact loading feedback"
     );
     assert!(
-        cx.debug_bounds("pager-status").is_none(),
-        "a running read never reports prefix coverage as partial results"
+        cx.debug_bounds("repository-issues-coverage").is_none(),
+        "a running read does not report prefix coverage"
     );
+    assert!(cx.debug_bounds("pager-loading").is_none());
     assert!(page.read_with(cx, |page, _| page.issues.busy() && page.issues.historical));
     settle(&page, cx, |_| {
         fixture.transport.count("RepositoryIssueList") == reads_before_verification + 1
@@ -861,10 +1124,12 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     page.update(cx, |page, cx| page.drain_issues(cx));
     frames(cx);
     assert!(cx.debug_bounds("repository-issue-title-42").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("compact-loading-Loading issues…").is_none());
     assert!(page.read_with(cx, |page, _| !page.issues.busy()
         && page.issues.failure.is_some()));
     assert!(
-        cx.debug_bounds("pager-status").is_some(),
+        cx.debug_bounds("repository-issues-coverage").is_some(),
         "a stopped read keeps its settled coverage"
     );
     for width in [640.0, 1200.0] {
@@ -887,6 +1152,7 @@ fn repository_issue_cache_paints_while_refresh_is_in_flight_and_survives_failure
     assert_eq!(fixture.transport.count("RepositoryIssueList"), reads + 2);
     assert!(cx.debug_bounds("repository-issues-cached").is_none());
     assert!(cx.debug_bounds("repository-issues-retry").is_none());
+    assert!(cx.debug_bounds("repository-issues-coverage").is_none());
     assert!(page.read_with(cx, |page, _| !page.issues.historical
         && page.issues.failure.is_none()));
 

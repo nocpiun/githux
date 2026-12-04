@@ -29,6 +29,8 @@ impl RepositoryPage {
         self.withdraw_rejected_online_issues(cx);
         let filter = self.issues.filter;
         let busy = self.issues.busy();
+        let cached_prefix = self.issues.historical && self.issues.history.len() > 0;
+        let partial = self.issues.partial || (cached_prefix && !self.issues.positions.is_empty());
         let filters = [IssueFilter::Open, IssueFilter::Active, IssueFilter::Closed];
         let mut controls = SegmentedControl::new("repository-issue-state", filter.value())
             .size(ControlSize::Sm)
@@ -80,7 +82,9 @@ impl RepositoryPage {
                 },
             ));
         }
-        if busy
+        let loading_in_header = busy
+            && (self.issues.history.len() == 0 || self.issues.historical || self.issues.seeking());
+        if loading_in_header
             || (!self.issues.loaded
                 && self.issues.failure.is_none()
                 && self.details().is_none()
@@ -102,6 +106,14 @@ impl RepositoryPage {
             header = header.child(compact_status::loading(
                 "repository-issues-loading",
                 label,
+                cx,
+            ));
+        }
+        // Coverage is a settled completion fact. During verification the header loader
+        // provides feedback while any available cached destinations remain interactive.
+        if partial && !busy {
+            header = header.child(work_list_pager::incomplete_pages(
+                "repository-issues-coverage",
                 cx,
             ));
         }
@@ -138,8 +150,6 @@ impl RepositoryPage {
                 )));
         }
         let visible = self.issues.history.range();
-        let cached_prefix = self.issues.historical && self.issues.history.len() > 0;
-        let partial = self.issues.partial || (cached_prefix && !self.issues.positions.is_empty());
         if visible.is_empty() {
             let message = if !self.issues.loaded
                 || self
@@ -187,16 +197,24 @@ impl RepositoryPage {
             .filter(|count| *count > 0 && !self.issues.historical)
             .map(|count| format!("{count} matches"));
         let can_seek = !busy || !self.issues.historical;
-        // Coverage is a settled completion fact, never progress: while a read is in flight
-        // the compact loader above is the only feedback (UI design §11, LESSONS L037).
-        let coverage = partial && !busy;
+        let cached_pages = if can_seek && self.issues.historical && self.issues.can_seek() {
+            self.issues
+                .positions
+                .keys()
+                .copied()
+                .chain(self.issues.last_page())
+                .collect()
+        } else {
+            Vec::new()
+        };
         body.children(work_list_pager::pager(
             &self.issues.history,
             PagerOptions {
                 next: can_seek && self.issues.next_page(),
-                last: self.issues.last_page().filter(|_| can_seek),
-                partial: coverage,
+                last: self.issues.last_page().filter(|_| !self.issues.historical),
+                additional_pages: cached_pages,
                 busy: busy && !self.issues.historical && !self.issues.seeking(),
+                loading: busy && !loading_in_header,
                 summary,
             },
             cx,
