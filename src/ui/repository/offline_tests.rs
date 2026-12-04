@@ -187,6 +187,11 @@ impl OfflineTransport {
         self.inner.set_identity(id, login);
     }
 
+    /// Answers later repository details reads with another numeric ID (delete and re-create).
+    pub(super) fn set_repository_id(&self, id: Option<u64>) {
+        self.inner.set_repository_id(id);
+    }
+
     pub(super) fn recorded(&self) -> Vec<String> {
         self.inner.recorded()
     }
@@ -2493,6 +2498,144 @@ fn an_unverified_restarted_summary_replays_snapshots_instead_of_fetching_live(
     });
     assert!(cx.debug_bounds("releases-cached").is_some());
     assert!(cx.debug_bounds("releases-retry").is_some());
+}
+
+/// A miss under an unverified summary keeps the child's own message but hands its one Retry to the
+/// summary, so a click revalidates the identity before any live Releases request.
+#[gpui::test]
+fn a_release_cache_miss_under_an_unverified_summary_retries_the_repository(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let mut fixture = fixture;
+    fixture.restart();
+
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+
+    // The restarted identity check only had its snapshot, and no page was ever saved.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-offline-miss").is_some(),
+        "the child miss keeps its truthful message"
+    );
+    assert!(
+        cx.debug_bounds("releases-retry").is_none(),
+        "the child's own live Retry is not offered under an unverified identity"
+    );
+    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+
+    let releases_before = count(&fixture, "/releases?");
+    let summary_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+    let summary_before = summary_reads(&fixture);
+    fixture.transport.fail_repository_details(0);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.releases.has_list()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(
+        summary_reads(&fixture) > summary_before,
+        "the Retry revalidates the repository summary first"
+    );
+    assert!(
+        count(&fixture, "/releases?") > releases_before,
+        "Releases is only fetched after that verification"
+    );
+}
+
+/// A deleted and re-created repository (new numeric ID) resets the page and lets the normal path
+/// initialize the fresh Overview and the active Releases list.
+#[gpui::test]
+fn a_replaced_repository_identity_reinitializes_releases(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.list_is_retained() == Some(false) && !page.is_refreshing()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    // The restarted summary discovers a different repository at the same route.
+    fixture.transport.set_repository_id(Some(99));
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("release-row-501").is_some(),
+        "the fresh identity initializes its own Releases list"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none(),
+        "no wait flag survives the identity change"
+    );
 }
 
 /// Opening the Overview version while the summary is held previews its saved by-ID notes without

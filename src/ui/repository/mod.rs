@@ -2286,11 +2286,11 @@ impl RepositoryPage {
                 // observation or its authoritative count refresh.
                 let star_request = self.star_request;
                 let identity = details.identity.clone();
-                if self
+                let identity_changed = self
                     .details
                     .as_ref()
-                    .is_some_and(|shown| shown.identity != identity)
-                {
+                    .is_some_and(|shown| shown.identity != identity);
+                if identity_changed {
                     // A locator can be reused for another numeric repository. Continuity only
                     // applies to the same identity, never to content at a recycled route.
                     self.stop_work();
@@ -2350,12 +2350,14 @@ impl RepositoryPage {
                     identity: identity.clone(),
                     mode,
                 });
-                if resume_releases {
+                if resume_releases && !identity_changed {
                     // Only the identity was in question: leave the already settled Overview
                     // sections alone. A cached fallback replays authorized snapshots instead of
                     // writing under a numeric identity this summary did not verify.
                     self.resume_interrupted_release_refresh(network_verified, cx);
                 } else {
+                    // A changed numeric identity was reset above: the normal path initializes the
+                    // fresh Overview and, when Releases is active, its first list again.
                     self.start_overview(identity.clone(), false, window, cx);
                 }
                 if let Some(branch) = pending_branch {
@@ -2373,7 +2375,11 @@ impl RepositoryPage {
                 }
             }
             Err(error) => {
+                // An `OfflineOnly` revision still resolves the ref online when no cache adapter
+                // exists, so replay only when this page really has one and the failure allows it.
+                let replayable = self.cached_session.is_some() && !error.denied;
                 if let Some(branch) = pending_branch
+                    && replayable
                     && let Some(identity) = self
                         .details
                         .as_ref()

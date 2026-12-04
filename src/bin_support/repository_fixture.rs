@@ -466,6 +466,9 @@ pub struct FixtureTransport {
     star_writes: Mutex<usize>,
     star_methods: Mutex<Vec<(u64, crate::network::transport::HttpMethod)>>,
     star_counts: Mutex<BTreeMap<u64, u64>>,
+    /// Test-only: answer the details read with another numeric repository ID, so a delete and
+    /// re-create at the same owner/name can be exercised.
+    replacement_id: Mutex<Option<u64>>,
 }
 
 impl FixtureTransport {
@@ -480,6 +483,7 @@ impl FixtureTransport {
             star_writes: Mutex::new(0),
             star_methods: Mutex::new(Vec::new()),
             star_counts: Mutex::new(BTreeMap::from([(7, 128), (1, 128), (8, 128)])),
+            replacement_id: Mutex::new(None),
         }
     }
 
@@ -487,6 +491,11 @@ impl FixtureTransport {
     pub fn set_identity(&self, id: u64, login: &str) {
         *self.identity.lock().unwrap() = (id, login.to_string());
         self.star_counts.lock().unwrap().entry(id).or_insert(128);
+    }
+
+    /// Answers later repository details reads with this numeric ID instead of the fixture's own.
+    pub fn set_repository_id(&self, id: Option<u64>) {
+        *self.replacement_id.lock().unwrap() = id;
     }
 
     /// Switches scene, clearing any half-consumed failure and the request log.
@@ -1372,6 +1381,9 @@ impl FixtureTransport {
     fn details_body(&self, scene: Scene) -> serde_json::Value {
         let account = self.identity.lock().unwrap().0;
         let mut body = details_body(scene);
+        if let Some(id) = *self.replacement_id.lock().unwrap() {
+            body["id"] = serde_json::json!(id);
+        }
         body["stargazers_count"] = serde_json::json!(
             self.star_counts
                 .lock()

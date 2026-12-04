@@ -655,6 +655,12 @@ impl RepositoryPage {
             FailureKind::Offline => "releases-offline-miss",
             FailureKind::Retryable | FailureKind::Unavailable => "releases-error",
         };
+        // The child's own message stays truthful, but a missing child under an unverified summary
+        // must not retry by owner/name under the old numeric identity: that single Retry belongs
+        // to the summary, which revalidates the identity first.
+        let parent_retry = (!error.parent)
+            .then(|| self.repository_summary_error())
+            .flatten();
         div()
             .flex()
             .items_center()
@@ -667,6 +673,13 @@ impl RepositoryPage {
                         // The proven failure is the repository refresh itself; revalidate it
                         // online so provenance, Releases and the selected detail recover together.
                         retry_parent(request, cx)
+                    } else if let Some(parent) = &parent_retry {
+                        if parent.retryable {
+                            retry_repository(cx)
+                        } else {
+                            // A terminal summary refusal is not recoverable from here.
+                            div().into_any_element()
+                        }
                     } else {
                         retry(request, cx)
                     }
