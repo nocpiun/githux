@@ -722,23 +722,117 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
     assert!(view.read_with(cx, |view, _| view.is_current()));
     assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
 
-    // Selecting the warmed page cannot display it or read it again.
+    // Selecting the warmed page cannot display it; the click recovers by reading
+    // page one under the account's fresh authorization, never page two.
+    let before = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
     view.update(cx, |view, cx| {
-        view.load(2, cx);
+        assert!(view.load(2, cx));
         assert!(view.page.is_none());
     });
-    paint(cx);
-    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_none());
-    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_none());
-    assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
+    let page_one_reads = || {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+            .count()
+    };
+    assert_eq!(
+        page_one_reads(),
+        before + 1,
+        "the recovery read is page one"
+    );
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("page=2"))
+            .count(),
+        1,
+        "the refused page two reply never repeats"
+    );
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    // Nothing from the refused authorization stays visible or buffered.
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+    assert!(fixture.transport.paths.lock().unwrap().len() > reads);
 
-    // Refresh recovers through the account's fresh authorization for the same PR.
+    // Refresh also recaptures instead of depending on a Shell remount.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
     view.update(cx, |view, cx| assert!(view.refresh(cx)));
     wait_for_file_pages(&view, cx, |view| {
-        view.page.as_ref().is_some_and(|page| page.number == 1)
+        view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
     });
     paint(cx);
     assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+}
+
+#[gpui::test]
+fn files_changed_drops_the_retired_patch_before_a_refresh_recovers(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-diff-row-2").is_some());
+    assert!(cx.debug_bounds("pr-file-0").is_some());
+
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    // The replacement read fails transiently, so nothing refreshable arrives.
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.failure.is_some()
+    });
+    paint(cx);
+    // The patch and its navigation read under the refused authorization are gone
+    // even though the fresh session would now be publishable.
+    assert!(cx.debug_bounds("pr-diff-row-2").is_none());
+    assert!(view.read_with(cx, |view, _| view.page.is_none()));
+    assert!(cx.debug_bounds("pr-file-0").is_none());
     assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
 }
 

@@ -52,11 +52,15 @@ impl FilesSession {
 
     /// Capture the account's current authorization for the same PR, so a refused
     /// list can read again without waiting for the Shell to remount the tab.
+    /// The captured context must still describe this view's account: an account
+    /// switch that commits after the caller's last check is not adopted.
     pub(crate) fn recapture(&self) -> Result<Self, RepositoryError> {
-        Ok(Self::new(
-            self.repository.service().session()?,
-            self.target.clone(),
-        ))
+        let previous = self.repository.context();
+        let session = self.repository.service().session()?;
+        if session.context() != previous {
+            return Err(GitHubError::StaleContext.into());
+        }
+        Ok(Self::new(session, self.target.clone()))
     }
 
     pub(crate) async fn context_source(

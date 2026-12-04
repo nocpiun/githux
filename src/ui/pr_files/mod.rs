@@ -216,20 +216,35 @@ impl FilesView {
         true
     }
 
-    /// Rebind to the account's current authorization for this PR. A same-account
-    /// rejection retires older reads without changing the Shell's account
-    /// context, so a fresh session is the only way to read the page again.
-    fn recapture_session(&mut self) -> bool {
-        if self.is_current() && self.can_publish_pages() {
-            return true;
+    /// One recovery path for a same-account rejection: retire everything read
+    /// under the refused authorization, adopt the account's fresh authorization
+    /// for this PR, and read page one again. A retired private patch is dropped
+    /// before the fresh session can make it publishable again.
+    fn recover_rejected_pages(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.can_publish_pages() {
+            return false;
         }
+        self.cancel_read();
+        self.prefetch = PagePrefetch::default();
+        self.page = None;
+        self.reopen_page = 1;
+        self.refresh_failed = false;
+        if !self
+            .failure
+            .as_ref()
+            .is_some_and(|(_, error)| error.denies_read())
+        {
+            self.failure = None;
+        }
+        self.diff.context.cancel();
+        self.reset_selection(cx);
         let Ok(session) = self.session.recapture() else {
-            return false;
+            cx.notify();
+            return true;
         };
-        if session.target() != self.session.target() {
-            return false;
-        }
         self.session = session;
+        self.start_page_read(1, true, true, cx);
+        cx.notify();
         true
     }
 
@@ -243,13 +258,13 @@ impl FilesView {
         if self.settle_context_denial(cx) {
             return false;
         }
-        if !self.can_publish_pages() && !self.recapture_session() {
-            return false;
-        }
         self.prefetch = PagePrefetch::default();
         self.failure = None;
         self.refresh_failed = false;
         self.diff.context.cancel();
+        if self.recover_rejected_pages(cx) {
+            return true;
+        }
         self.start_page_read(1, true, true, cx);
         cx.notify();
         true
@@ -263,13 +278,10 @@ impl FilesView {
             return false;
         }
         // A same-account credential rejection retires every page read before it,
-        // including warmed replies and the page already on screen. Only a fresh
-        // read may run, and it starts from the first page.
-        if self.withdraw_rejected_pages(cx) {
-            return false;
-        }
-        if !self.can_publish_pages() && !self.recapture_session() {
-            return false;
+        // including warmed replies and the page already on screen. Recovery reads
+        // page one under the account's fresh authorization, never the old number.
+        if self.recover_rejected_pages(cx) {
+            return true;
         }
         // The pager always navigates. Only the failure banner's Retry replays the
         // operation that failed, so a Previous click never inherits refresh intent.
