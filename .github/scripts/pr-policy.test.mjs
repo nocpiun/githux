@@ -42,18 +42,18 @@ test('workflow refreshes the stable Check check on label changes and pushes, wit
   assert.match(steps[1][2], /^        if: \$\{\{ !cancelled\(\) \}\}$/m);
 });
 
-test('empty PR and inclusive independent 20000-line boundaries pass, including pending', async () => {
+test('empty PR and inclusive independent 5000-line boundaries pass, including pending', async () => {
   for (const step of Object.keys(scripts))
-    for (const [additions, deletions] of [[0, 0], [20000, 0], [0, 20000], [20000, 20000]])
+    for (const [additions, deletions] of [[0, 0], [5000, 0], [0, 5000], [5000, 5000]])
       assert.deepEqual(await check(step, pr({ additions, deletions, labels: [{ name: 'pending' }] })), []);
 });
 
-test('either total exceeding 20000 fails; additions and deletions never cancel each other', async () => {
-  for (const [additions, deletions] of [[20001, 0], [0, 20001], [20001, 20001]]) {
+test('either total exceeding 5000 fails; additions and deletions never cancel each other', async () => {
+  for (const [additions, deletions] of [[5001, 0], [0, 5001], [5001, 5001]]) {
     const result = await check('Check change size', pr({ additions, deletions }));
     assert.equal(result.length, 1);
-    if (additions > 20000) assert.match(result[0], /additions: 20001/);
-    if (deletions > 20000) assert.match(result[0], /deletions: 20001/);
+    if (additions > 5000) assert.match(result[0], /additions: 5001/);
+    if (deletions > 5000) assert.match(result[0], /deletions: 5001/);
   }
 });
 
@@ -66,7 +66,7 @@ test('blocked is an exact case-insensitive label; pending alone does not block',
 test('re-run reads current labels and full PR totals rather than stale webhook metadata', async () => {
   assert.match((await check('Check labels', pr({ labels: [{ name: 'blocked' }] }), pr()))[0], /blocked label/);
   assert.deepEqual(await check('Check labels', pr(), pr({ labels: [{ name: 'blocked' }], additions: 50000 })), []);
-  assert.match((await check('Check change size', pr({ deletions: 20001 }), pr()))[0], /deletions: 20001/);
+  assert.match((await check('Check change size', pr({ deletions: 5001 }), pr()))[0], /deletions: 5001/);
   assert.deepEqual(await check('Check change size', pr(), pr({ additions: 50000 })), []);
 });
 
@@ -87,9 +87,9 @@ test('old-head, retargeted or closed PR runs do not report success', async () =>
 });
 
 test('the two steps independently report their own policy failures', async () => {
-  assert.deepEqual(await check('Check labels', pr({ additions: 20001 })), []);
+  assert.deepEqual(await check('Check labels', pr({ additions: 5001 })), []);
   assert.deepEqual(await check('Check change size', pr({ labels: [{ name: 'blocked' }] })), []);
-  const invalid = pr({ labels: [{ name: 'blocked' }], additions: 20001 });
+  const invalid = pr({ labels: [{ name: 'blocked' }], additions: 5001 });
   assert.match((await check('Check labels', invalid))[0], /blocked label/);
-  assert.match((await check('Check change size', invalid))[0], /additions: 20001/);
+  assert.match((await check('Check change size', invalid))[0], /additions: 5001/);
 });
