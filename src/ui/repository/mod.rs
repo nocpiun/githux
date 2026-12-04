@@ -1299,6 +1299,20 @@ impl RepositoryPage {
             .flatten()
     }
 
+    /// The settled parent-summary failure that may confirm a *retained* Releases observation as a
+    /// failed refresh. `retained` is the observation's own provenance, so a live child never
+    /// borrows it. `repository_summary_error()` is already empty while a replacement read is
+    /// pending, and a terminal (non-retryable) refusal is not a `Cached` refresh failure.
+    pub(super) fn retained_parent_failure(
+        &self,
+        retained: bool,
+    ) -> Option<RepositorySummaryFailure> {
+        retained
+            .then(|| self.repository_summary_error())
+            .flatten()
+            .filter(|failure| failure.retryable)
+    }
+
     /// The Releases parent Retry. A repeat activation is refused at the callback, so a stale row
     /// cannot cancel and restart the request it is already waiting for.
     pub(super) fn retry_repository_summary(&mut self, cx: &mut Context<Self>) {

@@ -69,11 +69,13 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 
 `a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit`、`a_repository_retry_hides_itself_while_its_summary_request_is_pending` 与 `a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry` 覆盖冷启动 404/503 与暖缓存 503 → 真实 Retry 在途 → 切 Code 换分支 → 子列表成功 → Releases 仍恰好一个可用父 Retry。重试用真实 `/repos/octo/ledger` `held_path` 门计数（`held(true)` 本身不计数），第二次 UI 点击用 `generation` 断言不重启刷新。
 
+缓存回退确认规则统一为 `retained_parent_failure(retained)`：只有观测自身确有保留值（`cached` 或 `historical`）且摘要失败仍 settled 时才确认失败并给出 `Cached` 与父 Retry，标题取自该 settled 摘要失败而非 `page.error`；重试开始不再清空 `cache_failures[0]` 之外的一切证据。换分支中断后接续的列表读取仍来自快照，因此重新显示 `Cached` 与唯一父 Retry，打开该列表中的 release 也保持两者；恢复成功后列表是真实在线观测（`list_is_retained() == Some(false)`），不带任何标记。
+
 ## 验证
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`eb35a78c`）、`cargo test --locked --bin githux ui::repository` 273 passed（`2ef7b563`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`377708cb`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`7416b2d4`）、`cargo test --locked --bin githux ui::repository` 273 passed（`a4c487ff`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`1e23eac0`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

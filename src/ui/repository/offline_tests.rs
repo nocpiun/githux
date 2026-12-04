@@ -2356,27 +2356,45 @@ fn a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry(
     page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
     frames(cx);
     assert!(cx.debug_bounds("release-row-501").is_some());
-    assert!(
-        cx.debug_bounds("releases-repository-unavailable").is_some(),
-        "the succeeded list read must not hide the unsettled summary failure"
+    // The resumed read replays the saved observation: that is proven by its own provenance, not
+    // by reading the badge back.
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the resumed list must be the saved snapshot"
     );
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-error").is_some());
     assert!(
-        cx.debug_bounds("releases-repository-retry").is_some(),
-        "exactly one parent Retry remains"
+        cx.debug_bounds("releases-repository-unavailable").is_none(),
+        "the list owns the single parent Retry"
     );
-    assert!(
-        cx.debug_bounds("releases-cached").is_none(),
-        "the re-read list is a live observation"
-    );
+    let retry = cx.debug_bounds("releases-retry").unwrap();
 
-    // And it still works.
-    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+    // A release opened from that retained list keeps the same Cached/Retry feedback.
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+    let back = cx.debug_bounds("release-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::none());
+    frames(cx);
+
+    // And the one Retry still recovers the page.
     cx.simulate_click(retry.center(), Modifiers::none());
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_none()
     });
     frames(cx);
-    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(false),
+        "the recovered list is a live observation"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
     assert!(cx.debug_bounds("releases-repository-retry").is_none());
     assert!(cx.debug_bounds("release-row-501").is_some());
 }

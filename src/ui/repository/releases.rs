@@ -156,15 +156,11 @@ impl Failure {
         failure
     }
 
-    /// The repository could not revalidate a warm cache. Releases then replays its saved
-    /// observation, which is a confirmed failed refresh with a retained value.
-    fn parent_refresh(page: &RepositoryPage) -> Self {
-        let message = page
-            .error
-            .as_ref()
-            .map(|error| error.title.clone())
-            .unwrap_or_else(|| "Could not refresh this repository.".to_string());
-        Self::parent(message)
+    /// The repository summary itself could not revalidate, so a retained observation is a
+    /// confirmed failed refresh with a readable value. The message is the summary's own settled
+    /// failure, never the shared page error that Code also writes.
+    fn parent_refresh(failure: &RepositorySummaryFailure) -> Self {
+        Self::parent(failure.title.clone())
     }
 
     fn retryable(&self) -> bool {
@@ -388,6 +384,14 @@ impl State {
             self.list_failure_provisional,
             self.awaiting_repository || self.busy(),
         )
+    }
+
+    /// Whether the displayed list came from a retained snapshot rather than a live read.
+    #[cfg(test)]
+    pub(super) fn list_is_retained(&self) -> Option<bool> {
+        self.list
+            .as_ref()
+            .map(|list| list.cached.is_some() || list.value.historical)
     }
 
     #[cfg(test)]
@@ -827,15 +831,15 @@ impl RepositoryPage {
                             // `revalidation_failed`; that is already a confirmed failed refresh.
                             // Keep the parent evidence when the child itself replayed the cache.
                             let retained = value.cached.is_some() || value.value.historical;
-                            let parent_failed = retained && self.cache_failures[0];
+                            let parent_failed = self.retained_parent_failure(retained);
                             self.releases.list_failure_confirmed =
-                                failure.is_some() || parent_failed;
-                            // A cache replay after the parent's own revalidation failed is a
-                            // confirmed failed refresh that still has a readable value. The
-                            // child read itself succeeded, so the parent evidence supplies the
-                            // message that makes the local Retry render.
+                                failure.is_some() || parent_failed.is_some();
+                            // A cache replay while the settled parent summary failure stands is a
+                            // confirmed failed refresh that still has a readable value. The child
+                            // read itself succeeded, so the parent evidence supplies the message
+                            // that makes the local Retry render.
                             let failure = failure
-                                .or_else(|| parent_failed.then(|| Failure::parent_refresh(self)));
+                                .or_else(|| parent_failed.as_ref().map(Failure::parent_refresh));
                             self.releases.list = Some(value);
                             self.releases.list_error = failure;
                         }
@@ -923,14 +927,17 @@ impl RepositoryPage {
                     Ok(mut value) => {
                         let mut failure = value.failure.take();
                         let retained = value.cached.is_some();
-                        let parent_failed = retained && self.cache_failures[0];
-                        if failure.is_none() && parent_failed {
-                            // The offline replay succeeded only because the parent refresh that
-                            // should have revalidated it failed. Own that fact locally so the
-                            // detail shows Cached together with its own Retry.
-                            failure = Some(Failure::parent_refresh(self));
+                        let parent_failed = self.retained_parent_failure(retained);
+                        if failure.is_none()
+                            && let Some(parent) = &parent_failed
+                        {
+                            // The retained replay succeeded only because the settled parent
+                            // summary failure says the refresh never recovered. Own that fact
+                            // locally so the detail shows Cached with its own parent Retry.
+                            failure = Some(Failure::parent_refresh(parent));
                         }
-                        self.releases.detail_failure_confirmed = failure.is_some() || parent_failed;
+                        self.releases.detail_failure_confirmed =
+                            failure.is_some() || parent_failed.is_some();
                         self.releases.detail_error = failure;
                         self.releases.detail = Some(value);
                     }
