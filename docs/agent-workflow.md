@@ -146,7 +146,7 @@ merge_owner: coordinator
 - `pending` 表示需要负责人手动验收。Agent 准备好可验收的结果后，通过 `gh pr edit <PR> --add-label pending` 添加；既有人工验收未完成时保持该标签。负责人明确验收通过后，由主 Agent/协调者通过 `--remove-label pending` 移除。它不表示 CI/review 已通过，也不因 CI 变绿自动消失；这次工作流不将它设置成自动失败条件，合并仍要核验人工验收记录。
 - `blocked` 由负责人手动添加和移除。它是独立的合并禁令，优先于旧的验收记录、CI/review 成功及 GitHub 的 `mergeable_state=clean`；Agent 不得自行添加/移除它，不得以拆标签、改名或绕过检查的方式放行。负责人移除后，重新核验当前 head、CI/review 和其他门槛。
 - [PR 工作流](../.github/workflows/pr.yml) 的显示名称为 `PR`，job/check 名称为 `Check`。`Check labels` 与 `Check change size` 分步检查；标签检查失败时仍执行行数检查（取消运行除外），任一步失败都会使 job 失败。在 opened/reopened/synchronize/edited/labeled/unlabeled/ready_for_review 时执行，无路径过滤、不跳过 Draft；PR 提交或标签变动无需再推一个空提交。只用只读权限获取当前 PR 元数据，不 checkout 或执行 PR 代码。
-- 通过条件是 **无 `blocked` 标签，且 `additions <= 20000`，且 `deletions <= 20000`**。两个数字是 GitHub PR 全部 diff 的汇总，分别比较、包含边界，不按净增/合计或最近一次提交计算，不豁免锁文件、生成文件、重命名或删除。数据缺失、API 失败、head/base/state 不匹配会失败，不退回旧 webhook 数字。
+- 通过条件是 **无 `blocked` 标签，且 `additions <= 5000`，且 `deletions <= 5000`**。两个数字是 GitHub PR 全部 diff 的汇总，分别比较、包含边界，不按净增/合计或最近一次提交计算，不豁免锁文件、生成文件、重命名或删除。数据缺失、API 失败、head/base/state 不匹配会失败，不退回旧 webhook 数字。
 - 负责人在 GitHub 的 `main` ruleset/branch protection 中把 **`Check`（GitHub Actions 来源，`PR` 工作流）** 设置为 required status check；这是服务器强制禁止合并的必要配置，新增 YAML 本身不会改仓库保护。与现有 `CI` 一起保留，Agent 不设置绕过。工作流首次引入及旧 PR 需触发一次相关 PR 事件后才有该检查；合并冲突时 `pull_request` 工作流不能运行，不能把缺少检查当通过。
 - `githux-pr-review` 在首读和最终复核时校验实时标签。带 `blocked` 时继续只读收集审查、线程和所选 CI，所有结果携带 `integration.blockers` 中的 `blocked_label`。正式批准和所选检查齐备时仍带标签则返回 `merge_blocked`（退出 15）。标签缺失或格式未知时报错。合并前再次核对实时标签。
 - 独立 `PR` 工作流不是 `CI` workflow 的追加 job，不能用 `--check Check` 代替 GitHub required check 配置。审查脚本直接强制 `blocked`；规模门槛由 `PR` 工作流及仓库保护执行。
