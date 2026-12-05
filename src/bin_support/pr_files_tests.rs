@@ -1182,6 +1182,130 @@ fn numbered_pager_narrows_a_stale_next_from_a_background_empty_reply(cx: &mut Te
 }
 
 #[gpui::test]
+fn numbered_pager_rebuilds_the_range_when_refresh_finds_a_grown_pr(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = runtime().block_on(Fixture::new());
+    // The mounted reply says this PR is a single page; the next one will grow.
+    fixture
+        .transport
+        .first_page_without_next_once
+        .store(true, Ordering::Release);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| view.ended == Some(1)));
+    assert!(cx.debug_bounds("pager-page-2").is_none());
+
+    // The validated Refresh reply replaces the old single-page bounds.
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.is_some()
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.ended.is_none() && view.reachable_through >= 2
+    }));
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    click(cx, "pager-page-2");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_skips_a_confirmed_empty_page_from_a_displayed_page(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    fixture.transport.allow_first_next_page();
+    let session = fixture.session(FIRST);
+    // A displayed page four (the fixture's page-one files renumbered) with an
+    // older `More`, then a read of page three comes back empty.
+    let mut shown = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    shown.value.number = 4;
+    shown.value.end = PageEnd::More;
+    let mut empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 4, Ok(shown), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(empty), cx);
+    });
+    paint(cx);
+    // The confirmed range ends at two, and Previous skips the empty page three.
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    assert!(view.read_with(cx, |view, _| view.ended == Some(2)
+        && view.page.as_ref().is_some_and(|page| page.number == 4)));
+    click(cx, "pager-previous");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_reveals_a_page_when_a_warmed_neighbor_extends_the_range(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    // The held page two is reusable, carries a page-three link, and lands while
+    // page one is displayed.
+    fixture.transport.allow_first_next_page();
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, Ordering::Release);
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| view.request.is_none());
+    // The warmed reply updates the range by itself; no click or extra input.
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| view.reachable_through >= 3));
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+}
+
+#[gpui::test]
 fn numbered_pager_rebuilds_the_files_range_only_after_the_refresh_succeeds(
     cx: &mut TestAppContext,
 ) {

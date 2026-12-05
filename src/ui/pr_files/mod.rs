@@ -475,11 +475,16 @@ impl FilesView {
                         && scoped.value.reusable
                         && !scoped.value.files.is_empty() =>
                 {
-                    let _ = self.observe_page_bounds(number, &scoped.value.end, false);
+                    let changed = self.observe_page_bounds(number, &scoped.value.end, false);
                     self.prefetch
                         .observe(number as usize, scoped.value.end == PageEnd::More);
                     self.prefetch.insert(number as usize, scoped.value);
                     self.prefetch_next(cx);
+                    // A warmed neighbor can reveal or retire destinations without
+                    // any interaction, so the pager must repaint on its own.
+                    if changed {
+                        cx.notify();
+                    }
                 }
                 Ok(scoped)
                     if &scoped.context == self.session.context()
@@ -593,6 +598,13 @@ impl FilesView {
             return;
         }
         self.refresh_failed = false;
+        // An explicit Refresh re-reads the list from the first page, so its accepted
+        // reply replaces the previously confirmed bounds instead of being clamped
+        // by them. The bounds stay untouched while the request runs or fails.
+        if !remember_previous {
+            self.ended = None;
+            self.reachable_through = 1;
+        }
         // A stale destination answers with an empty page: keep the current patch,
         // narrow the selectable range and stop prefetching into the void.
         if page.files.is_empty() && page.number > 1 && self.page.is_some() {
@@ -904,13 +916,14 @@ impl Render for FilesView {
             }
 
             // An older `More` on the visible page cannot reopen a destination a
-            // newer reply already ruled out.
+            // newer reply already ruled out, and a displayed page beyond the
+            // confirmed end stays addressable only as a visited page.
             let last = self
                 .reachable_through
-                .max(page.number + u32::from(page.end == PageEnd::More))
                 .min(self.ended.unwrap_or(u32::MAX))
-                .max(page.number);
-            let multi_page = last > 1 || page.end == PageEnd::FileLimit;
+                .max(1);
+            let beyond_end = (page.number > last).then_some(page.number as usize);
+            let multi_page = last > 1 || beyond_end.is_some() || page.end == PageEnd::FileLimit;
             let mut page_selector = format!("Page {}", page.number);
             if !page.files.is_empty() {
                 page_selector.push_str(&format!(
@@ -926,6 +939,7 @@ impl Render for FilesView {
                 pager = range_pager(
                     page.number as usize,
                     last as usize,
+                    beyond_end.into_iter().collect(),
                     self.is_loading(),
                     // An explicit Refresh is indicated by the Shell control; a page
                     // navigation is indicated here, never both.

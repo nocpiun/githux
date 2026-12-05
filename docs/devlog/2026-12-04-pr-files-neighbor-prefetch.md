@@ -31,6 +31,9 @@
 - 第八轮审查修正（Proval 7427487472）：① 新增 `ended` 记录较新的末页/空页回复所证实的终点，渲染的 `last` 被它钳制，旧 `More` 不能重新打开已被证实的越界页；空页回复（前台或后台预取）收紧范围、保留当前可读补丁，并在可见范围变化时 `cx.notify`；② 页码当前页的点击只取焦点，不再进入 `load` 取消在途展开读取；③ `range_pager` 拆分 `busy`（锁定控件）与 `loading`（绘制进度），翻页由页码控件显示、显式刷新由 Shell 刷新控件显示，单页局部加载图标也避开显式刷新。
 - 回归：`numbered_pager_narrows_a_stale_next_when_the_neighbor_page_is_empty`（前台空页）、`numbered_pager_narrows_a_stale_next_from_a_background_empty_reply`（真实后台请求 + 空回复，一次绘制后即收紧且保留原补丁）、`numbered_pager_shows_one_spinner_for_navigation_and_shell_refresh`（先挂起再挂载以接管在途第二页、已缓冲命中静默、显式刷新不重复绘制）。
 - 本轮验证：`files_changed_` 32 项（run `c46565c5-8ef2-425a-aee3-850f422d3ff7`）、`numbered_pager` 11 项（run `e446e9c9-a35a-4747-9c7e-65ca2b7a527f`）通过；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `b555e3d6-7f10-4206-9351-b9ba9ac14ea3`）。
+- 第九轮审查修正（Proval 7427487472 后续三条）：① 显式 Refresh 接受新回复时先清空 `ended` 与 `reachable_through` 再应用其分页元数据（请求中或失败仍保留旧范围），修复“曾单页的 PR 增长后仍隐藏第 2 页”；② 页码范围与已显示页分离：显示页超出确认终点时只作为 `visited_beyond_end` 传入页码控件，Previous 直接跳到范围内，不再指向已确认的空页；③ 可复用的非空后台回复改变范围时也 `cx.notify`，页码无需额外交互即可出现或收起。
+- 回归：`numbered_pager_rebuilds_the_range_when_refresh_finds_a_grown_pr`、`numbered_pager_skips_a_confirmed_empty_page_from_a_displayed_page`、`numbered_pager_reveals_a_page_when_a_warmed_neighbor_extends_the_range`。
+- 本轮验证：`files_changed_` 32 项（run `5bb72c60-01af-4b5d-8947-8587acffa804`）、`numbered_pager` 14 项（run `31185dac-a352-425a-88e1-31949d90f415`）通过；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `321be481-e36b-4df1-b2c7-e381adbf1c06`）。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证

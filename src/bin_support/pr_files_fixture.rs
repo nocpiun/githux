@@ -82,6 +82,10 @@ pub struct FilesTransport {
     pub next_files_no_store: AtomicBool,
     #[cfg(test)]
     pub third_files_failure: AtomicBool,
+    /// Answer the next first-page read without a Next link, so a test can refresh a
+    /// PR that has since grown.
+    #[cfg(test)]
+    pub first_page_without_next_once: AtomicBool,
 }
 
 impl FilesTransport {
@@ -148,7 +152,15 @@ impl FilesTransport {
                     })
                 }));
                 response.body = serde_json::to_string(&files).unwrap();
-                response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=2>; rel=\"next\"".into()));
+                #[cfg(test)]
+                let grown = !self
+                    .first_page_without_next_once
+                    .swap(false, Ordering::AcqRel);
+                #[cfg(not(test))]
+                let grown = true;
+                if grown {
+                    response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=2>; rel=\"next\"".into()));
+                }
             }
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=2")) => {
                 #[cfg(test)]
@@ -471,6 +483,8 @@ impl Fixture {
             next_files_no_store: AtomicBool::new(false),
             #[cfg(test)]
             third_files_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            first_page_without_next_once: AtomicBool::new(false),
         });
         let executor = Arc::new(BackgroundExecutor::new(4));
         let accounts = AccountService::open(

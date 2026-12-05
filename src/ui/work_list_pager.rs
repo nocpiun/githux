@@ -167,6 +167,7 @@ pub(crate) fn pager(
 pub(crate) fn range_pager(
     current: usize,
     last: usize,
+    visited_beyond_end: Vec<usize>,
     busy: bool,
     loading: bool,
     cx: &App,
@@ -176,7 +177,7 @@ pub(crate) fn range_pager(
         current,
         PageNumbers::Direct {
             last,
-            visited_beyond_end: Vec::new(),
+            visited_beyond_end,
         },
         PagerOptions {
             next: false,
