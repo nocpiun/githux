@@ -2460,9 +2460,10 @@ impl RepositoryPage {
                     identity: identity.clone(),
                     mode,
                 });
-                if network_verified {
-                    // A verified identity invalidates any retained Releases feedback that blamed
-                    // this repository, even when nothing is waiting any more.
+                if network_verified && resume_releases && !identity_changed {
+                    // The continuation below skips Overview, so it must also schedule the one
+                    // first-page read that Overview would otherwise start. A plain refresh leaves
+                    // that read to `start_overview` and must not issue a second one here.
                     self.refresh_release_feedback_after_verification(cx);
                 }
                 if resume_releases && !identity_changed {

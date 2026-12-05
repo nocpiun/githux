@@ -77,6 +77,8 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 延后读取（首次访问续读或 Code Retry）的读取模式只取本次摘要的核实结果：`network_verified` 才在线，否则一律 `OfflineOnly`，不再用会信任会话早期 revision 的 `current_read_mode()`。Code Retry 即使没有显式 `pending_branch`，也由 settled 摘要解析保留的分支（`code_retry_pending`），从而结束加载态；`branch_owned_by_summary` 的排他判定移到了 picker 更新之后、预览快照重验之前，并同时结算 `snapshot_preliminary`，保证同一 ref 只解析一次，普通首次 cache-first 重验和未选分支路径不变。
 
+首页恢复只在跳过 Overview 的同身份续读里安排一次（`refresh_release_feedback_after_verification`）；普通刷新把这一页读取留给 `start_overview`/`sync_releases`，避免同一次摘要成功后提交两次首页请求。
+
 首次 Releases 页因摘要未核实而缺失时，列表保留自己的 miss 文案与摘要所有权 Retry，同时记录 `list_miss_from_unverified`：一旦 Code 的切换真的核实了同一仓库，该 miss 会被清除并重新读取首页，不需要用户再点一次。无 cache adapter 时 `OfflineOnly` revision 仍会联网，所以这类被中断的 ref 也会先重启摘要核实身份，而不是直接用保留 ID 解析。
 
 一次已 settled 摘要失败上的 Releases Retry 若被切分支取消，ref 读取保持 `OfflineOnly`：那次读取从未核实身份，失败本身仍按原规则重新可见。反过来，当 Code 的分支切换真的在线核实了同一仓库，摘要失败被清除，此时若仍有引用父级失败的 Releases 反馈（`Failure::parent`），会立即清掉过期的错误/`Cached`/Retry 并按新身份重新读取列表，而不是等标签再进入时才读。
@@ -101,7 +103,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 321 passed（`bc399533`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`78dfb7aa`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 321 passed（`327008bc`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`a425da5d`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
