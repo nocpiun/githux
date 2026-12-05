@@ -2934,6 +2934,65 @@ fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
+/// After Code verifies the same repository, retained Releases feedback that blamed the summary is
+/// revalidated instead of leaving the obsolete error, Cached badge and Retry.
+#[gpui::test]
+fn verified_code_reads_refresh_retained_releases_feedback(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.has_list() && !page.is_refreshing()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.releases.has_list() && page.cache_failures[0]
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-cached").is_some());
+
+    // A branch switch on Code verifies the same repository again.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| !page.is_refreshing());
+    frames(cx);
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_error().is_none()),
+        "the verified identity cleared the summary failure"
+    );
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "obsolete Cached feedback is gone"
+    );
+    assert!(cx.debug_bounds("release-row-501").is_some());
+}
+
 /// A miss under an unverified summary keeps the child's own message but hands its one Retry to the
 /// summary, so a click revalidates the identity before any live Releases request.
 #[gpui::test]
@@ -3578,8 +3637,18 @@ fn a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry(
     let retry = cx.debug_bounds("releases-retry").unwrap();
 
     // Start the real parent Retry against a held transport, then interrupt it by switching Code.
+    // The cancelled read never verified the identity, so the ref may not go live either.
     fixture.transport.fail_repository_details(0);
     fixture.transport.hold(true);
+    let refs = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
+    let refs_before = refs(&fixture);
     cx.simulate_click(retry.center(), Modifiers::none());
     frames(cx);
     assert!(cx.debug_bounds("releases-retry").is_none());
@@ -3610,6 +3679,11 @@ fn a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry(
         page.select_branch("feature/docs-polish", cx);
     });
     frames(cx);
+    assert_eq!(
+        refs(&fixture),
+        refs_before,
+        "an unverified interrupted retry keeps the ref cache-only"
+    );
     // Cancelling the replacement read makes the last settled failure current again.
     assert!(page.read_with(cx, |page, _| {
         page.repository_summary_error()

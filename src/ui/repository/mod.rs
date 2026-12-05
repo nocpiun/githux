@@ -1843,6 +1843,16 @@ impl RepositoryPage {
         // A switch that will read the ref live must verify the repository identity first: the ref
         // is resolved by owner/name and its result is cached under the retained numeric ID. A
         // cache-only ref read needs no re-verification, so no extra summary is started for it.
+        // A Releases Retry that retained an already settled failure is a confirmation attempt, not
+        // an unsettled identity: cancelling it must keep that failure visible, but the ref read it
+        // interrupts cannot go live under the retained ID either.
+        let retained_retry = self.repository_summary_pending
+            && self.repository_summary_error.is_some()
+            && self.releases.awaiting_parent();
+        // A live ref read otherwise needs a settled, verified identity: a summary read that never
+        // settled any outcome, a summary that only replayed its snapshot, or a cache-only state.
+        // A pure cache-only switch and a Releases visit already waiting for its own summary start
+        // no extra parent read.
         let interrupted_summary = (self.repository_summary_pending
             && self.repository_summary_error.is_none()
             && self.releases.awaiting_parent())
@@ -1891,6 +1901,12 @@ impl RepositoryPage {
             });
         } else {
             let request = self.branch_request;
+            // Cancelling an unverified retry leaves the ref cache-only until a summary settles.
+            let mode = if retained_retry {
+                RepositoryCacheMode::OfflineOnly
+            } else {
+                mode
+            };
             self.spawn_job(Job::Revision {
                 branch: name,
                 request,
@@ -2441,6 +2457,11 @@ impl RepositoryPage {
                     identity: identity.clone(),
                     mode,
                 });
+                if network_verified {
+                    // A verified identity invalidates any retained Releases feedback that blamed
+                    // this repository, even when nothing is waiting any more.
+                    self.refresh_release_feedback_after_verification(cx);
+                }
                 if resume_releases && !identity_changed {
                     // Only the identity was in question: leave the already settled Overview
                     // sections alone. A cached fallback replays authorized snapshots instead of

@@ -553,6 +553,29 @@ impl RepositoryPage {
         self.request_releases(Request::List(1), false, true, cx);
     }
 
+    /// A verified repository identity invalidates retained feedback that blamed the summary.
+    /// Re-entering the tab would otherwise keep showing that obsolete error, `Cached` and Retry.
+    pub(super) fn refresh_release_feedback_after_verification(&mut self, cx: &mut Context<Self>) {
+        let parent_feedback = self
+            .releases
+            .list_error
+            .as_ref()
+            .is_some_and(|failure| failure.parent)
+            || self
+                .releases
+                .detail_error
+                .as_ref()
+                .is_some_and(|failure| failure.parent);
+        if !parent_feedback {
+            return;
+        }
+        self.clear_release_feedback();
+        if self.releases.requested || self.tab == RepositoryTab::Releases {
+            self.releases.awaiting_repository = false;
+            self.request_releases(Request::List(1), false, true, cx);
+        }
+    }
+
     pub(super) fn settle_releases_after_repository_error(&mut self, error: &PageError) {
         self.releases.awaiting_repository = false;
         self.releases.list_failure_provisional = false;
