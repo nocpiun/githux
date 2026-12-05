@@ -77,6 +77,8 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 延后读取（首次访问续读或 Code Retry）的读取模式只取本次摘要的核实结果：`network_verified` 才在线，否则一律 `OfflineOnly`，不再用会信任会话早期 revision 的 `current_read_mode()`。Code Retry 即使没有显式 `pending_branch`，也由 settled 摘要解析保留的分支（`code_retry_pending`），从而结束加载态；`branch_owned_by_summary` 的排他判定移到了 picker 更新之后、预览快照重验之前，并同时结算 `snapshot_preliminary`，保证同一 ref 只解析一次，普通首次 cache-first 重验和未选分支路径不变。
 
+自动分支选择（`apply_branches` 的两处 `BranchChoice::Selected`）也使用同一来源：摘要只回放快照时不发在线 ref 请求，摘要核实在线时才按原行为解析并显示首个可用分支；用户显式选分支与显式目录/内容 Retry 仍是用户动作，可在线复验。summary 在线核实而仅 ref 回退到同一 commit 时，缺失 root/README 的自动恢复也改回在线，因为 GitHub 仍可能提供这些文件。
+
 依赖读取的读模式统一由 `current_read_mode()` 提供：`repository_reads_snapshot_only` 只在「摘要只回放了已授权快照」时置位（延后读取的 503、或对已有 settled 摘要失败的再次刷新），因此 revision（含同 commit 的缺失 root/README 恢复）、目录展开、内容读取都留在快照上；摘要本次在线核实则恢复在线，普通 cache-first 首屏（无失败历史）与硬 404 拒绝仍可显式重试。`apply_branches` 不再把 `Err` 缺失 provenance 当作在线确认，父级快照模式优先阻止在线 revision，而本次摘要已在线确认时仍按原行为验证旧 commit。上一节所述「`repository-refresh` 直连 `refresh_repository`」因此也落在同一规则内，无需再逐个加标志。
 
 Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败，也改由 `retry_repository_summary`（同一 pending 守卫、拒绝重复激活）先核实身份，并在摘要 settle 后由续读解析保留的分支意图；普通 `retry_branches` 与已渲染的 Code 内容不变。Releases 在保留列表与 featured by-ID 同时失败时仍只显示一个父级 Retry，各条失败说明保持可读。
@@ -93,7 +95,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 310 passed（`3412d6fb`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`f65705c9`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 317 passed（`fc0e6ab4`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`369a4f65`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 

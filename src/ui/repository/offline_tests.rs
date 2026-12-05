@@ -2644,6 +2644,104 @@ fn a_code_retry_without_a_saved_intent_uses_the_refreshed_branch_list(cx: &mut T
     );
 }
 
+/// With no displayed branch/commit at all, the automatic branch choice follows the summary result:
+/// a snapshot-only summary never fetches the ref, and once a summary is verified online the same
+/// path actually selects the first usable branch and shows its content.
+#[gpui::test]
+fn an_automatic_branch_choice_follows_the_summary_result(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let commits = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // No branch and no commit are displayed, so the branch-list reply alone must choose.
+    page.update(cx, |page, cx| {
+        page.branch = None;
+        page.reader = None;
+        page.readme_path = None;
+        page.reader_status = ReaderStatus::Loading;
+        page.snapshot_preliminary = true;
+        page.retry_branches(cx);
+    });
+    let before = commits(&fixture);
+    settle(&page, cx, |page| !page.is_refreshing());
+    frames(cx);
+    assert_eq!(
+        commits(&fixture),
+        before,
+        "automatic selection never resolves the ref while the summary is snapshot-only"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.is_showing_cached_snapshot()),
+        "the snapshot-only summary replays the authorized snapshot"
+    );
+
+    // A verified summary lets the same automatic path select and show a branch.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    page.update(cx, |page, cx| {
+        page.branch = None;
+        page.reader = None;
+        page.readme_path = None;
+        page.reader_status = ReaderStatus::Loading;
+        page.retry_branches(cx);
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the verified summary selects the first usable branch"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// An explicit Files Retry is a user action: once connectivity returns it may revalidate online
+/// instead of replaying the same cache miss.
+#[gpui::test]
+fn an_explicit_directory_retry_goes_online_again(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+    fixture.transport.set_offline(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    // `docs` was never persisted, so the offline expansion is a miss.
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
+    settle(&page, cx, |page| page.tree_failure("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree("docs").is_none()));
+
+    // Back online, the user's own Retry revalidates that directory.
+    fixture.transport.set_offline(false);
+    page.update(cx, |page, cx| page.retry_directory("docs", cx));
+    settle(&page, cx, |page| page.tree("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree_failure("docs").is_none()));
+}
+
 /// A second failed summary during that Code Retry keeps every branch and ref read offline: the
 /// deferred mode comes from this summary's own verification result, not an earlier session read.
 #[gpui::test]

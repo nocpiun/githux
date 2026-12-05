@@ -1287,7 +1287,9 @@ impl RepositoryPage {
 
     /// Retries one failed directory only.
     pub fn retry_directory(&mut self, path: &str, cx: &mut Context<Self>) {
-        let mode = self.current_read_mode();
+        // An explicit retry of a failed directory may revalidate online even while automatic
+        // dependent reads stay on the authorized snapshot.
+        let mode = RepositoryCacheMode::OnlinePreferred;
         let Some(branch) = self.branch.as_mut() else {
             return;
         };
@@ -1809,6 +1811,18 @@ impl RepositoryPage {
     }
 
     fn begin_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        // A user-initiated switch expects a live resolution; automatic selection after a summary
+        // that only replayed its snapshot must not fetch the ref online.
+        let mode = RepositoryCacheMode::OnlinePreferred;
+        self.begin_branch_with_mode(name, mode, cx);
+    }
+
+    fn begin_branch_with_mode(
+        &mut self,
+        name: String,
+        mode: RepositoryCacheMode,
+        cx: &mut Context<Self>,
+    ) {
         if !self.active || self.authorization_lost {
             return;
         }
@@ -1871,7 +1885,7 @@ impl RepositoryPage {
                 branch: name,
                 request,
                 identity: details.identity,
-                mode: RepositoryCacheMode::OnlinePreferred,
+                mode,
             });
         }
         cx.notify();
@@ -2408,15 +2422,10 @@ impl RepositoryPage {
                 // Only a deferred summary (first-visit resume / Code Retry) leaves that flag
                 // behind: a plain refresh keeps its long-standing behaviour, while a verified
                 // deferred read restores online dependent reads.
-                let deferred = resume_releases || pending_branch.is_some() || code_retry;
-                // A retry of an already failed summary (`repository-refresh` calls the plain
-                // refresh, not `retry`) may only fall back to the saved snapshot again: that is a
-                // confirmation of the same unverified state, so dependent reads stay on snapshots.
-                if deferred || (had_summary_failure && revalidation_failed) {
-                    self.repository_reads_snapshot_only = !network_verified;
-                } else if network_verified {
-                    self.repository_reads_snapshot_only = false;
-                }
+                // A summary that attempted the network and only kept its authorized snapshot
+                // leaves every dependent read on snapshots until a later summary is verified.
+                let _ = had_summary_failure;
+                self.repository_reads_snapshot_only = revalidation_failed || !network_verified;
                 // This pass's own result decides its dependent jobs; the persistent flag below
                 // governs reads started later.
                 let mode = if network_verified {
@@ -2586,13 +2595,15 @@ impl RepositoryPage {
                             });
                         }
                         // A different default than the snapshot showed: resolve it from scratch.
+                        // Automatic, so it follows this summary's result.
                         _ => {
                             self.branch = None;
                             self.reader = None;
                             self.readme_path = None;
                             self.reader_status = ReaderStatus::Loading;
                             self.invalidate_rows();
-                            self.begin_branch(chosen, cx);
+                            let mode = self.current_read_mode();
+                            self.begin_branch_with_mode(chosen, mode, cx);
                         }
                     }
                 }
@@ -2629,7 +2640,10 @@ impl RepositoryPage {
         };
         match choice {
             BranchChoice::Selected(branch) => {
-                self.begin_branch(branch.as_str().to_string(), cx);
+                // Automatic selection: follow this summary's result, so a snapshot-only summary
+                // never resolves the ref online.
+                let mode = self.current_read_mode();
+                self.begin_branch_with_mode(branch.as_str().to_string(), mode, cx);
             }
             BranchChoice::None { empty } => {
                 self.error = Some(PageError::new(
@@ -2773,9 +2787,14 @@ impl RepositoryPage {
                     self.reader_status = ReaderStatus::Loading;
                 }
                 if let Some((missing_root, missing_readme)) = missing {
-                    // Never re-fetch a missing part online when the summary only fell back to its
-                    // authorized snapshot.
-                    let mode = self.current_read_mode();
+                    // Only a summary that itself only replayed its snapshot keeps this recovery
+                    // offline. When the summary was verified online and merely the ref fell back,
+                    // GitHub may well serve the missing parts, so retry them live.
+                    let mode = if self.repository_reads_snapshot_only {
+                        RepositoryCacheMode::OfflineOnly
+                    } else {
+                        RepositoryCacheMode::OnlinePreferred
+                    };
                     if missing_root {
                         self.spawn_job(Job::Root {
                             branch: branch.clone(),
