@@ -296,6 +296,12 @@ impl IssueDetailView {
         if !active {
             self.shutdown_activity(cx);
         } else {
+            // Settle replies that arrived while the tab was away first: a denial among them can
+            // already have retired the stored reading (PR #204). Then retire a reading this view
+            // no longer knows to be the settled result instead of replaying the old body. The
+            // request below revalidates it.
+            self.drain_inbox(cx);
+            self.controller.prepare_resume();
             if self.controller.has_commit_author_reads() {
                 self.ensure_drain_task(cx);
             }
@@ -321,11 +327,16 @@ impl IssueDetailView {
     }
 
     fn shutdown_activity(&mut self, cx: &mut Context<Self>) {
+        // Settle replies that already arrived before the reader left. `cancel_all` below bumps the
+        // generations, so a denial still queued here would otherwise be rejected on return and
+        // never retire the displayed reading. Applying it now, while its generation still matches,
+        // retires the body immediately (PR #204 already discarded it in the cache). Replies that
+        // arrive afterwards stay queued and are filtered by that same generation check on resume.
+        self.apply_replies(cx);
         self.controller.cancel_all();
         self.drain_task = None;
         self.status_menu_open = false;
         self.duplicate_prompt = None;
-        self.inbox.lock().expect("issue detail inbox").clear();
         self.cancel_activity(cx);
     }
 
@@ -448,6 +459,26 @@ impl IssueDetailView {
         if self.apply_replies(cx) {
             cx.notify();
         }
+    }
+
+    /// Drop a reading a superseded reply has retired and revalidate it.
+    ///
+    /// The retired reading is no longer the settled result, so the view returns to the loading
+    /// state and starts a read this view owns. Only called while active; an inactive tab lets
+    /// `set_active` do the same on return.
+    fn revalidate_retired_reading(&mut self, cx: &mut Context<Self>) {
+        if !self.active || !self.controller.needs_revalidation() {
+            return;
+        }
+        self.controller.prepare_resume();
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.request_issue(true, cx);
+                cx.notify();
+            });
+        });
+        cx.notify();
     }
 
     fn apply_replies(&mut self, cx: &mut Context<Self>) -> bool {
@@ -989,6 +1020,7 @@ fn executor_unavailable<T>() -> Refresh<T> {
         }
         .into()),
         no_store: false,
+        retired: false,
     }
 }
 
@@ -1030,7 +1062,8 @@ impl Focusable for IssueDetailView {
 
 impl Render for IssueDetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.apply_replies(cx);
+        self.drain_inbox(cx);
+        self.revalidate_retired_reading(cx);
         self.sync_time_task(window, cx);
         let current = self.controller.current();
         if !current {

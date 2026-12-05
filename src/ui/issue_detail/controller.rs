@@ -186,6 +186,11 @@ pub struct Controller {
     pub issue_loaded: bool,
     pub issue_busy: bool,
     pub issue_error: Option<IssueDetailError>,
+    /// A read that this view superseded while a reading was displayed can still be classified by
+    /// the data layer (PR #204 persists denials and `no-store` discards independently of the
+    /// read token). Its reply carries `Refresh::retired`; once that is observed the retained
+    /// body is no longer known to be the settled result.
+    read_retired: bool,
     issue_generation: u64,
     issue_cancel: Option<CancellationTokenSource>,
 
@@ -226,6 +231,7 @@ impl Controller {
             issue_loaded: false,
             issue_busy: false,
             issue_error: None,
+            read_retired: false,
             issue_generation: 0,
             issue_cancel: None,
             status_capabilities: None,
@@ -301,6 +307,7 @@ impl Controller {
         self.status_metadata_loaded = false;
         self.status_mutation_error = None;
         self.clear_comments();
+        self.read_retired = false;
     }
 
     fn clear_comments(&mut self) {
@@ -313,6 +320,34 @@ impl Controller {
         self.comments_origin = IssueOrigin::Network;
         self.cached_comments_partial = None;
         self.collection = None;
+    }
+
+    /// True when the retained reading may have been retired while the reader was away, so the
+    /// view must revalidate instead of showing the previous body again.
+    pub fn needs_revalidation(&self) -> bool {
+        self.read_retired
+    }
+
+    /// Retire the currently displayed reading while revalidation is pending.
+    ///
+    /// A settled reading keeps its place. A reading retired by a reply this view could no longer
+    /// apply drops back to the revalidating view: no stale body or activity is shown, and the
+    /// resume shows loading until the current read settles.
+    pub fn prepare_resume(&mut self) {
+        if !self.needs_revalidation() {
+            return;
+        }
+        self.issue = None;
+        self.issue_origin = IssueOrigin::Network;
+        self.issue_error = None;
+        self.issue_loaded = false;
+        self.repository = None;
+        self.scope = None;
+        self.authorization = None;
+        self.status_capabilities = None;
+        self.status_metadata_loaded = false;
+        self.clear_comments();
+        self.read_retired = false;
     }
 
     pub fn cancel_all(&mut self) {
@@ -656,10 +691,12 @@ impl Controller {
 
     pub fn finish_issue(&mut self, request: &IssueRequest, refresh: Refresh<LiveIssue>) -> bool {
         if !self.matches_issue(request) {
+            self.note_superseded_retirement(&refresh);
             return false;
         }
         self.issue_busy = false;
         self.issue_cancel = None;
+        let retired = refresh.retired;
         match refresh.result {
             Ok(live) => {
                 if live
@@ -679,8 +716,16 @@ impl Controller {
                 self.issue = Some(live.issue);
                 self.issue_origin = IssueOrigin::Network;
                 self.issue_loaded = true;
+                self.read_retired = false;
             }
-            Err(error) if error.is_cancelled() => {}
+            Err(error) if error.is_cancelled() => {
+                // The read was cancelled after the data layer had already retired the reading it
+                // refers to (PR #204 persists the discard), so the retained body is no longer the
+                // settled result even though this reply matched.
+                if retired {
+                    self.read_retired = true;
+                }
+            }
             Err(error)
                 if error.invalidates_reading()
                     || (matches!(self.issue_origin, IssueOrigin::Cached { .. })
@@ -709,15 +754,33 @@ impl Controller {
             && request.locator.same_resource(&self.locator)
     }
 
+    /// A reply this view superseded by leaving the tab cannot be applied, but the data layer may
+    /// still have retired the reading it refers to (PR #204 only lets the account context veto a
+    /// denial or `no-store` discard). Record that so the retained body is not replayed as if it
+    /// were still the settled result.
+    fn note_superseded_retirement(&mut self, refresh: &Refresh<LiveIssue>) {
+        if refresh.retired {
+            self.read_retired = true;
+        }
+    }
+
     pub fn finish_issue_comments(
         &mut self,
         request: &CommentsRequest,
         refresh: Refresh<LiveComments>,
     ) -> bool {
         if !self.matches_comments(request) {
+            if refresh.retired {
+                self.read_retired = true;
+            }
             return false;
         }
         match refresh.result {
+            Err(error) if error.is_cancelled() => {
+                if refresh.retired {
+                    self.read_retired = true;
+                }
+            }
             Err(error) if error.invalidates_reading() => self.clear_reading(error),
             Err(error) => {
                 if request.mode == CommentsRequestMode::Replace && !error.is_cancelled() {

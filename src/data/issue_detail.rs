@@ -178,6 +178,10 @@ impl SavedTimeline {
 pub(crate) struct Refresh<T> {
     pub result: Result<T, IssueDetailError>,
     pub no_store: bool,
+    /// This reply retired the stored reading. The discard is not gated on the read token
+    /// (PR #204 only lets the account context veto it), so a display that superseded the read
+    /// can no longer replay the body it kept.
+    pub retired: bool,
 }
 
 #[derive(Debug)]
@@ -400,11 +404,16 @@ impl IssueDetailSession {
             .await;
         let no_store = response.as_ref().is_ok_and(|reply| reply.value.no_store)
             || transport.is_some_and(|transport| transport.no_store());
+        let retired = no_store || matches!(&response, Err(error) if error.invalidates_reading());
         self.reject_credential(&response).await;
         let result = self
             .finish_issue(locator, write, response, no_store, &cancel)
             .await;
-        Refresh { result, no_store }
+        Refresh {
+            result,
+            no_store,
+            retired,
+        }
     }
 
     async fn finish_issue(
@@ -779,6 +788,7 @@ impl IssueDetailSession {
                 return Refresh {
                     result: Err(GitHubError::StaleContext.into()),
                     no_store,
+                    retired: invalidate || no_store,
                 };
             }
             if !persisted && result.is_ok() {
@@ -794,6 +804,7 @@ impl IssueDetailSession {
                 collection,
             }),
             no_store,
+            retired: invalidate || no_store,
         }
     }
 
