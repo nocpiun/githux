@@ -440,6 +440,9 @@ fn locator_path() -> String {
 enum ArmedFailure {
     Languages,
     ReleasesSummary,
+    ReleasesPage,
+    ReleasesDetail,
+    RepositoryDetails,
     Branches,
     Root,
     Directory,
@@ -472,6 +475,12 @@ pub struct FixtureTransport {
     star_writes: Mutex<usize>,
     star_methods: Mutex<Vec<(u64, crate::network::transport::HttpMethod)>>,
     star_counts: Mutex<BTreeMap<u64, u64>>,
+    /// Test-only: answer the details read with another numeric repository ID, so a delete and
+    /// re-create at the same owner/name can be exercised.
+    replacement_id: Mutex<Option<u64>>,
+    /// Test-only: answer the details read with an unparsable body. That is a retryable error with
+    /// no cache fallback, so the page keeps its online provenance.
+    malformed_summary: Mutex<bool>,
     #[cfg(test)]
     pub issue_page_three_count: Mutex<Option<usize>>,
     #[cfg(test)]
@@ -522,6 +531,8 @@ impl FixtureTransport {
             star_writes: Mutex::new(0),
             star_methods: Mutex::new(Vec::new()),
             star_counts: Mutex::new(BTreeMap::from([(7, 128), (1, 128), (8, 128)])),
+            replacement_id: Mutex::new(None),
+            malformed_summary: Mutex::new(false),
             #[cfg(test)]
             issue_page_three_count: Mutex::new(None),
             #[cfg(test)]
@@ -565,6 +576,16 @@ impl FixtureTransport {
     pub fn set_identity(&self, id: u64, login: &str) {
         *self.identity.lock().unwrap() = (id, login.to_string());
         self.star_counts.lock().unwrap().entry(id).or_insert(128);
+    }
+
+    /// Answers later details reads with an unparsable body (retryable, no cache fallback).
+    pub fn set_malformed_summary(&self, malformed: bool) {
+        *self.malformed_summary.lock().unwrap() = malformed;
+    }
+
+    /// Answers later repository details reads with this numeric ID instead of the fixture's own.
+    pub fn set_repository_id(&self, id: Option<u64>) {
+        *self.replacement_id.lock().unwrap() = id;
     }
 
     /// Switches scene, clearing any half-consumed failure and the request log.
@@ -621,6 +642,22 @@ impl FixtureTransport {
 
     pub fn clear_recorded(&self) {
         self.requests.lock().unwrap().clear();
+    }
+
+    /// Makes the next first-page release list read fail once, so a test can observe a retained
+    /// cache only after the refresh is actually confirmed failed.
+    pub fn fail_next_release_page(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::ReleasesPage);
+    }
+
+    /// Makes the next by-ID latest release read fail once.
+    pub fn fail_next_release_detail(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::ReleasesDetail);
+    }
+
+    /// Makes the next repository details read fail once.
+    pub fn fail_next_repository_summary(&self) {
+        *self.armed.lock().unwrap() = Some(ArmedFailure::RepositoryDetails);
     }
 
     pub fn star_method_count(&self, method: crate::network::transport::HttpMethod) -> usize {
@@ -801,6 +838,13 @@ impl FixtureTransport {
             {
                 Ok(json_response(503, "{}"))
             }
+            "" if *self.malformed_summary.lock().unwrap() => {
+                Ok(json_response(200, r#"{"this is not a repository":"#))
+            }
+            "" if self.take_armed(ArmedFailure::RepositoryDetails) => Ok(json_response(
+                503,
+                r#"{"message":"synthetic repository failure"}"#,
+            )),
             "" => Ok(json_response(200, &self.details_body(scene).to_string())),
             "/license" if matches!(scene, Scene::OverviewLong | Scene::OverviewNoDependents) => {
                 Ok(json_response(
@@ -1573,6 +1617,9 @@ impl FixtureTransport {
     fn details_body(&self, scene: Scene) -> serde_json::Value {
         let account = self.identity.lock().unwrap().0;
         let mut body = details_body(scene);
+        if let Some(id) = *self.replacement_id.lock().unwrap() {
+            body["id"] = serde_json::json!(id);
+        }
         body["stargazers_count"] = serde_json::json!(
             self.star_counts
                 .lock()
@@ -1854,6 +1901,14 @@ impl FixtureTransport {
             || (!list && !query.is_empty())
         {
             return self.mismatch(url);
+        }
+        if resource == "/releases" && self.take_armed(ArmedFailure::ReleasesPage) {
+            return json_response(503, "{}");
+        }
+        if matches!(resource, "/releases/latest" | "/releases/501")
+            && self.take_armed(ArmedFailure::ReleasesDetail)
+        {
+            return json_response(503, "{}");
         }
         let mut release = serde_json::json!({
             "id": 501, "tag_name": if scene == Scene::OverviewLong { "v1.0.0-ledger-preview-with-a-long-version-label" } else { "v1.0.0" },

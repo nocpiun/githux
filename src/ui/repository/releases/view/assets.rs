@@ -94,7 +94,7 @@ impl RepositoryPage {
         let expanded = self.releases.expanded_assets.contains(&id);
         let toggle = (assets.len() > ASSET_PREVIEW_LEN).then(|| {
             div()
-                .debug_selector(|| "release-assets-toggle".into())
+                .debug_selector(move || format!("release-assets-toggle-{id}"))
                 .child(
                     Button::new(
                         ("release-assets-toggle", id),
@@ -157,7 +157,10 @@ impl RepositoryPage {
         }
         Some(
             div()
-                .debug_selector(|| "release-assets".into())
+                .debug_selector({
+                    let id = release.id;
+                    move || format!("release-assets-{id}")
+                })
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -190,7 +193,7 @@ impl RepositoryPage {
     }
 
     fn toggle_release_assets(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.visible_release(cx).is_some_and(|release| {
+        if !self.visible_release(id, cx).is_some_and(|release| {
             release.id == id && release.assets().nth(ASSET_PREVIEW_LEN).is_some()
         }) {
             return;
@@ -278,7 +281,11 @@ impl RepositoryPage {
                             .id(("release-asset-digest", id))
                             .debug_selector(move || format!("release-asset-digest-{id}"))
                             .tooltip(ui_tooltip(digest.to_string()))
-                            .child(shown),
+                            .font_family(cx.theme().mono_family.clone())
+                            // Lock the mixed-metadata line box so the code face cannot make the
+                            // row taller than the UI-font neighbours.
+                            .line_height(cx.theme().text_size(TextSize::Xs) * 1.5)
+                            .child(crate::ui::script_runs::styled_code(shown, [])),
                     )
                     .child(copy)
                     .into_any_element(),
@@ -335,10 +342,7 @@ impl RepositoryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(release) = self
-            .visible_release(cx)
-            .filter(|release| release.id == release_id)
-        else {
+        let Some(release) = self.visible_release(release_id, cx) else {
             return;
         };
         let Some(locator) = self
@@ -355,8 +359,7 @@ impl RepositoryPage {
 
     fn copy_release_digest(&mut self, release_id: u64, asset_id: u64, cx: &mut Context<Self>) {
         let digest = self
-            .visible_release(cx)
-            .filter(|release| release.id == release_id)
+            .visible_release(release_id, cx)
             .and_then(|release| release.assets().find(|asset| asset.id == asset_id))
             .and_then(|asset| asset.digest);
         if let Some(digest) = digest {
