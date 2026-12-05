@@ -159,6 +159,39 @@ pub(crate) fn pager(
     numbered_pager(current, pages, options, cx, navigate)
 }
 
+/// A range whose endpoints and intermediate pages are all immediately addressable.
+///
+/// `busy` locks the controls for any read, while `loading` decides who draws the
+/// progress: a page navigation uses this pager's spinner, and an explicit Refresh
+/// keeps the controls locked but leaves the indicator to the Shell.
+pub(crate) fn range_pager(
+    current: usize,
+    last: usize,
+    visited_beyond_end: Vec<usize>,
+    busy: bool,
+    loading: bool,
+    cx: &App,
+    navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    numbered_pager(
+        current,
+        PageNumbers::Direct {
+            last,
+            visited_beyond_end,
+        },
+        PagerOptions {
+            next: false,
+            last: None,
+            additional_pages: Vec::new(),
+            busy,
+            loading,
+            summary: None,
+        },
+        cx,
+        navigate,
+    )
+}
+
 const CONTROL_SIZE: ControlSize = ControlSize::Md;
 const VERTICAL_PADDING: Rems = rems(0.375);
 const CONTROL_GAP: Pixels = px(4.0);

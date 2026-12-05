@@ -443,7 +443,9 @@ impl FilesView {
                     self.navigator.cursor = position;
                 }
             }
-            Some(Entry::File { index, .. }) if index != self.selected => self.select_file(index),
+            Some(Entry::File { index, .. }) if index != self.selected => {
+                self.select_file(index, cx)
+            }
             _ => {}
         }
         cx.notify();

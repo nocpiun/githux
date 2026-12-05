@@ -3,7 +3,7 @@ use crate::auth::token::Pat;
 use gpui::TestAppContext;
 #[path = "pr_files_fixture.rs"]
 pub(crate) mod fixture;
-use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE};
+use fixture::{EMPTY, FIRST, Fixture, ONE_PAGE, TWO_PAGES_WITH_CONTEXT};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -166,6 +166,1257 @@ fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
         view.finish(&first, &token, 1, old_account_page, cx);
         assert!(view.page.is_none());
     });
+}
+
+#[gpui::test]
+fn numbered_pager_promotes_a_pending_files_page_and_retries_in_place(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(490.), px(640.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    paint(cx);
+    let pager = cx.debug_bounds("work-list-pager").unwrap();
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    assert!(pager.contains(&second.center()));
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    click(cx, "pager-page-2");
+    assert!(view.read_with(cx, |view, _| view.is_loading()));
+    assert!(cx.debug_bounds("pager-loading").is_some());
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.is_some() && !view.is_loading()
+    });
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), 3);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    click(cx, "pr-files-retry");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_none());
+    click(cx, "pager-previous");
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    click(cx, "pager-page-2");
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    let requests = fixture.transport.paths.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].ends_with("page=1"));
+    assert_eq!(requests[2], requests[3]);
+    assert!(requests[2].ends_with("page=2"));
+    eprintln!("Files changed pager={pager:?}, Page 2={second:?}");
+}
+
+#[gpui::test]
+fn files_changed_clears_visible_patch_when_a_speculative_page_is_denied(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .next_files_status
+        .store(403, std::sync::atomic::Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-diff-row-2").is_some());
+    assert!(!view.read_with(cx, |view, _| view.is_loading()));
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| view.failure.is_some());
+    paint(cx);
+    assert!(cx.debug_bounds("pr-diff-row-2").is_none());
+    assert!(view.read_with(cx, |view, _| view.page.is_none()
+        && view.failure.as_ref().unwrap().0 == 1));
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), 3);
+}
+
+#[gpui::test]
+fn files_changed_consumes_a_completed_denial_before_leaving_the_tab(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .next_files_status
+        .store(404, std::sync::atomic::Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    view.update(cx, |view, cx| {
+        assert_eq!(view.page.as_ref().unwrap().number, 1);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let completed = view.request.as_ref().unwrap().completed.lock().unwrap();
+            if completed
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_err_and(RepositoryError::denies_read))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            drop(completed);
+            std::thread::yield_now();
+        }
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+        assert!(!view.is_loading());
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-diff-row-2").is_none());
+}
+
+#[gpui::test]
+fn files_changed_reads_an_active_only_patch_again_after_leaving(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, std::sync::atomic::Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    click(cx, "pager-page-2");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    view.update(cx, |view, cx| {
+        assert!(!view.page.as_ref().unwrap().reusable);
+        view.set_active(false, cx);
+        assert!(view.page.is_none());
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+    click(cx, "pager-page-1");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.prefetch.get(2).is_none()));
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    click(cx, "pager-page-2");
+    assert!(view.read_with(cx, |view, _| view.is_loading()));
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    assert!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("page=2"))
+            .count()
+            >= 4
+    );
+}
+
+#[gpui::test]
+fn files_changed_reopens_the_active_only_page_after_next_fails(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, std::sync::atomic::Ordering::Release);
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, std::sync::atomic::Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    view.update(cx, |view, cx| assert!(view.load(3, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 3)
+    });
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    assert!(view.read_with(cx, |view, _| view.failure.is_none()));
+}
+
+fn wait_for_file_pages(
+    view: &gpui::Entity<FilesView>,
+    cx: &mut gpui::VisualTestContext,
+    ready: fn(&FilesView) -> bool,
+) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !view.read_with(cx, |view, _| ready(view)) {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "files view did not settle");
+        std::thread::yield_now();
+    }
+}
+
+#[gpui::test]
+fn files_changed_cached_navigation_settles_a_queued_expansion_denial(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(
+            fixture.session(TWO_PAGES_WITH_CONTEXT),
+            fixture.executor.clone(),
+        );
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.prefetch.get(2).is_some()
+    });
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_context_once.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .context_status_once
+        .store(403, Ordering::Release);
+    // The context source asks /files again after a rejected blob; that second
+    // refusal is what turns the failure into an access denial.
+    fixture
+        .transport
+        .files_status_once
+        .store(403, Ordering::Release);
+    wait_for_context(cx, |cx| cx.debug_bounds("pr-expand-context-11").is_some());
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |_| {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("/git/blobs/"))
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !view.diff.context.denial_queued() {
+            assert!(Instant::now() < deadline, "expansion denial did not arrive");
+            std::thread::yield_now();
+        }
+        // Selecting the warmed page must not drop the completed refusal.
+        assert!(!view.load(2, cx));
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+}
+
+#[gpui::test]
+fn files_changed_starts_a_fresh_read_after_a_completed_background_failure(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while view
+            .request
+            .as_ref()
+            .is_none_or(|request| request.completed.lock().unwrap().is_none())
+        {
+            assert!(Instant::now() < deadline, "background reply did not settle");
+            std::thread::yield_now();
+        }
+        // The queued background failure is not the answer to this selection.
+        assert!(view.load(2, cx));
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.failure.is_none()));
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("page=2"))
+            .count(),
+        2
+    );
+}
+
+#[gpui::test]
+fn files_changed_keeps_the_page_one_retry_when_leaving_a_stored_page(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    let requests = fixture.transport.paths.lock().unwrap().len();
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+        assert!(!view.is_loading());
+    });
+    // Returning must not silently reread the page the failed refresh replaced.
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), requests);
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+
+    // A repeated failure from the same Retry control keeps the refresh intent,
+    // and the click issues exactly one fresh page-one read.
+    let page_one = || {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+            .count()
+    };
+    let before_retry = page_one();
+    click(cx, "pr-files-retry");
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert_eq!(page_one(), before_retry + 1);
+    assert!(view.read_with(cx, |view, _| view.refresh_failed));
+    let requests = fixture.transport.paths.lock().unwrap().len();
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+        assert!(!view.is_loading());
+    });
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), requests);
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+
+    // Only a fresh read that succeeds ends the sequence.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
+    click(cx, "pr-files-retry");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 1) && view.failure.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+}
+
+#[gpui::test]
+fn files_changed_reopens_the_stored_page_after_a_failed_previous(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    // Keep page one out of the speculative buffer so both failures below come
+    // from the foreground reads a Previous and its Retry actually issue.
+    view.update(cx, |view, _| view.prefetch = PagePrefetch::default());
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    let attempts = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
+
+    // Previous fails, then the rendered Retry fails the same way.
+    view.update(cx, |view, cx| assert!(view.load(1, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+    paint(cx);
+    click(cx, "pr-files-retry");
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+            .count(),
+        attempts + 2
+    );
+
+    // Leaving once after the repeated Previous failure must reopen page two.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+}
+
+#[gpui::test]
+fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    // Page one is visible; the warm read for page two is in flight or done.
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let settled = view.read_with(cx, |view, _| {
+            (
+                view.page.as_ref().map(|page| page.number),
+                view.request.as_ref().map(|request| request.number),
+                view.prefetch.get(2).is_some(),
+                view.failure.is_some(),
+            )
+        });
+        if settled.0 == Some(1) && (settled.1.is_none() || settled.1 == Some(2)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "state {settled:?}");
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+
+    // A same-account 401 confirmed elsewhere retires the captured authorization
+    // without switching accounts, so the session still reports a current context.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    assert!(view.read_with(cx, |view, _| view.is_current()));
+    assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
+
+    // Selecting the warmed page cannot display it; the click recovers by reading
+    // page one under the account's fresh authorization, never page two.
+    let before = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
+    view.update(cx, |view, cx| {
+        assert!(view.load(2, cx));
+        assert!(view.page.is_none());
+        // The foreground recovery read targets page one, not the selected page two.
+        assert_eq!(
+            view.request.as_ref().map(|request| request.number),
+            Some(1),
+            "recovery must read page one"
+        );
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    // Nothing from the refused authorization stays visible or buffered.
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+    let page_one_reads = fixture
+        .transport
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.contains("/pulls/1/files") && path.ends_with("page=1"))
+        .count();
+    assert_eq!(
+        page_one_reads,
+        before + 1,
+        "exactly one recovery read, and it is page one"
+    );
+
+    // Refresh also recaptures instead of depending on a Shell remount.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 1 · Files 1–30").is_some());
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+}
+
+#[gpui::test]
+fn files_changed_drops_the_retired_patch_before_a_refresh_recovers(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-diff-row-2").is_some());
+    assert!(cx.debug_bounds("pr-file-0").is_some());
+
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    // The replacement read fails transiently, so nothing refreshable arrives.
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.failure.is_some()
+    });
+    paint(cx);
+    // The patch and its navigation read under the refused authorization are gone
+    // even though the fresh session would now be publishable.
+    assert!(cx.debug_bounds("pr-diff-row-2").is_none());
+    assert!(view.read_with(cx, |view, _| view.page.is_none()));
+    assert!(cx.debug_bounds("pr-file-0").is_none());
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+}
+
+#[gpui::test]
+fn files_changed_does_not_publish_a_page_read_before_a_credential_rejection(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    // The held page two answers 200 with 30 files and a page-three link, so this
+    // covers a genuinely successful reply and the prefetch it would chain.
+    fixture.transport.allow_first_next_page();
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, std::sync::atomic::Ordering::Release);
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    // The rejection lands while page one is visible and page two is in flight.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && !view.can_publish_pages()
+    });
+    // The reusable reply is retired instead of buffered, so its page-three link
+    // never schedules another speculative read.
+    assert!(view.read_with(cx, |view, _| view.prefetch.values().next().is_none()));
+    let reads = fixture.transport.paths.lock().unwrap().len();
+    paint(cx);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    paint(cx);
+    assert_eq!(fixture.transport.paths.lock().unwrap().len(), reads);
+    assert!(view.read_with(cx, |view, _| view.page.is_none()));
+    assert!(
+        !fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("/pulls/1/files") && path.ends_with("page=3")),
+        "a retired reply must not chain a page-three prefetch"
+    );
+}
+
+#[gpui::test]
+fn files_changed_previous_after_a_failed_refresh_keeps_navigation_intent(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    fixture
+        .transport
+        .next_files_no_store
+        .store(true, Ordering::Release);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| assert!(view.load(2, cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    // The toolbar Refresh fails and leaves a page-one Retry carrying refresh intent.
+    fixture
+        .transport
+        .first_files_status
+        .store(503, Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| view.refresh_failed));
+    paint(cx);
+    // The rendered Previous must navigate, not replay that refresh intent.
+    click(cx, "pager-previous");
+    wait_for_file_pages(&view, cx, |view| {
+        view.failure.as_ref().is_some_and(|(page, _)| *page == 1) && view.request.is_none()
+    });
+    assert!(view.read_with(cx, |view, _| !view.refresh_failed));
+
+    // Leaving once after the failed Previous reopens the stored page two.
+    fixture
+        .transport
+        .first_files_status
+        .store(200, Ordering::Release);
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+        assert!(view.is_loading());
+        assert!(view.failure.is_none());
+    });
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+}
+
+#[gpui::test]
+fn files_changed_selecting_a_file_settles_a_queued_expansion_denial(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(ONE_PAGE), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| view.page.is_some());
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_context_once.lock().unwrap() = Some(hold);
+    fixture
+        .transport
+        .context_status_once
+        .store(403, Ordering::Release);
+    fixture
+        .transport
+        .files_status_once
+        .store(403, Ordering::Release);
+    wait_for_context(cx, |cx| cx.debug_bounds("pr-expand-context-11").is_some());
+    click(cx, "pr-expand-context-11");
+    wait_for_context(cx, |_| {
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("/git/blobs/"))
+    });
+    view.update(cx, |view, cx| {
+        release.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !view.diff.context.denial_queued() {
+            assert!(Instant::now() < deadline, "expansion denial did not arrive");
+            std::thread::yield_now();
+        }
+        view.select_file(1, cx);
+        assert!(view.page.is_none());
+        assert!(view.failure.as_ref().is_some_and(|(page, _)| *page == 1));
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pr-files-failure-banner").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_shows_one_spinner_for_navigation_and_shell_refresh(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    // Let page two succeed, and hold it before mounting so the warmed read is
+    // genuinely in flight when the page number is clicked.
+    fixture.transport.allow_first_next_page();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    paint(cx);
+
+    // Taking over an in-flight neighbor is a page navigation: the pager shows the
+    // only progress indicator, and the Shell refresh control declines the read.
+    click(cx, "pager-page-2");
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_some());
+    assert!(view.read_with(cx, |view, _| view.is_loading() && !view.is_refreshing()));
+    assert!(!view.update(cx, |view, cx| view.refresh(cx)));
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_none());
+
+    // Returning to a page already read and buffered is silent even while the
+    // refresh control would otherwise be ready.
+    click(cx, "pager-page-1");
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.page.as_ref().is_some_and(|page| page.number == 1) && !view.is_loading()
+    }));
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+
+    // An explicit Refresh is the Shell's indicator: the pane reports refreshing,
+    // while the pager draws no progress of its own.
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    let refreshing = view.read_with(cx, |view, _| (view.is_loading(), view.is_refreshing()));
+    assert_eq!(refreshing, (true, true), "an explicit Refresh is in flight");
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+    wait_for_file_pages(&view, cx, |view| view.request.is_none());
+}
+
+#[gpui::test]
+fn numbered_pager_narrows_a_stale_next_when_the_neighbor_page_is_empty(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    // A visible page that still claims `More`: an older reply with a stale Next.
+    let mut page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    page.value.number = 2;
+    page.value.end = PageEnd::More;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 2, Ok(page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+
+    // A foreground read of the neighbor returns an empty page: the older `More`
+    // must not bring page three back, and the readable patch stays visible.
+    let empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    let mut empty = empty;
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(empty), cx);
+    });
+    paint(cx);
+    // The readable patch is still page two's own files, not an empty page.
+    assert!(view.read_with(cx, |view, _| {
+        view.page
+            .as_ref()
+            .is_some_and(|page| page.number == 2 && page.files.len() == 30)
+            && view
+                .file()
+                .is_some_and(|file| file.filename == "docs/变更说明.md")
+    }));
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(view.read_with(cx, |view, _| view.reachable_through == 2));
+}
+
+/// A page-three initial state that a real background read can reach: page two is
+/// visible with `More`, and nothing has confirmed the end yet.
+#[gpui::test]
+fn numbered_pager_narrows_a_stale_next_from_a_background_empty_reply(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let mut page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    page.value.number = 2;
+    page.value.end = PageEnd::More;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 2, Ok(page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 3 && view.ended.is_none()
+    }));
+
+    // A genuine background request for page three answers with an empty page.
+    let (token, source) = CancellationToken::new();
+    let mut empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    view.update(cx, |view, cx| {
+        view.request = Some(PageRequest {
+            number: 3,
+            source,
+            foreground: false,
+            refresh: false,
+            completed: Arc::new(Mutex::new(None)),
+        });
+        view.finish_read(&session, &token, 3, Ok(empty), cx);
+    });
+    // The narrowed range is notified by the reply itself, so a single frame is
+    // enough; no extra click or forced repaint is needed.
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 2 && view.ended == Some(2)
+    }));
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    // The current patch is still readable and no progress indicator is drawn.
+    assert!(view.read_with(cx, |view, _| {
+        view.page
+            .as_ref()
+            .is_some_and(|page| page.number == 2 && page.files.len() == 30)
+            && view
+                .file()
+                .is_some_and(|file| file.filename == "docs/变更说明.md")
+    }));
+    assert!(cx.debug_bounds("pr-diff-row-2").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+}
+
+#[gpui::test]
+fn numbered_pager_restores_intermediate_pages_after_a_denial_and_retry(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    fixture.transport.allow_first_next_page();
+    let session = fixture.session(FIRST);
+    let first = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    let mut last = runtime
+        .block_on(session.page(2, CancellationToken::default()))
+        .unwrap();
+    last.value.number = 3;
+    last.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, Ok(first), cx);
+    });
+    // A refusal resets the list to page one.
+    view.update(cx, |view, cx| {
+        view.fail_page(1, RepositoryError::GitHub(GitHubError::Unauthorized), cx);
+    });
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 1 && view.ended.is_none()
+    }));
+
+    // Retry reaches a nonempty final page three, which proves pages 1..3.
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(last), cx);
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.page.as_ref().is_some_and(|page| page.number == 3)
+            && view.reachable_through == 3
+            && view.ended == Some(3)
+    }));
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+    click(cx, "pager-previous");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_rebuilds_the_range_when_refresh_finds_a_grown_pr(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = runtime().block_on(Fixture::new());
+    // The mounted reply says this PR is a single page; the next one will grow.
+    fixture
+        .transport
+        .first_page_without_next_once
+        .store(true, Ordering::Release);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| view.ended == Some(1)));
+    assert!(cx.debug_bounds("pager-page-2").is_none());
+
+    // The validated Refresh reply replaces the old single-page bounds.
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.is_some()
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.ended.is_none() && view.reachable_through >= 2
+    }));
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    click(cx, "pager-page-2");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_skips_a_confirmed_empty_page_from_a_displayed_page(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    fixture.transport.allow_first_next_page();
+    let session = fixture.session(FIRST);
+    // A displayed page four (the fixture's page-one files renumbered) with an
+    // older `More`, then a read of page three comes back empty.
+    let mut shown = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    shown.value.number = 4;
+    shown.value.end = PageEnd::More;
+    let mut empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 4, Ok(shown), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(empty), cx);
+    });
+    paint(cx);
+    // The confirmed range ends at two, and Previous skips the empty page three.
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    assert!(view.read_with(cx, |view, _| view.ended == Some(2)
+        && view.page.as_ref().is_some_and(|page| page.number == 4)));
+    click(cx, "pager-previous");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_reveals_a_page_when_a_warmed_neighbor_extends_the_range(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    // The held page two is reusable, carries a page-three link, and lands while
+    // page one is displayed.
+    fixture.transport.allow_first_next_page();
+    fixture
+        .transport
+        .third_files_failure
+        .store(true, Ordering::Release);
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| view.request.is_none());
+    // The warmed reply updates the range by itself; no click or extra input.
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| view.reachable_through >= 3));
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+}
+
+#[gpui::test]
+fn numbered_pager_rebuilds_the_files_range_only_after_the_refresh_succeeds(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let mut old_page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    old_page.value.number = 4;
+    old_page.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 4, Ok(old_page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    fixture
+        .transport
+        .first_files_status
+        .store(503, std::sync::atomic::Ordering::Release);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    let wait_for = |cx: &mut gpui::VisualTestContext, name| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            paint(cx);
+            if cx.debug_bounds(name).is_some() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} did not appear");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(cx, "pr-files-failure-banner");
+    assert!(cx.debug_bounds("pager-page-4").is_some());
+    fixture
+        .transport
+        .first_files_status
+        .store(200, std::sync::atomic::Ordering::Release);
+    click(cx, "pr-files-retry");
+    wait_for(cx, "Page 1 · Files 1–30");
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(cx.debug_bounds("pager-page-4").is_none());
+    assert_eq!(
+        fixture
+            .transport
+            .paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.ends_with("page=1"))
+            .count(),
+        3
+    );
 }
 
 fn paint(cx: &mut gpui::VisualTestContext) {
@@ -350,7 +1601,7 @@ fn files_changed_wraps_long_lines_and_keeps_large_patch_selection_on_scroll(
     view.update(cx, |view, cx| {
         view.active = true;
         view.finish(&session, &CancellationToken::default(), 1, page, cx);
-        view.select_file(8);
+        view.select_file(8, cx);
         cx.notify();
     });
     paint(cx);
@@ -441,8 +1692,7 @@ fn files_changed_redesign_keeps_compact_tree_code_scale_and_single_page_toolbar(
     let file_header = cx.debug_bounds("pr-diff-file-header").unwrap();
     let diff_viewport = cx.debug_bounds("pr-diff-viewport").unwrap();
     assert!(cx.debug_bounds("Page 1 · Files 1–9").is_some());
-    assert!(cx.debug_bounds("pr-files-prev").is_none());
-    assert!(cx.debug_bounds("pr-files-next").is_none());
+    assert!(cx.debug_bounds("work-list-pager").is_none());
     assert!(file_header.top() >= toolbar.bottom());
     assert!(diff_viewport.top() >= file_header.bottom());
 

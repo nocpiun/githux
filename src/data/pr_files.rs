@@ -18,18 +18,6 @@ impl From<GitHubError> for ContextError {
     }
 }
 
-pub(crate) fn is_files_access_denial(error: &RepositoryError) -> bool {
-    matches!(
-        error,
-        RepositoryError::GitHub(
-            GitHubError::Unauthorized
-                | GitHubError::Forbidden
-                | GitHubError::NotFound
-                | GitHubError::SsoRequired { .. }
-        ) | RepositoryError::SsoPartial { .. }
-    )
-}
-
 #[derive(Clone)]
 pub struct FilesSession {
     repository: RepositorySession,
@@ -51,6 +39,28 @@ impl FilesSession {
 
     pub fn verify(&self) -> bool {
         self.repository.verify()
+    }
+
+    /// A confirmed credential rejection retires pages read before it, even when the
+    /// session's captured authorization is still the active one. New reads and the
+    /// classified 401 itself keep flowing through [`Self::verify`].
+    pub(crate) fn can_publish_pages(&self) -> bool {
+        self.repository
+            .service()
+            .can_publish_repository_list(self.repository.context())
+    }
+
+    /// Capture the account's current authorization for the same PR, so a refused
+    /// list can read again without waiting for the Shell to remount the tab.
+    /// The captured context must still describe this view's account: an account
+    /// switch that commits after the caller's last check is not adopted.
+    pub(crate) fn recapture(&self) -> Result<Self, RepositoryError> {
+        let previous = self.repository.context();
+        let session = self.repository.service().session()?;
+        if session.context() != previous {
+            return Err(GitHubError::StaleContext.into());
+        }
+        Ok(Self::new(session, self.target.clone()))
     }
 
     pub(crate) async fn context_source(
@@ -85,11 +95,11 @@ impl FilesSession {
                     // removing patch content the token may still be allowed to see.
                     if let Err(denial) =
                         pr_files::fetch_page(client, &pat, &self.target, page, cancel).await
-                        && is_files_access_denial(&denial)
+                        && denial.denies_read()
                     {
                         return Err(ContextError::AccessDenied(denial));
                     }
-                } else if is_files_access_denial(&error) {
+                } else if error.denies_read() {
                     return Err(ContextError::AccessDenied(error));
                 }
                 Err(ContextError::Unavailable(error))

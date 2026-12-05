@@ -22,6 +22,9 @@ pub const LONG_LINE_SUFFIX: &str = "end_of_long_line";
 pub const FIRST: u64 = 1;
 pub const EMPTY: u64 = 2;
 pub const ONE_PAGE: u64 = 5;
+/// Two pages whose first page carries an expandable context patch.
+#[cfg(test)]
+pub const TWO_PAGES_WITH_CONTEXT: u64 = 6;
 pub const CONTEXT_LINE: &str = "pub mod issue_detail;";
 
 fn context_fixture() -> (String, String, String) {
@@ -65,11 +68,34 @@ pub struct FilesTransport {
     pub context_status_once: std::sync::atomic::AtomicU16,
     #[cfg(test)]
     pub files_status_once: std::sync::atomic::AtomicU16,
+    /// Stays armed until reset so a speculative page-one read cannot consume
+    /// the foreground failure a test is about to inject.
+    #[cfg(test)]
+    pub first_files_status: std::sync::atomic::AtomicU16,
     #[cfg(test)]
     pub hold_context_once: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
+    pub hold_next_files_page: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    #[cfg(test)]
+    pub next_files_status: std::sync::atomic::AtomicU16,
+    #[cfg(test)]
+    pub next_files_no_store: AtomicBool,
+    #[cfg(test)]
+    pub third_files_failure: AtomicBool,
+    /// Answer the next first-page read without a Next link, so a test can refresh a
+    /// PR that has since grown.
+    #[cfg(test)]
+    pub first_page_without_next_once: AtomicBool,
 }
 
 impl FilesTransport {
+    /// Let the first page-two read succeed, so a test can hold a reusable reply
+    /// with a page-three link instead of the default one-shot 503.
+    #[cfg(test)]
+    pub fn allow_first_next_page(&self) {
+        self.fail_next_page.store(false, Ordering::Release);
+    }
+
     fn respond(&self, request: &HttpRequest) -> HttpResponse {
         let mut response = HttpResponse {
             status: 599,
@@ -99,6 +125,14 @@ impl FilesTransport {
                 .into();
             }
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=1")) => {
+                #[cfg(test)]
+                {
+                    let status = self.first_files_status.load(Ordering::Acquire);
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
                 response.status = 200;
                 let mut files: Vec<serde_json::Value> = serde_json::from_str(FILES).unwrap();
                 let mut large_patch = format!(
@@ -118,9 +152,31 @@ impl FilesTransport {
                     })
                 }));
                 response.body = serde_json::to_string(&files).unwrap();
-                response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=2>; rel=\"next\"".into()));
+                #[cfg(test)]
+                let grown = !self
+                    .first_page_without_next_once
+                    .swap(false, Ordering::AcqRel);
+                #[cfg(not(test))]
+                let grown = true;
+                if grown {
+                    response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=2>; rel=\"next\"".into()));
+                }
             }
             ("/repos/example/project/pulls/1/files", Some("per_page=30&page=2")) => {
+                #[cfg(test)]
+                {
+                    let status = self.next_files_status.load(Ordering::Acquire);
+                    if self.next_files_no_store.load(Ordering::Acquire) {
+                        response.headers.extend([
+                            ("Cache-Control".into(), "private".into()),
+                            ("cache-control".into(), "no-store".into()),
+                        ]);
+                    }
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
                 if self.fail_next_page.swap(false, Ordering::AcqRel) {
                     response.status = 503;
                 } else {
@@ -131,7 +187,25 @@ impl FilesTransport {
                         "patch": format!("@@ -0,0 +1,2 @@\n+{}\n+{} {LONG_LINE_SUFFIX}", "a".repeat(500), "\u{202e}".repeat(100)),
                     }])
                     .to_string();
+                    #[cfg(test)]
+                    if self.third_files_failure.load(Ordering::Acquire) {
+                        let mut files: Vec<serde_json::Value> =
+                            serde_json::from_str(&response.body).unwrap();
+                        files.extend((1..30).map(|index| serde_json::json!({
+                            "filename": format!("docs/second-page-{index}.md"), "status": "added",
+                            "additions": 1, "deletions": 0, "changes": 1,
+                            "patch": "@@ -0,0 +1 @@\n+Notes",
+                        })));
+                        response.body = serde_json::to_string(&files).unwrap();
+                        response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/1/files?per_page=30&page=3>; rel=\"next\"".into()));
+                    }
                 }
+            }
+            #[cfg(test)]
+            ("/repos/example/project/pulls/1/files", Some("per_page=30&page=3"))
+                if self.third_files_failure.load(Ordering::Acquire) =>
+            {
+                response.status = 503;
             }
             ("/repos/example/project/pulls/2/files", Some("per_page=30&page=1")) => {
                 response.status = 200;
@@ -153,6 +227,50 @@ impl FilesTransport {
                 response.status = 200;
                 response.body = FILES.into();
                 response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/2/files?per_page=30&page=2>; rel=\"next\"".into()));
+            }
+            // Two-page PR whose first page carries the expandable context patch, so
+            // cached navigation and an expansion denial can be combined in one view.
+            ("/repos/example/project/pulls/6/files", Some("per_page=30&page=1")) => {
+                #[cfg(test)]
+                {
+                    let status = self.files_status_once.swap(200, Ordering::AcqRel);
+                    if status != 200 {
+                        response.status = status;
+                        return response;
+                    }
+                }
+                let (_, patch, sha) = context_fixture();
+                let mut files = vec![serde_json::json!({
+                    "filename": "src/ui/pr_files/mod.rs",
+                    "status": "modified",
+                    "sha": sha,
+                    "additions": 15,
+                    "deletions": 0,
+                    "changes": 15,
+                    "patch": patch
+                })];
+                files.extend((1..30).map(|index| {
+                    serde_json::json!({
+                        "filename": format!("docs/second-page-{index}.md"),
+                        "status": "added",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -0,0 +1 @@\n+Notes",
+                    })
+                }));
+                response.status = 200;
+                response.body = serde_json::to_string(&files).unwrap();
+                response.headers.push(("link".into(), "<https://api.github.com/repositories/17/pulls/6/files?per_page=30&page=2>; rel=\"next\"".into()));
+            }
+            ("/repos/example/project/pulls/6/files", Some("per_page=30&page=2")) => {
+                response.status = 200;
+                response.body = serde_json::json!([{
+                    "filename": "docs/page-two.md", "status": "added",
+                    "additions": 1, "deletions": 0, "changes": 1,
+                    "patch": "@@ -0,0 +1 @@\n+Notes",
+                }])
+                .to_string();
             }
             (path, None) if path.starts_with("/repos/example/project/git/blobs/") => {
                 let (text, _, sha) = context_fixture();
@@ -317,8 +435,14 @@ impl Transport for FilesTransport {
             }
             let response = self.respond(&request);
             #[cfg(test)]
-            if request.url.contains("/git/blobs/") {
-                let hold = self.hold_context_once.lock().unwrap().take();
+            {
+                let hold = if request.url.contains("/git/blobs/") {
+                    self.hold_context_once.lock().unwrap().take()
+                } else if request.url.ends_with("/pulls/1/files?per_page=30&page=2") {
+                    self.hold_next_files_page.lock().unwrap().take()
+                } else {
+                    None
+                };
                 if let Some(hold) = hold {
                     let _ = hold.await;
                 }
@@ -348,7 +472,19 @@ impl Fixture {
             #[cfg(test)]
             files_status_once: std::sync::atomic::AtomicU16::new(200),
             #[cfg(test)]
+            first_files_status: std::sync::atomic::AtomicU16::new(200),
+            #[cfg(test)]
             hold_context_once: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            hold_next_files_page: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            next_files_status: std::sync::atomic::AtomicU16::new(200),
+            #[cfg(test)]
+            next_files_no_store: AtomicBool::new(false),
+            #[cfg(test)]
+            third_files_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            first_page_without_next_once: AtomicBool::new(false),
         });
         let executor = Arc::new(BackgroundExecutor::new(4));
         let accounts = AccountService::open(
