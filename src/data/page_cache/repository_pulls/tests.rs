@@ -1210,7 +1210,8 @@ impl crate::network::transport::Transport for NoStoreCancelOnRefusal {
                 source.cancel();
             }
             if let Some((store, scope, key)) = self.supersede.lock().unwrap().take() {
-                let _ = store.begin_write(&scope, &key);
+                // The replacement request must own this slot for the superseded case.
+                assert!(store.begin_write(&scope, &key).is_ok());
             }
             Ok(response)
         })
@@ -1396,6 +1397,23 @@ async fn no_store_refusal_case(supersede: bool) {
         .await
         .unwrap();
 
+    // Also seed the continuation page, so the case can read its slot directly and prove that
+    // the no-store invalidation itself ran (the ordinary cancellation branch would retire the
+    // first page regardless).
+    mock.enqueue(Ok(page_response(12, page_rows(41, 1), None)))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            PullFilter::Open,
+            &limits,
+            first.next.as_ref(),
+            Some(generation),
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap();
+
     assert!(
         cached
             .repository_pulls_restore(
@@ -1407,6 +1425,27 @@ async fn no_store_refusal_case(supersede: bool) {
             .await
             .is_some(),
         "the seeded first page must be restorable before the refusal"
+    );
+    let continuation = cached
+        .key(
+            Some(repository.id()),
+            "repository-pulls-page",
+            pull_page_parameters(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                first.next.as_ref().unwrap(),
+                generation,
+            ),
+            false,
+        )
+        .unwrap();
+    assert!(
+        store
+            .entry_revision(cached.scope(), &continuation)
+            .unwrap()
+            .is_some(),
+        "the continuation page must be stored before the refusal"
     );
 
     if supersede {
@@ -1463,6 +1502,14 @@ async fn no_store_refusal_case(supersede: bool) {
         "a no-store refusal must retire the list even when cancelled"
     );
     assert_eq!(mock.recorded_requests().await.len(), requests);
+    let superseded = store
+        .entry_revision(cached.scope(), &continuation)
+        .unwrap()
+        .is_some();
+    assert_eq!(
+        superseded, supersede,
+        "the current ticket is invalidated; a superseded ticket keeps the newer slot"
+    );
 }
 
 #[tokio::test]
