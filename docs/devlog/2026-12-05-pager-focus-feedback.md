@@ -33,5 +33,6 @@ Proval 首轮给出三条阻塞项与两条附注，现已修正：
 - **滚轮把高亮行移出已绘制窗口**：菜单高亮原先只由键盘改变，滚轮只移动绘制窗口，导致 Enter 选中的行并不在画面里，辅助技术的 active descendant 也消失。现在按 uniform list 的实际偏移与行高算出绘制窗口，滚轮后把高亮收敛到可见行；键盘移动后待列表真正滚到目标行再解除保护（`OpenGap::reveal`）。
 - **仓库详情未到时的双加载**：列表头在等待仓库摘要/快照时也会画占位加载，而工具栏为同一批页面级读取转圈。列表头现在只在工具栏没有报告页面级工作时画这个占位。
 - 回归加强：挂起的列表读取断言恰好一个标记（并检查标记确实存在），Pull requests 追加挂起的远处页码选择；上一轮“Escape 已端到端验证”的说法按实际路径收窄。
+- **滚轮后再缩放会改写选择**（第二轮）：上一轮的收敛规则只看“高亮是否在绘制窗口内”，于是缩放沿用上一帧的滚动偏移，把已滚到远处的高亮挪到别的行。现在记录上一帧的**滚动偏移与该帧绘制窗口**：偏移变化才是滚轮（高亮跟随可见行），偏移不变而窗口变化是重排（保留高亮并把该页滚回可见）。键盘移动的待揭示意图带帧数上限，滚动不到就跟随视图，避免永久卡住。新增 `gap_menu_keeps_the_chosen_page_when_a_scrolled_menu_is_resized` 覆盖“滚轮后缩放仍选中同一页”。
 
-验证：`ui::work_list_pager::tests` 6 项（含新增的滚轮用例与“选中后焦点仍可用”断言）通过（run `0a6fa141`），仓库 Issues/Pulls 定向用例 46 项通过（run `243f2d21`），全量 `cargo test --bin githux` 通过（run `343c8349`，1988 passed），`cargo clippy --all-targets --bin githux -- -D warnings`（run `3906207d`）与 `cargo fmt --all -- --check`（run `52454e31`）通过。
+验证：`ui::work_list_pager::tests` 7 项通过（run `daa3d862`，含滚轮跟随、滚轮后缩放、选中后焦点仍可用），仓库 Issues/Pulls 定向用例 46 项通过（run `243f2d21`），全量 `cargo test --bin githux` 通过（run `e4ef8819`，1989 passed），`cargo clippy --all-targets --bin githux -- -D warnings`（run `484f0034`）与 `cargo fmt --all -- --check` 通过。

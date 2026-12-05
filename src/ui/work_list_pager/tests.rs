@@ -476,3 +476,61 @@ fn gap_menu_keeps_the_highlighted_row_drawn_after_wheel_scrolling(cx: &mut TestA
         chosen[0]
     );
 }
+
+/// A resize is not a scroll. After the reader wheels through the menu and then the pane is
+/// re-laid out, the chosen page is resolved against the new range instead of being clamped onto
+/// whatever row the previous layout's scroll offset happened to cover.
+#[gpui::test]
+fn gap_menu_keeps_the_chosen_page_when_a_scrolled_menu_is_resized(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 320,
+        last: 667,
+        busy: false,
+        loading: false,
+        pane_width: px(730.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    cx.run_until_parked();
+    click(cx, "pager-gap-before");
+    let popup = bounds(cx, "pager-gap-menu");
+    // Walk the highlight into the menu, then wheel away so it is no longer drawn.
+    cx.simulate_keystrokes("down down down down down down down down down down");
+    cx.run_until_parked();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: popup.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-900.0))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    // A wheel follows the view, so the highlight lands on a drawn row. Remember it.
+    let mut landed = None;
+    for page in 2..=316 {
+        let name: &'static str = Box::leak(format!("pager-menu-page-{page}").into_boxed_str());
+        if cx
+            .debug_bounds(name)
+            .is_some_and(|row| popup.contains(&row.center()))
+        {
+            landed = Some(page);
+            break;
+        }
+    }
+    let landed_page = landed.expect("a drawn row carries the highlight");
+    // Reflow the pane. The menu survives and Enter must still open the page the highlight stands
+    // for, not a page derived from the previous layout's scroll offset.
+    view.update(cx, |view, cx| {
+        view.pane_width = px(1050.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let targets = view.read_with(cx, |view, _| view.targets.clone());
+    assert_eq!(targets.len(), 1);
+    assert_eq!(
+        targets[0], landed_page,
+        "a reflow after scrolling must not reinterpret the highlight"
+    );
+}

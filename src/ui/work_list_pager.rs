@@ -328,10 +328,29 @@ struct OpenGap {
     page: usize,
     /// The row last resolved for `page`, used to bring it back into view after a reflow.
     row: usize,
-    /// A row the keyboard just moved to and asked the list to reveal. Until the list shows it,
-    /// the drawn window must not override that intent.
-    reveal: Option<usize>,
+    /// A row the keyboard just moved to and asked the list to reveal, with how many frames it has
+    /// waited. Until the list shows it, the drawn window must not override that intent.
+    reveal: Option<(usize, u8)>,
+    /// The geometry and offset the menu was last drawn with. A wheel changes only the offset; a
+    /// resize changes the geometry. Keeping them apart stops a reflow from being mistaken for the
+    /// reader scrolling away from the chosen page.
+    drawn: Option<DrawnMenu>,
     scroll: UniformListScrollHandle,
+}
+
+/// What the menu drew on its last frame.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct DrawnMenu {
+    /// Rows the list drew in that frame.
+    pub(super) first: usize,
+    pub(super) last: usize,
+    /// The list's scroll offset then. An offset change is the reader scrolling; an unchanged
+    /// offset with a different window is a re-layout.
+    pub(super) offset: Pixels,
+    /// Layout inputs, recorded so a reflow can be recognised even at offset zero.
+    pub(super) count: usize,
+    pub(super) row_height: Pixels,
+    pub(super) viewport: Pixels,
 }
 
 struct PagerState {
@@ -816,6 +835,7 @@ impl Pager {
                                     page: opening_page,
                                     row: 0,
                                     reveal: None,
+                                    drawn: None,
                                     scroll: UniformListScrollHandle::new(),
                                 });
                                 state.menu_focus.clone()
