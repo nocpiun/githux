@@ -65,6 +65,9 @@ struct PageTransport {
     long_pr_body: bool,
     issue_append_release: Option<tokio::sync::Semaphore>,
     global_list_release: Option<tokio::sync::Semaphore>,
+    /// Holds every repository Issues/Pull requests list read while installed, so a Shell test can
+    /// inspect which control reports the in-flight read. `None` lets reads answer normally.
+    repository_list_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     empty_home: std::sync::atomic::AtomicBool,
     pr_comments_status: std::sync::atomic::AtomicU16,
     pr_append_status: std::sync::atomic::AtomicU16,
@@ -380,6 +383,13 @@ impl Transport for PageTransport {
             if let Ok(repo_url) = reqwest::Url::parse(url)
                 && repo_url.path() == "/repos/alice/demo/pulls"
             {
+                let hold = { self.repository_list_hold.lock().unwrap().clone() };
+                if let Some(release) = hold {
+                    tokio::select! {
+                        permit = release.acquire() => permit.unwrap().forget(),
+                        _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                    }
+                }
                 let page = repo_url
                     .query_pairs()
                     .find(|(key, _)| key == "page")
@@ -746,6 +756,13 @@ impl Transport for PageTransport {
                         .lock()
                         .unwrap()
                         .push("RepositoryIssueList".into());
+                    let hold = { self.repository_list_hold.lock().unwrap().clone() };
+                    if let Some(release) = hold {
+                        tokio::select! {
+                            permit = release.acquire() => permit.unwrap().forget(),
+                            _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+                        }
+                    }
                     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
                     let variables = &body["variables"];
                     assert_eq!(variables["first"], 30);
@@ -2758,6 +2775,202 @@ fn global_issues_title_opens_reuses_and_isolates_issue_detail_while_repo_link_st
         issues_tab
     );
     wait_for_bounds(cx, "work-item-10001");
+}
+
+/// Both mounted repository lists report a held read in exactly one place: their own list or pager
+/// while the reader is navigating, the Shell toolbar for the refresh the toolbar itself started.
+/// The same run checks the toolbar refuses to start a second pass while the list owns the feedback.
+#[gpui::test]
+fn repository_lists_use_one_loading_indicator_for_page_reads_and_refreshes(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let transport = Arc::new(PageTransport::default());
+    let (shell, accounts, cx) = open_shell(cx, transport.clone());
+    // Tall enough that the repository list's pager is inside the window and can be clicked.
+    cx.simulate_resize(gpui::size(gpui::px(1200.0), gpui::px(1200.0)));
+    login(&accounts, cx);
+    wait_until(&accounts, cx, |accounts| {
+        matches!(&accounts.snapshot().repositories.preview,
+            crate::ui::accounts::RepositoryPreview::Ready(outcome) if outcome.repositories.len() == 2)
+    });
+
+    cx.update_window_entity(&shell, |shell, window, cx| {
+        shell.navigate(
+            Route::Repository {
+                namespace: "alice".into(),
+                name: "demo".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    let pump_repo = |cx: &mut VisualTestContext| {
+        cx.update_window_entity(&shell, |shell, window, cx| {
+            shell.drain_all_pages_for_test(window, cx)
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let wait_repo_bounds = |selector: &'static str, cx: &mut VisualTestContext| {
+        for _ in 0..400 {
+            pump_repo(cx);
+            if cx.debug_bounds(selector).is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("{selector} did not appear");
+    };
+    let wait_repo_gone = |selector: &'static str, cx: &mut VisualTestContext| {
+        for _ in 0..400 {
+            pump_repo(cx);
+            if cx.debug_bounds(selector).is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("{selector} did not disappear");
+    };
+
+    for (tab, header_loading, first_row) in [
+        (
+            "repository-tab-issues",
+            "compact-loading-Loading issues…",
+            "repository-issue-title-59",
+        ),
+        (
+            "repository-tab-pulls",
+            "compact-loading-Loading pull requests…",
+            "repository-pull-title-6",
+        ),
+    ] {
+        // Install a fresh gate so only this tab's own first read is held.
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        *transport.repository_list_hold.lock().unwrap() = Some(hold.clone());
+        let tab_bounds = cx.debug_bounds(tab).expect(tab);
+        cx.simulate_click(tab_bounds.center(), gpui::Modifiers::none());
+
+        // The tab's own first list read is held. It is drawn exactly once: by the list header when
+        // the list has no pager yet, by the pager when it already has rows; never twice.
+        for _ in 0..400 {
+            pump_repo(cx);
+            if cx.debug_bounds(header_loading).is_some()
+                || cx.debug_bounds("pager-loading").is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let loading = if cx.debug_bounds(header_loading).is_some() {
+            header_loading
+        } else {
+            "pager-loading"
+        };
+        assert!(
+            cx.debug_bounds(loading).is_some(),
+            "{tab}: the list's own held read must be drawn somewhere"
+        );
+        assert!(
+            !(cx.debug_bounds(header_loading).is_some()
+                && cx.debug_bounds("pager-loading").is_some()),
+            "{tab}: one progress mark for the list's own read"
+        );
+        assert!(cx.debug_bounds("tab-refresh-spinner").is_none(), "{tab}");
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_disabled()),
+            "{tab}: the toolbar waits while the list owns the read"
+        );
+        hold.add_permits(8);
+        wait_repo_bounds(first_row, cx);
+        *transport.repository_list_hold.lock().unwrap() = None;
+        wait_repo_gone(loading, cx);
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_ready()),
+            "{tab}: an idle list lets the toolbar refresh again"
+        );
+
+        // An explicit toolbar refresh is reported once, in the toolbar, even though a list read is
+        // what it waits for. The list keeps its rows and draws no second indicator.
+        let refresh_hold = Arc::new(tokio::sync::Semaphore::new(0));
+        *transport.repository_list_hold.lock().unwrap() = Some(refresh_hold.clone());
+        let refresh = cx.debug_bounds("tab-refresh").unwrap();
+        cx.simulate_click(refresh.center(), gpui::Modifiers::none());
+        wait_repo_bounds("tab-refresh-spinner", cx);
+        assert!(
+            cx.debug_bounds(loading).is_none(),
+            "{tab}: the list's own loader stays quiet while the toolbar reports the refresh"
+        );
+        assert!(cx.debug_bounds(header_loading).is_none(), "{tab}");
+        assert!(cx.debug_bounds("pager-loading").is_none(), "{tab}");
+        assert!(
+            cx.debug_bounds(first_row).is_some(),
+            "{tab}: a refresh keeps the displayed rows until the reply arrives"
+        );
+        // Switching section tabs while that refresh is still pending must not re-enable the
+        // toolbar: the hidden list read still blocks the same refresh pass it would start.
+        let code_tab = cx.debug_bounds("repository-tab-code").expect("code tab");
+        cx.simulate_click(code_tab.center(), gpui::Modifiers::none());
+        pump_repo(cx);
+        assert!(
+            shell.read_with(cx, |shell, cx| !shell.active_refresh_state(cx).is_ready()),
+            "{tab}: a hidden list read still keeps the toolbar unavailable"
+        );
+        refresh_hold.add_permits(8);
+        wait_repo_gone("tab-refresh-spinner", cx);
+        *transport.repository_list_hold.lock().unwrap() = None;
+        // Return to the list to finish the loop's assertions on its own controls.
+        let list_tab = cx.debug_bounds(tab).expect(tab);
+        cx.simulate_click(list_tab.center(), gpui::Modifiers::none());
+        pump_repo(cx);
+        assert!(cx.debug_bounds(loading).is_none(), "{tab}");
+        assert!(cx.debug_bounds(header_loading).is_none(), "{tab}");
+        assert!(cx.debug_bounds("pager-loading").is_none(), "{tab}");
+        assert!(cx.debug_bounds(first_row).is_some(), "{tab}");
+
+        // A held page selection the toolbar did not start is drawn once by the pager under the
+        // reader, and the toolbar waits instead of repeating it. The pull fixture has 16 pages, so
+        // its distant menu target is certainly not warmed; the issue fixture only has two pages
+        // and page-level coverage of a warm-promoted selection lives in the repository tests.
+        if tab != "repository-tab-pulls" {
+            continue;
+        }
+        let navigation_hold = Arc::new(tokio::sync::Semaphore::new(0));
+        *transport.repository_list_hold.lock().unwrap() = Some(navigation_hold.clone());
+        let gap = cx
+            .debug_bounds("pager-gap-after")
+            .expect("page menu trigger");
+        cx.simulate_click(gap.center(), gpui::Modifiers::none());
+        pump_repo(cx);
+        cx.simulate_keystrokes("end");
+        pump_repo(cx);
+        // The menu's last row is the last hidden page; the final page keeps its own button.
+        assert!(
+            cx.debug_bounds("pager-menu-page-15").is_some(),
+            "the far end of the menu is reachable"
+        );
+        cx.simulate_keystrokes("enter");
+        for _ in 0..400 {
+            pump_repo(cx);
+            if cx.debug_bounds("pager-loading").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cx.debug_bounds("pager-loading").is_some(),
+            "a held page selection draws its progress in the pager"
+        );
+        assert!(cx.debug_bounds("tab-refresh-spinner").is_none());
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_disabled()),
+            "the toolbar waits for the list's held page read"
+        );
+        navigation_hold.add_permits(16);
+        *transport.repository_list_hold.lock().unwrap() = None;
+        wait_repo_gone("pager-loading", cx);
+        assert!(cx.debug_bounds("tab-refresh-spinner").is_none());
+    }
 }
 
 #[gpui::test]

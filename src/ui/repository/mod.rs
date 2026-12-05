@@ -493,6 +493,13 @@ impl Role {
     }
 }
 
+/// One progress mark per read: which control draws the active list's in-flight work.
+#[derive(Clone, Copy)]
+struct ListProgress {
+    /// The Shell's explicit refresh started this read, so its toolbar reports it.
+    from_toolbar: bool,
+}
+
 /// The page view.
 pub struct RepositoryPage {
     services: RepositoryPageServices,
@@ -551,6 +558,9 @@ pub struct RepositoryPage {
     commit_overview: history::CommitOverview,
     /// True while a browsing generation is running.
     active: bool,
+    /// Set while the Shell's explicit refresh pass starts its page reads, so those reads can
+    /// report in the toolbar that asked for them instead of in the list controls.
+    refresh_pass_running: bool,
     numbered_prefetch_suspended: bool,
     /// Set when authorization changed under a running generation.
     authorization_lost: bool,
@@ -657,6 +667,7 @@ impl RepositoryPage {
             history: history::History::default(),
             commit_overview: history::CommitOverview::default(),
             active: false,
+            refresh_pass_running: false,
             numbered_prefetch_suspended: false,
             authorization_lost: false,
             displayed_authorizations: Default::default(),
@@ -976,6 +987,110 @@ impl RepositoryPage {
         self.shell_refresh = true;
     }
 
+    /// Page-level reads this page has no other control for: summary, branches, the fixed
+    /// snapshot, overview sections, releases, OPEN counts and commit history.
+    fn page_work_in_flight(&self) -> bool {
+        self.work.as_ref().is_some_and(Work::has_in_flight)
+            || self.extras.has_in_flight()
+            || self.releases.busy()
+            || self.history.busy()
+            || self.commit_overview.busy()
+    }
+
+    /// Every foreground list read in flight, with the tab that owns it. A hidden list read still
+    /// blocks the toolbar refresh, so the toolbar must not claim it can start one.
+    fn list_reads(&self) -> impl Iterator<Item = (RepositoryTab, ListProgress)> + '_ {
+        [
+            (
+                RepositoryTab::Issues,
+                self.issues.busy().then(|| ListProgress {
+                    from_toolbar: self.issues.started_by_toolbar(),
+                }),
+            ),
+            (
+                RepositoryTab::PullRequests,
+                self.pulls.busy().then(|| ListProgress {
+                    from_toolbar: self.pulls.started_by_toolbar(),
+                }),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(tab, progress)| progress.map(|progress| (tab, progress)))
+    }
+
+    /// The active list's foreground read, if it has one. Only that list draws on screen.
+    fn list_progress(&self) -> Option<ListProgress> {
+        self.list_reads()
+            .find(|(tab, _)| *tab == self.tab)
+            .map(|(_, progress)| progress)
+    }
+
+    /// A refresh pass records itself for the page reads it is about to start.
+    fn begin_refresh_pass(&mut self) {
+        self.refresh_pass_running = true;
+    }
+
+    fn end_refresh_pass(&mut self) {
+        self.refresh_pass_running = false;
+    }
+
+    /// Runs the list requests one Shell refresh pass starts, attributing exactly those reads to
+    /// the toolbar. The flag is cleared again immediately, so a later navigation is never
+    /// mistaken for the refresh the reader asked for.
+    fn start_refresh_pass_list_reads(&mut self, cx: &mut Context<Self>) {
+        self.begin_refresh_pass();
+        self.request_issues(cx);
+        self.request_pulls(true, cx);
+        self.end_refresh_pass();
+    }
+
+    pub(super) fn issue_read_from_toolbar(&self) -> bool {
+        self.refresh_pass_running
+    }
+
+    pub(super) fn pull_read_from_toolbar(&self) -> bool {
+        self.refresh_pass_running
+    }
+
+    /// Whether the toolbar refresh control shows progress.
+    ///
+    /// Exactly one control reports a read. Page-level work has only the toolbar, and so does a
+    /// list read the toolbar itself started. Every other list read belongs to the list.
+    pub(crate) fn toolbar_is_refreshing(&self) -> bool {
+        if !self.shell_refresh {
+            return self.is_refreshing();
+        }
+        self.page_work_in_flight()
+            || self
+                .list_progress()
+                .is_some_and(|progress| progress.from_toolbar)
+    }
+
+    /// A foreground list read the toolbar did not start is in flight. The list draws it, and
+    /// `refresh_if_idle` refuses to start anything else, so the toolbar must stay disabled — also
+    /// when the reading list is the hidden one after a tab switch.
+    pub(crate) fn list_owns_progress(&self) -> bool {
+        self.shell_refresh
+            && self
+                .list_reads()
+                .any(|(_, progress)| !progress.from_toolbar)
+    }
+
+    /// Page-level work the toolbar reports and no list control can: the summary, the fixed
+    /// snapshot, overview sections, releases, counts and commit history.
+    pub(crate) fn toolbar_reports_page_work(&self) -> bool {
+        self.shell_refresh && self.page_work_in_flight()
+    }
+
+    /// The pager and header must stay quiet because the toolbar already reports this list read,
+    /// so the reader sees one progress mark for one request.
+    pub(crate) fn list_progress_is_in_toolbar(&self) -> bool {
+        self.shell_refresh
+            && self
+                .list_progress()
+                .is_some_and(|progress| progress.from_toolbar)
+    }
+
     /// Revalidates this repository page only when idle and authorized, coalescing duplicate
     /// refresh triggers while a refresh pass is already in flight.
     pub fn refresh_if_idle(&mut self, cx: &mut Context<Self>) -> bool {
@@ -999,8 +1114,7 @@ impl RepositoryPage {
         }
         self.refresh_commit_history(cx);
         self.sync_commit_summary(true, cx);
-        self.request_issues(cx);
-        self.request_pulls(true, cx);
+        self.start_refresh_pass_list_reads(cx);
         self.stop_star();
         self.extras.cancel_reads();
         self.invalidate_release_refresh();

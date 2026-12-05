@@ -36,6 +36,8 @@ type RestoredPages = (Vec<IssuePage>, Option<CollectionGeneration>);
 struct IssueRequest {
     authorization: Option<CacheAuthorization>,
     cancel: CancellationTokenSource,
+    /// The Shell refresh pass this read belongs to, when the toolbar started it.
+    from_toolbar: bool,
     page: usize,
     backward: bool,
     cursor: Option<IssueCursor>,
@@ -138,6 +140,13 @@ impl Issues {
 
     pub(super) fn busy(&self) -> bool {
         self.request.is_some()
+    }
+
+    /// Whether the in-flight read is the one the Shell toolbar started.
+    pub(super) fn started_by_toolbar(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.from_toolbar)
     }
 
     pub(super) fn seeking(&self) -> bool {
@@ -682,6 +691,7 @@ impl RepositoryPage {
         Some(IssueRequest {
             authorization,
             cancel,
+            from_toolbar: self.issue_read_from_toolbar(),
             page,
             backward,
             cursor: sent_cursor,
