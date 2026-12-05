@@ -1886,8 +1886,11 @@ impl RepositoryPage {
         // settled any outcome, a summary that only replayed its snapshot, or a cache-only state.
         // A pure cache-only switch and a Releases visit already waiting for its own summary start
         // no extra parent read.
+        // Any live switch under a settled summary failure needs a fresh verification as well: a
+        // retryable error without a snapshot fallback (a malformed response) leaves the
+        // snapshot-only flag clear, yet the identity is still unconfirmed.
         let interrupted_summary = (self.repository_summary_pending && ref_would_go_online)
-            || (self.repository_reads_snapshot_only && ref_would_go_online);
+            || (ref_would_go_online && (self.repository_reads_snapshot_only || retained_failure));
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
