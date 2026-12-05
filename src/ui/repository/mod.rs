@@ -1415,12 +1415,22 @@ impl RepositoryPage {
     /// The Releases parent Retry. A repeat activation is refused at the callback, so a stale row
     /// cannot cancel and restart the request it is already waiting for.
     pub(super) fn retry_repository_summary(&mut self, cx: &mut Context<Self>) {
+        self.retry_repository_summary_from(false, cx);
+    }
+
+    /// The one summary owner. `from_releases` marks the Releases parent callback, the only action
+    /// that may replay its snapshot if a branch switch later interrupts this read.
+    pub(super) fn retry_repository_summary_from(
+        &mut self,
+        from_releases: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.repository_summary_pending || !self.active {
             return;
         }
         self.clear_release_feedback();
         self.refresh_repository(cx);
-        if self.repository_summary_pending {
+        if self.repository_summary_pending && from_releases {
             self.releases_retry_pending = true;
         }
     }
@@ -1858,8 +1868,10 @@ impl RepositoryPage {
         // Only a Releases Retry confirmation (which kept its wait flag) intentionally replays the
         // snapshot. A user's own branch switch always re-verifies so it can read live.
         let retained_failure = self.repository_summary_error.is_some();
-        let cache_replay =
-            retained_failure && self.cached_session.is_some() && self.releases_retry_pending;
+        let cache_replay = retained_failure
+            && self.repository_summary_pending
+            && self.cached_session.is_some()
+            && self.releases_retry_pending;
         // Otherwise any pending summary read this switch cancels leaves its ref read unverified.
         // A retained failure that can replay its snapshot reads the ref cache-only, so that case
         // needs no re-verification even though the caller asked for an online switch.
@@ -2051,6 +2063,7 @@ impl RepositoryPage {
         // Cancelling this generation's jobs cancels the summary read too, so it can no longer
         // settle: the last settled failure (if any) is current again.
         self.repository_summary_pending = false;
+        self.releases_retry_pending = false;
         self.repository_summary_resumes_releases = false;
         self.branch_owned_by_summary = false;
         self.code_retry_pending = false;
