@@ -605,17 +605,20 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     click(cx, "pager-gap-after");
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
-    cx.simulate_resize(size(px(1000.0), px(200.0)));
+    // Shrink by a few rows so the chosen row would land in the popup's bottom padding, which the
+    // outer panel rect still covers but the scrollable list no longer draws.
+    cx.simulate_resize(size(px(1000.0), px(300.0)));
     cx.run_until_parked();
     let menu = bounds(cx, "pager-gap-menu");
-    let chosen_row = cx
+    let chose_row = cx
         .debug_bounds("pager-menu-page-666")
         .expect("chosen row drawn");
-    // The check uses the popup's inner viewport, so assert the row is fully inside the panel and
-    // not merely overlapping it by a pixel.
+    // The panel draws `p_1` (4px) inside a 1px border, so the scrollable list's inner viewport is
+    // that much smaller than the panel rect. Assert the row sits fully inside it.
+    let inset = gpui::px(5.0);
     assert!(
-        chosen_row.top() >= menu.top() && chosen_row.bottom() <= menu.bottom(),
-        "the shorter popup must still show the highlighted page before Enter: {chosen_row:?} in {menu:?}"
+        chose_row.top() >= menu.top() + inset && chose_row.bottom() <= menu.bottom() - inset,
+        "the shorter popup must draw the highlighted page inside its list: {chose_row:?} in {menu:?}"
     );
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
