@@ -84,14 +84,17 @@ impl RepositoryPage {
         }
         let loading_in_header = busy
             && (self.issues.history.len() == 0 || self.issues.historical || self.issues.seeking());
-        // Exactly one progress mark per read: a read the Shell toolbar started is reported there.
+        // Exactly one progress mark per read. A read the Shell toolbar started is reported there,
+        // and so is the page-level wait before this list has a repository to read: the toolbar
+        // already spins for the summary/snapshot those requests are, so a second placeholder
+        // loader here would show the same wait twice.
         let header_reports_read = !self.list_progress_is_in_toolbar();
+        let waits_for_repository = !self.issues.loaded
+            && self.issues.failure.is_none()
+            && self.details().is_none()
+            && self.error().is_none();
         if header_reports_read
-            && (loading_in_header
-                || (!self.issues.loaded
-                    && self.issues.failure.is_none()
-                    && self.details().is_none()
-                    && self.error().is_none()))
+            && (loading_in_header || (waits_for_repository && !self.toolbar_reports_page_work()))
         {
             let label = self
                 .issues

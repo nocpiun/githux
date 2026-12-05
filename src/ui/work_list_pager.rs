@@ -328,6 +328,9 @@ struct OpenGap {
     page: usize,
     /// The row last resolved for `page`, used to bring it back into view after a reflow.
     row: usize,
+    /// A row the keyboard just moved to and asked the list to reveal. Until the list shows it,
+    /// the drawn window must not override that intent.
+    reveal: Option<usize>,
     scroll: UniformListScrollHandle,
 }
 
@@ -481,8 +484,14 @@ impl Pager {
             state.update(cx, |state, _| state.open = None);
         }
         // Keep a stable handle for every visible page button, so focus can move to one whose page
-        // was highlighted in the menu before a reflow made it visible.
+        // was highlighted in the menu before a reflow made it visible. Handles of pages that left
+        // the rail are dropped, so focus can never stay on a control this render no longer draws.
         let page_focus: BTreeMap<usize, FocusHandle> = state.update(cx, |state, cx| {
+            state.page_focus.retain(|index, _| {
+                slots
+                    .iter()
+                    .any(|slot| matches!(slot, Slot::Page(page) if page == index))
+            });
             slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -569,7 +578,8 @@ impl Pager {
                     } else {
                         page_focus[&index].clone()
                     };
-                    self.page_button(index, &focus, cx).into_any_element()
+                    self.page_button(index, &focus, &state, cx)
+                        .into_any_element()
                 }
                 Slot::Gap(kind, range) => {
                     self.gap_button(kind, range, &state, cx).into_any_element()
@@ -642,7 +652,13 @@ impl Pager {
         Some(row)
     }
 
-    fn page_button(&self, index: usize, focus: &FocusHandle, cx: &App) -> impl IntoElement {
+    fn page_button(
+        &self,
+        index: usize,
+        focus: &FocusHandle,
+        state: &Entity<PagerState>,
+        cx: &App,
+    ) -> impl IntoElement {
         let current = index == self.current;
         let page = self.pages.page(index);
         let name = if current {
@@ -653,6 +669,10 @@ impl Pager {
         let loading = current && self.loading;
         let disabled = !current && self.busy;
         let navigate = self.navigate.clone();
+        // Selecting a page makes it the current one, which is drawn by the stable current-page
+        // control. Hand that control the keyboard in the same action, so focus never rests on a
+        // per-page handle this render no longer draws.
+        let current_focus = state.read(cx).current_focus.clone();
         div()
             .debug_selector(move || format!("pager-page-{page}"))
             .when(loading, |el| {
@@ -677,7 +697,10 @@ impl Pager {
                     .focus_handle(focus)
                     .loading(loading)
                     .disabled(disabled)
-                    .on_click(move |_, window, cx| navigate(page, window, cx)),
+                    .on_click(move |_, window, cx| {
+                        window.focus(&current_focus, cx);
+                        navigate(page, window, cx);
+                    }),
             )
             .children((!loading).then(|| number_label(page, disabled, cx)))
     }
@@ -792,6 +815,7 @@ impl Pager {
                                     gap: kind,
                                     page: opening_page,
                                     row: 0,
+                                    reveal: None,
                                     scroll: UniformListScrollHandle::new(),
                                 });
                                 state.menu_focus.clone()

@@ -997,18 +997,32 @@ impl RepositoryPage {
             || self.commit_overview.busy()
     }
 
-    /// Whether the active list has a foreground read in flight, and whether the Shell refresh
-    /// toolbar started it. Prefetch reads are not foreground reads.
+    /// Every foreground list read in flight, with the tab that owns it. A hidden list read still
+    /// blocks the toolbar refresh, so the toolbar must not claim it can start one.
+    fn list_reads(&self) -> impl Iterator<Item = (RepositoryTab, ListProgress)> + '_ {
+        [
+            (
+                RepositoryTab::Issues,
+                self.issues.busy().then(|| ListProgress {
+                    from_toolbar: self.issues.started_by_toolbar(),
+                }),
+            ),
+            (
+                RepositoryTab::PullRequests,
+                self.pulls.busy().then(|| ListProgress {
+                    from_toolbar: self.pulls.started_by_toolbar(),
+                }),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(tab, progress)| progress.map(|progress| (tab, progress)))
+    }
+
+    /// The active list's foreground read, if it has one. Only that list draws on screen.
     fn list_progress(&self) -> Option<ListProgress> {
-        match self.tab {
-            RepositoryTab::Issues if self.issues.busy() => Some(ListProgress {
-                from_toolbar: self.issues.started_by_toolbar(),
-            }),
-            RepositoryTab::PullRequests if self.pulls.busy() => Some(ListProgress {
-                from_toolbar: self.pulls.started_by_toolbar(),
-            }),
-            _ => None,
-        }
+        self.list_reads()
+            .find(|(tab, _)| *tab == self.tab)
+            .map(|(_, progress)| progress)
     }
 
     /// A refresh pass records itself for the page reads it is about to start.
@@ -1052,14 +1066,20 @@ impl RepositoryPage {
                 .is_some_and(|progress| progress.from_toolbar)
     }
 
-    /// The active list is drawing this foreground read in its own pager or header, so pressing the
-    /// toolbar refresh would start a second, ambiguous pass. The global work lists use the same
-    /// disabled state while their list owns the progress.
+    /// A foreground list read the toolbar did not start is in flight. The list draws it, and
+    /// `refresh_if_idle` refuses to start anything else, so the toolbar must stay disabled — also
+    /// when the reading list is the hidden one after a tab switch.
     pub(crate) fn list_owns_progress(&self) -> bool {
         self.shell_refresh
             && self
-                .list_progress()
-                .is_some_and(|progress| !progress.from_toolbar)
+                .list_reads()
+                .any(|(_, progress)| !progress.from_toolbar)
+    }
+
+    /// Page-level work the toolbar reports and no list control can: the summary, the fixed
+    /// snapshot, overview sections, releases, counts and commit history.
+    pub(crate) fn toolbar_reports_page_work(&self) -> bool {
+        self.shell_refresh && self.page_work_in_flight()
     }
 
     /// The pager and header must stay quiet because the toolbar already reports this list read,

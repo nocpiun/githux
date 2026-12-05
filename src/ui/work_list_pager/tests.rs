@@ -415,4 +415,64 @@ fn open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes(cx: &mut TestAppCon
     // A page button activates on the Enter key-up while focused, like any other pager control.
     activate_focused_button(cx);
     assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
+    // Activating a page makes it the current page, which is drawn by the stable current-page
+    // control. Focus must already be there, so the next key press still reaches a rendered
+    // control instead of an orphaned per-page handle.
+    cx.run_until_parked();
+    activate_focused_button(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10, 10]);
+}
+
+/// Wheel scrolling moves the drawn window without moving the highlight, and the row Enter
+/// activates used to be unmounted with the rest of the scrolled-away rows, so a screen reader lost
+/// its active descendant and the keyboard selection pointed at nothing visible.
+#[gpui::test]
+fn gap_menu_keeps_the_highlighted_row_drawn_after_wheel_scrolling(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 320,
+        last: 667,
+        busy: false,
+        loading: false,
+        pane_width: px(730.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    cx.run_until_parked();
+    click(cx, "pager-gap-before");
+    let popup = bounds(cx, "pager-gap-menu");
+    // Scroll far enough that the originally highlighted first row leaves the mounted window.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: popup.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-900.0))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pager-menu-page-2")
+            .is_none_or(|row| !popup.contains(&row.center())),
+        "the wheel must have moved the drawn window"
+    );
+    // Bounded search: the drawn window is contiguous, so scan only its neighbourhood.
+    let mut drawn: Vec<usize> = Vec::new();
+    for page in 2..=316 {
+        let name: &'static str = Box::leak(format!("pager-menu-page-{page}").into_boxed_str());
+        if cx
+            .debug_bounds(name)
+            .is_some_and(|row| popup.contains(&row.center()))
+        {
+            drawn.push(page);
+        }
+    }
+    assert!(drawn.len() <= 40, "the scan stays bounded: {drawn:?}");
+    assert!(!drawn.is_empty(), "some menu rows stay drawn");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let chosen = view.read_with(cx, |view, _| view.targets.clone());
+    assert_eq!(chosen.len(), 1);
+    assert!(
+        drawn.contains(&chosen[0]),
+        "Enter selected page {} which was not a drawn row ({drawn:?})",
+        chosen[0]
+    );
 }

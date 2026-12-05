@@ -55,6 +55,7 @@ pub(super) fn gap_menu(
         return;
     }
     let up = height > bottom_space - CONTROL_GAP && top_space > bottom_space;
+    let colors = theme.colors.clone();
     let (corner, at) = if up {
         (
             Anchor::BottomLeft,
@@ -66,15 +67,56 @@ pub(super) fn gap_menu(
             point(anchor.left(), anchor.bottom() + CONTROL_GAP),
         )
     };
-    let model = state.read(cx);
-    let focus = model.menu_focus.clone();
-    let open = model.open.as_ref().expect("the open gap has been measured");
-    let highlighted = pages
-        .row(open.page)
+    let (focus, chosen_page, scroll) = {
+        let model = state.read(cx);
+        let open = model.open.as_ref().expect("the open gap has been measured");
+        (model.menu_focus.clone(), open.page, open.scroll.clone())
+    };
+    let mut highlighted = pages
+        .row(chosen_page)
         .unwrap_or(0)
         .min(count.saturating_sub(1));
-    let scroll = open.scroll.clone();
-    let colors = theme.colors.clone();
+    // Wheel scrolling moves the drawn window without moving the highlight. Point the highlight at
+    // a row the reader can actually see, and keep it there: Enter then activates a drawn row and
+    // assistive technology still has an active descendant inside the focused panel. The uniform
+    // list draws only the rows its own scroll offset covers, so derive that window from the same
+    // offset and row height the list laid out.
+    let drawn_window = {
+        let state = scroll.0.borrow();
+        let offset = state.base_handle.offset().y;
+        let viewport = state.base_handle.bounds().size.height;
+        (viewport > px(0.0) && count > 0).then(|| {
+            let first = ((-offset / row_height).floor().max(0.0)) as usize;
+            let visible = ((viewport / row_height).ceil() as usize).max(1);
+            (first.min(count - 1), (first + visible - 1).min(count - 1))
+        })
+    };
+    let reveal_pending = state.read(cx).open.as_ref().and_then(|open| open.reveal);
+    if let Some((first, last)) = drawn_window {
+        match reveal_pending {
+            // The keyboard asked for a row and the list has not shown it yet.
+            Some(target) if !(first..=last).contains(&target) => {}
+            Some(_) => {
+                state.update(cx, |state, _| {
+                    if let Some(open) = state.open.as_mut() {
+                        open.reveal = None;
+                    }
+                });
+            }
+            None if !(first..=last).contains(&highlighted) => {
+                let row = highlighted.clamp(first, last);
+                let page = pages.page(row);
+                state.update(cx, |state, _| {
+                    if let Some(open) = state.open.as_mut() {
+                        open.page = page;
+                        open.row = row;
+                    }
+                });
+                highlighted = row;
+            }
+            None => {}
+        }
+    }
     let pages = Rc::new(pages);
     let select = {
         let state = state.clone();
@@ -165,6 +207,7 @@ pub(super) fn gap_menu(
                 if let Some(open) = state.open.as_mut() {
                     open.page = key_pages.page(row);
                     open.row = row;
+                    open.reveal = Some(row);
                 }
             });
             scroll.scroll_to_item(row, ScrollStrategy::Top);
