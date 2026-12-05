@@ -250,11 +250,21 @@ impl Harness {
         locator: IssueLocator,
         cx: &'a mut TestAppContext,
     ) -> (Entity<IssueDetailView>, &'a mut VisualTestContext) {
+        self.mount_with(self.service.repo_service(), locator, cx)
+    }
+
+    /// Mounts on a caller-held service so a test can arm test-only probes on the exact clone the
+    /// view uses.
+    fn mount_with<'a>(
+        &self,
+        repos: crate::data::RepoService,
+        locator: IssueLocator,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<IssueDetailView>, &'a mut VisualTestContext) {
         cx.update(|cx| {
             ely_core::init_for_tests(cx);
             crate::app::theme::install(cx);
         });
-        let repos = self.service.repo_service();
         let executor = self.executor.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {
             IssueDetailView::new(repos, executor, locator, PageAvatars::new(None), window, cx)
@@ -1839,4 +1849,442 @@ fn issue_detail_status_write_clears_inflight_issue_and_timeline_and_tab_resume_r
             "canceling an in-flight status mutation must schedule revalidation on reactivation"
         );
     });
+}
+
+const RESUME_BODY: &str = "/repos/acme/widgets/issues/42";
+const RESUME_TIMELINE: &str = "/repos/acme/widgets/issues/42/timeline?per_page=30&page=1";
+
+fn resume_issue_json(body: &str) -> serde_json::Value {
+    json!({
+        "id": 9042,
+        "number": 42,
+        "title": "Reading across a tab change",
+        "state": "open",
+        "user": { "id": 7, "login": "octocat" },
+        "body": body,
+        "comments": 1,
+        "labels": [],
+        "created_at": "2026-11-01T10:00:00Z",
+        "updated_at": "2026-11-01T10:00:00Z"
+    })
+}
+
+fn resume_timeline_json(comment: &str) -> serde_json::Value {
+    json!([{
+        "event": "commented",
+        "id": 7001,
+        "user": { "id": 8, "login": "alice" },
+        "body": comment,
+        "created_at": "2026-11-01T12:00:00Z",
+        "updated_at": "2026-11-01T12:00:00Z"
+    }])
+}
+
+/// Seeds an authorized body and first activity page in the cache through the real session.
+fn seed_issue_reading(harness: &Harness, body: &str, comment: &str) -> IssueLocator {
+    harness.transport.set(
+        RESUME_BODY,
+        vec![json_response(200, &resume_issue_json(body).to_string())],
+    );
+    harness.transport.set(
+        RESUME_TIMELINE,
+        vec![json_response(
+            200,
+            &resume_timeline_json(comment).to_string(),
+        )],
+    );
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let session = harness
+        .service
+        .repo_service()
+        .issue_detail_session()
+        .unwrap();
+    let limits = IssueDetailLimits::default();
+    let live = harness
+        .runtime
+        .block_on(session.refresh_issue(&locator, &limits, CancellationToken::default()))
+        .result
+        .unwrap();
+    harness.runtime.block_on(session.refresh_comments(
+        &locator,
+        live.scope.as_ref(),
+        None,
+        None,
+        &limits,
+        CancellationToken::default(),
+        true,
+    ));
+    locator
+}
+
+#[gpui::test]
+fn a_settled_reading_is_revisited_without_repeating_the_online_read(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Settled body", "Settled comment");
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue_loaded && !view.controller.is_busy()
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-comment-7001").is_some()
+    });
+    let body_reads = harness.transport.requests(RESUME_BODY);
+    let activity_reads = harness.transport.requests(RESUME_TIMELINE);
+
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+    });
+    harness.settle(cx);
+
+    assert!(cx.debug_bounds("issue-detail-body").is_some());
+    assert!(cx.debug_bounds("issue-comment-7001").is_some());
+    assert_eq!(
+        harness.transport.requests(RESUME_BODY),
+        body_reads,
+        "a settled reading is revisited from the retained view"
+    );
+    assert_eq!(harness.transport.requests(RESUME_TIMELINE), activity_reads);
+}
+
+/// True once this view has observed, or is holding undispatched, the retired body reply of the
+/// refresh that the denial answer belongs to.
+fn retired_body_reply_seen(view: &Entity<IssueDetailView>, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |view, _| {
+        view.controller.needs_revalidation()
+            || view
+                .inbox
+                .lock()
+                .expect("issue detail inbox")
+                .iter()
+                .any(|reply| matches!(reply, Reply::Issue { refresh, .. } if refresh.retired))
+    })
+}
+
+fn wait_for_retired_body_reply(view: &Entity<IssueDetailView>, cx: &mut VisualTestContext) -> bool {
+    for _ in 0..900 {
+        if retired_body_reply_seen(view, cx) {
+            return true;
+        }
+        // Only wall time passes: the view's drain timer needs the test clock to advance, so an
+        // undispatched reply stays queued here.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    false
+}
+
+#[gpui::test]
+fn a_body_denied_while_the_reader_was_away_never_reappears_on_return(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body about to be denied", "First comment");
+    let repos = harness.service.repo_service();
+    let (view, cx) = harness.mount_with(repos.clone(), locator, cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue_loaded && !view.controller.is_busy()
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-comment-7001").is_some()
+    });
+
+    // The refresh is denied and its cache cleanup is still running when the reader leaves, so the
+    // reply settles while the tab is hidden. PR #204 persists that discard even though this view
+    // can no longer apply the reply.
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    view.update(cx, |view, cx| view.set_active(false, cx));
+    release.send(()).unwrap();
+    assert!(
+        wait_for_retired_body_reply(&view, cx),
+        "the denied body reply settles while the reader is away"
+    );
+
+    // Hold the read that the return starts so the revalidating view is observable.
+    let revalidation = harness.transport.hold_response(RESUME_BODY);
+    view.update(cx, |view, cx| view.set_active(true, cx));
+    harness.settle(cx);
+    assert!(
+        cx.debug_bounds("issue-detail-loading").is_some(),
+        "the retired reading is replaced by the revalidating view"
+    );
+    assert!(
+        cx.debug_bounds("issue-detail-body").is_none(),
+        "a reading retired while the reader was away must not reappear"
+    );
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+
+    revalidation.send(()).unwrap();
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-error-permission").is_some()
+    });
+    assert!(cx.debug_bounds("issue-detail-body").is_none());
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+}
+
+#[gpui::test]
+fn a_denial_queued_before_leaving_still_retires_the_reading_on_return(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body denied before leaving", "First comment");
+    let repos = harness.service.repo_service();
+    let (view, cx) = harness.mount_with(repos.clone(), locator, cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue_loaded && !view.controller.is_busy()
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-comment-7001").is_some()
+    });
+
+    // Pause the reply after its denial was classified: it is queued in the view's inbox but has
+    // not been dispatched yet when the reader leaves.
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    release.send(()).unwrap();
+    // Wait for the exact reply of this refresh: a retired body reply. Only wall time passes here,
+    // because the view's drain timer needs the test clock to advance, so the reply is still
+    // undispatched when the reader leaves.
+    assert!(
+        wait_for_retired_body_reply(&view, cx),
+        "the retired body reply is queued before the reader leaves"
+    );
+    assert!(
+        view.read_with(cx, |view, _| {
+            view.inbox
+                .lock()
+                .expect("issue detail inbox")
+                .iter()
+                .any(|reply| matches!(reply, Reply::Issue { refresh, .. } if refresh.retired))
+        }),
+        "the reply is still undispatched when the reader leaves"
+    );
+
+    view.update(cx, |view, cx| view.set_active(false, cx));
+    assert!(
+        view.read_with(cx, |view, _| view.controller.issue.is_none()),
+        "leaving must settle the queued denial instead of dropping it"
+    );
+
+    view.update(cx, |view, cx| view.set_active(true, cx));
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-error-permission").is_some()
+    });
+    assert!(cx.debug_bounds("issue-detail-body").is_none());
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+}
+
+#[gpui::test]
+fn a_denial_that_lands_after_a_fast_return_still_retires_the_reading(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body denied after returning", "First comment");
+    let repos = harness.service.repo_service();
+    let (view, cx) = harness.mount_with(repos.clone(), locator, cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue_loaded && !view.controller.is_busy()
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-comment-7001").is_some()
+    });
+
+    // Leave and return while the denied refresh is still settling. On return the inbox is empty
+    // and the tab starts no new read, so only the drain kept for the superseded read can deliver
+    // the retirement and repaint.
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    view.update(cx, |view, cx| view.set_active(false, cx));
+    view.update(cx, |view, cx| view.set_active(true, cx));
+    assert!(cx.debug_bounds("issue-detail-body").is_some());
+
+    // Hold the revalidating read so the revalidating view is observable once the denial lands.
+    let revalidation = harness.transport.hold_response(RESUME_BODY);
+    release.send(()).unwrap();
+
+    // The denial settles after the return with no further user action: the view's own drain must
+    // deliver it and repaint the revalidating view.
+    let mut retired = false;
+    for _ in 0..900 {
+        if cx.debug_bounds("issue-detail-loading").is_some()
+            && cx.debug_bounds("issue-detail-body").is_none()
+        {
+            retired = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert!(
+        retired,
+        "a denial that lands after a fast return must drop the retired reading"
+    );
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+
+    revalidation.send(()).unwrap();
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-error-permission").is_some()
+    });
+    assert!(cx.debug_bounds("issue-detail-body").is_none());
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+}
+
+#[gpui::test]
+fn a_retired_reading_blocked_by_a_write_does_not_repaint_every_frame(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body retired behind a write", "First comment");
+    let repos = harness.service.repo_service();
+    let mut controller = Controller::new(repos.clone().issue_detail_session().unwrap(), locator);
+    let issue = controller.begin_issue().unwrap();
+    let cached = harness
+        .runtime
+        .block_on(issue.execute_cache(&IssueDetailLimits::default()))
+        .unwrap();
+    assert!(controller.apply_cached_reading(&issue, cached));
+    harness.runtime.block_on(async {
+        let refresh = issue.execute_online(&IssueDetailLimits::default()).await;
+        controller.finish_issue(&issue, refresh);
+    });
+    assert!(controller.issue_loaded);
+
+    // A refresh is in flight, then a status write supersedes it and a denial retires the reading.
+    let start = crate::domain::issue_detail::PlanningStatus {
+        id: Some("IS_progress".into()),
+        rest_id: Some(4),
+        name: "In progress".into(),
+        category: crate::domain::issue_detail::PlanningStatusCategory::Started,
+    };
+    controller.status_capabilities = Some(crate::domain::issue_detail::IssueStatusCapabilities {
+        issue_node_id: Some("I_issue_42".into()),
+        viewer_can_set_status: true,
+        viewer_can_close: true,
+        viewer_can_reopen: true,
+        available_statuses: vec![start.clone()],
+    });
+    let superseded = controller.begin_issue().unwrap();
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    let deny = {
+        let session = repos.issue_detail_session().unwrap();
+        let target = controller.locator.clone();
+        let cancel = superseded.cancel.clone();
+        harness.runtime.spawn(async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+        })
+    };
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    let mutation = controller.begin_status_mutation(&start, None).unwrap();
+    release.send(()).unwrap();
+    let refresh = harness
+        .runtime
+        .block_on(deny)
+        .expect("the denied read settles");
+    assert!(refresh.retired);
+    // The write advanced the generation, so the reply is superseded and only recorded.
+    controller.finish_issue(&superseded, refresh);
+    assert!(controller.needs_revalidation());
+    assert!(
+        !controller.can_begin_issue(),
+        "the write owns the issue read"
+    );
+
+    // Dropping the content reports the drop once; a blocked reload cannot repaint every frame.
+    assert!(controller.prepare_resume());
+    assert!(controller.issue.is_none());
+    assert!(!controller.prepare_resume());
+    assert!(
+        controller.needs_revalidation(),
+        "a blocked reload keeps the retirement pending"
+    );
+
+    // When the write settles the reload is accepted and owns the retirement.
+    harness.transport.set(
+        RESUME_BODY,
+        vec![json_response(
+            200,
+            &resume_issue_json("Body reloaded after the write").to_string(),
+        )],
+    );
+    let (changed, succeeded) = controller.finish_status_mutation(
+        &mutation,
+        Ok(crate::domain::issue_detail::IssueStatusUpdate {
+            state: crate::domain::issue_detail::IssueState::Open,
+            state_reason: None,
+            status: None,
+            duplicate_of: None,
+            updated_at: Some("2026-11-01T16:00:00Z".into()),
+            closed_at: None,
+            viewer_can_set_status: Some(true),
+            viewer_can_close: Some(false),
+            viewer_can_reopen: Some(false),
+        }),
+    );
+    assert!(changed && succeeded);
+    assert!(controller.can_begin_issue());
+    let reload = controller.begin_issue().expect("the reload is accepted");
+    assert!(!controller.needs_revalidation());
+    harness.runtime.block_on(async {
+        let refresh = reload.execute_online(&IssueDetailLimits::default()).await;
+        controller.finish_issue(&reload, refresh);
+    });
+    assert!(controller.issue_loaded);
+    let _ = cx;
+}
+
+#[gpui::test]
+fn a_transient_refresh_failure_keeps_the_cached_reading_across_a_tab_change(
+    cx: &mut TestAppContext,
+) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Cached body survives", "Cached comment");
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(503, "{}")]);
+    let (view, cx) = harness.mount(locator, cx);
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-detail-cached-badge").is_some()
+    });
+
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        view.set_active(true, cx);
+    });
+    harness.settle(cx);
+
+    assert!(
+        cx.debug_bounds("issue-detail-body").is_some(),
+        "a transient failure keeps the authorized cached reading"
+    );
+    assert!(cx.debug_bounds("issue-comment-7001").is_some());
+    assert!(cx.debug_bounds("issue-detail-error-missing").is_none());
+    assert!(cx.debug_bounds("issue-detail-error-permission").is_none());
 }

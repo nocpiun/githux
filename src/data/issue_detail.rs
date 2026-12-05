@@ -178,6 +178,10 @@ impl SavedTimeline {
 pub(crate) struct Refresh<T> {
     pub result: Result<T, IssueDetailError>,
     pub no_store: bool,
+    /// This reply retired the stored reading. The discard is not gated on the read token
+    /// (PR #204 only lets the account context veto it), so a display that superseded the read
+    /// can no longer replay the body it kept.
+    pub retired: bool,
 }
 
 #[derive(Debug)]
@@ -216,6 +220,10 @@ struct BodyWrite {
     old_scope: Option<ReadingScope>,
     old_reading: Option<CacheWrite>,
     authorization: Option<CacheAuthorization>,
+    /// The saved representations this read observed, keyed with their entry identity. A cleanup
+    /// retires exactly these, so a newer read that only reserved tickets cannot make an older
+    /// representation both immutable to cleanup and replayable.
+    observed: Vec<(CacheKey, String)>,
 }
 
 impl IssueDetailSession {
@@ -312,23 +320,36 @@ impl IssueDetailSession {
         self.cache_commit(Some(cancel), false, move |session, cache| {
             let route_key = session.key(&locator, None)?;
             let route = cache.store().begin_write(cache.scope(), &route_key).ok()?;
-            let old_scope = load::<ReadingScope>(&cache, &route_key);
+            let (old_scope, route_entry) = load_observed::<ReadingScope>(&cache, &route_key);
             let authorization = old_scope.as_ref().and_then(|scope| {
                 cache
                     .store()
                     .authorization(cache.scope(), Some(scope.repository))
             });
-            let old_reading = old_scope.as_ref().and_then(|scope| {
-                cache
-                    .store()
-                    .begin_write(cache.scope(), &session.key(&locator, Some(scope))?)
-                    .ok()
-            });
+            let reading_key = old_scope
+                .as_ref()
+                .and_then(|scope| session.key(&locator, Some(scope)));
+            let (old_reading, reading_entry) = match reading_key.clone() {
+                Some(key) => {
+                    let ticket = cache.store().begin_write(cache.scope(), &key).ok();
+                    let observed = load_observed::<ReadingSnapshot>(&cache, &key).1;
+                    (ticket, observed)
+                }
+                None => (None, None),
+            };
+            let mut observed = Vec::new();
+            if let Some(entry) = route_entry {
+                observed.push((route_key.clone(), entry));
+            }
+            if let (Some(key), Some(entry)) = (reading_key, reading_entry) {
+                observed.push((key, entry));
+            }
             Some(BodyWrite {
                 route,
                 old_scope,
                 old_reading,
                 authorization,
+                observed,
             })
         })
         .await
@@ -374,14 +395,29 @@ impl IssueDetailSession {
         .flatten()
     }
 
-    async fn discard_reading(&self, write: BodyWrite) {
+    /// Discard the saved reading and report whether that actually retired a snapshot.
+    ///
+    /// A newer read can replace the same tickets while this cleanup waits, so the ticket discard
+    /// is rejected as stale and the snapshot the viewer now has is not the one this reply was
+    /// about. The representations this read observed are therefore retired by entry identity:
+    /// exactly what it published over is removed, and a newer publication is left alone.
+    async fn discard_reading(&self, write: BodyWrite) -> bool {
         self.cache_commit(None, true, move |_, cache| {
-            discard(&cache, write.route);
+            let observed = write.observed;
+            let mut retired = discard(&cache, write.route);
             if let Some(ticket) = write.old_reading {
-                discard(&cache, ticket);
+                retired |= discard(&cache, ticket);
             }
+            for (key, entry) in observed {
+                retired |= cache
+                    .store()
+                    .discard_entry(cache.scope(), &key, &entry)
+                    .unwrap_or(false);
+            }
+            retired
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn refresh_issue(
@@ -401,12 +437,20 @@ impl IssueDetailSession {
         let no_store = response.as_ref().is_ok_and(|reply| reply.value.no_store)
             || transport.is_some_and(|transport| transport.no_store());
         self.reject_credential(&response).await;
-        let result = self
+        let (result, retired) = self
             .finish_issue(locator, write, response, no_store, &cancel)
             .await;
-        Refresh { result, no_store }
+        // Only the cleanup that actually ran can report retirement. A denial classified here but
+        // whose discard was rejected as stale belongs to a reading a newer read already replaced.
+        Refresh {
+            result,
+            no_store,
+            retired,
+        }
     }
 
+    /// Returns the reply together with whether this read also retired the stored reading after the
+    /// issue reply itself was storable (a repository identity `no-store`).
     async fn finish_issue(
         &self,
         locator: &IssueLocator,
@@ -414,41 +458,55 @@ impl IssueDetailSession {
         response: Result<Scoped<issue_detail::IssueResponse<IssueDetail>>, IssueDetailError>,
         no_store: bool,
         cancel: &CancellationToken,
-    ) -> Result<LiveIssue, IssueDetailError> {
+    ) -> (Result<LiveIssue, IssueDetailError>, bool) {
         let Some((cache, mut write)) = self.cache.clone().zip(write) else {
-            self.check(cancel)?;
-            return response.map(|reply| LiveIssue {
-                issue: reply.value.value,
-                repository: None,
-                scope: None,
-                authorization: None,
-            });
+            return (
+                self.check(cancel).and(response).map(|reply| LiveIssue {
+                    issue: reply.value.value,
+                    repository: None,
+                    scope: None,
+                    authorization: None,
+                }),
+                false,
+            );
         };
         let invalidate = no_store || matches!(&response, Err(error) if error.invalidates_reading());
         if !invalidate {
-            self.check(cancel)?;
+            if let Err(error) = self.check(cancel) {
+                return (Err(error), false);
+            }
         } else if !self.verify() {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         if write
             .authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         if invalidate {
-            self.discard_reading(write).await;
-            self.check(cancel)?;
-            return response.map(|reply| LiveIssue {
-                issue: reply.value.value,
-                repository: None,
-                scope: None,
-                authorization: None,
-            });
+            // A discard rejected as stale belongs to a reading a newer read already replaced, so
+            // it must not report this one as retired.
+            let retired = self.discard_reading(write).await;
+            return (
+                self.check(cancel).and(response).map(|reply| LiveIssue {
+                    issue: reply.value.value,
+                    repository: None,
+                    scope: None,
+                    authorization: None,
+                }),
+                retired,
+            );
         }
-        let issue = response?.value.value;
-        let (repository, identity_no_store) = self.confirm_repository(locator, cancel).await?;
+        let issue = match response {
+            Ok(reply) => reply.value.value,
+            Err(error) => return (Err(error), false),
+        };
+        let (repository, identity_no_store) = match self.confirm_repository(locator, cancel).await {
+            Ok(confirmed) => confirmed,
+            Err(error) => return (Err(error), false),
+        };
         #[cfg(test)]
         if identity_no_store
             && let Some(probe) = self.repository.service().take_reading_cleanup_probe()
@@ -460,40 +518,44 @@ impl IssueDetailSession {
             // checks still apply, but the reader's cancellation must not keep the previous
             // body and activity available offline.
             if !self.verify() {
-                return Err(GitHubError::StaleContext.into());
+                return (Err(GitHubError::StaleContext.into()), true);
             }
             if write
                 .authorization
                 .as_ref()
                 .is_some_and(|auth| !auth.is_current())
             {
-                return Err(GitHubError::StaleContext.into());
+                return (Err(GitHubError::StaleContext.into()), true);
             }
-            self.discard_reading(write).await;
-            self.check(cancel)?;
-            return Ok(LiveIssue {
+            let retired = self.discard_reading(write).await;
+            let result = self.check(cancel).map(|_| LiveIssue {
                 issue,
                 repository,
                 scope: None,
                 authorization: None,
             });
+            // Only a landed discard retired the snapshot the reader had. A newer read that
+            // replaced these tickets keeps its body.
+            return (result, retired);
         }
-        self.check(cancel)?;
+        if let Err(error) = self.check(cancel) {
+            return (Err(error), false);
+        }
         if write
             .authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         let Some(repository_id) = repository else {
-            self.check(cancel)?;
-            return Ok(LiveIssue {
+            let result = self.check(cancel).map(|_| LiveIssue {
                 issue,
                 repository,
                 scope: None,
                 authorization: None,
             });
+            return (result, false);
         };
         let authorization = cache.store().authorization(cache.scope(), repository);
         let old_scope = write.old_scope.take();
@@ -510,7 +572,10 @@ impl IssueDetailSession {
                     binding: uuid::Uuid::new_v4().into_bytes(),
                 };
                 let key = self.key(locator, Some(&scope));
-                let ticket = self.new_ticket(locator, repository_id, key, cancel).await?;
+                let ticket = match self.new_ticket(locator, repository_id, key, cancel).await {
+                    Ok(ticket) => ticket,
+                    Err(error) => return (Err(error), false),
+                };
                 (scope, ticket)
             };
         let key = self.key(locator, Some(&scope));
@@ -543,7 +608,7 @@ impl IssueDetailSession {
                 });
                 if !stored {
                     if repository_changed {
-                        discard(&cache, write.route);
+                        let _ = discard(&cache, write.route);
                     }
                     return None;
                 }
@@ -551,19 +616,24 @@ impl IssueDetailSession {
             })
             .await
             .flatten();
-        self.check(cancel)?;
+        if let Err(error) = self.check(cancel) {
+            return (Err(error), false);
+        }
         if authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
-        Ok(LiveIssue {
-            issue,
-            repository,
-            scope,
-            authorization,
-        })
+        (
+            Ok(LiveIssue {
+                issue,
+                repository,
+                scope,
+                authorization,
+            }),
+            false,
+        )
     }
 
     async fn confirm_repository(
@@ -674,10 +744,18 @@ impl IssueDetailSession {
                     .authorization(cache.scope(), Some(scope.repository))?;
                 let key = session.key(&target, Some(&scope))?;
                 let ticket = cache.store().begin_write(cache.scope(), &key).ok()?;
+                // The saved activity this reply is about. A ticket alone is not enough: a newer
+                // read can reserve the same slot and then end without publishing, and a body
+                // refresh republishes the entry with the same activity copied forward. The
+                // collection identifies the activity itself across both.
+                let observed = load::<ReadingSnapshot>(&cache, &key)
+                    .and_then(|snapshot| snapshot.comments)
+                    .map(|comments| comments.collection);
                 Some((
                     authorization,
                     key,
                     ticket,
+                    observed,
                     persist && requested_scope.is_some(),
                 ))
             })
@@ -701,39 +779,56 @@ impl IssueDetailSession {
         };
         let invalidate = matches!(&response, Err(error) if error.invalidates_reading());
         let result = self.check(&cancel).and(response);
-        if let Some((authorization, key, ticket, persist)) = work {
+        // A no-store activity reply also clears the saved activity. Both effects are only
+        // reported once the write that performs them has landed.
+        let mut retired = false;
+        if let Some((authorization, key, ticket, observed, persist)) = work {
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
-            let persisted = self
+            // A discard rejected as stale leaves the newer representation alone, so it must not
+            // report this reading as retired. Only a landed discard does.
+            let outcome = self
                 .cache_commit(Some(&cancel), invalidate || no_store, move |_, cache| {
                     if !stamp.is_current() {
-                        return false;
+                        return (false, false);
                     }
                     if invalidate {
-                        discard(&cache, ticket);
-                        return false;
+                        let retired = discard(&cache, ticket)
+                            || observed.is_some_and(|activity| {
+                                retire_saved_activity(&cache, &key, activity)
+                            });
+                        return (false, retired);
                     }
                     let Some(mut snapshot) = load::<ReadingSnapshot>(&cache, &key) else {
-                        return false;
+                        return (false, false);
                     };
                     if no_store {
                         snapshot.comments = None;
-                        save(
+                        // The saved activity is gone either way; report that only if the removal
+                        // actually landed, so a stale ticket cannot retire a newer reading.
+                        let cleared = save(
                             &cache,
                             ticket,
                             &snapshot,
                             CacheCompleteness::Partial {
                                 reason: "comments are not saved".into(),
                             },
-                        );
-                        return false;
+                        ) || observed.is_some_and(|activity| {
+                            // A lost ticket leaves the previous body and activity in place. The
+                            // activity is still not storable, so retire the observed activity by
+                            // rewriting the entry without comments.
+                            retire_saved_activity(&cache, &key, activity)
+                        });
+                        return (false, cleared);
                     }
                     let Some(response) = response.filter(|_| persist && page <= MAX_REPLAY_PAGES)
                     else {
-                        return false;
+                        return (false, false);
                     };
-                    let Some(id) = collection else { return false };
+                    let Some(id) = collection else {
+                        return (false, false);
+                    };
                     if page == 1 {
                         snapshot.comments = Some(SavedComments {
                             collection: id,
@@ -749,10 +844,10 @@ impl IssueDetailSession {
                                 && saved.partial
                                 && saved.per_page == per_page
                         }) else {
-                            return false;
+                            return (false, false);
                         };
                         let Some(entries) = saved.timeline.activity.as_mut() else {
-                            return false;
+                            return (false, false);
                         };
                         extend_timeline(entries, response.entries);
                         saved.last_page = page;
@@ -763,24 +858,30 @@ impl IssueDetailSession {
                             snapshot.comments = None;
                             save(&cache, ticket, &snapshot, completeness(None));
                         }
-                        return false;
+                        return (false, false);
                     };
-                    store(
-                        &cache,
-                        ticket,
-                        &bytes,
-                        completeness(snapshot.comments.as_ref()),
+                    (
+                        store(
+                            &cache,
+                            ticket,
+                            &bytes,
+                            completeness(snapshot.comments.as_ref()),
+                            false,
+                        ),
                         false,
                     )
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or((false, false));
+            let (persisted, discarded) = outcome;
             if !authorization.is_current() {
                 return Refresh {
                     result: Err(GitHubError::StaleContext.into()),
                     no_store,
+                    retired,
                 };
             }
+            retired = discarded;
             if !persisted && result.is_ok() {
                 collection = None;
             }
@@ -794,6 +895,7 @@ impl IssueDetailSession {
                 collection,
             }),
             no_store,
+            retired,
         }
     }
 
@@ -977,6 +1079,25 @@ fn same_repository(left: &RepositoryLocator, right: &RepositoryLocator) -> bool 
         && left.name().eq_ignore_ascii_case(right.name())
 }
 
+/// Load a saved representation together with the entry identity it came from.
+fn load_observed<T: DeserializeOwned>(
+    cache: &AccountCache,
+    key: &CacheKey,
+) -> (Option<T>, Option<String>) {
+    let Ok(CacheRead::Hit(lease)) = cache.store().read(cache.scope(), key) else {
+        return (None, None);
+    };
+    let entry = lease.entry_id().to_string();
+    let hit = lease.snapshot().ok().flatten();
+    let Some(hit) = hit else {
+        return (None, Some(entry));
+    };
+    if hit.bytes.len() > MAX_SNAPSHOT_BYTES {
+        return (None, Some(entry));
+    }
+    (serde_json::from_slice(&hit.bytes).ok(), Some(entry))
+}
+
 fn load<T: DeserializeOwned>(cache: &AccountCache, key: &CacheKey) -> Option<T> {
     let CacheRead::Hit(lease) = cache.store().read(cache.scope(), key).ok()? else {
         return None;
@@ -1019,8 +1140,64 @@ fn save(
     encode(value).is_some_and(|bytes| store(cache, ticket, &bytes, completeness, false))
 }
 
-fn discard(cache: &AccountCache, ticket: CacheWrite) {
-    store(cache, ticket, &[], CacheCompleteness::Complete, true);
+/// Retire the saved representation. Returns whether the discard landed; a ticket that a newer
+/// read already replaced is rejected as stale and leaves the newer representation alone.
+/// Remove the activity identified by `collection` without touching the body it may belong to.
+///
+/// An activity reply can lose its write ticket to a newer read that never published, or a body
+/// refresh may have republished the entry with the same activity carried forward. Neither makes
+/// the activity storable, so the saved activity matching `collection` is dropped; a newer
+/// activity has a different collection and is left alone. Returns whether it changed anything.
+fn retire_saved_activity(cache: &AccountCache, key: &CacheKey, collection: [u8; 16]) -> bool {
+    let Ok(CacheRead::Hit(lease)) = cache.store().read(cache.scope(), key) else {
+        return false;
+    };
+    let Some(hit) = lease.snapshot().ok().flatten() else {
+        return false;
+    };
+    let Ok(mut snapshot) = serde_json::from_slice::<ReadingSnapshot>(&hit.bytes) else {
+        return false;
+    };
+    if !snapshot
+        .comments
+        .as_ref()
+        .is_some_and(|comments| comments.collection == collection)
+    {
+        return false;
+    }
+    snapshot.comments = None;
+    let Some(bytes) = encode(&snapshot) else {
+        return false;
+    };
+    let Ok(ticket) = cache.store().begin_write(cache.scope(), key) else {
+        return false;
+    };
+    store(
+        cache,
+        ticket,
+        &bytes,
+        CacheCompleteness::Partial {
+            reason: "comments are not saved".into(),
+        },
+        false,
+    )
+}
+
+fn discard(cache: &AccountCache, ticket: CacheWrite) -> bool {
+    let now = now_ms();
+    let metadata = CacheMetadata {
+        representation_version: SNAPSHOT_VERSION,
+        fetched_at_ms: now,
+        verified_at_ms: now,
+        completeness: CacheCompleteness::Complete,
+        etag: None,
+        last_modified: None,
+        cache_control: Some("no-store".into()),
+    };
+    matches!(
+        cache.store().put(ticket, &[], metadata),
+        Ok(WriteOutcome::NotStored)
+    )
 }
 
 fn store(
