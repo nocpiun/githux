@@ -543,6 +543,10 @@ pub struct RepositoryPage {
     /// A Code Retry is revalidating the summary. Its settled result must resolve the branch even
     /// when no explicit `pending_branch` was claimed, so the Code pane leaves its loader.
     code_retry_pending: bool,
+    /// The pending summary read was started by the Releases parent Retry. Only that action may
+    /// replay its snapshot when a branch switch interrupts it; a Code/refresh Retry must instead
+    /// re-verify so it can recover online.
+    releases_retry_pending: bool,
     /// Set while the current summary only replayed its authorized snapshot. Every dependent read
     /// then stays on snapshots until a later summary is genuinely verified online.
     repository_reads_snapshot_only: bool,
@@ -678,6 +682,7 @@ impl RepositoryPage {
             pending_branch: None,
             branch_owned_by_summary: false,
             code_retry_pending: false,
+            releases_retry_pending: false,
             repository_reads_snapshot_only: false,
             summary_verified_online: false,
             shell_refresh: false,
@@ -831,6 +836,7 @@ impl RepositoryPage {
         self.reader_status = ReaderStatus::Loading;
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
+        self.releases_retry_pending = false;
         self.repository_reads_snapshot_only = false;
         self.summary_verified_online = false;
         self.pending_branch = None;
@@ -1414,6 +1420,9 @@ impl RepositoryPage {
         }
         self.clear_release_feedback();
         self.refresh_repository(cx);
+        if self.repository_summary_pending {
+            self.releases_retry_pending = true;
+        }
     }
 
     pub fn branches(&self) -> Option<&BranchesOutcome> {
@@ -1850,7 +1859,7 @@ impl RepositoryPage {
         // snapshot. A user's own branch switch always re-verifies so it can read live.
         let retained_failure = self.repository_summary_error.is_some();
         let cache_replay =
-            retained_failure && self.cached_session.is_some() && self.releases.awaiting_parent();
+            retained_failure && self.cached_session.is_some() && self.releases_retry_pending;
         // Otherwise any pending summary read this switch cancels leaves its ref read unverified.
         // A retained failure that can replay its snapshot reads the ref cache-only, so that case
         // needs no re-verification even though the caller asked for an online switch.
@@ -1896,6 +1905,8 @@ impl RepositoryPage {
             // numeric identity before the branch revision or Releases write anything under it.
             // The revision is deferred to one continuation owned by that settled result.
             self.repository_summary_pending = true;
+            // Only the Releases Retry action may keep a cache-only replay across this restart.
+            self.releases_retry_pending = cache_replay;
             // No cache-first bundle here: it would re-open the Overview's sections and turn their
             // settled cancellation into a fresh loading state.
             self.repository_summary_resumes_releases = true;
@@ -2392,6 +2403,7 @@ impl RepositoryPage {
         // below stops work (which would otherwise drop them).
         let resume_releases = std::mem::take(&mut self.repository_summary_resumes_releases);
         self.code_retry_pending = false;
+        self.releases_retry_pending = false;
         let pending_branch = self.pending_branch.take();
         match result {
             Ok((details, provenance)) => {

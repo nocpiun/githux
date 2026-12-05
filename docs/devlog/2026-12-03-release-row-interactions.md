@@ -79,7 +79,9 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 首页恢复只在跳过 Overview 的同身份续读里安排一次（`refresh_release_feedback_after_verification`）；普通刷新把这一页读取留给 `start_overview`/`sync_releases`，避免同一次摘要成功后提交两次首页请求。
 
-首次 Releases 页因摘要未核实而缺失时，列表保留自己的 miss 文案与摘要所有权 Retry，同时记录 `list_miss_from_unverified`：一旦 Code 的切换真的核实了同一仓库，该 miss 会被清除并重新读取首页，不需要用户再点一次。重启与否只看「这次切换会取消一个 pending 摘要、且随后的 ref 读取真的会联网」：只有在有 cache adapter 且该 Retry 仍在等待父级（可重放快照）时才免于重启，其余情形（包括 online-only 的普通 503 Retry、以及用户自己的分支切换）都先重启核实再发唯一一次 ref 读取。
+首次 Releases 页因摘要未核实而缺失时，列表保留自己的 miss 文案与摘要所有权 Retry，同时记录 `list_miss_from_unverified`：一旦 Code 的切换真的核实了同一仓库，该 miss 会被清除并重新读取首页，不需要用户再点一次。`releases_retry_pending` 记录当前 pending 摘要是否由 Releases 父级 Retry 发起：只有该动作在中断时才免于重启并重放快照；Code 头部 Retry 或普通刷新即使 Releases 曾经加载过，也必须先重启核实，否则会拿旧 ID 在可达网络下报一次缓存 miss。
+
+重启与否只看「这次切换会取消一个 pending 摘要、且随后的 ref 读取真的会联网」：只有在有 cache adapter 且该 Retry 仍在等待父级（可重放快照）时才免于重启，其余情形（包括 online-only 的普通 503 Retry、以及用户自己的分支切换）都先重启核实再发唯一一次 ref 读取。
 
 只打开 Code、未进入 Releases 时切换分支也同样处理：任何即将被取消的 pending 摘要读取都会先重启核实，再发起唯一一次 ref 读取。Release 标题链接的点击区限制为标题文字宽度，标题右侧空白仍归展开控件，避免短标题时误入详情。，所以这类被中断的 ref 也会先重启摘要核实身份，而不是直接用保留 ID 解析。
 
@@ -105,7 +107,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 322 passed（`13f047cc`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`5d09f9d2`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 322 passed（`0d9c3ddf`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`ad74b921`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
