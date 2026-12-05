@@ -2939,55 +2939,57 @@ fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
-/// A retryable summary error without a snapshot fallback keeps online provenance, so an interrupted
-/// Releases Retry must still restart verification instead of resuming page one from the wire.
+/// A failed restart can set the snapshot-only flag while the displayed summary provenance is still
+/// online. An interrupted Releases Retry must then restart verification instead of resuming page
+/// one from the wire under the retained identity.
 #[gpui::test]
 fn an_interrupted_retry_after_an_unsnapshot_error_restarts_verification(cx: &mut TestAppContext) {
-    let mut fixture = CachedFixture::new(Scene::Normal);
+    let fixture = CachedFixture::new(Scene::Normal);
     fixture.login(1);
-    warm_up(cx, &fixture);
-    {
-        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
-        settle(&page, cx, |page| {
-            page.reader_status() == &ReaderStatus::Showing
-        });
-        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
-        cx.simulate_click(tab.center(), Modifiers::none());
-        settle(&page, cx, |page| {
-            page.releases.has_list() && !page.is_refreshing()
-        });
-        release_page(&host, cx);
-    }
-    fixture.restart();
-
-    // A malformed summary is retryable, yet it has no snapshot fallback to replay.
-    fixture.transport.set_malformed_summary(true);
     let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
     settle(&page, cx, |page| {
-        page.details().is_some() && page.repository_summary_error().is_some()
+        page.reader_status() == &ReaderStatus::Showing
     });
     let tab = cx.debug_bounds("repository-tab-releases").unwrap();
     cx.simulate_click(tab.center(), Modifiers::none());
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while cx.debug_bounds("releases-retry").is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the retained list never offered its summary-owned Retry"
-        );
-        page.update_in(cx, |page, window, cx| page.drain(window, cx));
-        frames(cx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let retry = cx.debug_bounds("releases-retry").unwrap();
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Code, cx));
+    frames(cx);
 
-    // Start that Retry, then interrupt it with a branch switch.
+    // A malformed summary is retryable, yet it has no snapshot fallback to replay.
+    fixture.transport.set_malformed_summary(true);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // A branch switch restarts that verification; the restart fails the same way, which sets the
+    // snapshot-only flag while the displayed summary provenance stays online.
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // The page-level flag is set, yet the displayed Releases list would still read online --
+    // exactly the case the guard must not treat as a replay.
+    assert!(
+        !page.read_with(cx, |page, _| page.release_read_is_snapshot_only()),
+        "the displayed list would still read online"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.details_provenance().map(|p| p.origin)),
+        Some(RepositoryCacheOrigin::Network),
+        "the displayed summary is still an online observation"
+    );
+
+    // The Releases Retry now owns a pending read; interrupt it with another switch.
     fixture.transport.set_malformed_summary(false);
     fixture.transport.hold_repository_details(true);
     let held_before = fixture
         .transport
         .held_requests
         .load(std::sync::atomic::Ordering::SeqCst);
-    cx.simulate_click(retry.center(), Modifiers::none());
+    page.update(cx, |page, cx| page.retry_repository_summary_from(true, cx));
     settle(&page, cx, |_| {
         fixture
             .transport
@@ -3004,10 +3006,7 @@ fn an_interrupted_retry_after_an_unsnapshot_error_restarts_verification(cx: &mut
             .count()
     };
     let lists_before = lists(&fixture);
-    page.update(cx, |page, cx| {
-        page.select_tab(RepositoryTab::Code, cx);
-        page.select_branch("feature/docs-polish", cx);
-    });
+    page.update(cx, |page, cx| page.select_branch("main", cx));
     frames(cx);
     assert_eq!(
         lists(&fixture),
