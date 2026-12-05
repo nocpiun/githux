@@ -1011,6 +1011,177 @@ fn files_changed_selecting_a_file_settles_a_queued_expansion_denial(cx: &mut Tes
 }
 
 #[gpui::test]
+fn numbered_pager_shows_one_spinner_for_navigation_and_shell_refresh(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fixture = runtime().block_on(Fixture::new());
+    // Let page two succeed, and hold it before mounting so the warmed read is
+    // genuinely in flight when the page number is clicked.
+    fixture.transport.allow_first_next_page();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *fixture.transport.hold_next_files_page.lock().unwrap() = Some(hold);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(fixture.session(FIRST), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.request
+            .as_ref()
+            .is_some_and(|request| request.number == 2)
+    });
+    paint(cx);
+
+    // Taking over an in-flight neighbor is a page navigation: the pager shows the
+    // only progress indicator, and the Shell refresh control declines the read.
+    click(cx, "pager-page-2");
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_some());
+    assert!(view.read_with(cx, |view, _| view.is_loading() && !view.is_refreshing()));
+    assert!(!view.update(cx, |view, cx| view.refresh(cx)));
+    release.send(()).unwrap();
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2) && view.request.is_none()
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_none());
+
+    // Returning to a page already read and buffered is silent even while the
+    // refresh control would otherwise be ready.
+    click(cx, "pager-page-1");
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.page.as_ref().is_some_and(|page| page.number == 1) && !view.is_loading()
+    }));
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+
+    // An explicit Refresh is the Shell's indicator: the pane reports refreshing,
+    // while the pager draws no progress of its own.
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    let refreshing = view.read_with(cx, |view, _| (view.is_loading(), view.is_refreshing()));
+    assert_eq!(refreshing, (true, true), "an explicit Refresh is in flight");
+    paint(cx);
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+    wait_for_file_pages(&view, cx, |view| view.request.is_none());
+}
+
+#[gpui::test]
+fn numbered_pager_narrows_a_stale_next_when_the_neighbor_page_is_empty(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    // A visible page that still claims `More`: an older reply with a stale Next.
+    let mut page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    page.value.number = 2;
+    page.value.end = PageEnd::More;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 2, Ok(page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+
+    // A foreground read of the neighbor returns an empty page: the older `More`
+    // must not bring page three back, and the readable patch stays visible.
+    let empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    let mut empty = empty;
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(empty), cx);
+    });
+    paint(cx);
+    // The readable patch is still page two's own files, not an empty page.
+    assert!(view.read_with(cx, |view, _| {
+        view.page
+            .as_ref()
+            .is_some_and(|page| page.number == 2 && page.files.len() == 30)
+            && view
+                .file()
+                .is_some_and(|file| file.filename == "docs/变更说明.md")
+    }));
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    assert!(view.read_with(cx, |view, _| view.reachable_through == 2));
+}
+
+/// A page-three initial state that a real background read can reach: page two is
+/// visible with `More`, and nothing has confirmed the end yet.
+#[gpui::test]
+fn numbered_pager_narrows_a_stale_next_from_a_background_empty_reply(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    let mut page = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    page.value.number = 2;
+    page.value.end = PageEnd::More;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 2, Ok(page), cx);
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 3 && view.ended.is_none()
+    }));
+
+    // A genuine background request for page three answers with an empty page.
+    let (token, source) = CancellationToken::new();
+    let mut empty = runtime
+        .block_on(fixture.session(EMPTY).page(1, CancellationToken::default()))
+        .unwrap();
+    empty.value.number = 3;
+    empty.value.end = PageEnd::Complete;
+    view.update(cx, |view, cx| {
+        view.request = Some(PageRequest {
+            number: 3,
+            source,
+            foreground: false,
+            refresh: false,
+            completed: Arc::new(Mutex::new(None)),
+        });
+        view.finish_read(&session, &token, 3, Ok(empty), cx);
+    });
+    // The narrowed range is notified by the reply itself, so a single frame is
+    // enough; no extra click or forced repaint is needed.
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 2 && view.ended == Some(2)
+    }));
+    assert!(cx.debug_bounds("pager-page-3").is_none());
+    // The current patch is still readable and no progress indicator is drawn.
+    assert!(view.read_with(cx, |view, _| {
+        view.page
+            .as_ref()
+            .is_some_and(|page| page.number == 2 && page.files.len() == 30)
+            && view
+                .file()
+                .is_some_and(|file| file.filename == "docs/变更说明.md")
+    }));
+    assert!(cx.debug_bounds("pr-diff-row-2").is_some());
+    assert!(cx.debug_bounds("pager-loading").is_none());
+    assert!(cx.debug_bounds("pr-files-loading").is_none());
+}
+
+#[gpui::test]
 fn numbered_pager_rebuilds_the_files_range_only_after_the_refresh_succeeds(
     cx: &mut TestAppContext,
 ) {

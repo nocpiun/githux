@@ -54,6 +54,9 @@ pub struct FilesView {
     page: Option<Page>,
     reopen_page: u32,
     reachable_through: u32,
+    /// Lowest page number at which a confirmed reply ended the list. Numbers past
+    /// it stay unselectable even if the visible page's older reply said `More`.
+    ended: Option<u32>,
     selected: usize,
     widest_row: Option<usize>,
     widest_text: gpui::Pixels,
@@ -90,6 +93,7 @@ impl FilesView {
             page: None,
             reopen_page: 1,
             reachable_through: 1,
+            ended: None,
             selected: 0,
             widest_row: None,
             widest_text: gpui::Pixels::ZERO,
@@ -136,6 +140,7 @@ impl FilesView {
         self.reopen_page = 1;
         self.prefetch = PagePrefetch::default();
         self.reachable_through = 1;
+        self.ended = None;
         self.failure = None;
         self.refresh_failed = false;
         self.reset_filter(cx);
@@ -183,6 +188,15 @@ impl FilesView {
             && self.is_current()
     }
 
+    /// True only for an explicit Refresh. Page navigation shows its own pager
+    /// spinner, so the Shell must not spin its refresh control for it.
+    pub fn is_refreshing(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.foreground && request.refresh)
+            && self.is_current()
+    }
+
     /// True when the captured authorization is still the active one. A confirmed
     /// credential rejection changes this without changing [`Self::is_current`].
     fn can_publish_pages(&self) -> bool {
@@ -208,6 +222,7 @@ impl FilesView {
         self.page = None;
         self.reopen_page = 1;
         self.reachable_through = 1;
+        self.ended = None;
         self.refresh_failed = false;
         if !self
             .failure
@@ -234,6 +249,7 @@ impl FilesView {
         self.page = None;
         self.reopen_page = 1;
         self.reachable_through = 1;
+        self.ended = None;
         self.refresh_failed = false;
         if !self
             .failure
@@ -459,10 +475,26 @@ impl FilesView {
                         && scoped.value.reusable
                         && !scoped.value.files.is_empty() =>
                 {
+                    let _ = self.observe_page_bounds(number, &scoped.value.end, false);
                     self.prefetch
                         .observe(number as usize, scoped.value.end == PageEnd::More);
                     self.prefetch.insert(number as usize, scoped.value);
                     self.prefetch_next(cx);
+                }
+                Ok(scoped)
+                    if &scoped.context == self.session.context()
+                        && scoped.value.number == number
+                        && scoped.value.files.is_empty() =>
+                {
+                    // A speculative read past the end is a fact about the range, and
+                    // the narrowed pager must repaint without another interaction.
+                    let narrowed = self.observe_page_bounds(number, &scoped.value.end, true);
+                    self.prefetch
+                        .observe(number as usize, scoped.value.end == PageEnd::More);
+                    self.prefetch.stop();
+                    if narrowed {
+                        cx.notify();
+                    }
                 }
                 Err(error) if error.denies_read() => {
                     self.fail_page(1, error, cx);
@@ -520,6 +552,36 @@ impl FilesView {
         cx.notify();
     }
 
+    /// Reconcile the selectable page range with a reply. A terminal reply (or an
+    /// empty page, which ends the list one page earlier) narrows the range for
+    /// good, so a destination derived from an older `More` stops being offered.
+    fn observe_page_bounds(&mut self, number: u32, end: &PageEnd, empty: bool) -> bool {
+        let number = number.max(1);
+        let before = (self.reachable_through, self.ended);
+        let confirmed_last = match end {
+            PageEnd::More if !empty => None,
+            _ if empty => Some(number.saturating_sub(1).max(1)),
+            _ => Some(number),
+        };
+        match confirmed_last {
+            Some(last) => {
+                self.ended = Some(self.ended.map_or(last, |ended| ended.min(last)));
+                self.reachable_through = self.reachable_through.min(last).max(1);
+            }
+            None => {
+                let next = self
+                    .ended
+                    .map_or(number + 1, |ended| (number + 1).min(ended));
+                self.reachable_through = self
+                    .reachable_through
+                    .max(next)
+                    .min(self.ended.unwrap_or(u32::MAX))
+                    .max(1);
+            }
+        }
+        before != (self.reachable_through, self.ended)
+    }
+
     fn show_page(&mut self, page: Page, remember_previous: bool, cx: &mut Context<Self>) {
         // A retired page must never become visible, even when its reply was
         // already buffered when the credential rejection was confirmed.
@@ -531,11 +593,15 @@ impl FilesView {
             return;
         }
         self.refresh_failed = false;
-        self.reachable_through = match page.end {
-            PageEnd::More if remember_previous => self.reachable_through.max(page.number + 1),
-            PageEnd::More => page.number + 1,
-            PageEnd::Complete | PageEnd::FileLimit => page.number,
-        };
+        // A stale destination answers with an empty page: keep the current patch,
+        // narrow the selectable range and stop prefetching into the void.
+        if page.files.is_empty() && page.number > 1 && self.page.is_some() {
+            let _ = self.observe_page_bounds(page.number, &page.end, true);
+            self.prefetch.stop();
+            cx.notify();
+            return;
+        }
+        let _ = self.observe_page_bounds(page.number, &page.end, page.files.is_empty());
         self.prefetch
             .observe(page.number as usize, page.end == PageEnd::More);
         let previous = self.page.replace(page);
@@ -837,9 +903,13 @@ impl Render for FilesView {
                 );
             }
 
+            // An older `More` on the visible page cannot reopen a destination a
+            // newer reply already ruled out.
             let last = self
                 .reachable_through
-                .max(page.number + u32::from(page.end == PageEnd::More));
+                .max(page.number + u32::from(page.end == PageEnd::More))
+                .min(self.ended.unwrap_or(u32::MAX))
+                .max(page.number);
             let multi_page = last > 1 || page.end == PageEnd::FileLimit;
             let mut page_selector = format!("Page {}", page.number);
             if !page.files.is_empty() {
@@ -852,12 +922,21 @@ impl Render for FilesView {
 
             if multi_page {
                 let weak = cx.weak_entity();
+                let current = page.number;
                 pager = range_pager(
                     page.number as usize,
                     last as usize,
                     self.is_loading(),
+                    // An explicit Refresh is indicated by the Shell control; a page
+                    // navigation is indicated here, never both.
+                    self.is_loading() && !self.is_refreshing(),
                     cx,
                     move |page, _, cx| {
+                        // Activating the current number may only take focus; it must
+                        // not cancel an in-flight context expansion.
+                        if page as u32 == current {
+                            return;
+                        }
                         let _ = weak.update(cx, |view, cx| view.load(page as u32, cx));
                     },
                 );
@@ -920,7 +999,9 @@ impl Render for FilesView {
                 );
             }
         }
-        if self.is_loading() && pager.is_none() {
+        // Single-page panes keep local feedback for their own reads, but an
+        // explicit Refresh is reported once, by the Shell control.
+        if self.is_loading() && !self.is_refreshing() && pager.is_none() {
             left_group = left_group.child(Spinner::new("pr-files-loading"));
         }
 

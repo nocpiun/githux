@@ -249,8 +249,13 @@ impl PullRequestPage {
     pub(crate) fn refresh_state(&self, cx: &App) -> RefreshState {
         if self.files_selected {
             return match self.files.as_ref().map(|files| files.read(cx)) {
-                Some(files) if files.is_loading() => {
+                // Only an explicit Refresh owns the Shell spinner. Page navigation
+                // shows the pager's own spinner and disables this control.
+                Some(files) if files.is_refreshing() => {
                     RefreshState::refreshing("Refreshing changed files")
+                }
+                Some(files) if files.is_loading() => {
+                    RefreshState::disabled("Loading changed files")
                 }
                 Some(files) if files.is_current() => RefreshState::ready("Refresh changed files"),
                 _ => RefreshState::disabled("Sign in to refresh changed files"),

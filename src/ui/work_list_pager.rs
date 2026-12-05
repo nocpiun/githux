@@ -160,10 +160,15 @@ pub(crate) fn pager(
 }
 
 /// A range whose endpoints and intermediate pages are all immediately addressable.
+///
+/// `busy` locks the controls for any read, while `loading` decides who draws the
+/// progress: a page navigation uses this pager's spinner, and an explicit Refresh
+/// keeps the controls locked but leaves the indicator to the Shell.
 pub(crate) fn range_pager(
     current: usize,
     last: usize,
     busy: bool,
+    loading: bool,
     cx: &App,
     navigate: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Option<AnyElement> {
@@ -178,7 +183,7 @@ pub(crate) fn range_pager(
             last: None,
             additional_pages: Vec::new(),
             busy,
-            loading: busy,
+            loading,
             summary: None,
         },
         cx,
