@@ -569,6 +569,64 @@ async fn cancelled_no_store_activity_refresh_still_clears_saved_comments() {
 }
 
 #[tokio::test]
+async fn a_stale_identity_no_store_discard_does_not_report_the_newer_reading_retired() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+
+    // The first identity reply says not to store and pauses in its cleanup; a second refresh
+    // then republishes the reading before that cleanup can discard anything.
+    transport.push(
+        "/repos/acme/widgets",
+        response_with_headers(
+            200,
+            &json!({
+                "id": 30, "name": "widgets", "owner": {"id": 1, "login": "acme"},
+                "private": true, "fork": false, "archived": false
+            })
+            .to_string(),
+            &[("cache-control", "no-store")],
+        ),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let slow = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+        }
+    });
+    entered.await.unwrap();
+
+    // While the slow cleanup is paused, a newer read replaces both tickets and publishes.
+    let newer = read_issue(&session, &target).await.unwrap();
+    assert_eq!(newer.issue.body.as_deref(), Some("Initial body"));
+
+    source.cancel();
+    release.send(()).unwrap();
+    let stale = slow.await.unwrap();
+    assert!(
+        !stale.retired,
+        "a discard rejected as stale must not report the newer reading as retired"
+    );
+    let replayable = cached(&session, &target)
+        .await
+        .expect("the newer reading stays replayable");
+    assert_eq!(replayable.issue.body.as_deref(), Some("Initial body"));
+}
+
+#[tokio::test]
 async fn identity_no_store_clears_the_reading_after_the_reader_leaves() {
     let temp = tempfile::tempdir().unwrap();
     let transport = ScriptedTransport::new();

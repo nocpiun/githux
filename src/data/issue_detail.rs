@@ -378,14 +378,22 @@ impl IssueDetailSession {
         .flatten()
     }
 
-    async fn discard_reading(&self, write: BodyWrite) {
+    /// Discard the saved reading and report whether that actually retired a snapshot.
+    ///
+    /// A newer read can replace the same tickets while this cleanup waits, so the discard is
+    /// rejected as stale and the snapshot the viewer now has is not the one this reply was
+    /// about. Only a write that landed (`NotStored`) retired the reading those tickets pointed
+    /// at; a stale ticket must not mark a fresh reading as retired.
+    async fn discard_reading(&self, write: BodyWrite) -> bool {
         self.cache_commit(None, true, move |_, cache| {
-            discard(&cache, write.route);
+            let route_retired = discard(&cache, write.route);
             if let Some(ticket) = write.old_reading {
                 discard(&cache, ticket);
             }
+            route_retired
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 
     pub(crate) async fn refresh_issue(
@@ -455,7 +463,9 @@ impl IssueDetailSession {
             return (Err(GitHubError::StaleContext.into()), false);
         }
         if invalidate {
-            self.discard_reading(write).await;
+            // A discard rejected as stale belongs to a reading a newer read already replaced, so
+            // it must not report this one as retired.
+            let retired = self.discard_reading(write).await;
             return (
                 self.check(cancel).and(response).map(|reply| LiveIssue {
                     issue: reply.value.value,
@@ -463,7 +473,7 @@ impl IssueDetailSession {
                     scope: None,
                     authorization: None,
                 }),
-                true,
+                retired,
             );
         }
         let issue = match response {
@@ -494,14 +504,16 @@ impl IssueDetailSession {
             {
                 return (Err(GitHubError::StaleContext.into()), true);
             }
-            self.discard_reading(write).await;
+            let retired = self.discard_reading(write).await;
             let result = self.check(cancel).map(|_| LiveIssue {
                 issue,
                 repository,
                 scope: None,
                 authorization: None,
             });
-            return (result, true);
+            // Only a landed discard retired the snapshot the reader had. A newer read that
+            // replaced these tickets keeps its body.
+            return (result, retired);
         }
         if let Err(error) = self.check(cancel) {
             return (Err(error), false);
@@ -573,7 +585,7 @@ impl IssueDetailSession {
                 });
                 if !stored {
                     if repository_changed {
-                        discard(&cache, write.route);
+                        let _ = discard(&cache, write.route);
                     }
                     return None;
                 }
@@ -736,21 +748,24 @@ impl IssueDetailSession {
         };
         let invalidate = matches!(&response, Err(error) if error.invalidates_reading());
         let result = self.check(&cancel).and(response);
+        // A no-store activity reply also clears the saved activity, gated like an invalidation.
+        let mut retired = invalidate || no_store;
         if let Some((authorization, key, ticket, persist)) = work {
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
-            let persisted = self
+            // A discard rejected as stale leaves the newer representation alone, so it must not
+            // report this reading as retired. Only a landed discard does.
+            let outcome = self
                 .cache_commit(Some(&cancel), invalidate || no_store, move |_, cache| {
                     if !stamp.is_current() {
-                        return false;
+                        return (false, false);
                     }
                     if invalidate {
-                        discard(&cache, ticket);
-                        return false;
+                        return (false, discard(&cache, ticket));
                     }
                     let Some(mut snapshot) = load::<ReadingSnapshot>(&cache, &key) else {
-                        return false;
+                        return (false, false);
                     };
                     if no_store {
                         snapshot.comments = None;
@@ -762,13 +777,15 @@ impl IssueDetailSession {
                                 reason: "comments are not saved".into(),
                             },
                         );
-                        return false;
+                        return (false, false);
                     }
                     let Some(response) = response.filter(|_| persist && page <= MAX_REPLAY_PAGES)
                     else {
-                        return false;
+                        return (false, false);
                     };
-                    let Some(id) = collection else { return false };
+                    let Some(id) = collection else {
+                        return (false, false);
+                    };
                     if page == 1 {
                         snapshot.comments = Some(SavedComments {
                             collection: id,
@@ -784,10 +801,10 @@ impl IssueDetailSession {
                                 && saved.partial
                                 && saved.per_page == per_page
                         }) else {
-                            return false;
+                            return (false, false);
                         };
                         let Some(entries) = saved.timeline.activity.as_mut() else {
-                            return false;
+                            return (false, false);
                         };
                         extend_timeline(entries, response.entries);
                         saved.last_page = page;
@@ -798,18 +815,22 @@ impl IssueDetailSession {
                             snapshot.comments = None;
                             save(&cache, ticket, &snapshot, completeness(None));
                         }
-                        return false;
+                        return (false, false);
                     };
-                    store(
-                        &cache,
-                        ticket,
-                        &bytes,
-                        completeness(snapshot.comments.as_ref()),
+                    (
+                        store(
+                            &cache,
+                            ticket,
+                            &bytes,
+                            completeness(snapshot.comments.as_ref()),
+                            false,
+                        ),
                         false,
                     )
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or((false, false));
+            let (persisted, discarded) = outcome;
             if !authorization.is_current() {
                 return Refresh {
                     result: Err(GitHubError::StaleContext.into()),
@@ -817,6 +838,7 @@ impl IssueDetailSession {
                     retired: invalidate || no_store,
                 };
             }
+            retired = discarded;
             if !persisted && result.is_ok() {
                 collection = None;
             }
@@ -830,7 +852,7 @@ impl IssueDetailSession {
                 collection,
             }),
             no_store,
-            retired: invalidate || no_store,
+            retired,
         }
     }
 
@@ -1056,8 +1078,23 @@ fn save(
     encode(value).is_some_and(|bytes| store(cache, ticket, &bytes, completeness, false))
 }
 
-fn discard(cache: &AccountCache, ticket: CacheWrite) {
-    store(cache, ticket, &[], CacheCompleteness::Complete, true);
+/// Retire the saved representation. Returns whether the discard landed; a ticket that a newer
+/// read already replaced is rejected as stale and leaves the newer representation alone.
+fn discard(cache: &AccountCache, ticket: CacheWrite) -> bool {
+    let now = now_ms();
+    let metadata = CacheMetadata {
+        representation_version: SNAPSHOT_VERSION,
+        fetched_at_ms: now,
+        verified_at_ms: now,
+        completeness: CacheCompleteness::Complete,
+        etag: None,
+        last_modified: None,
+        cache_control: Some("no-store".into()),
+    };
+    matches!(
+        cache.store().put(ticket, &[], metadata),
+        Ok(WriteOutcome::NotStored)
+    )
 }
 
 fn store(
