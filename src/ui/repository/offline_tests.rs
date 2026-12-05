@@ -2669,8 +2669,10 @@ fn an_automatic_branch_choice_follows_the_summary_result(cx: &mut TestAppContext
     settle(&page, cx, |page| {
         !page.is_refreshing() && page.repository_summary_error().is_some()
     });
-    // No branch and no commit are displayed, so the branch-list reply alone must choose.
+    // No saved intent, no branch and no commit are displayed, so the branch-list reply alone
+    // must choose.
     page.update(cx, |page, cx| {
+        page.intent.branch = None;
         page.branch = None;
         page.reader = None;
         page.readme_path = None;
@@ -2689,6 +2691,15 @@ fn an_automatic_branch_choice_follows_the_summary_result(cx: &mut TestAppContext
     assert!(
         page.read_with(cx, |page, _| page.is_showing_cached_snapshot()),
         "the snapshot-only summary replays the authorized snapshot"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the chosen branch comes from the authorized snapshot"
+    );
+    assert!(
+        cx.debug_bounds("reader-markdown").is_some(),
+        "the snapshot's README is displayed"
     );
 
     // A verified summary lets the same automatic path select and show a branch.
@@ -2714,6 +2725,79 @@ fn an_automatic_branch_choice_follows_the_summary_result(cx: &mut TestAppContext
         "the verified summary selects the first usable branch"
     );
     assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// An explicit branch switch is a user action: after a snapshot-only summary the ref may resolve
+/// online and its tree/README must then read online too.
+#[gpui::test]
+fn an_explicit_branch_switch_after_a_summary_fallback_reads_online(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    fixture.transport.fail_repository_details(0);
+
+    // The user picks a branch that is not on the current page of history.
+    let trees = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/git/trees"))
+            .count()
+    };
+    let before = trees(&fixture);
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    frames(cx);
+    assert!(
+        trees(&fixture) > before,
+        "the verified ref carries its online mode into the tree reads"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("feature/docs-polish".to_string())
+    );
+}
+
+/// A partial cache where only the ref endpoint fails: the summary is verified online, so an
+/// uncached directory still reads live instead of reporting a cache miss.
+#[gpui::test]
+fn a_verified_summary_reads_an_uncached_directory_when_the_ref_falls_back(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    // Only the ref endpoint fails; everything else may reach the network.
+    *fixture.transport.failed_path.lock().unwrap() = Some("/commits/".into());
+    fixture
+        .transport
+        .failed_status
+        .store(503, std::sync::atomic::Ordering::SeqCst);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(!page.read_with(cx, |page, _| page.cache_failures[0]));
+
+    // `docs` was never persisted by the warm-up.
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
+    settle(&page, cx, |page| page.tree("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree_failure("docs").is_none()));
+    *fixture.transport.failed_path.lock().unwrap() = None;
 }
 
 /// An explicit Files Retry is a user action: once connectivity returns it may revalidate online

@@ -543,10 +543,13 @@ pub struct RepositoryPage {
     /// A Code Retry is revalidating the summary. Its settled result must resolve the branch even
     /// when no explicit `pending_branch` was claimed, so the Code pane leaves its loader.
     code_retry_pending: bool,
-    /// Set while a deferred summary read (a first-visit resume or a Code Retry) only fell back to
-    /// its authorized snapshot. Every dependent read then stays on snapshots until a later summary
-    /// is genuinely verified online. A plain refresh is unaffected: only its own result decides.
+    /// Set while the current summary only replayed its authorized snapshot. Every dependent read
+    /// then stays on snapshots until a later summary is genuinely verified online.
     repository_reads_snapshot_only: bool,
+    /// This generation's repository summary was verified against the network. Code follow-ups
+    /// (root/README recovery, expansions, documents) belong to that same verified identity even
+    /// when the ref itself could only fall back to its cached commit.
+    summary_verified_online: bool,
     shell_refresh: bool,
     branches: Option<BranchesOutcome>,
     branches_provenance: Option<RepositoryCacheProvenance>,
@@ -676,6 +679,7 @@ impl RepositoryPage {
             branch_owned_by_summary: false,
             code_retry_pending: false,
             repository_reads_snapshot_only: false,
+            summary_verified_online: false,
             shell_refresh: false,
             branches: None,
             branches_provenance: None,
@@ -828,6 +832,7 @@ impl RepositoryPage {
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
         self.repository_reads_snapshot_only = false;
+        self.summary_verified_online = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.cursor = None;
@@ -949,6 +954,7 @@ impl RepositoryPage {
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
         self.repository_reads_snapshot_only = false;
+        self.summary_verified_online = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.authorization_lost = false;
@@ -1898,7 +1904,7 @@ impl RepositoryPage {
             // later summary is genuinely verified online.
             return RepositoryCacheMode::OfflineOnly;
         }
-        if self.online_verified {
+        if self.online_verified || self.summary_verified_online {
             // The commit on screen was verified online, so a read the user starts now prefers the
             // network rather than repeating the cache-only pass.
             return RepositoryCacheMode::OnlinePreferred;
@@ -2159,6 +2165,7 @@ impl RepositoryPage {
         self.repository_summary_error = None;
         self.repository_summary_pending = false;
         self.repository_reads_snapshot_only = false;
+        self.summary_verified_online = false;
         self.pending_branch = None;
         self.branch_owned_by_summary = false;
         self.cursor = None;
@@ -2355,7 +2362,7 @@ impl RepositoryPage {
         // Deferred continuations belong to this reply: take them before the identity-reset path
         // below stops work (which would otherwise drop them).
         let resume_releases = std::mem::take(&mut self.repository_summary_resumes_releases);
-        let code_retry = std::mem::take(&mut self.code_retry_pending);
+        self.code_retry_pending = false;
         let pending_branch = self.pending_branch.take();
         match result {
             Ok((details, provenance)) => {
@@ -2389,7 +2396,6 @@ impl RepositoryPage {
                     self.reset_authorization();
                     self.invalidate_rows();
                 }
-                let had_summary_failure = self.repository_summary_error.is_some();
                 self.details = Some(details);
                 let revalidation_failed =
                     provenance.as_ref().is_some_and(|p| p.revalidation_failed);
@@ -2415,17 +2421,11 @@ impl RepositoryPage {
                     .as_ref()
                     .is_none_or(|value| value.origin == RepositoryCacheOrigin::Network);
                 self.details_provenance = provenance;
-                // A deferred continuation (a first-visit resume or a Code Retry) may only write
-                // under an identity this summary actually verified online; otherwise it replays
-                // authorized snapshots. `current_read_mode()` cannot answer that: it also trusts
-                // a revision verified earlier in the session.
-                // Only a deferred summary (first-visit resume / Code Retry) leaves that flag
-                // behind: a plain refresh keeps its long-standing behaviour, while a verified
-                // deferred read restores online dependent reads.
                 // A summary that attempted the network and only kept its authorized snapshot
                 // leaves every dependent read on snapshots until a later summary is verified.
-                let _ = had_summary_failure;
+                // This one fact covers plain refreshes, deferred resumes and Code retries alike.
                 self.repository_reads_snapshot_only = revalidation_failed || !network_verified;
+                self.summary_verified_online = network_verified;
                 // This pass's own result decides its dependent jobs; the persistent flag below
                 // governs reads started later.
                 let mode = if network_verified {
@@ -2467,9 +2467,11 @@ impl RepositoryPage {
             Err(error) => {
                 // An `OfflineOnly` revision still resolves the ref online when no cache adapter
                 // exists, so replay only when this page really has one and the failure allows it.
-                // A deferred summary that could not re-confirm the repository keeps its dependent
-                // reads on the authorized snapshots until a later summary verifies online.
-                if resume_releases || pending_branch.is_some() || code_retry {
+                // A failed summary cannot verify this repository. A hard refusal already owns the
+                // page's failure state; a deferred continuation (first-visit resume / Code Retry)
+                // additionally keeps its dependent reads on the authorized snapshots.
+                self.summary_verified_online = false;
+                if resume_releases || pending_branch.is_some() {
                     self.repository_reads_snapshot_only = true;
                 }
                 let replayable = self.cached_session.is_some() && !error.denied;
@@ -2762,7 +2764,11 @@ impl RepositoryPage {
                 // The revision this page displays is now verified against the network, so reads the
                 // user starts from here on prefer the network over another cache-only pass.
                 if verified_online {
+                    // An explicit ref lookup (a user branch switch) verified this commit against
+                    // the network, so its Code continuations may read online even though the last
+                    // summary fell back to its snapshot.
                     self.online_verified = true;
+                    self.repository_reads_snapshot_only = false;
                 }
                 // Revalidating the same commit retries failed resources from either an online
                 // read or a preliminary cache read. Successfully displayed content stays intact.
@@ -2850,6 +2856,11 @@ impl RepositoryPage {
                     readme: ReadmeState::Unknown,
                 });
                 self.online_verified = verified_online;
+                if verified_online {
+                    // This explicit ref lookup verified the commit against the network, so its
+                    // tree/README continuations read online even after a summary fallback.
+                    self.repository_reads_snapshot_only = false;
+                }
                 self.error = None;
                 self.reader = None;
                 self.readme_path = None;
