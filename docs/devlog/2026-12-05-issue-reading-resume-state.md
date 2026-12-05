@@ -95,6 +95,20 @@ PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件
 | 第四轮修正后格式 | `25770458-9a5c-4677-a8f2-4583fc5f4028` | 通过 |
 | 第四轮修正后全量应用测试 | `0d226667-97b4-40e8-818e-1bfa97d1f04e` | 2,014 项通过、9 项忽略、0 项失败 |
 
+## 第五轮审查后的修正（2026-12-05）
+
+第五轮提出三条与缓存交接有关的阻塞意见，均已修正：
+
+1. **只占票据的读取会挡住清理**：`begin_write` 在发布前就推进 slot revision。若新读取随后瞬时失败或被取消，旧清理的票据全部失效，而旧快照仍在，于是既不可清理又可重放。现在 `prepare` 同时记录它实际观察到的条目身份（`CacheLease::entry_id`），`discard_reading` 通过新增的 `CacheStore::discard_entry` 按条目身份删除：清掉旧表示，保留更新的一次发布。回归 `a_cleanup_still_retires_the_reading_a_newer_read_reserved_but_never_published`（去掉条目身份清理后 run `b0451513` 失败）。
+2. **直接拒绝仍可能清掉更新的正文**：`refresh_issue` 原先用响应分类 OR 清理结果，取消的直接拒绝即便票据被拒也会报告退役。现在 `retired` 只来自真正执行的清理，成功发布后条目身份已变，观察条目不再存在，因此不报告退役；`a_stale_identity_no_store_discard_does_not_report_the_newer_reading_retired` 同时断言新正文（`Initial body republished`）是最新且仍可重放。
+3. **活动 `no-store` 丢失退役信号**：该分支成功保存“去掉活动”的快照后返回 `(false, false)`。现在返回该保存是否落盘（作为退役），被取代的活动刷新也能让返回后的旧评论消失。
+
+| 内容 | 运行 | 结果 |
+| --- | --- | --- |
+| 第五轮修正后格式 | `cbc97e7d-69bf-4e3c-bdae-6b83b9a507c5` | 通过 |
+| 第五轮修正后全目标 Clippy | `b0f143f6-063f-41b4-88fa-05a345f40b79` | 通过 |
+| 第五轮修正后全量应用测试 | `b65f12d5-a44b-41b5-886c-080c0ec1f7c1` | 2,015 项通过、9 项忽略、0 项失败 |
+
 ## 后续
 
 - `Refresh::retired` 目前只服务 Issue 详情视图；PR Conversation 有自己的会话状态，未在本任务范围内改动。

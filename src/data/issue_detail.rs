@@ -220,6 +220,10 @@ struct BodyWrite {
     old_scope: Option<ReadingScope>,
     old_reading: Option<CacheWrite>,
     authorization: Option<CacheAuthorization>,
+    /// The saved representations this read observed, keyed with their entry identity. A cleanup
+    /// retires exactly these, so a newer read that only reserved tickets cannot make an older
+    /// representation both immutable to cleanup and replayable.
+    observed: Vec<(CacheKey, String)>,
 }
 
 impl IssueDetailSession {
@@ -316,23 +320,36 @@ impl IssueDetailSession {
         self.cache_commit(Some(cancel), false, move |session, cache| {
             let route_key = session.key(&locator, None)?;
             let route = cache.store().begin_write(cache.scope(), &route_key).ok()?;
-            let old_scope = load::<ReadingScope>(&cache, &route_key);
+            let (old_scope, route_entry) = load_observed::<ReadingScope>(&cache, &route_key);
             let authorization = old_scope.as_ref().and_then(|scope| {
                 cache
                     .store()
                     .authorization(cache.scope(), Some(scope.repository))
             });
-            let old_reading = old_scope.as_ref().and_then(|scope| {
-                cache
-                    .store()
-                    .begin_write(cache.scope(), &session.key(&locator, Some(scope))?)
-                    .ok()
-            });
+            let reading_key = old_scope
+                .as_ref()
+                .and_then(|scope| session.key(&locator, Some(scope)));
+            let (old_reading, reading_entry) = match reading_key.clone() {
+                Some(key) => {
+                    let ticket = cache.store().begin_write(cache.scope(), &key).ok();
+                    let observed = load_observed::<ReadingSnapshot>(&cache, &key).1;
+                    (ticket, observed)
+                }
+                None => (None, None),
+            };
+            let mut observed = Vec::new();
+            if let Some(entry) = route_entry {
+                observed.push((route_key.clone(), entry));
+            }
+            if let (Some(key), Some(entry)) = (reading_key, reading_entry) {
+                observed.push((key, entry));
+            }
             Some(BodyWrite {
                 route,
                 old_scope,
                 old_reading,
                 authorization,
+                observed,
             })
         })
         .await
@@ -380,17 +397,24 @@ impl IssueDetailSession {
 
     /// Discard the saved reading and report whether that actually retired a snapshot.
     ///
-    /// A newer read can replace the same tickets while this cleanup waits, so the discard is
-    /// rejected as stale and the snapshot the viewer now has is not the one this reply was
-    /// about. Only a write that landed (`NotStored`) retired the reading those tickets pointed
-    /// at; a stale ticket must not mark a fresh reading as retired.
+    /// A newer read can replace the same tickets while this cleanup waits, so the ticket discard
+    /// is rejected as stale and the snapshot the viewer now has is not the one this reply was
+    /// about. The representations this read observed are therefore retired by entry identity:
+    /// exactly what it published over is removed, and a newer publication is left alone.
     async fn discard_reading(&self, write: BodyWrite) -> bool {
         self.cache_commit(None, true, move |_, cache| {
-            let route_retired = discard(&cache, write.route);
+            let observed = write.observed;
+            let mut retired = discard(&cache, write.route);
             if let Some(ticket) = write.old_reading {
-                discard(&cache, ticket);
+                retired |= discard(&cache, ticket);
             }
-            route_retired
+            for (key, entry) in observed {
+                retired |= cache
+                    .store()
+                    .discard_entry(cache.scope(), &key, &entry)
+                    .unwrap_or(false);
+            }
+            retired
         })
         .await
         .unwrap_or(false)
@@ -412,17 +436,16 @@ impl IssueDetailSession {
             .await;
         let no_store = response.as_ref().is_ok_and(|reply| reply.value.no_store)
             || transport.is_some_and(|transport| transport.no_store());
-        let retired = no_store || matches!(&response, Err(error) if error.invalidates_reading());
         self.reject_credential(&response).await;
-        let (result, retired_later) = self
+        let (result, retired) = self
             .finish_issue(locator, write, response, no_store, &cancel)
             .await;
+        // Only the cleanup that actually ran can report retirement. A denial classified here but
+        // whose discard was rejected as stale belongs to a reading a newer read already replaced.
         Refresh {
             result,
             no_store,
-            // The repository identity read can also say not to store, after the issue reply
-            // itself looked storable. That discard happens even when the reader already left.
-            retired: retired || retired_later,
+            retired,
         }
     }
 
@@ -748,8 +771,9 @@ impl IssueDetailSession {
         };
         let invalidate = matches!(&response, Err(error) if error.invalidates_reading());
         let result = self.check(&cancel).and(response);
-        // A no-store activity reply also clears the saved activity, gated like an invalidation.
-        let mut retired = invalidate || no_store;
+        // A no-store activity reply also clears the saved activity. Both effects are only
+        // reported once the write that performs them has landed.
+        let mut retired = false;
         if let Some((authorization, key, ticket, persist)) = work {
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
@@ -769,7 +793,9 @@ impl IssueDetailSession {
                     };
                     if no_store {
                         snapshot.comments = None;
-                        save(
+                        // The saved activity is gone either way; report that only if the removal
+                        // actually landed, so a stale ticket cannot retire a newer reading.
+                        let cleared = save(
                             &cache,
                             ticket,
                             &snapshot,
@@ -777,7 +803,7 @@ impl IssueDetailSession {
                                 reason: "comments are not saved".into(),
                             },
                         );
-                        return (false, false);
+                        return (false, cleared);
                     }
                     let Some(response) = response.filter(|_| persist && page <= MAX_REPLAY_PAGES)
                     else {
@@ -835,7 +861,7 @@ impl IssueDetailSession {
                 return Refresh {
                     result: Err(GitHubError::StaleContext.into()),
                     no_store,
-                    retired: invalidate || no_store,
+                    retired,
                 };
             }
             retired = discarded;
@@ -1034,6 +1060,25 @@ impl IssueDetailSession {
 fn same_repository(left: &RepositoryLocator, right: &RepositoryLocator) -> bool {
     left.owner().eq_ignore_ascii_case(right.owner())
         && left.name().eq_ignore_ascii_case(right.name())
+}
+
+/// Load a saved representation together with the entry identity it came from.
+fn load_observed<T: DeserializeOwned>(
+    cache: &AccountCache,
+    key: &CacheKey,
+) -> (Option<T>, Option<String>) {
+    let Ok(CacheRead::Hit(lease)) = cache.store().read(cache.scope(), key) else {
+        return (None, None);
+    };
+    let entry = lease.entry_id().to_string();
+    let hit = lease.snapshot().ok().flatten();
+    let Some(hit) = hit else {
+        return (None, Some(entry));
+    };
+    if hit.bytes.len() > MAX_SNAPSHOT_BYTES {
+        return (None, Some(entry));
+    }
+    (serde_json::from_slice(&hit.bytes).ok(), Some(entry))
 }
 
 fn load<T: DeserializeOwned>(cache: &AccountCache, key: &CacheKey) -> Option<T> {

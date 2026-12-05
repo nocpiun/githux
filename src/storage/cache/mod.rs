@@ -274,6 +274,12 @@ impl Drop for CacheLease {
     }
 }
 impl CacheLease {
+    /// The identity of the pinned representation. Two hits carry the same value only when they
+    /// pinned the same published bytes, which lets a consumer discard exactly what it observed.
+    pub fn entry_id(&self) -> &str {
+        &self.id
+    }
+
     pub fn snapshot(&self) -> Result<Option<CacheSnapshot>> {
         let state = self.store.lock()?;
         check_local_access(&state, &self.scope)?;
@@ -810,6 +816,30 @@ impl CacheStore {
     }
     /// Forget one representation after a successful mutation/explicit invalidation.
     /// Older network writers cannot repopulate it; the authorization gate remains.
+    /// Discard the saved representation only while it is still the one identified by `entry`.
+    ///
+    /// A read can reserve write tickets and then end without publishing, leaving an older
+    /// representation in place while replacing the ticket revision. Cleanup tied to a ticket
+    /// would then be rejected and leave that representation replayable. Tying it to the entry the
+    /// reader actually observed retires exactly that representation and leaves any newer one.
+    pub(crate) fn discard_entry(
+        &self,
+        scope: &CacheScope,
+        key: &CacheKey,
+        entry: &str,
+    ) -> Result<bool> {
+        let mut state = self.lock()?;
+        check_local_access(&state, scope)?;
+        let tx = state.db.transaction()?;
+        validate_scope(&tx, scope)?;
+        let removed = tx.execute(
+            "DELETE FROM entries WHERE partition=?1 AND key=?2 AND id=?3",
+            params![scope.partition, key.encoded()?, entry],
+        )?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
     pub fn invalidate(&self, scope: &CacheScope, key: &CacheKey) -> Result<()> {
         let mut state = self.lock()?;
         check_local_access(&state, scope)?;
