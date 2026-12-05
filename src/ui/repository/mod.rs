@@ -1843,31 +1843,30 @@ impl RepositoryPage {
         // A switch that will read the ref live must verify the repository identity first: the ref
         // is resolved by owner/name and its result is cached under the retained numeric ID. A
         // cache-only ref read needs no re-verification, so no extra summary is started for it.
-        // A Releases Retry that retained an already settled failure is a confirmation attempt, not
-        // an unsettled identity: cancelling it must keep that failure visible, but the ref read it
-        // interrupts cannot go live under the retained ID either.
-        let retained_retry = self.repository_summary_pending
-            && self.repository_summary_error.is_some()
-            && self.releases.awaiting_parent();
+        // A Retry of an already settled summary failure can replay the authorized snapshot when a
+        // cache adapter exists: the ref read stays cache-only and the failure stays visible. That
+        // is the only case where cancelling the pending read needs no identity re-check.
+        // Only a Releases Retry confirmation (which kept its wait flag) intentionally replays the
+        // snapshot. A user's own branch switch always re-verifies so it can read live.
+        let retained_failure = self.repository_summary_error.is_some();
+        let cache_replay =
+            retained_failure && self.cached_session.is_some() && self.releases.awaiting_parent();
+        // Otherwise any pending summary read this switch cancels leaves its ref read unverified.
+        // A retained failure that can replay its snapshot reads the ref cache-only, so that case
+        // needs no re-verification even though the caller asked for an online switch.
+        let effective_mode = if cache_replay {
+            RepositoryCacheMode::OfflineOnly
+        } else {
+            mode
+        };
+        let ref_would_go_online =
+            self.cached_session.is_none() || effective_mode != RepositoryCacheMode::OfflineOnly;
         // A live ref read otherwise needs a settled, verified identity: a summary read that never
         // settled any outcome, a summary that only replayed its snapshot, or a cache-only state.
         // A pure cache-only switch and a Releases visit already waiting for its own summary start
         // no extra parent read.
-        let interrupted_summary = (
-            // Any pending summary read is about to be cancelled by this switch. A live ref read
-            // must then wait for a settled verification, whether or not Releases ever asked.
-            self.repository_summary_pending
-                && self.repository_summary_error.is_none()
-                && (self.releases.awaiting_parent()
-                    || mode != RepositoryCacheMode::OfflineOnly
-                    || self.cached_session.is_none())
-        )
-            || (self.repository_reads_snapshot_only
-                && mode != RepositoryCacheMode::OfflineOnly
-                && !self.releases.awaiting_parent())
-            // An `OfflineOnly` revision still resolves the ref online when no cache adapter
-            // exists, so that retained-ID read also needs a settled verification first.
-            || (retained_retry && self.cached_session.is_none());
+        let interrupted_summary = (self.repository_summary_pending && ref_would_go_online)
+            || (self.repository_reads_snapshot_only && ref_would_go_online);
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
@@ -1911,7 +1910,8 @@ impl RepositoryPage {
         } else {
             let request = self.branch_request;
             // Cancelling an unverified retry leaves the ref cache-only until a summary settles.
-            let mode = if retained_retry && self.cached_session.is_some() {
+            // A retained failure that can replay its snapshot keeps that cache-only read.
+            let mode = if cache_replay {
                 RepositoryCacheMode::OfflineOnly
             } else {
                 mode
