@@ -573,7 +573,13 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
         "a reflow must not redirect Enter to another row: {first:?}"
     );
     if first.is_empty() {
+        // The guard must not leave the menu inert: the pending reveal asks for repaints, so the
+        // next press after the scroll lands opens the chosen page.
         assert!(cx.debug_bounds("pager-gap-menu").is_some());
+        for _ in 0..4 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);

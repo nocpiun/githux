@@ -220,6 +220,17 @@ pub(super) fn gap_menu(
             }
         }),
     }
+    // A pending reveal is cleared by a later prepaint (when the row is drawn or the fallback
+    // fires). Nothing else schedules that frame once the list has applied its scroll, so ask for
+    // one; otherwise the guarded activation keys would keep doing nothing on an idle window.
+    if state
+        .read(cx)
+        .open
+        .as_ref()
+        .is_some_and(|open| open.reveal.is_some())
+    {
+        window.request_animation_frame();
+    }
     let pages = Rc::new(pages);
     let select = {
         let state = state.clone();
@@ -307,6 +318,10 @@ pub(super) fn gap_menu(
                         .is_some_and(|reveal| reveal.guard_activation);
                     if !guarded {
                         select(highlighted, window, cx);
+                    } else {
+                        // The reveal clears on a later prepaint; keep frames coming so a consumed
+                        // press cannot leave the menu inert on an otherwise idle window.
+                        window.request_animation_frame();
                     }
                     cx.stop_propagation();
                     return;
