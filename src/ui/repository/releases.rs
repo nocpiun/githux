@@ -620,6 +620,12 @@ impl RepositoryPage {
         }
     }
 
+    /// Whether a resumed Releases read would replay its snapshot instead of going online. The
+    /// read mode follows the displayed summary provenance, so this is the only truthful test.
+    pub(super) fn release_read_is_snapshot_only(&self) -> bool {
+        self.release_offline() && !self.releases.denied_retry
+    }
+
     fn release_offline(&self) -> bool {
         self.details_provenance
             .as_ref()

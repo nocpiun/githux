@@ -1871,11 +1871,15 @@ impl RepositoryPage {
         // The exception only holds when the *Releases* read would replay too: that requires the
         // last summary to have kept its authorized snapshot (a settled retryable failure without a
         // snapshot fallback leaves the online provenance in place).
+        // The exception only holds when *both* resumed reads really replay: the ref needs the
+        // snapshot-only summary, and the Releases list needs the displayed snapshot provenance (a
+        // failed restart can set the flag while the online provenance is still on screen).
         let cache_replay = retained_failure
             && self.repository_summary_pending
             && self.cached_session.is_some()
             && self.releases_retry_pending
-            && self.repository_reads_snapshot_only;
+            && self.repository_reads_snapshot_only
+            && self.release_read_is_snapshot_only();
         // Otherwise any pending summary read this switch cancels leaves its ref read unverified.
         // A retained failure that can replay its snapshot reads the ref cache-only, so that case
         // needs no re-verification even though the caller asked for an online switch.

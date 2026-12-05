@@ -478,6 +478,9 @@ pub struct FixtureTransport {
     /// Test-only: answer the details read with another numeric repository ID, so a delete and
     /// re-create at the same owner/name can be exercised.
     replacement_id: Mutex<Option<u64>>,
+    /// Test-only: answer the details read with an unparsable body. That is a retryable error with
+    /// no cache fallback, so the page keeps its online provenance.
+    malformed_summary: Mutex<bool>,
     #[cfg(test)]
     pub issue_page_three_count: Mutex<Option<usize>>,
     #[cfg(test)]
@@ -529,6 +532,7 @@ impl FixtureTransport {
             star_methods: Mutex::new(Vec::new()),
             star_counts: Mutex::new(BTreeMap::from([(7, 128), (1, 128), (8, 128)])),
             replacement_id: Mutex::new(None),
+            malformed_summary: Mutex::new(false),
             #[cfg(test)]
             issue_page_three_count: Mutex::new(None),
             #[cfg(test)]
@@ -572,6 +576,11 @@ impl FixtureTransport {
     pub fn set_identity(&self, id: u64, login: &str) {
         *self.identity.lock().unwrap() = (id, login.to_string());
         self.star_counts.lock().unwrap().entry(id).or_insert(128);
+    }
+
+    /// Answers later details reads with an unparsable body (retryable, no cache fallback).
+    pub fn set_malformed_summary(&self, malformed: bool) {
+        *self.malformed_summary.lock().unwrap() = malformed;
     }
 
     /// Answers later repository details reads with this numeric ID instead of the fixture's own.
@@ -828,6 +837,9 @@ impl FixtureTransport {
                 && self.take_armed(ArmedFailure::StarSummary) =>
             {
                 Ok(json_response(503, "{}"))
+            }
+            "" if *self.malformed_summary.lock().unwrap() => {
+                Ok(json_response(200, r#"{"this is not a repository":"#))
             }
             "" if self.take_armed(ArmedFailure::RepositoryDetails) => Ok(json_response(
                 503,
