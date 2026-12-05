@@ -37,13 +37,14 @@
   3. 与 #195 合入后的真实 main（`6621d24`）集成：冲突只在 `src/data/page_cache/repository_pulls.rs` 的两处返回路径与 `docs/repository-pull-requests.md` 的缓存段落。解决后同时保留 #195 的 `PullPageRead { reusable, persisted }` 元数据与 `repository_issues_online` 的 `expected_count` 参数，以及本实现的按条件 SSO 拒绝退休；Issues 侧合并后出现的重复 `issue_first_parameters` 定义已删除。
   4. 本轮反馈（7423618299）指出离线 `replay_legacy_repository_issues` 的旧 REST 首批没有 collection validator，会被当成“更新的替换”而漏清。现在无代次验证器的可读 slot 也纳入退休；新增回归在同一仓库/筛选下先存旧 REST 首批，再由 GraphQL 续页遇明确 SSO，断言重启后无法恢复该旧页、其他仓库不受影响且恢复不发起请求。
   5. 第四次审查指出无法读取 id 的 slot 会被续页的时间过滤丢掉。现在捕获阶段保留查询错误，`select_first_page_entries` 把不可读 slot 与可读 slot 分开处理：不可读 slot 一律以无 revision 形式退休；能识别被服务代次时只退休该代次与更旧 fallback，保留更新的替换；识别不了被服务代次时退休全部已存 slot，因为本次读取期间发布的新首屏不可能晚于一个身份未知的首屏。未存内容的键（干净 miss）仍不参与。
+- 第四轮审查（7428769155）指出按状态扫描交换会误判：GraphQL 的 200+errors SSO 拒绝扫不到，可选评论数查询失败又可能被当成列表拒绝。改为 `read_list` 探针只检查本次列表主请求的 typed `RepositoryError::GitHub(SsoRequired)`，`read` 保持 `|_| None` 的原有行为；同时把 REST 与 GraphQL 读取在“已收到明确 SSO、随后才观察到取消”时的返回改为保留该 typed 拒绝，其余结果仍返回 `Cancelled`。回归改用生产分类器，并断言 token 确实被取消且调用方收到 `Context(Cancelled)`。
 - 第三章审查（7427292473）指出邻页预取被取消时，已收到的 SSO 拒绝会被 `read` 的取消检查吞成 `Cancelled`，退休不执行。现在 `read` 只在请求取消、列表资源、且本次读的交换中确实记录了 403 SSO 拒绝时，返回一个明确的 `Context(SsoRequired)` 信号；列表适配器据此退休后仍返回原来的 `Context(Cancelled)`。其它资源、普通错误和成功结果保持原有取消优先级，未改通用接口。
 - 同批附加说明：旧 REST 集成测试的两个首批都写进 complete slot，GraphQL 刷新会覆盖 REST 夹具。测试改为给 REST 首批有效的 next link，使其以 partial 落入 partial slot，并在拒绝前断言两个 slot 都存在；拒绝后两个 slot 都不可回读，重启后也不能恢复，其他仓库不受影响。
 - 未改公共接口、未新增存储表；`entry_revision`/`invalidate_entries`/`retire_entries` 复用现有 entries id、metadata 与事务。没有引入邻页预取分支的预取机制或它的独立清单表。
 
 ## 验证
 
-- 第三轮修复后：`cargo test --locked --bins page_cache`（run `b4f595a5-…`）46 passed（新增 `a_cancelled_pull_prefetch_still_retires_the_denied_list` 与修正后的旧 REST 用例）；`storage::cache`（run `cc05aa0f-…`）27 passed；`repository_pull`（run `41b43dba-…`）55 passed；`repository_issue`（run `aa6dda1c-…`）22 passed；`a_cancelled_pull_prefetch`（run `617b62d2-…`）通过；`cargo clippy --locked --all-targets -- -D warnings`（run `31db2b1f-…`）通过。
+- 第四轮修复后：`a_cancelled_pull_prefetch`（run `a9d67d66-…`）通过；`page_cache`（run `f09c6cff-…`）46 passed；`storage::cache`（run `5f1e0a05-…`）27 passed；`repository_pull`（run `91314c53-…`）55 passed；`repository_issue`（run `9cf1d252-…`）22 passed；`graphql`（run `cbe01e5f-…`）17 passed；`github::repository_pulls`（run `95a96dec-…`）13 passed；`cargo clippy --locked --all-targets -- -D warnings`（run `49e18716-…`）通过。
 - 与真实 main 集成后（第二轮）：`page_cache` 45 passed（`269a5ad8-…`）等；合并前基线结果见下方旧记录。，包含三轮 SSO 回归：续页/首屏重读明确 SSO 后 `restore` 为 `None`，普通 403/404/503 保留，其他仓库仍可恢复，恢复过程不新增请求；直接 Issues 续页在首屏失效后返回 `None`；延迟清理不删除替换首屏；完整续页拒绝清除更旧 partial fallback。
 - `cargo test --locked --bins storage::cache`（run `ac4f45f3-…`）：27 passed。新增 `a_retired_row_is_a_plain_miss_for_new_reads_and_leases`（标记行是普通 miss、lease 失效、仓库重新验证后仍不可读、`recover` 后恢复）与 `an_unobserved_retirement_blocks_the_key_without_touching_its_write_slot`。
 - `cargo test --locked --bins repository_pull`（run `309eb8be-…`）：48 passed。
