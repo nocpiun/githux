@@ -288,6 +288,9 @@ pub(super) struct State {
     /// A parent refresh invalidated the selected by-ID detail; it must be re-read once the parent
     /// settles, even though its cache provenance is still what is on screen meanwhile.
     detail_needs_refresh: bool,
+    /// The first page was missing only because the summary had not verified the identity yet, so a
+    /// later verified identity must reload it instead of leaving the miss on screen.
+    list_miss_from_unverified: bool,
     /// A repository-level authoritative refusal cleared Releases. A late snapshot or tab entry
     /// must not restart a cache read until the network re-confirms access for this account.
     denied: bool,
@@ -565,7 +568,8 @@ impl RepositoryPage {
                 .releases
                 .detail_error
                 .as_ref()
-                .is_some_and(|failure| failure.parent);
+                .is_some_and(|failure| failure.parent)
+            || self.releases.list_miss_from_unverified;
         if !parent_feedback {
             return;
         }
@@ -850,6 +854,7 @@ impl RepositoryPage {
                     match result {
                         Ok(mut value) => {
                             self.releases.continuation_error = None;
+                            self.releases.list_miss_from_unverified = false;
                             let failure = value.failure.take();
                             // Only a network read that is current, uncached and without a retained
                             // failure re-confirms access. Until then the denial keeps the old
@@ -915,9 +920,15 @@ impl RepositoryPage {
                                 cx.notify();
                                 continue;
                             }
-                            if error.kind == FailureKind::Retryable {
+                            if error.retryable() {
                                 self.releases.mark_historical();
                                 self.releases.list_failure_confirmed = true;
+                                // A miss that only exists because the summary never verified the
+                                // identity is recovered by a later verified identity instead of
+                                // waiting for a manual Retry. The child's own message and its
+                                // summary-owned Retry stay exactly as they were.
+                                self.releases.list_miss_from_unverified =
+                                    self.repository_reads_snapshot_only;
                             } else {
                                 // The error reply is still a confirmed outcome; keep the local
                                 // message (and Retry for offline/retryable kinds).

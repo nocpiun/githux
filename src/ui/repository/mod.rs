@@ -1858,7 +1858,10 @@ impl RepositoryPage {
             && self.releases.awaiting_parent())
             || (self.repository_reads_snapshot_only
                 && mode != RepositoryCacheMode::OfflineOnly
-                && !self.releases.awaiting_parent());
+                && !self.releases.awaiting_parent())
+            // An `OfflineOnly` revision still resolves the ref online when no cache adapter
+            // exists, so that retained-ID read also needs a settled verification first.
+            || (retained_retry && self.cached_session.is_none());
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
@@ -1902,7 +1905,7 @@ impl RepositoryPage {
         } else {
             let request = self.branch_request;
             // Cancelling an unverified retry leaves the ref cache-only until a summary settles.
-            let mode = if retained_retry {
+            let mode = if retained_retry && self.cached_session.is_some() {
                 RepositoryCacheMode::OfflineOnly
             } else {
                 mode

@@ -2934,6 +2934,56 @@ fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
+/// A first Releases page missing because of the unverified summary is reloaded once Code verifies
+/// the same repository, without a manual Retry.
+#[gpui::test]
+fn a_verified_code_switch_reloads_a_releases_cache_miss(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    // The summary only replays its snapshot, and no Releases page was ever saved.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-offline-miss").is_some());
+
+    // Code verifies the same repository again.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.releases.has_list()
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-offline-miss").is_none(),
+        "the verified identity reloaded the missing first page"
+    );
+    assert!(cx.debug_bounds("release-row-501").is_some());
+}
+
 /// After Code verifies the same repository, retained Releases feedback that blamed the summary is
 /// revalidated instead of leaving the obsolete error, Cached badge and Retry.
 #[gpui::test]
