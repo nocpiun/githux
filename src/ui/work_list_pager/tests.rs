@@ -560,19 +560,18 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     cx.run_until_parked();
     let chosen = bounds(cx, "pager-menu-page-666");
     assert!(popup.contains(&chosen.center()));
-    // The first row the menu draws. Comparing it with the row before the reflow proves the range
-    // itself moved, not merely the popup's screen position.
-    let first_drawn = |cx: &mut VisualTestContext| {
-        (2..=666)
+    // The last rail button before the trailing page: it moves only when the after-gap starts
+    // earlier, which is what puts the chosen page on a different menu row.
+    let last_before_tail = |cx: &mut VisualTestContext| {
+        (2..667)
+            .rev()
             .find(|page| {
-                cx.debug_bounds(Box::leak(
-                    format!("pager-menu-page-{page}").into_boxed_str(),
-                ))
-                .is_some()
+                cx.debug_bounds(Box::leak(format!("pager-page-{page}").into_boxed_str()))
+                    .is_some()
             })
-            .expect("the menu draws rows")
+            .expect("the rail shows pages below the tail")
     };
-    let first_before = first_drawn(cx);
+    let rail_before = last_before_tail(cx);
     // Shrink the window and the pane together: the popup gets shorter and the after-gap range
     // starts earlier, so the chosen page sits on a different row.
     cx.simulate_resize(size(px(1000.0), px(220.0)));
@@ -582,10 +581,9 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("pager-gap-menu").is_some());
-    assert_ne!(
-        first_before,
-        first_drawn(cx),
-        "the reflow must move the menu's range so the chosen page changes row"
+    assert!(
+        last_before_tail(cx) < rail_before,
+        "the reflow must start the after-gap earlier so the chosen page changes row"
     );
     // The row under the highlight may now be a neighbour the reader never picked. Enter must still
     // open the chosen page, because activation resolves the page the highlight stands for.
