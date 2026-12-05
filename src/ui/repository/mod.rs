@@ -1853,9 +1853,15 @@ impl RepositoryPage {
         // settled any outcome, a summary that only replayed its snapshot, or a cache-only state.
         // A pure cache-only switch and a Releases visit already waiting for its own summary start
         // no extra parent read.
-        let interrupted_summary = (self.repository_summary_pending
-            && self.repository_summary_error.is_none()
-            && self.releases.awaiting_parent())
+        let interrupted_summary = (
+            // Any pending summary read is about to be cancelled by this switch. A live ref read
+            // must then wait for a settled verification, whether or not Releases ever asked.
+            self.repository_summary_pending
+                && self.repository_summary_error.is_none()
+                && (self.releases.awaiting_parent()
+                    || mode != RepositoryCacheMode::OfflineOnly
+                    || self.cached_session.is_none())
+        )
             || (self.repository_reads_snapshot_only
                 && mode != RepositoryCacheMode::OfflineOnly
                 && !self.releases.awaiting_parent())

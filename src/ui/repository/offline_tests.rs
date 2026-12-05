@@ -2934,6 +2934,54 @@ fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("reader-markdown").is_some());
 }
 
+/// A Code-only branch switch while the summary is still pending must not resolve the ref under the
+/// retained identity: the summary is re-verified first, then one ref read follows.
+#[gpui::test]
+fn a_code_only_branch_switch_waits_for_the_summary_identity(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
+    });
+    assert!(page.read_with(cx, |page, _| page.repository_summary_pending()));
+    let refs = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/feature%2Fdocs-polish"))
+            .count()
+    };
+    let before = refs(&fixture);
+
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    frames(cx);
+    assert_eq!(
+        refs(&fixture),
+        before,
+        "the ref waits for the restarted summary instead of using the retained identity"
+    );
+    assert!(page.read_with(cx, |page, _| page.repository_summary_pending()));
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    assert_eq!(
+        refs(&fixture),
+        before + 1,
+        "the settled identity resolves that branch exactly once"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
 /// A first Releases page missing because of the unverified summary is reloaded once Code verifies
 /// the same repository, without a manual Retry.
 #[gpui::test]

@@ -494,6 +494,7 @@ impl RepositoryPage {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .items_start()
                     .gap_1()
                     .child(release_title(release, title_focus, return_focus, cx))
                     .child(metadata(release, latest, cx)),
@@ -832,6 +833,10 @@ fn release_title(
     let key_focus = return_focus.clone();
     div()
         .id(gpui::SharedString::from(selector.clone()))
+        .flex_none()
+        .w_auto()
+        .max_w_full()
+        .self_start()
         .debug_selector(move || selector.clone())
         .role(gpui::Role::Link)
         .aria_label(aria)
