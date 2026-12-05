@@ -684,10 +684,19 @@ async fn an_issue_continuation_denial_retires_a_legacy_rest_first_page_too() {
     let filter = IssueFilter::Open;
     let cancel = CancellationToken::default();
 
-    // A legacy REST first page has no collection validator.
+    // A legacy REST first page has no collection validator. A next link makes it a
+    // partial page, so it lands in the partial slot while the GraphQL refresh writes
+    // the complete slot; both snapshots must coexist before the denial.
     let legacy_body = r#"[{"number":42,"title":"Old snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z"}]"#;
     for (repo, label) in [(repository, "first"), (&other, "second")] {
-        fixture.enqueue(legacy_body).await;
+        let mut response = json_response(200, legacy_body);
+        response.headers.push((
+            "link".into(),
+            format!(
+                "<https://api.github.com/repos/octo/{label}/issues?state=open&sort=created&direction=desc&per_page=30&page=2>; rel=\"next\""
+            ),
+        ));
+        fixture.mock.enqueue(Ok(response)).await;
         let request_cancel = cancel.clone();
         let read = cached.read(
             PageReadMode::Online,
@@ -700,25 +709,50 @@ async fn an_issue_continuation_denial_retires_a_legacy_rest_first_page_too() {
                     .replay_legacy_repository_issues(repo, IssueFilter::Open, request_cancel)
                     .await
             },
-            |_| crate::domain::cache::CacheCompleteness::Complete,
+            |page| {
+                if page.partial {
+                    crate::domain::cache::CacheCompleteness::Partial {
+                        reason: "Stored repository issue prefix".into(),
+                    }
+                } else {
+                    crate::domain::cache::CacheCompleteness::Complete
+                }
+            },
             None,
         );
         value(read.await.unwrap());
     }
-    assert!(
-        cached
-            .repository_issues_restore(repository, filter, cancel.clone())
-            .await
-            .is_some()
-    );
 
-    // A GraphQL continuation denial for the same repository and filter.
+    // The GraphQL refresh replaces the complete slot and keeps the legacy partial slot.
     let generation = new_collection_generation();
     fixture.enqueue(&issue_page(50, Some("page:2"))).await;
     let first = cached
         .repository_issues_online(repository, filter, None, generation, None, cancel.clone())
         .await
         .unwrap();
+    let key = |partial| {
+        cached
+            .key(
+                Some(repository.id()),
+                "repository-issues",
+                json!(["octo", "first", "open"]),
+                partial,
+            )
+            .unwrap()
+    };
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(false))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(true))
+            .unwrap()
+            .is_some()
+    );
+
     fixture.mock.enqueue(Ok(sso_denial())).await;
     assert!(
         cached
@@ -732,6 +766,18 @@ async fn an_issue_continuation_denial_retires_a_legacy_rest_first_page_too() {
             )
             .await
             .is_err()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(false))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(true))
+            .unwrap()
+            .is_none()
     );
 
     // A fresh process with the same cache cannot resurrect the legacy page either.

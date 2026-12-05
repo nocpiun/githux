@@ -357,6 +357,20 @@ impl CachedPageReadSession {
             PageReadMode::Offline => read(self.session.with_local_page_client(client)).await,
             PageReadMode::Online => read(self.session.with_page_client(client)).await,
         };
+        // A repository list refusal that already arrived is evidence even when the caller
+        // cancelled the read (for example navigation abandoning a neighbor prefetch). Name
+        // that case explicitly so only list adapters retire the denied rows; every other
+        // resource and every other error keeps the ordinary cancellation precedence below.
+        let cancelled_list_refusal =
+            cancel.is_cancelled() && result.is_err() && is_list_resource(resource);
+        if cancelled_list_refusal && transport.sso_refused() {
+            if !self.verify() {
+                return Err(PageCacheError::Context(GitHubError::StaleContext));
+            }
+            return Err(PageCacheError::Context(GitHubError::SsoRequired {
+                authorization_url: None,
+            }));
+        }
         if !authorization.is_current() {
             return Err(PageCacheError::Cache(CacheError::Stale));
         }
@@ -567,6 +581,17 @@ fn now() -> i64 {
 }
 /// SSO carries explicit restriction evidence for the denied list. An unqualified
 /// 403/404 remains ambiguous and must not delete saved rows.
+/// Whether a cache resource names a repository Issues or Pull requests list.
+fn is_list_resource(resource: &str) -> bool {
+    matches!(
+        resource,
+        "repository-issues"
+            | "repository-issues-page"
+            | "repository-pulls"
+            | "repository-pulls-page"
+    )
+}
+
 fn list_sso_denied(error: &crate::domain::repository::RepositoryError) -> bool {
     matches!(
         error,
