@@ -476,21 +476,22 @@ impl IssueDetailView {
 
     /// Drop a reading a superseded reply retired and start a read this view owns.
     ///
-    /// Called from the drain and on resume, so a retirement that a pending status write blocks is
-    /// retried once that write settles. The retirement stays pending in the controller until a
-    /// request actually starts, so dropping the content here cannot swallow it.
+    /// Called from the drain and on resume. The retirement stays pending in the controller until a
+    /// request actually starts, so dropping the content here never swallows it. Only a reload the
+    /// controller can accept is dispatched: while a status write owns the issue read the pending
+    /// retirement is simply kept, and the write's reply retries it. The returned flag reports
+    /// whether visible content was dropped, so a blocked retry does not repaint every frame.
     fn revalidate_retired_reading(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.active || !self.controller.needs_revalidation() {
             return false;
         }
-        self.controller.prepare_resume();
-        let weak = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = weak.update(cx, |view, cx| {
-                view.request_issue(true, cx);
-                cx.notify();
-            });
-        });
+        let dropped = self.controller.prepare_resume();
+        if !self.controller.can_begin_issue() {
+            // A pending write blocks the reload. The content is already retired; keep the pending
+            // retirement and let the write's reply retry instead of repainting every frame.
+            return dropped;
+        }
+        self.request_issue(true, cx);
         true
     }
 

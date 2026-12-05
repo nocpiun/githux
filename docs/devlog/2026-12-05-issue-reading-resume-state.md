@@ -68,6 +68,21 @@ PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件
 2. **待写状态吞掉重验**：`prepare_resume` 原先直接清空退役标记。若状态写仍占用 Issue 读取，`begin_issue` 会拒绝这次重读，写成功后只安排时间线刷新，标签停在不可用页面。现在退役标记保留到 `begin_issue` 真正接受请求，`prepare_resume` 只丢弃内容并报告是否真的丢了东西；写成功后也会重试重验。
 3. **drain 期间直接消费退役**：定时 drain 直接调用重验时同样受上面第二条影响。修正与第二条同一处，新增控制器级回归 `a_retirement_blocked_by_a_status_write_stays_pending_until_the_reload_starts`（去掉“保留标记”修正后 run `04ea9799` 失败）。
 
+## 第三轮审查后的修正（2026-12-05）
+
+第三轮自动审查确认前一轮的待写状态修正成立，并提出一条新的成立问题：状态写仍挂起时，每个 render 都经 `drain_inbox` 排队一次 `cx.defer` 重读；`begin_issue` 每次拒绝，但回调仍 `cx.notify()`，于是反复触发 render 直到写结算。
+
+修正：`Controller::can_begin_issue()` 提供与 `begin_issue` 相同的准入判定；`revalidate_retired_reading` 只在准入时同步发起重读（不再 `defer`，重读自身负责通知），否则只返回“是否真的丢弃了可见内容”。无内容可丢时 `drain_inbox` 不再通知，写回复到达时由既有路径重试。
+
+新增控制器级回归 `a_retired_reading_blocked_by_a_write_does_not_repaint_every_frame`：断言退役期间写占用读取时 `can_begin_issue` 为假、`prepare_resume` 只报告一次丢弃、退役保持 pending、写结算后重读被接受并接管退役（去掉“保留标记”修正后 run `07762c1f` 失败）。**重绘频率本身没有被状态断言覆盖**——单帧状态在修正前后相同，该项仅按代码路径核对，与自动化证据分开记录。
+
+| 内容 | 运行 | 结果 |
+| --- | --- | --- |
+| 第三轮修正后 UI 详情夹具（六项） | `cc1287cb-94ca-4a83-b7bc-0b351d2134ea` | 6 项通过 |
+| 第三轮修正后格式 | `b0ef683c-aced-4eab-8366-46f89fc1cdee` | 通过 |
+| 第三轮修正后全目标 Clippy | `6abc726b-2270-4517-9fcb-51db18706851` | 通过 |
+| 第三轮修正后全量应用测试 | `26880dfb-3b06-479c-b59c-b08434175ebc` | 2,013 项通过、9 项忽略、0 项失败 |
+
 ## 后续
 
 - `Refresh::retired` 目前只服务 Issue 详情视图；PR Conversation 有自己的会话状态，未在本任务范围内改动。

@@ -389,8 +389,14 @@ impl Controller {
         self.status_mutation_busy = false;
     }
 
+    /// Whether [`Self::begin_issue`] would accept a request right now. A reload guarded by this
+    /// does not start a read the controller would reject.
+    pub fn can_begin_issue(&self) -> bool {
+        self.current() && !self.issue_busy && !self.status_mutation_busy
+    }
+
     pub fn begin_issue(&mut self) -> Option<IssueRequest> {
-        if !self.current() || self.issue_busy || self.status_mutation_busy {
+        if !self.can_begin_issue() {
             return None;
         }
         if self.comments_busy.is_some() {
