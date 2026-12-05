@@ -4,7 +4,9 @@ use crate::data::page_cache::{
     tests::{Fixture, temp, value},
 };
 use crate::domain::repository::RepositoryLocator;
-use crate::network::transport::json_response;
+use crate::network::cancel::CancellationTokenSource;
+use crate::network::transport::{MockTransport, json_response};
+use std::sync::Arc;
 
 fn pull(number: u64, title: &str) -> serde_json::Value {
     serde_json::json!({
@@ -1113,5 +1115,151 @@ async fn a_denied_complete_continuation_retires_an_older_partial_first_page() {
             .await
             .is_none(),
         "restore must not fall back to the older partial first page"
+    );
+}
+
+/// Wraps the mock so a prefetch can be cancelled when its refusal arrives: the cache layer
+/// must still retire the denied rows although the caller has abandoned the read.
+struct CancelOnRefusal {
+    mock: Arc<MockTransport>,
+    source: std::sync::Mutex<Option<CancellationTokenSource>>,
+}
+
+impl CancelOnRefusal {
+    fn cancel_on_refusal(&self, response: &crate::network::transport::HttpResponse) {
+        if response.status == 403
+            && response.header("x-github-sso").is_some_and(|value| {
+                crate::github::headers::parse_sso_header(Some(value)).is_some()
+            })
+            && let Some(source) = self.source.lock().unwrap().take()
+        {
+            source.cancel();
+        }
+    }
+}
+
+impl crate::network::transport::Transport for CancelOnRefusal {
+    fn execute<'a>(
+        &'a self,
+        request: crate::network::transport::HttpRequest,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        crate::network::transport::HttpResponse,
+                        crate::network::transport::TransportError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let response = self.mock.execute(request, cancel).await?;
+            self.cancel_on_refusal(&response);
+            Ok(response)
+        })
+    }
+
+    fn execute_bounded<'a>(
+        &'a self,
+        request: crate::network::transport::HttpRequest,
+        cancel: CancellationToken,
+        max_body_bytes: usize,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        crate::network::transport::HttpResponse,
+                        crate::network::transport::TransportError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let response = self
+                .mock
+                .execute_bounded(request, cancel, max_body_bytes)
+                .await?;
+            self.cancel_on_refusal(&response);
+            Ok(response)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_pull_prefetch_still_retires_the_denied_list() {
+    use crate::auth::{memory::InMemoryCredentialStore, token::Pat};
+    use crate::data::AccountService;
+    use crate::github::client::GitHubConfig;
+    use crate::network::executor::BackgroundExecutor;
+
+    let mock = Arc::new(MockTransport::new());
+    mock.enqueue(Ok(json_response(200, r#"{"id":1,"login":"octo"}"#)))
+        .await;
+    let executor = Arc::new(BackgroundExecutor::new(4));
+    let transport = Arc::new(CancelOnRefusal {
+        mock: mock.clone(),
+        source: std::sync::Mutex::new(None),
+    });
+    let service = AccountService::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(crate::github::client::GitHubClient::new(
+            GitHubConfig::default(),
+            transport.clone(),
+        )),
+        executor.clone(),
+    );
+    service
+        .login(Pat::from_str("synthetic-cancelled-sso"))
+        .await
+        .unwrap();
+    let (_directory, store) = temp();
+    let cached = Fixture::cached_for(&service, &store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let generation = new_collection_generation();
+    mock.enqueue(Ok(page_response(12, page_rows(40, 1), Some(2))))
+        .await;
+    let first = cached
+        .repository_pulls_online(
+            &repository,
+            PullFilter::Open,
+            &limits,
+            None,
+            Some(generation),
+            CancellationToken::default(),
+        )
+        .await
+        .unwrap();
+
+    let (cancel, source) = CancellationToken::new();
+    *transport.source.lock().unwrap() = Some(source);
+    mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_pulls_online(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                first.next.as_ref(),
+                Some(generation),
+                cancel,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_pulls_restore(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                CancellationToken::default()
+            )
+            .await
+            .is_none(),
+        "the refusal must retire the list even when the prefetch was cancelled"
     );
 }

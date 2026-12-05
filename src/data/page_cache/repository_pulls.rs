@@ -156,6 +156,15 @@ impl CachedPageReadSession {
                 }
                 return Err(PageCacheError::Read(error));
             }
+            Err(PageCacheError::Context(GitHubError::SsoRequired { .. })) => {
+                // The refusal arrived but the caller cancelled (for example a neighbor
+                // prefetch abandoned by navigation). Retire the denied rows, then keep the
+                // caller's cancellation result.
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    return Err(PageCacheError::Cache(cleanup));
+                }
+                return Err(PageCacheError::Context(GitHubError::Cancelled));
+            }
             Err(error) => return Err(error),
         }
         self.guard(&cancel)?;
