@@ -185,7 +185,12 @@ fn numbered_pager_grows_from_a_gap_to_all_sixteen_pages_as_the_pane_widens(
 fn numbered_pager_fits_a_resizing_clipped_pane_and_opens_exact_gap_targets(
     cx: &mut TestAppContext,
 ) {
-    cx.update(ely_core::init_for_tests);
+    cx.update(|cx| {
+        ely_core::init_for_tests(cx);
+        // The real application binds the shell's Escape chord. Keep it installed here so the
+        // menu's own Escape handling is proven against the real key path, not an unbound window.
+        super::super::Shell::bind_keys(cx);
+    });
     let (view, cx) = cx.add_window_view(|_, _| Pane {
         current: 320,
         last: 667,
@@ -224,9 +229,20 @@ fn numbered_pager_fits_a_resizing_clipped_pane_and_opens_exact_gap_targets(
         cx.debug_bounds("pager-menu-page-2")
             .is_none_or(|row| !popup.contains(&row.center()))
     );
+    let menu_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("the open menu holds focus");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    assert!(
+        cx.debug_bounds("pager-gap-menu").is_none(),
+        "the real Escape closes only the page menu"
+    );
+    let trigger_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("Escape restores a pager control");
+    assert_ne!(trigger_focus, menu_focus);
+    assert!(cx.update(|window, _| trigger_focus.is_focused(window)));
     // Escape restores the ellipsis, so Enter opens that same range again.
     activate_focused_button(cx);
     assert!(bounds(cx, "pager-gap-menu").contains(&bounds(cx, "pager-menu-page-2").center()));
@@ -328,4 +344,75 @@ fn numbered_pager_displays_foreground_loading_independently_of_navigation_lock(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("pager-loading").is_none());
+}
+
+/// A page chosen inside an open gap menu stays chosen when the measured pane width changes the
+/// visible window. The menu's row offset used to be resolved against whatever range the new width
+/// produced, so widening 360 to 650 turned a highlight on page 10 into page 15.
+#[gpui::test]
+fn open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, _| Pane {
+        current: 1,
+        last: 16,
+        busy: false,
+        loading: false,
+        pane_width: px(360.0),
+        targets: Vec::new(),
+    });
+    cx.simulate_resize(size(px(1200.0), px(420.0)));
+    cx.run_until_parked();
+    // Choose the same open-menu row on every run: at 360px the after-gap menu starts at page 3,
+    // so seven downs put the highlight on page 10.
+    let choose_page_ten = |cx: &mut VisualTestContext| {
+        click(cx, "pager-gap-after");
+        cx.simulate_keystrokes("down down down down down down down");
+        cx.run_until_parked();
+    };
+    choose_page_ten(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
+
+    // Same gesture, but the pane grows while the menu is open. The menu survives the reflow.
+    view.update(cx, |view, cx| {
+        view.current = 1;
+        view.targets.clear();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    choose_page_ten(cx);
+    view.update(cx, |view, cx| {
+        view.pane_width = px(650.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("pager-gap-menu").is_some(),
+        "the after-gap menu survives a 360 -> 650 reflow"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
+
+    // The same gesture at a width where page 10 becomes a visible page button: the menu closes
+    // and Enter must still reach page 10 rather than the page that regained focus.
+    view.update(cx, |view, cx| {
+        view.current = 1;
+        view.targets.clear();
+        view.pane_width = px(360.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    choose_page_ten(cx);
+    view.update(cx, |view, cx| {
+        view.pane_width = px(1050.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    assert!(cx.debug_bounds("pager-page-10").is_some());
+    // A page button activates on the Enter key-up while focused, like any other pager control.
+    activate_focused_button(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
 }

@@ -13,9 +13,9 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Entity, FocusHandle, FontWeight, IntoElement,
-    ParentElement, Pixels, Rems, Role, Styled, UniformListScrollHandle, Window, canvas, div, point,
-    prelude::*, px, rems, size,
+    AnyElement, App, AvailableSpace, Bounds, Context, Entity, FocusHandle, FontWeight, IntoElement,
+    ParentElement, Pixels, Rems, Role, ScrollStrategy, Styled, UniformListScrollHandle, Window,
+    canvas, div, point, prelude::*, px, rems, size,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -195,6 +195,34 @@ impl PageNumbers {
         }
     }
 
+    /// The page a gap menu row selects. Compact pickers list every page except the visible one,
+    /// so their rows skip the active page's index. Rows stay ordered by page.
+    fn gap_page(&self, kind: Gap, range: &Range<usize>, current: usize, row: usize) -> usize {
+        let index = range.start + row;
+        self.page(index + usize::from(kind == Gap::Compact && index >= current))
+    }
+
+    /// Where a chosen page sits in a gap menu that still offers it, so a reflow can keep the
+    /// page rather than an offset into a range that has since changed.
+    fn gap_row(
+        &self,
+        kind: Gap,
+        range: &Range<usize>,
+        current: usize,
+        page: usize,
+    ) -> Option<usize> {
+        let (mut low, mut high) = (0, range.len());
+        while low < high {
+            let row = (low + high) / 2;
+            match self.gap_page(kind, range, current, row).cmp(&page) {
+                std::cmp::Ordering::Less => low = row + 1,
+                std::cmp::Ordering::Greater => high = row,
+                std::cmp::Ordering::Equal => return Some(row),
+            }
+        }
+        None
+    }
+
     fn neighbors(&self, page: usize) -> [Option<usize>; 2] {
         let index = self.index(page);
         [
@@ -295,7 +323,11 @@ type Navigate = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 struct OpenGap {
     gap: Gap,
-    highlighted: usize,
+    /// The page the highlight stands for. A range can reflow under the open menu, so the row
+    /// offset is derived again from this page instead of being carried across.
+    page: usize,
+    /// The row last resolved for `page`, used to bring it back into view after a reflow.
+    row: usize,
     scroll: UniformListScrollHandle,
 }
 
@@ -304,10 +336,19 @@ struct PagerState {
     before_focus: FocusHandle,
     after_focus: FocusHandle,
     menu_focus: FocusHandle,
+    /// One stable handle per page button so a highlight that becomes visible can hand it focus.
+    page_focus: BTreeMap<usize, FocusHandle>,
     open: Option<OpenGap>,
 }
 
 impl PagerState {
+    fn page_focus(&mut self, index: usize, cx: &mut Context<Self>) -> FocusHandle {
+        self.page_focus
+            .entry(index)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
     fn trigger(&self, gap: Gap) -> &FocusHandle {
         match gap {
             Gap::Before => &self.before_focus,
@@ -400,6 +441,7 @@ impl Pager {
             before_focus: cx.focus_handle().tab_stop(true),
             after_focus: cx.focus_handle().tab_stop(true),
             menu_focus: cx.focus_handle(),
+            page_focus: BTreeMap::new(),
             open: None,
         });
         let visible = bounds.intersect(&window.content_mask().bounds);
@@ -438,20 +480,74 @@ impl Pager {
         if state.read(cx).open.is_some() && !state.read(cx).menu_focus.is_focused(window) {
             state.update(cx, |state, _| state.open = None);
         }
-        let open = state.read(cx).open.as_ref().map(|open| open.gap);
-        let opened = open.and_then(|gap| {
+        // Keep a stable handle for every visible page button, so focus can move to one whose page
+        // was highlighted in the menu before a reflow made it visible.
+        let page_focus: BTreeMap<usize, FocusHandle> = state.update(cx, |state, cx| {
+            slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Page(index) => Some((*index, state.page_focus(*index, cx))),
+                    Slot::Gap(..) => None,
+                })
+                .collect()
+        });
+        let open = state
+            .read(cx)
+            .open
+            .as_ref()
+            .map(|open| (open.gap, open.page, open.row));
+        // Resolve the chosen page against the current slots: every hidden page belongs to exactly
+        // one gap, so a reflow keeps the same page and, when it becomes a visible button, hands
+        // focus there instead of leaving Enter on a different control.
+        let opened = open.and_then(|(_, page, _)| {
+            if self.busy {
+                return None;
+            }
             slots
                 .iter()
                 .enumerate()
                 .find_map(|(index, slot)| match slot {
-                    Slot::Gap(kind, range) if *kind == gap && !self.busy => {
-                        Some((index + usize::from(arrows), *kind, range.clone()))
-                    }
-                    _ => None,
+                    Slot::Gap(kind, range) => self
+                        .pages
+                        .gap_row(*kind, range, self.current, page)
+                        .map(|row| (index + usize::from(arrows), *kind, range.clone(), row)),
+                    Slot::Page(_) => None,
                 })
         });
-        if open.is_some() && opened.is_none() {
-            PagerState::dismiss(&state, false, window, cx);
+        if let Some((_, kind, _, row)) = opened {
+            state.update(cx, |state, _| {
+                let Some(open) = state.open.as_mut() else {
+                    return;
+                };
+                open.gap = kind;
+                if open.row != row {
+                    open.row = row;
+                    open.scroll.scroll_to_item(row, ScrollStrategy::Top);
+                }
+            });
+        } else if let Some((_, page, _)) = open {
+            // The chosen page is no longer hidden behind a gap. If it is now a page button, hand
+            // that control the keyboard so Enter still reaches the same page.
+            // `Slot::Page` holds the page index, which is also the key of its stable focus handle.
+            // It differs from the slot's position once arrows or gaps precede it, so resolve the
+            // index itself and never re-derive it from a row.
+            let visible = slots.iter().find_map(|slot| match slot {
+                Slot::Page(index) if self.pages.page(*index) == page => Some(*index),
+                _ => None,
+            });
+            match visible {
+                Some(index) => {
+                    let target = if index == self.current {
+                        state.read(cx).current_focus.clone()
+                    } else {
+                        page_focus[&index].clone()
+                    };
+                    state.update(cx, |state, _| state.open = None);
+                    window.focus(&target, cx);
+                    window.refresh();
+                }
+                None => PagerState::dismiss(&state, false, window, cx),
+            }
         }
         let mut row = div()
             .w_full()
@@ -467,7 +563,14 @@ impl Pager {
         }
         for slot in slots {
             let control = match slot {
-                Slot::Page(index) => self.page_button(index, &state, cx).into_any_element(),
+                Slot::Page(index) => {
+                    let focus = if index == self.current {
+                        state.read(cx).current_focus.clone()
+                    } else {
+                        page_focus[&index].clone()
+                    };
+                    self.page_button(index, &focus, cx).into_any_element()
+                }
                 Slot::Gap(kind, range) => {
                     self.gap_button(kind, range, &state, cx).into_any_element()
                 }
@@ -477,7 +580,7 @@ impl Pager {
         if arrows {
             row = row.child(self.arrow(self.neighbors[1], true, slot_width));
         }
-        if let Some((index, kind, range)) = opened {
+        if let Some((index, kind, range, _)) = opened {
             let pages = self.pages.clone();
             let navigate = self.navigate.clone();
             let state = state.clone();
@@ -539,7 +642,7 @@ impl Pager {
         Some(row)
     }
 
-    fn page_button(&self, index: usize, state: &Entity<PagerState>, cx: &App) -> impl IntoElement {
+    fn page_button(&self, index: usize, focus: &FocusHandle, cx: &App) -> impl IntoElement {
         let current = index == self.current;
         let page = self.pages.page(index);
         let name = if current {
@@ -571,9 +674,7 @@ impl Pager {
                     } else {
                         ButtonVariant::Ghost
                     })
-                    .when(current, |button| {
-                        button.focus_handle(&state.read(cx).current_focus)
-                    })
+                    .focus_handle(focus)
                     .loading(loading)
                     .disabled(disabled)
                     .on_click(move |_, window, cx| navigate(page, window, cx)),
@@ -654,6 +755,13 @@ impl Pager {
             )
         };
         let focus = state.read(cx).trigger(kind).clone();
+        // A collapsed single-page picker has no hidden row to open on yet; keep the current page
+        // so opening it can never resolve to a page the range does not hold.
+        let opening_page = if range.is_empty() {
+            self.pages.page(self.current)
+        } else {
+            self.pages.gap_page(kind, &range, self.current, 0)
+        };
         let state = state.clone();
         div().debug_selector(|| "pager-gap".into()).child(
             div()
@@ -682,7 +790,8 @@ impl Pager {
                             let menu_focus = state.update(cx, |state, _| {
                                 state.open = Some(OpenGap {
                                     gap: kind,
-                                    highlighted: 0,
+                                    page: opening_page,
+                                    row: 0,
                                     scroll: UniformListScrollHandle::new(),
                                 });
                                 state.menu_focus.clone()

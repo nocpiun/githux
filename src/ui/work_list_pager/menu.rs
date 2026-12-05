@@ -19,9 +19,13 @@ pub(super) struct MenuPages {
 
 impl MenuPages {
     fn page(&self, row: usize) -> usize {
-        let index = self.range.start + row;
         self.pages
-            .page(index + usize::from(self.kind == Gap::Compact && index >= self.current))
+            .gap_page(self.kind, &self.range, self.current, row)
+    }
+
+    fn row(&self, page: usize) -> Option<usize> {
+        self.pages
+            .gap_row(self.kind, &self.range, self.current, page)
     }
 }
 
@@ -65,7 +69,10 @@ pub(super) fn gap_menu(
     let model = state.read(cx);
     let focus = model.menu_focus.clone();
     let open = model.open.as_ref().expect("the open gap has been measured");
-    let highlighted = open.highlighted.min(count - 1);
+    let highlighted = pages
+        .row(open.page)
+        .unwrap_or(0)
+        .min(count.saturating_sub(1));
     let scroll = open.scroll.clone();
     let colors = theme.colors.clone();
     let pages = Rc::new(pages);
@@ -77,6 +84,7 @@ pub(super) fn gap_menu(
             navigate(pages.page(row), window, cx);
         })
     };
+    let key_pages = pages.clone();
     let rows = uniform_list("pager-gap-list", count, {
         let select = select.clone();
         move |range, _, _| {
@@ -96,7 +104,10 @@ pub(super) fn gap_menu(
                         .rounded_md()
                         .px_2()
                         .cursor_pointer()
-                        .when(row == highlighted, |item| item.bg(colors.hover))
+                        .aria_selected(row == highlighted)
+                        .when(row == highlighted, |item| {
+                            item.aria_active_descendant().bg(colors.hover)
+                        })
                         .hover(|style| style.bg(colors.hover))
                         .child(page.to_string())
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -130,7 +141,9 @@ pub(super) fn gap_menu(
                 .read(cx)
                 .open
                 .as_ref()
-                .map_or(0, |open| open.highlighted.min(count - 1));
+                .and_then(|open| key_pages.row(open.page))
+                .unwrap_or(0)
+                .min(count.saturating_sub(1));
             let row = match event.keystroke.key.as_str() {
                 "escape" | "tab" => {
                     PagerState::dismiss(&state, true, window, cx);
@@ -150,7 +163,8 @@ pub(super) fn gap_menu(
             };
             state.update(cx, |state, _| {
                 if let Some(open) = state.open.as_mut() {
-                    open.highlighted = row;
+                    open.page = key_pages.page(row);
+                    open.row = row;
                 }
             });
             scroll.scroll_to_item(row, ScrollStrategy::Top);

@@ -84,7 +84,11 @@ pub(crate) fn state_for_active_page(
                 let page = page.read(cx);
                 if !page.can_refresh() {
                     RefreshState::disabled("Sign in to refresh Repository")
-                } else if page.is_refreshing() {
+                } else if page.list_owns_progress() {
+                    // The pager under the reader already draws this page read. Starting a
+                    // repository refresh as well would replace the list it is waiting for.
+                    RefreshState::disabled("Wait for the selected page to load")
+                } else if page.toolbar_is_refreshing() {
                     RefreshState::refreshing("Refreshing Repository")
                 } else {
                     RefreshState::ready("Refresh Repository")

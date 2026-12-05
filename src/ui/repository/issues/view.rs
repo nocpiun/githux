@@ -84,11 +84,14 @@ impl RepositoryPage {
         }
         let loading_in_header = busy
             && (self.issues.history.len() == 0 || self.issues.historical || self.issues.seeking());
-        if loading_in_header
-            || (!self.issues.loaded
-                && self.issues.failure.is_none()
-                && self.details().is_none()
-                && self.error().is_none())
+        // Exactly one progress mark per read: a read the Shell toolbar started is reported there.
+        let header_reports_read = !self.list_progress_is_in_toolbar();
+        if header_reports_read
+            && (loading_in_header
+                || (!self.issues.loaded
+                    && self.issues.failure.is_none()
+                    && self.details().is_none()
+                    && self.error().is_none()))
         {
             let label = self
                 .issues
@@ -214,7 +217,9 @@ impl RepositoryPage {
                 last: self.issues.last_page().filter(|_| !self.issues.historical),
                 additional_pages: cached_pages,
                 busy: busy && !self.issues.historical && !self.issues.seeking(),
-                loading: busy && !loading_in_header,
+                // Exactly one progress mark per read: the toolbar reports a refresh it started,
+                // and the list header reports everything else it already announces.
+                loading: busy && !loading_in_header && !self.list_progress_is_in_toolbar(),
                 summary,
             },
             cx,

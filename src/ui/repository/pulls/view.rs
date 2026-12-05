@@ -99,8 +99,13 @@ impl RepositoryPage {
         let pager_has_page = self
             .pulls_model()
             .is_some_and(|model| model.history.len() > 0);
-        if (busy && !pager_has_page)
-            || (self.pulls_model().is_none() && self.details().is_none() && self.error().is_none())
+        // Exactly one progress mark per read: a read the Shell toolbar started is reported there.
+        let header_reports_read = !self.list_progress_is_in_toolbar();
+        if header_reports_read
+            && ((busy && !pager_has_page)
+                || (self.pulls_model().is_none()
+                    && self.details().is_none()
+                    && self.error().is_none()))
         {
             header = header.child(compact_status::loading(
                 "repository-pulls-loading",
@@ -206,7 +211,9 @@ impl RepositoryPage {
                     .map(|last| last.page() as usize),
                 additional_pages: Vec::new(),
                 busy: busy && !historical,
-                loading: busy,
+                // Exactly one progress mark per read: the toolbar reports a refresh it started,
+                // and the list header reports a first load it already announces.
+                loading: busy && !self.list_progress_is_in_toolbar(),
                 summary: None,
             },
             cx,
