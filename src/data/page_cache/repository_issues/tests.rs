@@ -15,10 +15,23 @@ fn repository(id: u64, name: &str) -> RepositoryIdentity {
 }
 
 fn issue_page(number: u64, next: Option<&str>) -> String {
-    json!({"data":{"repository":{"fullDatabaseId":"12","issues":{
+    issue_page_for(12, number, next)
+}
+
+fn issue_page_for(repository_id: u64, number: u64, next: Option<&str>) -> String {
+    json!({"data":{"repository":{"fullDatabaseId":repository_id.to_string(),"issues":{
         "nodes":[{"number":number,"title":format!("Issue {number}"),"state":"OPEN","updatedAt":"2026-11-01T12:00:00Z"}],
         "pageInfo":{"hasNextPage":next.is_some(),"endCursor":next},"totalCount":2
     }}}}).to_string()
+}
+
+fn sso_denial() -> crate::network::transport::HttpResponse {
+    let mut denial = json_response(403, "{}");
+    denial.headers.push((
+        "x-github-sso".into(),
+        "required; url=https://github.com/orgs/acme/sso".into(),
+    ));
+    denial
 }
 
 #[tokio::test]
@@ -510,4 +523,285 @@ async fn repository_issue_cache_can_replay_a_legacy_rest_snapshot() {
     assert_eq!(issue_type.name, "Bug");
     assert_eq!(issue_type.color, Some("cf222e"));
     assert_eq!(pages[0].total_count, None);
+}
+
+#[tokio::test]
+async fn a_confirmed_sso_denial_on_an_issue_continuation_forgets_only_that_saved_list() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let denied = repository(12, "first");
+    let other = repository(13, "second");
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    let generation = new_collection_generation();
+
+    let mut firsts = Vec::new();
+    for repo in [&denied, &other] {
+        fixture
+            .enqueue(&issue_page_for(repo.id(), 42, Some("page:2")))
+            .await;
+        firsts.push(
+            cached
+                .repository_issues_online(repo, filter, None, generation, None, cancel.clone())
+                .await
+                .unwrap(),
+        );
+    }
+
+    fixture.mock.enqueue(Ok(json_response(403, "{}"))).await;
+    assert!(
+        cached
+            .repository_issues_online(
+                &denied,
+                filter,
+                firsts[0].next.as_ref(),
+                generation,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_issues_restore(&denied, filter, cancel.clone())
+            .await
+            .is_some(),
+        "an unqualified 403 must keep the saved list"
+    );
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_issues_online(
+                &denied,
+                filter,
+                firsts[0].next.as_ref(),
+                generation,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    let requests = fixture.mock.recorded_requests().await.len();
+    assert!(
+        cached
+            .repository_issues_restore(&denied, filter, cancel.clone())
+            .await
+            .is_none(),
+        "an explicit SSO denial must retire the saved first page"
+    );
+    assert_eq!(
+        fixture.mock.recorded_requests().await.len(),
+        requests,
+        "restore must not issue a speculative request"
+    );
+    assert!(
+        cached
+            .repository_issues_restore(&other, filter, cancel)
+            .await
+            .is_some(),
+        "another repository's saved list is unaffected"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_issue_continuation_replay_requires_the_saved_first_page() {
+    let fixture = Fixture::new().await;
+    let (_directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = repository(12, "first");
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    let generation = new_collection_generation();
+    fixture.enqueue(&issue_page(42, Some("page:2"))).await;
+    let first = cached
+        .repository_issues_online(&repository, filter, None, generation, None, cancel.clone())
+        .await
+        .unwrap();
+    fixture.enqueue(&issue_page(29, Some("page:3"))).await;
+    cached
+        .repository_issues_online(
+            &repository,
+            filter,
+            first.next.as_ref(),
+            generation,
+            None,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let cursor = first.next.as_ref().unwrap();
+    assert!(
+        cached
+            .repository_issues_cached_page(
+                &repository,
+                filter,
+                cursor,
+                generation,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_issues_online(
+                &repository,
+                filter,
+                None,
+                new_collection_generation(),
+                None,
+                cancel.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        cached
+            .repository_issues_cached_page(&repository, filter, cursor, generation, None, cancel)
+            .await
+            .unwrap()
+            .is_none(),
+        "the saved continuation must not outlive its denied first page"
+    );
+}
+
+#[tokio::test]
+async fn an_issue_continuation_denial_retires_a_legacy_rest_first_page_too() {
+    let fixture = Fixture::new().await;
+    let (directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let first_repo = repository(12, "first");
+    let other = repository(13, "second");
+    let repository = &first_repo;
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+
+    // A legacy REST first page has no collection validator. A next link makes it a
+    // partial page, so it lands in the partial slot while the GraphQL refresh writes
+    // the complete slot; both snapshots must coexist before the denial.
+    let legacy_body = r#"[{"number":42,"title":"Old snapshot","state":"open","updated_at":"2026-11-01T12:00:00Z"}]"#;
+    for (repo, label) in [(repository, "first"), (&other, "second")] {
+        let mut response = json_response(200, legacy_body);
+        response.headers.push((
+            "link".into(),
+            format!(
+                "<https://api.github.com/repos/octo/{label}/issues?state=open&sort=created&direction=desc&per_page=30&page=2>; rel=\"next\""
+            ),
+        ));
+        fixture.mock.enqueue(Ok(response)).await;
+        let request_cancel = cancel.clone();
+        let read = cached.read(
+            PageReadMode::Online,
+            Some(repo.id()),
+            "repository-issues",
+            json!(["octo", label, "open"]),
+            cancel.clone(),
+            |session| async move {
+                session
+                    .replay_legacy_repository_issues(repo, IssueFilter::Open, request_cancel)
+                    .await
+            },
+            |page| {
+                if page.partial {
+                    crate::domain::cache::CacheCompleteness::Partial {
+                        reason: "Stored repository issue prefix".into(),
+                    }
+                } else {
+                    crate::domain::cache::CacheCompleteness::Complete
+                }
+            },
+            None,
+        );
+        value(read.await.unwrap());
+    }
+
+    // The GraphQL refresh replaces the complete slot and keeps the legacy partial slot.
+    let generation = new_collection_generation();
+    fixture.enqueue(&issue_page(50, Some("page:2"))).await;
+    let first = cached
+        .repository_issues_online(repository, filter, None, generation, None, cancel.clone())
+        .await
+        .unwrap();
+    let key = |partial| {
+        cached
+            .key(
+                Some(repository.id()),
+                "repository-issues",
+                json!(["octo", "first", "open"]),
+                partial,
+            )
+            .unwrap()
+    };
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(false))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(true))
+            .unwrap()
+            .is_some()
+    );
+
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+    assert!(
+        cached
+            .repository_issues_online(
+                repository,
+                filter,
+                first.next.as_ref(),
+                generation,
+                None,
+                cancel.clone(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(false))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .entry_revision(cached.scope(), &key(true))
+            .unwrap()
+            .is_none()
+    );
+
+    // A fresh process with the same cache cannot resurrect the legacy page either.
+    drop(cached);
+    drop(store);
+    let store = crate::storage::cache::CacheStore::open(crate::storage::cache::CacheConfig::at(
+        directory.path().to_path_buf(),
+    ))
+    .unwrap();
+    let reopened = fixture.cached(&store);
+    let requests = fixture.mock.recorded_requests().await.len();
+    assert!(
+        reopened
+            .repository_issues_restore(repository, filter, cancel.clone())
+            .await
+            .is_none(),
+        "the legacy REST page must not survive the denial"
+    );
+    assert_eq!(fixture.mock.recorded_requests().await.len(), requests);
+    assert!(
+        reopened
+            .repository_issues_restore(&other, filter, cancel)
+            .await
+            .is_some(),
+        "another repository's legacy page is unaffected"
+    );
 }

@@ -11,7 +11,7 @@ use crate::{
         home::cache::{Exchange, PageTransport},
     },
     network::cancel::CancellationToken,
-    storage::cache::{CacheError, CacheKey, CacheRead, CacheScope, CacheStore},
+    storage::cache::{CacheError, CacheKey, CacheRead, CacheScope, CacheStore, EntryRevision},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -161,6 +161,67 @@ impl CachedPageReadSession {
             VERSION,
         )
     }
+    /// Capture the first-page representations that a denial may retire, before the network
+    /// read starts. `collection` is the first-page generation this read belongs to; a
+    /// continuation captures that generation plus any older fallback variant the first-page
+    /// read would have used, while a newer replacement is preserved.
+    async fn list_first_page_entries(
+        &self,
+        repository: u64,
+        resource: &str,
+        parameters: serde_json::Value,
+        collection: Option<CollectionGeneration>,
+    ) -> Vec<(CacheKey, Option<EntryRevision>)> {
+        let keys: Vec<CacheKey> = [false, true]
+            .into_iter()
+            .filter_map(|partial| {
+                self.key(Some(repository), resource, parameters.clone(), partial)
+                    .ok()
+            })
+            .collect();
+        self.blocking::<_, crate::domain::repository::RepositoryError>(move |store, scope| {
+            let mut slots = Vec::new();
+            for key in keys {
+                let revision = store.entry_revision(&scope, &key);
+                slots.push(FirstPageSlot { key, revision });
+            }
+            Ok(select_first_page_entries(slots, collection))
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Durably retire the captured first-page representations and then try physical deletion.
+    ///
+    /// The retirement marker is committed before any delete, so a read or an already issued
+    /// lease misses the denied bytes even while deletion cannot commit; `recover` finishes the
+    /// removal later. Newer replacements are neither retired nor deleted. When even the marker
+    /// cannot be committed the denial cannot be enforced, so the storage failure is reported
+    /// instead of silently returning an SSO error over replayable rows.
+    async fn forget_denied_list(
+        &self,
+        entries: Vec<(CacheKey, Option<EntryRevision>)>,
+    ) -> Result<(), CacheError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.blocking::<_, crate::domain::repository::RepositoryError>(move |store, scope| {
+            store.retire_entries(&scope, &entries)?;
+            let exact: Vec<_> = entries
+                .into_iter()
+                .filter_map(|(key, revision)| Some((key, revision?)))
+                .collect();
+            if !exact.is_empty() {
+                let _ = store.invalidate_entries(&scope, &exact);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| match error {
+            PageCacheError::Cache(error) => error,
+            _ => CacheError::Stale,
+        })
+    }
     async fn blocking<T: Send + 'static, E>(
         &self,
         work: impl FnOnce(CacheStore, CacheScope) -> Result<T, CacheError> + Send + 'static,
@@ -192,6 +253,44 @@ impl CachedPageReadSession {
         read: F,
         completeness: impl FnOnce(&T) -> CacheCompleteness,
         collection: Option<CollectionGeneration>,
+    ) -> Result<Scoped<PageValue<T>>, PageCacheError<E>>
+    where
+        F: FnOnce(PageReadSession) -> Fut,
+        Fut: Future<Output = Result<Scoped<T>, E>>,
+    {
+        self.read_list(
+            mode,
+            repository,
+            resource,
+            parameters,
+            cancel,
+            read,
+            completeness,
+            collection,
+            |_| None,
+        )
+        .await
+    }
+
+    /// [`Self::read`] with a probe that names an explicit list refusal in the typed result.
+    ///
+    /// A refusal that already arrived must be visible to the adapter even when the caller
+    /// cancelled the read (navigation abandoning a neighbor prefetch): the adapter retires the
+    /// denied rows and then applies cancellation to the reply. The probe only reads the main
+    /// list result, so an optional enrichment failure can never be mistaken for a list refusal,
+    /// and callers that pass `|_| None` keep the original cancellation precedence.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_list<T, E, F, Fut>(
+        &self,
+        mode: PageReadMode,
+        repository: Option<u64>,
+        resource: &str,
+        parameters: serde_json::Value,
+        cancel: CancellationToken,
+        read: F,
+        completeness: impl FnOnce(&T) -> CacheCompleteness,
+        collection: Option<CollectionGeneration>,
+        refusal: impl Fn(&E) -> Option<Option<String>>,
     ) -> Result<Scoped<PageValue<T>>, PageCacheError<E>>
     where
         F: FnOnce(PageReadSession) -> Fut,
@@ -333,31 +432,61 @@ impl CachedPageReadSession {
             && let Some((complete, partial)) = tickets
         {
             let metadata = metadata(stamp, CacheCompleteness::Complete, true);
-            self.blocking(move |store, _| {
-                if release_access_limited {
-                    // Old lists, latest snapshots and exact details would otherwise
-                    // remain reachable offline through a different representation.
-                    store.invalidate_repository_resources(
-                        &complete,
-                        &[
-                            "repository-releases",
-                            "repository-latest-release",
-                            "repository-release-page",
-                            "repository-release-detail",
-                        ],
-                    )
-                } else {
-                    store.put(complete, &[], metadata.clone())?;
-                    store.put(partial, &[], metadata)?;
-                    Ok(())
-                }
-            })
-            .await?;
-            let value = result.map_err(PageCacheError::Read)?.value;
-            self.guard(&cancel)?;
+            let invalidation = self
+                .blocking(move |store, _| {
+                    if release_access_limited {
+                        // Old lists, latest snapshots and exact details would otherwise
+                        // remain reachable offline through a different representation.
+                        store.invalidate_repository_resources(
+                            &complete,
+                            &[
+                                "repository-releases",
+                                "repository-latest-release",
+                                "repository-release-page",
+                                "repository-release-detail",
+                            ],
+                        )
+                    } else {
+                        store.put(complete, &[], metadata.clone())?;
+                        store.put(partial, &[], metadata)?;
+                        Ok(())
+                    }
+                })
+                .await;
+            // A superseded write ticket means a newer request owns this slot, so this reply
+            // cannot invalidate it. That says nothing about the refusal that already arrived:
+            // report it as such, after the account and authorization checks, so the adapter
+            // retires the captured first page instead of leaving it replayable.
+            let invalidated = invalidation.is_ok();
+            if !self.verify() {
+                return Err(PageCacheError::Context(GitHubError::StaleContext));
+            }
             if !authorization.is_current() {
                 return Err(PageCacheError::Cache(CacheError::Stale));
             }
+            let refusal = result.as_ref().err().and_then(&refusal);
+            let value = match result {
+                Ok(value) => {
+                    self.guard(&cancel)?;
+                    if !invalidated {
+                        invalidation?;
+                    }
+                    value.value
+                }
+                Err(error) => {
+                    // The refusal outranks both the superseded ticket and cancellation, but
+                    // only after the account and authorization checks above.
+                    if let Some(authorization_url) = refusal {
+                        return Err(PageCacheError::Context(GitHubError::SsoRequired {
+                            authorization_url,
+                        }));
+                    }
+                    if !invalidated {
+                        invalidation?;
+                    }
+                    return Err(PageCacheError::Read(error));
+                }
+            };
             Ok(Scoped {
                 context: self.context().clone(),
                 value: PageValue::Value {
@@ -367,6 +496,17 @@ impl CachedPageReadSession {
                 },
             })
         } else {
+            // Account, authorization and lease checks above still gate this reply. Only then
+            // does an already arrived refusal outrank the caller's cancellation, so the
+            // adapter can retire the denied rows before reporting the cancellation.
+            if let Err(error) = &result
+                && cancel.is_cancelled()
+                && let Some(authorization_url) = refusal(error)
+            {
+                return Err(PageCacheError::Context(GitHubError::SsoRequired {
+                    authorization_url,
+                }));
+            }
             self.guard(&cancel)?;
             let value = result.map_err(PageCacheError::Read)?.value;
             let observed = completeness(&value);
@@ -420,6 +560,83 @@ impl CachedPageReadSession {
         }
     }
 }
+/// One stored first-page slot as observed before a denied read. `revision` keeps the
+/// lookup error so an unreadable slot is never mistaken for an empty one.
+struct FirstPageSlot {
+    key: CacheKey,
+    revision: Result<Option<(EntryRevision, Option<String>, i64)>, CacheError>,
+}
+
+/// Pick the slots a denial must retire. An unreadable slot is always included: it may hold
+/// the denied bytes, so it is retired without a revision instead of skipped. When the served
+/// generation is identified, only that generation and older representations are retired; a
+/// newer first page survives. A snapshot without a collection validator is a legacy
+/// representation that cannot be proven newer, so it is retired as well. When the served
+/// generation cannot be identified, every slot is retired, because no replacement published
+/// during this read can outrank a first page whose identity is unknown.
+fn select_first_page_entries(
+    slots: Vec<FirstPageSlot>,
+    collection: Option<CollectionGeneration>,
+) -> Vec<(CacheKey, Option<EntryRevision>)> {
+    struct Observed {
+        key: CacheKey,
+        revision: Option<EntryRevision>,
+        generation: Option<CollectionGeneration>,
+        fetched_at: Option<i64>,
+    }
+    let observed: Vec<Observed> = slots
+        .into_iter()
+        .filter_map(|slot| match slot.revision {
+            // Nothing stored under this key: there is nothing to retire.
+            Ok(None) => None,
+            Ok(Some((revision, validator, fetched_at))) => Some(Observed {
+                key: slot.key,
+                revision: Some(revision),
+                generation: collection_from_validator(validator.as_deref()),
+                fetched_at: Some(fetched_at),
+            }),
+            // Unreadable: it may hold the denied bytes.
+            Err(_) => Some(Observed {
+                key: slot.key,
+                revision: None,
+                generation: None,
+                fetched_at: None,
+            }),
+        })
+        .collect();
+    let Some(expected) = collection else {
+        return observed
+            .into_iter()
+            .map(|slot| (slot.key, slot.revision))
+            .collect();
+    };
+    let Some(served_at) = observed
+        .iter()
+        .filter(|slot| slot.generation == Some(expected))
+        .filter_map(|slot| slot.fetched_at)
+        .max()
+    else {
+        return observed
+            .into_iter()
+            .map(|slot| (slot.key, slot.revision))
+            .collect();
+    };
+    observed
+        .into_iter()
+        .filter(|slot| match (slot.fetched_at, slot.generation) {
+            // A snapshot with no collection validator is a legacy representation. It cannot
+            // be shown to be newer than the served first page, so a denial retires it too.
+            (Some(_), None) => true,
+            (Some(fetched_at), Some(generation)) => {
+                generation == expected || fetched_at <= served_at
+            }
+            // Unreadable: keep it so the denied bytes cannot survive.
+            (None, _) => true,
+        })
+        .map(|slot| (slot.key, slot.revision))
+        .collect()
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -427,6 +644,16 @@ fn now() -> i64 {
         .as_millis()
         .min(i64::MAX as u128) as i64
 }
+/// SSO carries explicit restriction evidence for the denied list. An unqualified
+/// 403/404 remains ambiguous and must not delete saved rows.
+fn list_sso_denied(error: &crate::domain::repository::RepositoryError) -> bool {
+    matches!(
+        error,
+        crate::domain::repository::RepositoryError::GitHub(GitHubError::SsoRequired { .. })
+            | crate::domain::repository::RepositoryError::SsoPartial { .. }
+    )
+}
+
 fn metadata(stamp: i64, completeness: CacheCompleteness, no_store: bool) -> CacheMetadata {
     CacheMetadata {
         representation_version: VERSION,
@@ -459,9 +686,11 @@ fn metadata_with_collection(
     metadata
 }
 pub(crate) fn metadata_feed_collection(metadata: &CacheMetadata) -> Option<CollectionGeneration> {
-    metadata
-        .etag
-        .as_deref()
+    collection_from_validator(metadata.etag.as_deref())
+}
+
+fn collection_from_validator(value: Option<&str>) -> Option<CollectionGeneration> {
+    value
         .and_then(|value| value.strip_prefix("collection:"))
         .and_then(|value| value.parse::<u64>().ok())
         .map(CollectionGeneration::from_cursor)

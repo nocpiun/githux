@@ -265,6 +265,12 @@ pub async fn fetch_page(
         .await
         .map_err(classify_transport)?;
     if cancel.is_cancelled() {
+        // This function only reads the repository Pull requests list. An explicit SSO refusal
+        // that already arrived stays evidence so the list cache can retire the denied rows;
+        // every other outcome keeps the ordinary cancellation precedence.
+        if let Some(error @ GitHubError::SsoRequired { .. }) = classify_status(&response) {
+            return Err(error.into());
+        }
         return Err(GitHubError::Cancelled.into());
     }
     if response.body.len() > limits.response_bytes {

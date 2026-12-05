@@ -47,6 +47,17 @@ pub(crate) fn repository_issues_first_page_keys(
     keys
 }
 
+fn issue_first_parameters(
+    repository: &RepositoryIdentity,
+    filter: IssueFilter,
+) -> serde_json::Value {
+    serde_json::json!([
+        repository.locator().owner(),
+        repository.locator().name(),
+        filter.value()
+    ])
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +71,14 @@ impl CachedPageReadSession {
         expected_count: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<IssuePage, PageCacheError<RepositoryError>> {
+        let denied_entries = self
+            .list_first_page_entries(
+                repository.id(),
+                "repository-issues",
+                issue_first_parameters(repository, filter),
+                cursor.map(|_| collection),
+            )
+            .await;
         match self
             .repository_issue_page(
                 PageReadMode::Online,
@@ -97,6 +116,25 @@ impl CachedPageReadSession {
                 .await?;
                 return Err(PageCacheError::Context(GitHubError::Unauthorized));
             }
+            Err(PageCacheError::Read(error)) if super::list_sso_denied(&error) => {
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    return Err(PageCacheError::Cache(cleanup));
+                }
+                return Err(PageCacheError::Read(error));
+            }
+            Err(PageCacheError::Context(GitHubError::SsoRequired { authorization_url })) => {
+                // Retire before applying cancellation to the reply: the refusal already
+                // arrived even if navigation cancelled the neighbor prefetch.
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    return Err(PageCacheError::Cache(cleanup));
+                }
+                if cancel.is_cancelled() {
+                    return Err(PageCacheError::Context(GitHubError::Cancelled));
+                }
+                return Err(PageCacheError::Read(RepositoryError::GitHub(
+                    GitHubError::SsoRequired { authorization_url },
+                )));
+            }
             Err(error) => return Err(error),
         }
         self.guard(&cancel)?;
@@ -112,6 +150,11 @@ impl CachedPageReadSession {
                 store.access_event(&scope, AccessEvent::CredentialRejected)
             })
             .await?;
+        }
+        if result.as_ref().is_err_and(super::list_sso_denied)
+            && let Err(error) = self.forget_denied_list(denied_entries).await
+        {
+            return Err(PageCacheError::Cache(error));
         }
         result
             .and_then(|value| validate_count(value, expected_count))
@@ -188,6 +231,26 @@ impl CachedPageReadSession {
         expected_count: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<Option<IssuePage>, PageCacheError<RepositoryError>> {
+        // A continuation is only a known prefix of its first page. After a denial retires
+        // that page, a reader that still holds the old cursor and generation must not read
+        // the saved continuation through the cache adapter directly.
+        let first = self
+            .repository_issue_page(
+                PageReadMode::Offline,
+                repository,
+                filter,
+                None,
+                None,
+                expected_count,
+                cancel.clone(),
+            )
+            .await?;
+        let PageValue::Value { metadata, .. } = first.value else {
+            return Ok(None);
+        };
+        if super::metadata_feed_collection(&metadata) != Some(collection) {
+            return Ok(None);
+        }
         let result = self
             .repository_issue_page(
                 PageReadMode::Offline,
@@ -236,7 +299,7 @@ impl CachedPageReadSession {
             // Keep the first-page key so a GraphQL no-store response also invalidates older REST snapshots.
             "repository-issues"
         };
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             resource,
@@ -276,20 +339,21 @@ impl CachedPageReadSession {
             },
             |page| super::partial(!page.partial, "Stored repository issue prefix"),
             collection,
+            list_refusal,
         )
         .await
     }
 }
 
-fn issue_first_parameters(
-    repository: &RepositoryIdentity,
-    filter: IssueFilter,
-) -> serde_json::Value {
-    serde_json::json!([
-        repository.locator().owner(),
-        repository.locator().name(),
-        filter.value()
-    ])
+/// An explicit SSO refusal of this list request itself (typed by the GraphQL classifier,
+/// including HTTP 200 responses carrying blocking SSO errors).
+fn list_refusal(error: &RepositoryError) -> Option<Option<String>> {
+    match error {
+        RepositoryError::GitHub(GitHubError::SsoRequired { authorization_url }) => {
+            Some(authorization_url.clone())
+        }
+        _ => None,
+    }
 }
 
 fn validate_count(
