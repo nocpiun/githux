@@ -432,31 +432,61 @@ impl CachedPageReadSession {
             && let Some((complete, partial)) = tickets
         {
             let metadata = metadata(stamp, CacheCompleteness::Complete, true);
-            self.blocking(move |store, _| {
-                if release_access_limited {
-                    // Old lists, latest snapshots and exact details would otherwise
-                    // remain reachable offline through a different representation.
-                    store.invalidate_repository_resources(
-                        &complete,
-                        &[
-                            "repository-releases",
-                            "repository-latest-release",
-                            "repository-release-page",
-                            "repository-release-detail",
-                        ],
-                    )
-                } else {
-                    store.put(complete, &[], metadata.clone())?;
-                    store.put(partial, &[], metadata)?;
-                    Ok(())
-                }
-            })
-            .await?;
-            let value = result.map_err(PageCacheError::Read)?.value;
-            self.guard(&cancel)?;
+            let invalidation = self
+                .blocking(move |store, _| {
+                    if release_access_limited {
+                        // Old lists, latest snapshots and exact details would otherwise
+                        // remain reachable offline through a different representation.
+                        store.invalidate_repository_resources(
+                            &complete,
+                            &[
+                                "repository-releases",
+                                "repository-latest-release",
+                                "repository-release-page",
+                                "repository-release-detail",
+                            ],
+                        )
+                    } else {
+                        store.put(complete, &[], metadata.clone())?;
+                        store.put(partial, &[], metadata)?;
+                        Ok(())
+                    }
+                })
+                .await;
+            // A superseded write ticket means a newer request owns this slot, so this reply
+            // cannot invalidate it. That says nothing about the refusal that already arrived:
+            // report it as such, after the account and authorization checks, so the adapter
+            // retires the captured first page instead of leaving it replayable.
+            let invalidated = invalidation.is_ok();
+            if !self.verify() {
+                return Err(PageCacheError::Context(GitHubError::StaleContext));
+            }
             if !authorization.is_current() {
                 return Err(PageCacheError::Cache(CacheError::Stale));
             }
+            let refusal = result.as_ref().err().and_then(&refusal);
+            let value = match result {
+                Ok(value) => {
+                    self.guard(&cancel)?;
+                    if !invalidated {
+                        invalidation?;
+                    }
+                    value.value
+                }
+                Err(error) => {
+                    // The refusal outranks both the superseded ticket and cancellation, but
+                    // only after the account and authorization checks above.
+                    if let Some(authorization_url) = refusal {
+                        return Err(PageCacheError::Context(GitHubError::SsoRequired {
+                            authorization_url,
+                        }));
+                    }
+                    if !invalidated {
+                        invalidation?;
+                    }
+                    return Err(PageCacheError::Read(error));
+                }
+            };
             Ok(Scoped {
                 context: self.context().clone(),
                 value: PageValue::Value {

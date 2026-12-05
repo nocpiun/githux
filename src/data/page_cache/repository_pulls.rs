@@ -498,6 +498,25 @@ fn pull_first_parameters(
     ])
 }
 
+#[cfg(test)]
+fn pull_page_parameters(
+    repository: &RepositoryIdentity,
+    filter: PullFilter,
+    limits: &PullListLimits,
+    cursor: &PullPageCursor,
+    collection: CollectionGeneration,
+) -> serde_json::Value {
+    serde_json::json!([
+        repository.locator().owner(),
+        repository.locator().name(),
+        filter.api_state(),
+        limits.per_page,
+        limits.response_bytes,
+        cursor.page(),
+        collection.suffix()
+    ])
+}
+
 fn pull_page_index(
     store: &super::CacheStore,
     scope: &super::CacheScope,
