@@ -345,10 +345,6 @@ pub(super) struct Reveal {
     pub(super) row: usize,
     /// Frames already waited, so a list that cannot reach the row gives up instead of stalling.
     pub(super) waits: u8,
-    /// Set when a re-layout moved the chosen page off screen: the row the reader meant is not the
-    /// one currently drawn, so keyboard activation waits for the scroll rather than acting on a
-    /// different row.
-    pub(super) guard_activation: bool,
 }
 
 /// What the menu drew on its last frame.

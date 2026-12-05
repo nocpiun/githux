@@ -123,24 +123,19 @@ pub(super) fn gap_menu(
             match reveal_pending {
                 // The keyboard asked for a row and the list has not shown it yet. The deferred
                 // scroll lands on the next layout, so allow a couple of frames before giving up.
-                Some(reveal) if relaid && !(first..=last).contains(&reveal.row) => {
+                Some(_) if relaid && !(first..=last).contains(&highlighted) => {
                     // The reflow changed the row a page sits on; keep the page and reveal it again.
                     state.update(cx, |state, _| {
                         if let Some(open) = state.open.as_mut() {
                             open.reveal = Some(Reveal {
                                 row: highlighted,
                                 waits: 0,
-                                guard_activation: reveal.guard_activation,
                             });
                         }
                     });
                     scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
                 }
-                Some(Reveal {
-                    row: target,
-                    waits,
-                    guard_activation,
-                }) if !(first..=last).contains(&target) => {
+                Some(Reveal { row: target, waits }) if !(first..=last).contains(&target) => {
                     if waits >= 2 {
                         let row = highlighted.clamp(first, last);
                         let page = pages.page(row);
@@ -158,7 +153,6 @@ pub(super) fn gap_menu(
                                 open.reveal = Some(Reveal {
                                     row: target,
                                     waits: waits + 1,
-                                    guard_activation,
                                 });
                             }
                         });
@@ -192,7 +186,6 @@ pub(super) fn gap_menu(
                                 open.reveal = Some(Reveal {
                                     row: highlighted,
                                     waits: 0,
-                                    guard_activation: true,
                                 });
                             }
                         });
@@ -293,13 +286,20 @@ pub(super) fn gap_menu(
             if event.keystroke.modifiers.modified() {
                 return;
             }
-            let highlighted = state
+            let (chosen_page, highlighted) = state
                 .read(cx)
                 .open
                 .as_ref()
-                .and_then(|open| key_pages.row(open.page))
-                .unwrap_or(0)
-                .min(count.saturating_sub(1));
+                .map(|open| {
+                    (
+                        open.page,
+                        key_pages
+                            .row(open.page)
+                            .unwrap_or(0)
+                            .min(count.saturating_sub(1)),
+                    )
+                })
+                .unwrap_or((key_pages.page(0), 0));
             let row = match event.keystroke.key.as_str() {
                 "escape" | "tab" => {
                     PagerState::dismiss(&state, true, window, cx);
@@ -307,22 +307,15 @@ pub(super) fn gap_menu(
                     return;
                 }
                 "enter" | "space" if !event.is_held => {
-                    // A re-layout moved the chosen page off screen and the list is scrolling back
-                    // to it. Pressing Enter now would open whichever row currently carries the
-                    // highlight, so the press is consumed until the page is drawn again.
-                    let guarded = state
-                        .read(cx)
-                        .open
-                        .as_ref()
-                        .and_then(|open| open.reveal)
-                        .is_some_and(|reveal| reveal.guard_activation);
-                    if !guarded {
-                        select(highlighted, window, cx);
-                    } else {
-                        // Clearing the guard needs another prepaint, so a consumed press must keep
-                        // one scheduled; otherwise the menu stays inert on an idle window.
-                        window.request_animation_frame();
-                    }
+                    // Activate the page the highlight *stands for*, never the row that happens to
+                    // sit under it. A reflow can move the chosen page to another row and leave the
+                    // window showing a neighbour the reader never picked; resolving from the page
+                    // keeps Enter correct even before that scroll has landed.
+                    select(
+                        key_pages.row(chosen_page).unwrap_or(highlighted),
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                     return;
                 }
@@ -336,11 +329,7 @@ pub(super) fn gap_menu(
                 if let Some(open) = state.open.as_mut() {
                     open.page = key_pages.page(row);
                     open.row = row;
-                    open.reveal = Some(Reveal {
-                        row,
-                        waits: 0,
-                        guard_activation: false,
-                    });
+                    open.reveal = Some(Reveal { row, waits: 0 });
                 }
             });
             scroll.scroll_to_item(row, ScrollStrategy::Top);
