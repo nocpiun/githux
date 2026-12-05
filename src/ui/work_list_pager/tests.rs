@@ -560,8 +560,21 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     cx.run_until_parked();
     let chosen = bounds(cx, "pager-menu-page-666");
     assert!(popup.contains(&chosen.center()));
-    // Shrink the window and the pane together: the popup gets shorter, its scroll offset is
-    // clamped, and the after-gap range starts earlier, so page 666 moves to a different row.
+    // The first row the menu draws. Comparing it with the row before the reflow proves the range
+    // itself moved, not merely the popup's screen position.
+    let first_drawn = |cx: &mut VisualTestContext| {
+        (2..=666)
+            .find(|page| {
+                cx.debug_bounds(Box::leak(
+                    format!("pager-menu-page-{page}").into_boxed_str(),
+                ))
+                .is_some()
+            })
+            .expect("the menu draws rows")
+    };
+    let first_before = first_drawn(cx);
+    // Shrink the window and the pane together: the popup gets shorter and the after-gap range
+    // starts earlier, so the chosen page sits on a different row.
     cx.simulate_resize(size(px(1000.0), px(220.0)));
     view.update(cx, |view, cx| {
         view.pane_width = px(620.0);
@@ -569,13 +582,10 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("pager-gap-menu").is_some());
-    let moved = cx
-        .debug_bounds("pager-menu-page-666")
-        .expect("the chosen page is drawn");
     assert_ne!(
-        moved.top(),
-        chosen.top(),
-        "the reflow must have moved the chosen page to a different row"
+        first_before,
+        first_drawn(cx),
+        "the reflow must move the menu's range so the chosen page changes row"
     );
     // The row under the highlight may now be a neighbour the reader never picked. Enter must still
     // open the chosen page, because activation resolves the page the highlight stands for.
