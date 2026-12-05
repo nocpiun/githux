@@ -319,8 +319,8 @@ pub(super) fn gap_menu(
                     if !guarded {
                         select(highlighted, window, cx);
                     } else {
-                        // The reveal clears on a later prepaint; keep frames coming so a consumed
-                        // press cannot leave the menu inert on an otherwise idle window.
+                        // Clearing the guard needs another prepaint, so a consumed press must keep
+                        // one scheduled; otherwise the menu stays inert on an idle window.
                         window.request_animation_frame();
                     }
                     cx.stop_propagation();

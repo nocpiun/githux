@@ -561,10 +561,8 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     let chosen = bounds(cx, "pager-menu-page-666");
     assert!(popup.contains(&chosen.center()));
     // Shrink the popup: its scroll offset is clamped and the chosen page moves to another row.
+    // The press lands before any repaint, so the reflow's deferred scroll is still pending.
     cx.simulate_resize(size(px(1000.0), px(220.0)));
-    // Enter on the frame the reflow is first seen must never open whichever row now carries the
-    // highlight: it is either consumed while the menu scrolls the chosen page back, or it opens
-    // that page once the scroll has landed.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let first = view.read_with(cx, |view, _| view.targets.clone());
@@ -573,13 +571,14 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
         "a reflow must not redirect Enter to another row: {first:?}"
     );
     if first.is_empty() {
-        // The guard must not leave the menu inert: the pending reveal asks for repaints, so the
-        // next press after the scroll lands opens the chosen page.
+        // A consumed press must schedule the frame that clears the guard. Nothing else repaints
+        // this standalone pane, so only the pager's own request can produce one.
+        assert!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)) > 0,
+            "a guarded press must request a frame"
+        );
+        cx.run_until_parked();
         assert!(cx.debug_bounds("pager-gap-menu").is_some());
-        for _ in 0..4 {
-            cx.update(|window, _| window.refresh());
-            cx.run_until_parked();
-        }
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
