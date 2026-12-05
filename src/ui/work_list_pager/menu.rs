@@ -78,12 +78,15 @@ pub(super) fn gap_menu(
         .min(count.saturating_sub(1));
     // Two different things move the drawn window, and they need opposite responses. The wheel
     // moves the reader away from the highlight, so the highlight must follow to a row that is
-    // actually drawn. A resize re-lays the menu out under the same chosen page, so the highlight
-    // must stay and the list must be scrolled back to it. They are told apart by the scroll
-    // offset: scrolling changes it, a re-layout does not.
+    // actually drawn. A resize or reflow changes the menu's own layout under the same chosen page,
+    // so the highlight must stay and the list must be scrolled back to it. Layout and offset are
+    // therefore recorded per frame and compared separately: a shrink can clamp the offset as a
+    // side effect, so a changed offset alone does not prove the reader scrolled.
     let (viewport, offset) = {
         let state = scroll.0.borrow();
         (
+            // The list fills the popup, so this frame's popup height is the authoritative extent:
+            // after a shrink the handle still reports the previous, taller layout for one frame.
             state.base_handle.bounds().size.height,
             state.base_handle.offset().y,
         )
@@ -109,12 +112,26 @@ pub(super) fn gap_menu(
     let previous = open.and_then(|open| open.drawn);
     match drawn_window {
         Some((first, last)) => {
+            let relaid = previous.is_some_and(|previous| {
+                previous.viewport != viewport
+                    || previous.row_height != row_height
+                    || previous.count != count
+            });
             // With no recorded frame an offset of zero is still the first layout; any other offset
             // means the reader wheeled the menu before it was first drawn.
-            let scrolled = previous.map_or(offset != px(0.0), |previous| previous.offset != offset);
+            let wheeled = previous.map_or(offset != px(0.0), |previous| previous.offset != offset);
             match reveal_pending {
                 // The keyboard asked for a row and the list has not shown it yet. The deferred
                 // scroll lands on the next layout, so allow a couple of frames before giving up.
+                Some((target, _)) if relaid && !(first..=last).contains(&target) => {
+                    // The reflow changed the row a page sits on; keep the page and reveal it again.
+                    state.update(cx, |state, _| {
+                        if let Some(open) = state.open.as_mut() {
+                            open.reveal = Some((highlighted, 0));
+                        }
+                    });
+                    scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
+                }
                 Some((target, waits)) if !(first..=last).contains(&target) => {
                     if waits >= 2 {
                         let row = highlighted.clamp(first, last);
@@ -143,7 +160,7 @@ pub(super) fn gap_menu(
                     });
                 }
                 None if !(first..=last).contains(&highlighted) => {
-                    if scrolled {
+                    if wheeled && !relaid {
                         // The reader scrolled away: keep Enter on something they can see.
                         let row = highlighted.clamp(first, last);
                         let page = pages.page(row);
@@ -155,8 +172,14 @@ pub(super) fn gap_menu(
                         });
                         highlighted = row;
                     } else {
-                        // A re-layout under an unchanged offset: bring the chosen page back into
-                        // view instead of silently moving the choice.
+                        // A layout change under the same chosen page: bring that page back into
+                        // view instead of silently moving the choice. Enter must not act on the
+                        // intervening frame, so treat the reveal as outstanding.
+                        state.update(cx, |state, _| {
+                            if let Some(open) = state.open.as_mut() {
+                                open.reveal = Some((highlighted, 0));
+                            }
+                        });
                         scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
                     }
                 }
