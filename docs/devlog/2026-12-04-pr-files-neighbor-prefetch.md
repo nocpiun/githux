@@ -34,6 +34,9 @@
 - 第九轮审查修正（Proval 7427487472 后续三条）：① 显式 Refresh 接受新回复时先清空 `ended` 与 `reachable_through` 再应用其分页元数据（请求中或失败仍保留旧范围），修复“曾单页的 PR 增长后仍隐藏第 2 页”；② 页码范围与已显示页分离：显示页超出确认终点时只作为 `visited_beyond_end` 传入页码控件，Previous 直接跳到范围内，不再指向已确认的空页；③ 可复用的非空后台回复改变范围时也 `cx.notify`，页码无需额外交互即可出现或收起。
 - 回归：`numbered_pager_rebuilds_the_range_when_refresh_finds_a_grown_pr`、`numbered_pager_skips_a_confirmed_empty_page_from_a_displayed_page`、`numbered_pager_reveals_a_page_when_a_warmed_neighbor_extends_the_range`。
 - 本轮验证：`files_changed_` 32 项（run `5bb72c60-01af-4b5d-8947-8587acffa804`）、`numbered_pager` 14 项（run `31185dac-a352-425a-88e1-31949d90f415`）通过；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `321be481-e36b-4df1-b2c7-e381adbf1c06`）。
+- 第十轮审查修正（Proval 7427487472 再一条）：非空的末页回复现在确认“到该页为止的连续范围”，因此访问拒绝把范围重置为 1 后，Retry 到非空末页 3 会恢复 1..3，Previous 回到第 2 页而不是直跳第 1 页；更紧的已确认终点仍然优先。访问拒绝重置列表时同时清空 `ended`。
+- 回归：`numbered_pager_restores_intermediate_pages_after_a_denial_and_retry`。
+- 本轮验证：`files_changed_` 32 项（run `7a5eda83-fe42-453f-94ef-314814816547`）、`numbered_pager` 15 项（run `798be233-369d-43ca-b4e7-d84b4956187a`）通过；`cargo clippy --locked --all-targets -- -D warnings` 通过（run `67f32435-2a1f-46bd-aaea-0140ff731d78`）。
 - 设计依据：[PR Files changed](../pr-files-changed.md) 的阅读与预取段落、[仓库浏览的邻页预取](../repository-browser.md#邻页预取)（由 #195 提供）。规则本身由 #195 维护，本任务只接入 Files changed 消费方。
 
 ## 验证

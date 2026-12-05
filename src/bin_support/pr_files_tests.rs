@@ -1182,6 +1182,57 @@ fn numbered_pager_narrows_a_stale_next_from_a_background_empty_reply(cx: &mut Te
 }
 
 #[gpui::test]
+fn numbered_pager_restores_intermediate_pages_after_a_denial_and_retry(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    fixture.transport.allow_first_next_page();
+    let session = fixture.session(FIRST);
+    let first = runtime
+        .block_on(session.page(1, CancellationToken::default()))
+        .unwrap();
+    let mut last = runtime
+        .block_on(session.page(2, CancellationToken::default()))
+        .unwrap();
+    last.value.number = 3;
+    last.value.end = PageEnd::Complete;
+    let (view, cx) =
+        cx.add_window_view(|_, _| FilesView::new(session.clone(), fixture.executor.clone()));
+    cx.simulate_resize(gpui::size(px(600.0), px(640.0)));
+    view.update(cx, |view, cx| {
+        view.active = true;
+        view.finish(&session, &CancellationToken::default(), 1, Ok(first), cx);
+    });
+    // A refusal resets the list to page one.
+    view.update(cx, |view, cx| {
+        view.fail_page(1, RepositoryError::GitHub(GitHubError::Unauthorized), cx);
+    });
+    assert!(view.read_with(cx, |view, _| {
+        view.reachable_through == 1 && view.ended.is_none()
+    }));
+
+    // Retry reaches a nonempty final page three, which proves pages 1..3.
+    view.update(cx, |view, cx| {
+        view.finish(&session, &CancellationToken::default(), 3, Ok(last), cx);
+    });
+    paint(cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.page.as_ref().is_some_and(|page| page.number == 3)
+            && view.reachable_through == 3
+            && view.ended == Some(3)
+    }));
+    assert!(cx.debug_bounds("pager-page-2").is_some());
+    assert!(cx.debug_bounds("pager-page-3").is_some());
+    click(cx, "pager-previous");
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.as_ref().is_some_and(|page| page.number == 2)
+    });
+    paint(cx);
+    assert!(cx.debug_bounds("Page 2 · Files 31–31").is_some());
+}
+
+#[gpui::test]
 fn numbered_pager_rebuilds_the_range_when_refresh_finds_a_grown_pr(cx: &mut TestAppContext) {
     use std::sync::atomic::Ordering;
     cx.executor().allow_parking();

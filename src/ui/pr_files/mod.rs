@@ -563,17 +563,8 @@ impl FilesView {
     fn observe_page_bounds(&mut self, number: u32, end: &PageEnd, empty: bool) -> bool {
         let number = number.max(1);
         let before = (self.reachable_through, self.ended);
-        let confirmed_last = match end {
-            PageEnd::More if !empty => None,
-            _ if empty => Some(number.saturating_sub(1).max(1)),
-            _ => Some(number),
-        };
-        match confirmed_last {
-            Some(last) => {
-                self.ended = Some(self.ended.map_or(last, |ended| ended.min(last)));
-                self.reachable_through = self.reachable_through.min(last).max(1);
-            }
-            None => {
+        match end {
+            PageEnd::More if !empty => {
                 let next = self
                     .ended
                     .map_or(number + 1, |ended| (number + 1).min(ended));
@@ -582,6 +573,18 @@ impl FilesView {
                     .max(next)
                     .min(self.ended.unwrap_or(u32::MAX))
                     .max(1);
+            }
+            _ if empty => {
+                let last = number.saturating_sub(1).max(1);
+                self.ended = Some(self.ended.map_or(last, |ended| ended.min(last)));
+                self.reachable_through = self.reachable_through.min(last).max(1);
+            }
+            _ => {
+                // A nonempty terminal reply proves the list runs through its own
+                // page, so a range that an earlier denial reset does not hide the
+                // intermediate pages; a tighter end still wins.
+                self.ended = Some(self.ended.map_or(number, |ended| ended.min(number)));
+                self.reachable_through = number.min(self.ended.unwrap_or(number)).max(1);
             }
         }
         before != (self.reachable_through, self.ended)
@@ -679,6 +682,7 @@ impl FilesView {
             self.reopen_page = 1;
             self.refresh_failed = false;
             self.reachable_through = 1;
+            self.ended = None;
             self.reset_selection(cx);
         }
         self.failure = Some((number, error));
