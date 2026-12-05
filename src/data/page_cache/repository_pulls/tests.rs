@@ -1166,10 +1166,12 @@ impl crate::network::transport::Transport for NoStoreCancelOnRefusal {
     > {
         Box::pin(async move {
             let mut response = self.mock.execute(request, cancel).await?;
-            response
-                .headers
-                .push(("cache-control".into(), "no-store".into()));
+            // Only the armed (queued refusal) response is no-store; the seeded first page
+            // must stay storable so the restore assertion can prove retirement ran.
             if let Some(source) = self.source.lock().unwrap().take() {
+                response
+                    .headers
+                    .push(("cache-control".into(), "no-store".into()));
                 source.cancel();
             }
             if let Some((store, scope, key)) = self.supersede.lock().unwrap().take() {
@@ -1201,10 +1203,10 @@ impl crate::network::transport::Transport for NoStoreCancelOnRefusal {
                 .mock
                 .execute_bounded(request, cancel, max_body_bytes)
                 .await?;
-            response
-                .headers
-                .push(("cache-control".into(), "no-store".into()));
             if let Some(source) = self.source.lock().unwrap().take() {
+                response
+                    .headers
+                    .push(("cache-control".into(), "no-store".into()));
                 source.cancel();
             }
             if let Some((store, scope, key)) = self.supersede.lock().unwrap().take() {
@@ -1393,6 +1395,19 @@ async fn no_store_refusal_case(supersede: bool) {
         )
         .await
         .unwrap();
+
+    assert!(
+        cached
+            .repository_pulls_restore(
+                &repository,
+                PullFilter::Open,
+                &limits,
+                CancellationToken::default()
+            )
+            .await
+            .is_some(),
+        "the seeded first page must be restorable before the refusal"
+    );
 
     if supersede {
         // Reserve the continuation slot so the denial's own invalidation cannot commit.
