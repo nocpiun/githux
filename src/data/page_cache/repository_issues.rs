@@ -122,14 +122,18 @@ impl CachedPageReadSession {
                 }
                 return Err(PageCacheError::Read(error));
             }
-            Err(PageCacheError::Context(GitHubError::SsoRequired { .. })) => {
-                // The refusal arrived but the caller cancelled (for example a neighbor
-                // prefetch abandoned by navigation). Retire the denied rows, then keep the
-                // caller's cancellation result.
+            Err(PageCacheError::Context(GitHubError::SsoRequired { authorization_url })) => {
+                // Retire before applying cancellation to the reply: the refusal already
+                // arrived even if navigation cancelled the neighbor prefetch.
                 if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
                     return Err(PageCacheError::Cache(cleanup));
                 }
-                return Err(PageCacheError::Context(GitHubError::Cancelled));
+                if cancel.is_cancelled() {
+                    return Err(PageCacheError::Context(GitHubError::Cancelled));
+                }
+                return Err(PageCacheError::Read(RepositoryError::GitHub(
+                    GitHubError::SsoRequired { authorization_url },
+                )));
             }
             Err(error) => return Err(error),
         }
@@ -295,7 +299,7 @@ impl CachedPageReadSession {
             // Keep the first-page key so a GraphQL no-store response also invalidates older REST snapshots.
             "repository-issues"
         };
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             resource,
@@ -335,8 +339,20 @@ impl CachedPageReadSession {
             },
             |page| super::partial(!page.partial, "Stored repository issue prefix"),
             collection,
+            list_refusal,
         )
         .await
+    }
+}
+
+/// An explicit SSO refusal of this list request itself (typed by the GraphQL classifier,
+/// including HTTP 200 responses carrying blocking SSO errors).
+fn list_refusal(error: &RepositoryError) -> Option<Option<String>> {
+    match error {
+        RepositoryError::GitHub(GitHubError::SsoRequired { authorization_url }) => {
+            Some(authorization_url.clone())
+        }
+        _ => None,
     }
 }
 

@@ -156,14 +156,18 @@ impl CachedPageReadSession {
                 }
                 return Err(PageCacheError::Read(error));
             }
-            Err(PageCacheError::Context(GitHubError::SsoRequired { .. })) => {
-                // The refusal arrived but the caller cancelled (for example a neighbor
-                // prefetch abandoned by navigation). Retire the denied rows, then keep the
-                // caller's cancellation result.
+            Err(PageCacheError::Context(GitHubError::SsoRequired { authorization_url })) => {
+                // Retire before applying cancellation to the reply: the refusal already
+                // arrived even if navigation cancelled the neighbor prefetch.
                 if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
                     return Err(PageCacheError::Cache(cleanup));
                 }
-                return Err(PageCacheError::Context(GitHubError::Cancelled));
+                if cancel.is_cancelled() {
+                    return Err(PageCacheError::Context(GitHubError::Cancelled));
+                }
+                return Err(PageCacheError::Read(RepositoryError::GitHub(
+                    GitHubError::SsoRequired { authorization_url },
+                )));
             }
             Err(error) => return Err(error),
         }
@@ -410,7 +414,7 @@ impl CachedPageReadSession {
     ) -> Result<Scoped<PageValue<PullListPage>>, PageCacheError<RepositoryError>> {
         let parameters = pull_first_parameters(repository, filter, limits);
         let request_cancel = cancel.clone();
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             "repository-pulls",
@@ -423,6 +427,7 @@ impl CachedPageReadSession {
             },
             completeness,
             collection,
+            list_refusal,
         )
         .await
     }
@@ -449,7 +454,7 @@ impl CachedPageReadSession {
             collection.suffix()
         ]);
         let request_cancel = cancel.clone();
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             "repository-pulls-page",
@@ -462,8 +467,20 @@ impl CachedPageReadSession {
             },
             completeness,
             Some(collection),
+            list_refusal,
         )
         .await
+    }
+}
+
+/// An explicit SSO refusal of this list request itself. The REST list read is the only
+/// contributor: the optional comment-count enrichment failure never reaches this type.
+fn list_refusal(error: &RepositoryError) -> Option<Option<String>> {
+    match error {
+        RepositoryError::GitHub(GitHubError::SsoRequired { authorization_url }) => {
+            Some(authorization_url.clone())
+        }
+        _ => None,
     }
 }
 

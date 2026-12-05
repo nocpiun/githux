@@ -103,6 +103,12 @@ pub(crate) async fn run_query(
             error => classify_transport(error).into(),
         })?;
     if cancel.is_cancelled() {
+        // An explicit SSO refusal that already arrived stays evidence even when the caller
+        // cancelled, so the cache layer can retire the denied rows. Every other outcome keeps
+        // the ordinary cancellation precedence.
+        if let Some(GitHubError::SsoRequired { authorization_url }) = classify_status(&response) {
+            return Err(GitHubError::SsoRequired { authorization_url }.into());
+        }
         return Err(GitHubError::Cancelled.into());
     }
     // Defense for custom transports as well as the real receive-time bound.

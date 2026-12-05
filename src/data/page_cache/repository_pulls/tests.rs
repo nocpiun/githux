@@ -1126,13 +1126,14 @@ struct CancelOnRefusal {
 }
 
 impl CancelOnRefusal {
+    /// Uses the production classifier, so the fixture really is an explicit SSO refusal.
     fn cancel_on_refusal(&self, response: &crate::network::transport::HttpResponse) {
-        if response.status == 403
-            && response.header("x-github-sso").is_some_and(|value| {
-                crate::github::headers::parse_sso_header(Some(value)).is_some()
-            })
-            && let Some(source) = self.source.lock().unwrap().take()
-        {
+        use crate::domain::error::GitHubError;
+        let refusal = matches!(
+            crate::github::error::classify_status(response),
+            Some(GitHubError::SsoRequired { .. })
+        );
+        if refusal && let Some(source) = self.source.lock().unwrap().take() {
             source.cancel();
         }
     }
@@ -1238,17 +1239,24 @@ async fn a_cancelled_pull_prefetch_still_retires_the_denied_list() {
     *transport.source.lock().unwrap() = Some(source);
     mock.enqueue(Ok(sso_denial())).await;
     assert!(
-        cached
-            .repository_pulls_online(
-                &repository,
-                PullFilter::Open,
-                &limits,
-                first.next.as_ref(),
-                Some(generation),
-                cancel,
-            )
-            .await
-            .is_err()
+        matches!(
+            cached
+                .repository_pulls_online(
+                    &repository,
+                    PullFilter::Open,
+                    &limits,
+                    first.next.as_ref(),
+                    Some(generation),
+                    cancel.clone(),
+                )
+                .await,
+            Err(PageCacheError::Context(GitHubError::Cancelled))
+        ),
+        "the caller keeps its cancellation result"
+    );
+    assert!(
+        cancel.is_cancelled(),
+        "the refusal must have cancelled the token"
     );
     assert!(
         cached

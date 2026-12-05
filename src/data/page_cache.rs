@@ -258,6 +258,44 @@ impl CachedPageReadSession {
         F: FnOnce(PageReadSession) -> Fut,
         Fut: Future<Output = Result<Scoped<T>, E>>,
     {
+        self.read_list(
+            mode,
+            repository,
+            resource,
+            parameters,
+            cancel,
+            read,
+            completeness,
+            collection,
+            |_| None,
+        )
+        .await
+    }
+
+    /// [`Self::read`] with a probe that names an explicit list refusal in the typed result.
+    ///
+    /// A refusal that already arrived must be visible to the adapter even when the caller
+    /// cancelled the read (navigation abandoning a neighbor prefetch): the adapter retires the
+    /// denied rows and then applies cancellation to the reply. The probe only reads the main
+    /// list result, so an optional enrichment failure can never be mistaken for a list refusal,
+    /// and callers that pass `|_| None` keep the original cancellation precedence.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_list<T, E, F, Fut>(
+        &self,
+        mode: PageReadMode,
+        repository: Option<u64>,
+        resource: &str,
+        parameters: serde_json::Value,
+        cancel: CancellationToken,
+        read: F,
+        completeness: impl FnOnce(&T) -> CacheCompleteness,
+        collection: Option<CollectionGeneration>,
+        refusal: impl Fn(&E) -> Option<Option<String>>,
+    ) -> Result<Scoped<PageValue<T>>, PageCacheError<E>>
+    where
+        F: FnOnce(PageReadSession) -> Fut,
+        Fut: Future<Output = Result<Scoped<T>, E>>,
+    {
         self.guard(&cancel)?;
         let authorization = self
             .store
@@ -357,20 +395,6 @@ impl CachedPageReadSession {
             PageReadMode::Offline => read(self.session.with_local_page_client(client)).await,
             PageReadMode::Online => read(self.session.with_page_client(client)).await,
         };
-        // A repository list refusal that already arrived is evidence even when the caller
-        // cancelled the read (for example navigation abandoning a neighbor prefetch). Name
-        // that case explicitly so only list adapters retire the denied rows; every other
-        // resource and every other error keeps the ordinary cancellation precedence below.
-        let cancelled_list_refusal =
-            cancel.is_cancelled() && result.is_err() && is_list_resource(resource);
-        if cancelled_list_refusal && transport.sso_refused() {
-            if !self.verify() {
-                return Err(PageCacheError::Context(GitHubError::StaleContext));
-            }
-            return Err(PageCacheError::Context(GitHubError::SsoRequired {
-                authorization_url: None,
-            }));
-        }
         if !authorization.is_current() {
             return Err(PageCacheError::Cache(CacheError::Stale));
         }
@@ -442,6 +466,17 @@ impl CachedPageReadSession {
                 },
             })
         } else {
+            // Account, authorization and lease checks above still gate this reply. Only then
+            // does an already arrived refusal outrank the caller's cancellation, so the
+            // adapter can retire the denied rows before reporting the cancellation.
+            if let Err(error) = &result
+                && cancel.is_cancelled()
+                && let Some(authorization_url) = refusal(error)
+            {
+                return Err(PageCacheError::Context(GitHubError::SsoRequired {
+                    authorization_url,
+                }));
+            }
             self.guard(&cancel)?;
             let value = result.map_err(PageCacheError::Read)?.value;
             let observed = completeness(&value);
@@ -581,17 +616,6 @@ fn now() -> i64 {
 }
 /// SSO carries explicit restriction evidence for the denied list. An unqualified
 /// 403/404 remains ambiguous and must not delete saved rows.
-/// Whether a cache resource names a repository Issues or Pull requests list.
-fn is_list_resource(resource: &str) -> bool {
-    matches!(
-        resource,
-        "repository-issues"
-            | "repository-issues-page"
-            | "repository-pulls"
-            | "repository-pulls-page"
-    )
-}
-
 fn list_sso_denied(error: &crate::domain::repository::RepositoryError) -> bool {
     matches!(
         error,
