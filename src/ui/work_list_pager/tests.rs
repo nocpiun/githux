@@ -590,4 +590,30 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
+
+    // A height-only resize keeps every page on its own row, so the earlier rule saw no reason to
+    // scroll: the new, shorter popup could drop the highlighted row while Enter still opened it.
+    // Reopen at the far end, wheel the highlight near the bottom, then shorten only the window.
+    view.update(cx, |view, cx| {
+        view.current = 1;
+        view.targets.clear();
+        view.pane_width = px(730.0);
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(1000.0), px(360.0)));
+    cx.run_until_parked();
+    click(cx, "pager-gap-after");
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1000.0), px(200.0)));
+    cx.run_until_parked();
+    let menu = bounds(cx, "pager-gap-menu");
+    assert!(
+        cx.debug_bounds("pager-menu-page-666")
+            .is_some_and(|row| menu.contains(&row.center())),
+        "the shorter popup must still show the highlighted page before Enter"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
 }

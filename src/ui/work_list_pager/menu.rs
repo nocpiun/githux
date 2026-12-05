@@ -82,15 +82,11 @@ pub(super) fn gap_menu(
     // so the highlight must stay and the list must be scrolled back to it. Layout and offset are
     // therefore recorded per frame and compared separately: a shrink can clamp the offset as a
     // side effect, so a changed offset alone does not prove the reader scrolled.
-    let (viewport, offset) = {
-        let state = scroll.0.borrow();
-        (
-            // The list fills the popup, so this frame's popup height is the authoritative extent:
-            // after a shrink the handle still reports the previous, taller layout for one frame.
-            state.base_handle.bounds().size.height,
-            state.base_handle.offset().y,
-        )
-    };
+    // The list fills the popup, so this frame's popup height is the authoritative extent. The
+    // scroll handle still reports the previous, taller layout until the deferred list is laid out
+    // again, and using it would count a row as visible that the shorter popup no longer draws.
+    let viewport = height;
+    let offset = scroll.0.borrow().base_handle.offset().y;
     let first_visible = if row_height > px(0.0) {
         ((-offset / row_height).floor().max(0.0)) as usize
     } else {

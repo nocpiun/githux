@@ -2907,9 +2907,22 @@ fn repository_lists_use_one_loading_indicator_for_page_reads_and_refreshes(
             cx.debug_bounds(first_row).is_some(),
             "{tab}: a refresh keeps the displayed rows until the reply arrives"
         );
+        // Switching section tabs while that refresh is still pending must not re-enable the
+        // toolbar: the hidden list read still blocks the same refresh pass it would start.
+        let code_tab = cx.debug_bounds("repository-tab-code").expect("code tab");
+        cx.simulate_click(code_tab.center(), gpui::Modifiers::none());
+        pump_repo(cx);
+        assert!(
+            shell.read_with(cx, |shell, cx| !shell.active_refresh_state(cx).is_ready()),
+            "{tab}: a hidden list read still keeps the toolbar unavailable"
+        );
         refresh_hold.add_permits(8);
         wait_repo_gone("tab-refresh-spinner", cx);
         *transport.repository_list_hold.lock().unwrap() = None;
+        // Return to the list to finish the loop's assertions on its own controls.
+        let list_tab = cx.debug_bounds(tab).expect(tab);
+        cx.simulate_click(list_tab.center(), gpui::Modifiers::none());
+        pump_repo(cx);
         assert!(cx.debug_bounds(loading).is_none(), "{tab}");
         assert!(cx.debug_bounds(header_loading).is_none(), "{tab}");
         assert!(cx.debug_bounds("pager-loading").is_none(), "{tab}");
