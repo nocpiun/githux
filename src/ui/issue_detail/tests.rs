@@ -2089,6 +2089,69 @@ fn a_denial_queued_before_leaving_still_retires_the_reading_on_return(cx: &mut T
 }
 
 #[gpui::test]
+fn a_denial_that_lands_after_a_fast_return_still_retires_the_reading(cx: &mut TestAppContext) {
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body denied after returning", "First comment");
+    let repos = harness.service.repo_service();
+    let (view, cx) = harness.mount_with(repos.clone(), locator, cx);
+    harness.settle_until(&view, cx, |cx, view| {
+        let settled = view.read_with(cx, |view, _| {
+            view.controller.issue_loaded && !view.controller.is_busy()
+        });
+        settled
+            && cx.debug_bounds("issue-detail-body").is_some()
+            && cx.debug_bounds("issue-comment-7001").is_some()
+    });
+
+    // Leave and return while the denied refresh is still settling. On return the inbox is empty
+    // and the tab starts no new read, so only the drain kept for the superseded read can deliver
+    // the retirement and repaint.
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    view.update(cx, |view, cx| assert!(view.refresh(cx)));
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    view.update(cx, |view, cx| view.set_active(false, cx));
+    view.update(cx, |view, cx| view.set_active(true, cx));
+    assert!(cx.debug_bounds("issue-detail-body").is_some());
+
+    // Hold the revalidating read so the revalidating view is observable once the denial lands.
+    let revalidation = harness.transport.hold_response(RESUME_BODY);
+    release.send(()).unwrap();
+
+    // The denial settles after the return with no further user action: the view's own drain must
+    // deliver it and repaint the revalidating view.
+    let mut retired = false;
+    for _ in 0..900 {
+        if cx.debug_bounds("issue-detail-loading").is_some()
+            && cx.debug_bounds("issue-detail-body").is_none()
+        {
+            retired = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert!(
+        retired,
+        "a denial that lands after a fast return must drop the retired reading"
+    );
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+
+    revalidation.send(()).unwrap();
+    harness.settle_until(&view, cx, |cx, _| {
+        cx.debug_bounds("issue-detail-error-permission").is_some()
+    });
+    assert!(cx.debug_bounds("issue-detail-body").is_none());
+    assert!(cx.debug_bounds("issue-comment-7001").is_none());
+}
+
+#[gpui::test]
 fn a_transient_refresh_failure_keeps_the_cached_reading_across_a_tab_change(
     cx: &mut TestAppContext,
 ) {

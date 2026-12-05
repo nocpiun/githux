@@ -24,7 +24,7 @@ Proval 在 #197 的补充说明中指出：从已加载的 Issue 切走时，若
 - `src/ui/issue_detail/mod.rs`
   - `shutdown_activity` 先 `apply_replies` 结算已到达的回复，再 `cancel_all`；不再单独加锁 `clear()`，两次加锁之间到达的回复留给恢复时按既有代次过滤。
   - `set_active(true)` 先 drain 收件箱再 `prepare_resume()`，然后沿用原路径发起读取。
-  - `render` 通过 `drain_inbox` + `revalidate_retired_reading` 处理标签保持活跃期间结算的退役回复；新请求用 `cx.defer` 发起，不在渲染中同步启动。
+  - `drain_inbox` 在退役标记新置位时也视为一次变化，并调用 `revalidate_retired_reading()`：清空已退役读取、用 `cx.defer` 发起重验请求（不在渲染中同步启动），标签保持活跃时同样生效。
 - 未改动取消语义、拒绝分类、缓存失效或任何其他页面的状态归属。
 
 ## 验证
@@ -41,6 +41,20 @@ Proval 在 #197 的补充说明中指出：从已加载的 Issue 切走时，若
 四项夹具分别覆盖：已结算读取来回切换不重复在线读取（正文与活动请求计数不变）；离开后结算的整页拒绝不在返回时重现并可重试；离开前已入队的拒绝仍在离开时结算；瞬时失败继续保留带 **Cached** 标记的授权缓存读取。两项保护性夹具在旧基线也通过，说明其断言不是恒真。
 
 未覆盖：真实 Windows 原生窗口与真实账户的交互验收；`/lib` 不存在，应用检查走 `--bin githux`。未改动分页与其他页面，因此未重跑那些用例。
+
+## 首轮审查后的修正（2026-12-05）
+
+PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件箱为空且没有新读取，已经派发但被取消的读取仍在跑；它排队的退役回复既没有 drain 定时器接收，`finish_issue`/`finish_issue_comments` 的代次不匹配分支又返回 `false`，因此不会触发重绘。原 fixture 在返回前就等到了回复，所以没有覆盖这个顺序。
+
+修正为在视图内记录已派发但尚未应用终态回复的读取数（`outstanding_reads`），并把它并入 drain 的 pending 条件与 `set_active` 的重启条件；退役标记本身新置位也算一次可见变化。新增回归 `a_denial_that_lands_after_a_fast_return_still_retires_the_reading`：离开并立即返回后回复才结算，要求视图在没有额外用户动作时自行落到重验视图。
+
+| 内容 | 运行 | 结果 |
+| --- | --- | --- |
+| 五项夹具（修正后） | `7705f397-cf3c-4d05-a212-8f25da0ec068` | 5 项通过 |
+| 去掉 drain 修正后的快速返回回归 | `925d79ec-dd0e-4948-90ad-e8c90b3d53ff` | 失败（`the retired reading is dropped...` 断言） |
+| 修正后格式 | `d0cccd20-9a51-43d6-b8be-2cf9eb82347a` | 通过 |
+| 修正后全目标 Clippy | `a156aeaa-5d5c-4ee7-bead-5310b894ad19` | 通过 |
+| 修正后全量应用测试 | `89a9d5d5-543e-43f8-86c5-34d21d0f7b16` | 1,990 项通过、9 项忽略、0 项失败 |
 
 ## 后续
 

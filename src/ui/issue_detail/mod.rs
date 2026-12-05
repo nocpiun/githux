@@ -116,6 +116,10 @@ pub struct IssueDetailView {
 
     inbox: Arc<Mutex<VecDeque<Reply>>>,
     drain_task: Option<Task<()>>,
+    /// Dispatched reads whose terminal reply has not been applied yet. A read cancelled by
+    /// `shutdown_activity` still queues one, so this keeps the drain running (or restarts it on
+    /// return) until that reply has been settled and the view has been notified.
+    outstanding_reads: usize,
 
     body_reader: Option<CachedReader>,
     comment_readers: HashMap<crate::domain::issue_detail::TimelineKey, CachedReader>,
@@ -202,6 +206,7 @@ impl IssueDetailView {
             on_action: None,
             inbox: Arc::new(Mutex::new(VecDeque::new())),
             drain_task: None,
+            outstanding_reads: 0,
             body_reader: None,
             comment_readers: HashMap::new(),
             status_menu_open: false,
@@ -302,7 +307,9 @@ impl IssueDetailView {
             // request below revalidates it.
             self.drain_inbox(cx);
             self.controller.prepare_resume();
-            if self.controller.has_commit_author_reads() {
+            if self.controller.has_commit_author_reads() || self.outstanding_reads > 0 {
+                // A read cancelled on leaving may still be settling. Keep draining so its reply is
+                // applied (and a retirement notified) even when no new read is started below.
                 self.ensure_drain_task(cx);
             }
             if !self.controller.issue_loaded && !self.controller.issue_busy {
@@ -441,6 +448,7 @@ impl IssueDetailView {
                         let has_pending = view.controller.is_busy()
                             || view.controller.has_status_work()
                             || view.controller.has_commit_author_reads()
+                            || view.outstanding_reads > 0
                             || !view.inbox.lock().expect("issue detail inbox").is_empty();
                         if !has_pending {
                             view.drain_task = None;
@@ -456,9 +464,17 @@ impl IssueDetailView {
     }
 
     fn drain_inbox(&mut self, cx: &mut Context<Self>) {
-        if self.apply_replies(cx) {
+        let retired_before = self.controller.needs_revalidation();
+        let mut changed = self.apply_replies(cx);
+        // A reply that could not be applied can still have retired the reading. Applying it
+        // returns no change of its own, so the retirement itself is the change to repaint.
+        if self.controller.needs_revalidation() != retired_before {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
+        self.revalidate_retired_reading(cx);
     }
 
     /// Drop a reading a superseded reply has retired and revalidate it.
@@ -495,6 +511,7 @@ impl IssueDetailView {
                     self.controller.apply_cached_reading(&request, snapshot)
                 }
                 Reply::Issue { request, refresh } => {
+                    self.outstanding_reads = self.outstanding_reads.saturating_sub(1);
                     let changed = self.controller.finish_issue(&request, refresh);
                     if changed && self.controller.issue.is_some() {
                         let weak = cx.weak_entity();
@@ -508,6 +525,7 @@ impl IssueDetailView {
                     changed
                 }
                 Reply::Comments { request, refresh } => {
+                    self.outstanding_reads = self.outstanding_reads.saturating_sub(1);
                     if self.controller.reading_is_authorized()
                         && let Ok(live) = &refresh.result
                     {
@@ -520,9 +538,11 @@ impl IssueDetailView {
                     self.controller.finish_issue_comments(&request, refresh)
                 }
                 Reply::StatusMetadata { request, result } => {
+                    self.outstanding_reads = self.outstanding_reads.saturating_sub(1);
                     self.controller.finish_status_metadata(&request, result)
                 }
                 Reply::StatusMutation { request, result } => {
+                    self.outstanding_reads = self.outstanding_reads.saturating_sub(1);
                     let (changed, succeeded) =
                         self.controller.finish_status_mutation(&request, result);
                     if succeeded {
@@ -586,6 +606,7 @@ impl IssueDetailView {
             self.controller
                 .finish_issue(&request, executor_unavailable());
         } else {
+            self.outstanding_reads += 1;
             self.ensure_drain_task(cx);
         }
         cx.notify();
@@ -609,6 +630,7 @@ impl IssueDetailView {
             self.controller
                 .finish_issue_comments(&request, executor_unavailable());
         } else {
+            self.outstanding_reads += 1;
             self.ensure_drain_task(cx);
         }
         cx.notify();
@@ -642,6 +664,7 @@ impl IssueDetailView {
                 .into()),
             );
         } else {
+            self.outstanding_reads += 1;
             self.ensure_drain_task(cx);
         }
         cx.notify();
@@ -812,6 +835,7 @@ impl IssueDetailView {
                         .into()),
                     );
                 } else {
+                    self.outstanding_reads += 1;
                     self.ensure_drain_task(cx);
                 }
             }
@@ -1063,7 +1087,6 @@ impl Focusable for IssueDetailView {
 impl Render for IssueDetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_inbox(cx);
-        self.revalidate_retired_reading(cx);
         self.sync_time_task(window, cx);
         let current = self.controller.current();
         if !current {
