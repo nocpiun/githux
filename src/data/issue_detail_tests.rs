@@ -560,10 +560,177 @@ async fn cancelled_no_store_activity_refresh_still_clears_saved_comments() {
     release.send(()).unwrap();
     let refresh = pending.await.unwrap();
     assert!(refresh.no_store && refresh.result.unwrap_err().is_cancelled());
+    assert!(
+        refresh.retired,
+        "a cancelled no-store activity reply reports the saved activity retired"
+    );
     let retained = cached(&session, &target).await.unwrap();
     assert!(
         retained.comments.is_none(),
         "a cancelled no-store activity reply must still clear the saved activity"
+    );
+    assert_eq!(retained.issue.body.as_deref(), Some("Initial body"));
+}
+
+#[tokio::test]
+async fn a_no_store_activity_reply_still_clears_activity_a_newer_read_reserved_but_did_not_publish()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    transport.push(
+        "/repos/acme/widgets/issues/42/timeline",
+        response_with_headers(503, "{}", &[("cache-control", "no-store")]),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let slow = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        let scope = live.scope.clone();
+        async move {
+            session
+                .refresh_comments(
+                    &target,
+                    scope.as_ref(),
+                    None,
+                    None,
+                    &IssueDetailLimits::default(),
+                    cancel,
+                    true,
+                )
+                .await
+        }
+    });
+    entered.await.unwrap();
+
+    // A newer read reserves the same activity slot, then ends before publishing.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    transport.set_gate(entered_tx, resume_rx);
+    let newer = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        let scope = live.scope.clone();
+        async move {
+            let (cancel, source) = CancellationToken::new();
+            let read = tokio::spawn(async move {
+                session
+                    .refresh_comments(
+                        &target,
+                        scope.as_ref(),
+                        None,
+                        None,
+                        &IssueDetailLimits::default(),
+                        cancel,
+                        true,
+                    )
+                    .await
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx).await;
+            source.cancel();
+            drop(resume_tx);
+            read.await.unwrap()
+        }
+    });
+    let abandoned = newer.await.unwrap();
+    assert!(
+        abandoned.result.is_err(),
+        "the newer read published nothing"
+    );
+    assert!(
+        cached(&session, &target).await.unwrap().comments.is_some(),
+        "the saved activity is still the old one"
+    );
+
+    source.cancel();
+    release.send(()).unwrap();
+    let stale = slow.await.unwrap();
+    assert!(
+        stale.retired,
+        "the cleanup still retires the activity it observed"
+    );
+    let retained = cached(&session, &target).await.unwrap();
+    assert!(
+        retained.comments.is_none(),
+        "a read that only reserved the slot must not keep the retired activity replayable"
+    );
+    assert_eq!(retained.issue.body.as_deref(), Some("Initial body"));
+}
+
+/// Contract coverage for the carried-forward ordering: a body refresh republishes the entry with
+/// the same activity while an older no-store activity cleanup is paused. The saved activity is
+/// still not storable, so it must be dropped and the body kept. Both the ticket discard and the
+/// activity-identity discard satisfy this fixture, so it pins the outcome rather than isolating
+/// which cleanup ran; `a_no_store_activity_reply_still_clears_activity_a_newer_read_reserved_but_did_not_publish`
+/// isolates the case a lost ticket alone would miss.
+#[tokio::test]
+async fn a_no_store_activity_reply_clears_activity_a_body_refresh_carried_forward() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    let live = read_issue(&session, &target).await.unwrap();
+    first_comments(&session, &target, &live)
+        .await
+        .result
+        .unwrap();
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    transport.push(
+        "/repos/acme/widgets/issues/42/timeline",
+        response_with_headers(503, "{}", &[("cache-control", "no-store")]),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let slow = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        let scope = live.scope.clone();
+        async move {
+            session
+                .refresh_comments(
+                    &target,
+                    scope.as_ref(),
+                    None,
+                    None,
+                    &IssueDetailLimits::default(),
+                    cancel,
+                    true,
+                )
+                .await
+        }
+    });
+    entered.await.unwrap();
+
+    // A body refresh republishes the same activity underneath the paused activity cleanup.
+    let body_refresh = read_issue(&session, &target).await.unwrap();
+    assert_eq!(body_refresh.issue.body.as_deref(), Some("Initial body"));
+    assert!(cached(&session, &target).await.unwrap().comments.is_some());
+
+    source.cancel();
+    release.send(()).unwrap();
+    let stale = slow.await.unwrap();
+    assert!(
+        stale.retired,
+        "the no-store activity reply retires the activity it observed"
+    );
+    let retained = cached(&session, &target).await.unwrap();
+    assert!(
+        retained.comments.is_none(),
+        "a body refresh that carried the activity forward must not keep it replayable"
     );
     assert_eq!(retained.issue.body.as_deref(), Some("Initial body"));
 }

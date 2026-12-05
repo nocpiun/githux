@@ -109,6 +109,21 @@ PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件
 | 第五轮修正后全目标 Clippy | `b0f143f6-063f-41b4-88fa-05a345f40b79` | 通过 |
 | 第五轮修正后全量应用测试 | `b65f12d5-a44b-41b5-886c-080c0ec1f7c1` | 2,015 项通过、9 项忽略、0 项失败 |
 
+## 第六轮审查后的修正（2026-12-05）
+
+第六轮行内意见：活动读取仍在用请求前预定的票据清理。若新的正文刷新取走该票据后失败或被取消，清理会丢失写入而旧活动不变；若正文刷新成功并把这批评论复制到新条目，旧活动同样留在磁盘上，且 `retired: false` 让返回后的旧评论继续显示。
+
+修正：活动读取改为按**已保存活动的 collection** 清理（`retire_saved_activity`），不再只依赖票据。collection 在正文刷新复制活动时保持不变，而新的活动读取会生成新 collection，因此既能清掉被复制过去的旧活动，也不会误删更新的一次读取。回归：
+- `a_no_store_activity_reply_still_clears_activity_a_newer_read_reserved_but_did_not_publish`（去掉按 collection 清理后 run `d7582294` 失败）隔离“只占票据未发布”这一条。
+- `cancelled_no_store_activity_refresh_still_clears_saved_comments` 增加 `refresh.retired` 断言。
+- `a_no_store_activity_reply_clears_activity_a_body_refresh_carried_forward` 覆盖正文刷新复制活动的顺序。**该夹具在只有票据清理时也通过**，属于结果层契约覆盖，不用于证明 collection 路径被走到；这一点在测试注释中写明。
+
+| 内容 | 运行 | 结果 |
+| --- | --- | --- |
+| 第六轮修正后格式 | `9dbd2c16-8f59-47e8-be1f-1f72a9bcfca0` | 通过 |
+| 第六轮修正后全目标 Clippy | `6b15cba2-f40a-4a12-a26f-f547d77990d5` | 通过 |
+| 第六轮修正后全量应用测试 | `54254910-8697-4e94-a27f-912622ab283d` | 2,017 项通过、9 项忽略、0 项失败 |
+
 ## 后续
 
 - `Refresh::retired` 目前只服务 Issue 详情视图；PR Conversation 有自己的会话状态，未在本任务范围内改动。

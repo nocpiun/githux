@@ -744,10 +744,18 @@ impl IssueDetailSession {
                     .authorization(cache.scope(), Some(scope.repository))?;
                 let key = session.key(&target, Some(&scope))?;
                 let ticket = cache.store().begin_write(cache.scope(), &key).ok()?;
+                // The saved activity this reply is about. A ticket alone is not enough: a newer
+                // read can reserve the same slot and then end without publishing, and a body
+                // refresh republishes the entry with the same activity copied forward. The
+                // collection identifies the activity itself across both.
+                let observed = load::<ReadingSnapshot>(&cache, &key)
+                    .and_then(|snapshot| snapshot.comments)
+                    .map(|comments| comments.collection);
                 Some((
                     authorization,
                     key,
                     ticket,
+                    observed,
                     persist && requested_scope.is_some(),
                 ))
             })
@@ -774,7 +782,7 @@ impl IssueDetailSession {
         // A no-store activity reply also clears the saved activity. Both effects are only
         // reported once the write that performs them has landed.
         let mut retired = false;
-        if let Some((authorization, key, ticket, persist)) = work {
+        if let Some((authorization, key, ticket, observed, persist)) = work {
             let response = result.as_ref().ok().map(|reply| reply.value.value.clone());
             let per_page = limits.comments_per_page;
             let stamp = authorization.clone();
@@ -786,7 +794,11 @@ impl IssueDetailSession {
                         return (false, false);
                     }
                     if invalidate {
-                        return (false, discard(&cache, ticket));
+                        let retired = discard(&cache, ticket)
+                            || observed.is_some_and(|activity| {
+                                retire_saved_activity(&cache, &key, activity)
+                            });
+                        return (false, retired);
                     }
                     let Some(mut snapshot) = load::<ReadingSnapshot>(&cache, &key) else {
                         return (false, false);
@@ -802,7 +814,12 @@ impl IssueDetailSession {
                             CacheCompleteness::Partial {
                                 reason: "comments are not saved".into(),
                             },
-                        );
+                        ) || observed.is_some_and(|activity| {
+                            // A lost ticket leaves the previous body and activity in place. The
+                            // activity is still not storable, so retire the observed activity by
+                            // rewriting the entry without comments.
+                            retire_saved_activity(&cache, &key, activity)
+                        });
                         return (false, cleared);
                     }
                     let Some(response) = response.filter(|_| persist && page <= MAX_REPLAY_PAGES)
@@ -1125,6 +1142,47 @@ fn save(
 
 /// Retire the saved representation. Returns whether the discard landed; a ticket that a newer
 /// read already replaced is rejected as stale and leaves the newer representation alone.
+/// Remove the activity identified by `collection` without touching the body it may belong to.
+///
+/// An activity reply can lose its write ticket to a newer read that never published, or a body
+/// refresh may have republished the entry with the same activity carried forward. Neither makes
+/// the activity storable, so the saved activity matching `collection` is dropped; a newer
+/// activity has a different collection and is left alone. Returns whether it changed anything.
+fn retire_saved_activity(cache: &AccountCache, key: &CacheKey, collection: [u8; 16]) -> bool {
+    let Ok(CacheRead::Hit(lease)) = cache.store().read(cache.scope(), key) else {
+        return false;
+    };
+    let Some(hit) = lease.snapshot().ok().flatten() else {
+        return false;
+    };
+    let Ok(mut snapshot) = serde_json::from_slice::<ReadingSnapshot>(&hit.bytes) else {
+        return false;
+    };
+    if !snapshot
+        .comments
+        .as_ref()
+        .is_some_and(|comments| comments.collection == collection)
+    {
+        return false;
+    }
+    snapshot.comments = None;
+    let Some(bytes) = encode(&snapshot) else {
+        return false;
+    };
+    let Ok(ticket) = cache.store().begin_write(cache.scope(), key) else {
+        return false;
+    };
+    store(
+        cache,
+        ticket,
+        &bytes,
+        CacheCompleteness::Partial {
+            reason: "comments are not saved".into(),
+        },
+        false,
+    )
+}
+
 fn discard(cache: &AccountCache, ticket: CacheWrite) -> bool {
     let now = now_ms();
     let metadata = CacheMetadata {
