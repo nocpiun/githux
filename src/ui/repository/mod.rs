@@ -1889,7 +1889,11 @@ impl RepositoryPage {
         // Any live switch under a settled summary failure needs a fresh verification as well: a
         // retryable error without a snapshot fallback (a malformed response) leaves the
         // snapshot-only flag clear, yet the identity is still unconfirmed.
-        let interrupted_summary = (self.repository_summary_pending && ref_would_go_online)
+        // A cache-only ref replay must not resume Releases online either: the cancelled summary
+        // never verified the identity, and a list read would resolve and cache by owner/name under
+        // the retained numeric ID. Only a fully verified summary may read Releases live.
+        let interrupted_summary = (self.repository_summary_pending
+            && (ref_would_go_online || (self.releases.awaiting_parent() && !cache_replay)))
             || (ref_would_go_online && (self.repository_reads_snapshot_only || retained_failure));
         self.stop_work();
         self.branches_loading = false;
