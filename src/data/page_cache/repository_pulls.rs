@@ -444,15 +444,7 @@ impl CachedPageReadSession {
         collection: CollectionGeneration,
         cancel: CancellationToken,
     ) -> Result<Scoped<PageValue<PullListPage>>, PageCacheError<RepositoryError>> {
-        let parameters = serde_json::json!([
-            repository.locator().owner(),
-            repository.locator().name(),
-            filter.api_state(),
-            limits.per_page,
-            limits.response_bytes,
-            cursor.page(),
-            collection.suffix()
-        ]);
+        let parameters = pull_page_parameters(repository, filter, limits, cursor, collection);
         let request_cancel = cancel.clone();
         self.read_list(
             mode,
@@ -498,7 +490,8 @@ fn pull_first_parameters(
     ])
 }
 
-#[cfg(test)]
+/// The single key shape of one stored continuation page, shared with the tests that reserve
+/// the same slot.
 fn pull_page_parameters(
     repository: &RepositoryIdentity,
     filter: PullFilter,
