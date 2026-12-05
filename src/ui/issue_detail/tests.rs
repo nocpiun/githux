@@ -2152,6 +2152,141 @@ fn a_denial_that_lands_after_a_fast_return_still_retires_the_reading(cx: &mut Te
 }
 
 #[gpui::test]
+fn a_retirement_blocked_by_a_status_write_stays_pending_until_the_reload_starts(
+    cx: &mut TestAppContext,
+) {
+    use crate::domain::issue_detail::{IssueStatusUpdate, PlanningStatus, PlanningStatusCategory};
+
+    let harness = Harness::new(true);
+    let locator = seed_issue_reading(&harness, "Body retired mid write", "First comment");
+    // The pending rule lives in the controller, which can be driven without a window.
+    let repos = harness.service.repo_service();
+    let mut controller = Controller::new(repos.clone().issue_detail_session().unwrap(), locator);
+
+    let issue = controller.begin_issue().unwrap();
+    let cached = harness
+        .runtime
+        .block_on(issue.execute_cache(&IssueDetailLimits::default()))
+        .unwrap();
+    assert!(controller.apply_cached_reading(&issue, cached));
+    harness.runtime.block_on(async {
+        let refresh = issue.execute_online(&IssueDetailLimits::default()).await;
+        controller.finish_issue(&issue, refresh);
+    });
+    assert!(controller.issue_loaded);
+
+    // A refresh is in flight, then a status write supersedes it and a denial retires the reading.
+    controller.status_capabilities = Some(crate::domain::issue_detail::IssueStatusCapabilities {
+        issue_node_id: Some("I_issue_42".into()),
+        viewer_can_set_status: true,
+        viewer_can_close: true,
+        viewer_can_reopen: true,
+        available_statuses: vec![PlanningStatus {
+            id: Some("IS_progress".into()),
+            rest_id: Some(4),
+            name: "In progress".into(),
+            category: PlanningStatusCategory::Started,
+        }],
+    });
+    let retired = controller.begin_issue().unwrap();
+    // Deny and retire the stored reading through the pause gate, then cancel the read.
+    let (entered, release) = repos.pause_reading_cleanup();
+    harness
+        .transport
+        .set(RESUME_BODY, vec![json_response(403, "{}")]);
+    let deny = {
+        let session = repos.issue_detail_session().unwrap();
+        let target = controller.locator.clone();
+        let cancel = retired.cancel.clone();
+        harness.runtime.spawn(async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+        })
+    };
+    harness
+        .runtime
+        .block_on(async { entered.await.expect("denial reached the cleanup worker") });
+    let mutation = controller
+        .begin_status_mutation(
+            &PlanningStatus {
+                id: Some("IS_progress".into()),
+                rest_id: Some(4),
+                name: "In progress".into(),
+                category: PlanningStatusCategory::Started,
+            },
+            None,
+        )
+        .unwrap();
+    // The write already cancelled the superseded read, so cancelling again would drop its busy
+    // state; the generation mismatch alone is what makes this reply superseded.
+    release.send(()).unwrap();
+    let refresh = harness
+        .runtime
+        .block_on(deny)
+        .expect("the denied read settles");
+    assert!(
+        refresh.retired,
+        "the denial still retired the stored reading"
+    );
+    controller.finish_issue(&retired, refresh);
+    assert!(controller.needs_revalidation());
+
+    // Dropping the content must not consume the pending reload while a write owns the read.
+    assert!(controller.prepare_resume());
+    assert!(controller.issue.is_none());
+    assert!(
+        controller.begin_issue().is_none(),
+        "a pending status write blocks the reload"
+    );
+    assert!(
+        controller.needs_revalidation(),
+        "a blocked reload must not consume the retirement"
+    );
+
+    // The write settles and the reload is accepted; it now owns the retirement.
+    let (changed, succeeded) = controller.finish_status_mutation(
+        &mutation,
+        Ok(IssueStatusUpdate {
+            state: crate::domain::issue_detail::IssueState::Open,
+            state_reason: None,
+            status: None,
+            duplicate_of: None,
+            updated_at: Some("2026-11-01T16:00:00Z".into()),
+            closed_at: None,
+            viewer_can_set_status: Some(true),
+            viewer_can_close: Some(false),
+            viewer_can_reopen: Some(false),
+        }),
+    );
+    assert!(changed && succeeded);
+    harness.transport.set(
+        RESUME_BODY,
+        vec![json_response(
+            200,
+            &resume_issue_json("Body reloaded after the write").to_string(),
+        )],
+    );
+    let reload = controller
+        .begin_issue()
+        .expect("the reload is retried once the write settles");
+    assert!(
+        !controller.needs_revalidation(),
+        "the retried read owns the retirement"
+    );
+    harness.runtime.block_on(async {
+        let refresh = reload.execute_online(&IssueDetailLimits::default()).await;
+        controller.finish_issue(&reload, refresh);
+    });
+    assert!(controller.issue_loaded);
+    assert_eq!(
+        controller.issue.as_ref().map(|issue| issue.title.as_str()),
+        Some("Reading across a tab change")
+    );
+    let _ = cx;
+}
+
+#[gpui::test]
 fn a_transient_refresh_failure_keeps_the_cached_reading_across_a_tab_change(
     cx: &mut TestAppContext,
 ) {

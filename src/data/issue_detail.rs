@@ -406,16 +406,20 @@ impl IssueDetailSession {
             || transport.is_some_and(|transport| transport.no_store());
         let retired = no_store || matches!(&response, Err(error) if error.invalidates_reading());
         self.reject_credential(&response).await;
-        let result = self
+        let (result, retired_later) = self
             .finish_issue(locator, write, response, no_store, &cancel)
             .await;
         Refresh {
             result,
             no_store,
-            retired,
+            // The repository identity read can also say not to store, after the issue reply
+            // itself looked storable. That discard happens even when the reader already left.
+            retired: retired || retired_later,
         }
     }
 
+    /// Returns the reply together with whether this read also retired the stored reading after the
+    /// issue reply itself was storable (a repository identity `no-store`).
     async fn finish_issue(
         &self,
         locator: &IssueLocator,
@@ -423,41 +427,53 @@ impl IssueDetailSession {
         response: Result<Scoped<issue_detail::IssueResponse<IssueDetail>>, IssueDetailError>,
         no_store: bool,
         cancel: &CancellationToken,
-    ) -> Result<LiveIssue, IssueDetailError> {
+    ) -> (Result<LiveIssue, IssueDetailError>, bool) {
         let Some((cache, mut write)) = self.cache.clone().zip(write) else {
-            self.check(cancel)?;
-            return response.map(|reply| LiveIssue {
-                issue: reply.value.value,
-                repository: None,
-                scope: None,
-                authorization: None,
-            });
+            return (
+                self.check(cancel).and(response).map(|reply| LiveIssue {
+                    issue: reply.value.value,
+                    repository: None,
+                    scope: None,
+                    authorization: None,
+                }),
+                false,
+            );
         };
         let invalidate = no_store || matches!(&response, Err(error) if error.invalidates_reading());
         if !invalidate {
-            self.check(cancel)?;
+            if let Err(error) = self.check(cancel) {
+                return (Err(error), false);
+            }
         } else if !self.verify() {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         if write
             .authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         if invalidate {
             self.discard_reading(write).await;
-            self.check(cancel)?;
-            return response.map(|reply| LiveIssue {
-                issue: reply.value.value,
-                repository: None,
-                scope: None,
-                authorization: None,
-            });
+            return (
+                self.check(cancel).and(response).map(|reply| LiveIssue {
+                    issue: reply.value.value,
+                    repository: None,
+                    scope: None,
+                    authorization: None,
+                }),
+                true,
+            );
         }
-        let issue = response?.value.value;
-        let (repository, identity_no_store) = self.confirm_repository(locator, cancel).await?;
+        let issue = match response {
+            Ok(reply) => reply.value.value,
+            Err(error) => return (Err(error), false),
+        };
+        let (repository, identity_no_store) = match self.confirm_repository(locator, cancel).await {
+            Ok(confirmed) => confirmed,
+            Err(error) => return (Err(error), false),
+        };
         #[cfg(test)]
         if identity_no_store
             && let Some(probe) = self.repository.service().take_reading_cleanup_probe()
@@ -469,40 +485,42 @@ impl IssueDetailSession {
             // checks still apply, but the reader's cancellation must not keep the previous
             // body and activity available offline.
             if !self.verify() {
-                return Err(GitHubError::StaleContext.into());
+                return (Err(GitHubError::StaleContext.into()), true);
             }
             if write
                 .authorization
                 .as_ref()
                 .is_some_and(|auth| !auth.is_current())
             {
-                return Err(GitHubError::StaleContext.into());
+                return (Err(GitHubError::StaleContext.into()), true);
             }
             self.discard_reading(write).await;
-            self.check(cancel)?;
-            return Ok(LiveIssue {
+            let result = self.check(cancel).map(|_| LiveIssue {
                 issue,
                 repository,
                 scope: None,
                 authorization: None,
             });
+            return (result, true);
         }
-        self.check(cancel)?;
+        if let Err(error) = self.check(cancel) {
+            return (Err(error), false);
+        }
         if write
             .authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
         let Some(repository_id) = repository else {
-            self.check(cancel)?;
-            return Ok(LiveIssue {
+            let result = self.check(cancel).map(|_| LiveIssue {
                 issue,
                 repository,
                 scope: None,
                 authorization: None,
             });
+            return (result, false);
         };
         let authorization = cache.store().authorization(cache.scope(), repository);
         let old_scope = write.old_scope.take();
@@ -519,7 +537,10 @@ impl IssueDetailSession {
                     binding: uuid::Uuid::new_v4().into_bytes(),
                 };
                 let key = self.key(locator, Some(&scope));
-                let ticket = self.new_ticket(locator, repository_id, key, cancel).await?;
+                let ticket = match self.new_ticket(locator, repository_id, key, cancel).await {
+                    Ok(ticket) => ticket,
+                    Err(error) => return (Err(error), false),
+                };
                 (scope, ticket)
             };
         let key = self.key(locator, Some(&scope));
@@ -560,19 +581,24 @@ impl IssueDetailSession {
             })
             .await
             .flatten();
-        self.check(cancel)?;
+        if let Err(error) = self.check(cancel) {
+            return (Err(error), false);
+        }
         if authorization
             .as_ref()
             .is_some_and(|auth| !auth.is_current())
         {
-            return Err(GitHubError::StaleContext.into());
+            return (Err(GitHubError::StaleContext.into()), false);
         }
-        Ok(LiveIssue {
-            issue,
-            repository,
-            scope,
-            authorization,
-        })
+        (
+            Ok(LiveIssue {
+                issue,
+                repository,
+                scope,
+                authorization,
+            }),
+            false,
+        )
     }
 
     async fn confirm_repository(

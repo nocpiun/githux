@@ -55,6 +55,18 @@ PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件
 | 修正后格式 | `d0cccd20-9a51-43d6-b8be-2cf9eb82347a` | 通过 |
 | 修正后全目标 Clippy | `a156aeaa-5d5c-4ee7-bead-5310b894ad19` | 通过 |
 | 修正后全量应用测试 | `89a9d5d5-543e-43f8-86c5-34d21d0f7b16` | 1,990 项通过、9 项忽略、0 项失败 |
+| 第二轮修正后六项夹具 | `6031db47-a4da-426e-86cf-1642ef4950f8`、`53733b82-be68-43f7-8d6b-eda23610f523` | 通过 |
+| 第二轮修正后全目标 Clippy | `88e99b97-eba9-43ca-bd72-6c0fadab1f7b` | 通过 |
+| 第二轮修正后格式 | `3debd86b-db78-423b-8b8d-c911fb0c663a` | 通过 |
+| 第二轮修正后全量应用测试 | `f13ccd8b-7f3b-424e-bfbb-9534e5a478b4` | 2,013 项通过、9 项忽略、0 项失败 |
+
+## 第二轮审查后的修正（2026-12-05）
+
+第二轮自动审查以行内意见给出三条成立问题，均已修正：
+
+1. **身份 `no-store` 未报告退役**：`retired` 原先只看 Issue 端点。仓库身份回复携带 `no-store` 时，`finish_issue` 会先丢弃已存的正文与活动再检查取消，于是该次回复是 `Cancelled` + `retired: false`，挂载中的标签仍保留旧阅读。现在 `finish_issue` 返回自己的退役结果，`refresh_issue` 把它并入 `Refresh::retired`；`identity_no_store_clears_the_reading_after_the_reader_leaves` 增加该断言（去掉修正后 run `d3f4f94c` 在该断言失败）。
+2. **待写状态吞掉重验**：`prepare_resume` 原先直接清空退役标记。若状态写仍占用 Issue 读取，`begin_issue` 会拒绝这次重读，写成功后只安排时间线刷新，标签停在不可用页面。现在退役标记保留到 `begin_issue` 真正接受请求，`prepare_resume` 只丢弃内容并报告是否真的丢了东西；写成功后也会重试重验。
+3. **drain 期间直接消费退役**：定时 drain 直接调用重验时同样受上面第二条影响。修正与第二条同一处，新增控制器级回归 `a_retirement_blocked_by_a_status_write_stays_pending_until_the_reload_starts`（去掉“保留标记”修正后 run `04ea9799` 失败）。
 
 ## 后续
 

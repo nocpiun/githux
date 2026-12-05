@@ -322,21 +322,28 @@ impl Controller {
         self.collection = None;
     }
 
-    /// True when the retained reading may have been retired while the reader was away, so the
-    /// view must revalidate instead of showing the previous body again.
+    /// True while a retired reading still needs a read this view owns. It stays set until such a
+    /// read actually starts, so a reload blocked by a pending write is retried afterwards.
     pub fn needs_revalidation(&self) -> bool {
         self.read_retired
     }
 
-    /// Retire the currently displayed reading while revalidation is pending.
+    /// Retire the currently displayed reading, returning whether content was dropped.
     ///
     /// A settled reading keeps its place. A reading retired by a reply this view could no longer
     /// apply drops back to the revalidating view: no stale body or activity is shown, and the
-    /// resume shows loading until the current read settles.
-    pub fn prepare_resume(&mut self) {
-        if !self.needs_revalidation() {
-            return;
+    /// resume shows loading until the current read settles. The retirement itself stays pending
+    /// until [`Self::begin_issue`] accepts a request, so a status write that blocks the reload
+    /// cannot swallow it.
+    pub fn prepare_resume(&mut self) -> bool {
+        if !self.read_retired {
+            return false;
         }
+        let dropped = self.issue.is_some()
+            || !self.activity.is_empty()
+            || self.issue_error.is_some()
+            || self.comments_error.is_some()
+            || self.status_capabilities.is_some();
         self.issue = None;
         self.issue_origin = IssueOrigin::Network;
         self.issue_error = None;
@@ -347,7 +354,7 @@ impl Controller {
         self.status_capabilities = None;
         self.status_metadata_loaded = false;
         self.clear_comments();
-        self.read_retired = false;
+        dropped
     }
 
     pub fn cancel_all(&mut self) {
@@ -398,6 +405,8 @@ impl Controller {
         self.issue_busy = true;
         self.issue_error = None;
         self.comments_error = None;
+        // A read this view starts now owns the revalidation of a retired reading.
+        self.read_retired = false;
         self.status_metadata_loaded = false;
         if let IssueOrigin::Cached {
             revalidation_failed,

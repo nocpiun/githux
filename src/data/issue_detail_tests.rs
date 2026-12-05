@@ -604,13 +604,17 @@ async fn identity_no_store_clears_the_reading_after_the_reader_leaves() {
             session
                 .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
                 .await
-                .result
         }
     });
     entered.await.unwrap();
     source.cancel();
     release.send(()).unwrap();
-    assert!(pending.await.unwrap().unwrap_err().is_cancelled());
+    let refresh = pending.await.unwrap();
+    assert!(refresh.result.unwrap_err().is_cancelled());
+    assert!(
+        refresh.retired,
+        "an identity no-store reading reports that it retired the stored reading"
+    );
     assert!(
         cached(&session, &target).await.is_none(),
         "an identity no-store reading must not stay offline after the reader leaves"

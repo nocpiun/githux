@@ -303,8 +303,7 @@ impl IssueDetailView {
         } else {
             // Settle replies that arrived while the tab was away first: a denial among them can
             // already have retired the stored reading (PR #204). Then retire a reading this view
-            // no longer knows to be the settled result instead of replaying the old body. The
-            // request below revalidates it.
+            // no longer knows to be the settled result instead of replaying the old body.
             self.drain_inbox(cx);
             self.controller.prepare_resume();
             if self.controller.has_commit_author_reads() || self.outstanding_reads > 0 {
@@ -312,6 +311,9 @@ impl IssueDetailView {
                 // applied (and a retirement notified) even when no new read is started below.
                 self.ensure_drain_task(cx);
             }
+            // A retirement that a pending status write blocks stays pending, so this reload is
+            // retried once that write settles.
+            self.revalidate_retired_reading(cx);
             if !self.controller.issue_loaded && !self.controller.issue_busy {
                 self.request_issue(self.controller.issue.is_none(), cx);
             } else {
@@ -464,27 +466,22 @@ impl IssueDetailView {
     }
 
     fn drain_inbox(&mut self, cx: &mut Context<Self>) {
-        let retired_before = self.controller.needs_revalidation();
         let mut changed = self.apply_replies(cx);
-        // A reply that could not be applied can still have retired the reading. Applying it
-        // returns no change of its own, so the retirement itself is the change to repaint.
-        if self.controller.needs_revalidation() != retired_before {
-            changed = true;
-        }
+        // A superseded reply reports no change of its own, but its retirement is one.
+        changed |= self.revalidate_retired_reading(cx);
         if changed {
             cx.notify();
         }
-        self.revalidate_retired_reading(cx);
     }
 
-    /// Drop a reading a superseded reply has retired and revalidate it.
+    /// Drop a reading a superseded reply retired and start a read this view owns.
     ///
-    /// The retired reading is no longer the settled result, so the view returns to the loading
-    /// state and starts a read this view owns. Only called while active; an inactive tab lets
-    /// `set_active` do the same on return.
-    fn revalidate_retired_reading(&mut self, cx: &mut Context<Self>) {
+    /// Called from the drain and on resume, so a retirement that a pending status write blocks is
+    /// retried once that write settles. The retirement stays pending in the controller until a
+    /// request actually starts, so dropping the content here cannot swallow it.
+    fn revalidate_retired_reading(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.active || !self.controller.needs_revalidation() {
-            return;
+            return false;
         }
         self.controller.prepare_resume();
         let weak = cx.weak_entity();
@@ -494,7 +491,7 @@ impl IssueDetailView {
                 cx.notify();
             });
         });
-        cx.notify();
+        true
     }
 
     fn apply_replies(&mut self, cx: &mut Context<Self>) -> bool {
@@ -548,6 +545,9 @@ impl IssueDetailView {
                     if succeeded {
                         self.status_menu_open = false;
                         self.duplicate_prompt = None;
+                        // A retirement that this write blocked must not outlive it: restart the
+                        // issue read as well as the activity the write invalidated.
+                        self.revalidate_retired_reading(cx);
                         let weak = cx.weak_entity();
                         cx.defer(move |cx| {
                             let _ = weak.update(cx, |view, cx| {
