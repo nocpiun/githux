@@ -82,25 +82,31 @@ pub(super) fn gap_menu(
     // so the highlight must stay and the list must be scrolled back to it. Layout and offset are
     // therefore recorded per frame and compared separately: a shrink can clamp the offset as a
     // side effect, so a changed offset alone does not prove the reader scrolled.
-    // The list fills the popup, so this frame's popup height is the authoritative extent. The
-    // scroll handle still reports the previous, taller layout until the deferred list is laid out
-    // again, and using it would count a row as visible that the shorter popup no longer draws.
-    let viewport = height;
+    // The scrollable list fills the popup inside its border and padding, so the inner extent of
+    // this frame's panel is the authoritative visible height. The scroll handle still reports the
+    // previous, taller layout until the deferred list is laid out again, and using either the
+    // handle or the outer panel would count a row as visible that the shorter popup no longer
+    // draws. The window is derived from the offset and this inner height, keeping partial rows.
+    let viewport = (height - border_and_padding).max(px(0.0));
     let offset = scroll.0.borrow().base_handle.offset().y;
     let first_visible = if row_height > px(0.0) {
         ((-offset / row_height).floor().max(0.0)) as usize
     } else {
         0
     };
-    let visible_rows = if row_height > px(0.0) {
-        ((viewport / row_height).ceil() as usize).max(1)
+    // A partially drawn row at the bottom is still visible, so the last row comes from where the
+    // inner viewport ends rather than from a rounded-up row count.
+    let last_visible = if row_height > px(0.0) {
+        (((-offset + viewport) / row_height).ceil().max(1.0) as usize).saturating_sub(1)
     } else {
-        1
+        0
     };
     let drawn_window = (viewport > px(0.0) && count > 0).then(|| {
         (
             first_visible.min(count - 1),
-            (first_visible + visible_rows - 1).min(count - 1),
+            last_visible
+                .min(count - 1)
+                .max(first_visible.min(count - 1)),
         )
     });
     let open = state.read(cx).open.as_ref();

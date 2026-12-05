@@ -608,10 +608,14 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     cx.simulate_resize(size(px(1000.0), px(200.0)));
     cx.run_until_parked();
     let menu = bounds(cx, "pager-gap-menu");
+    let chosen_row = cx
+        .debug_bounds("pager-menu-page-666")
+        .expect("chosen row drawn");
+    // The check uses the popup's inner viewport, so assert the row is fully inside the panel and
+    // not merely overlapping it by a pixel.
     assert!(
-        cx.debug_bounds("pager-menu-page-666")
-            .is_some_and(|row| menu.contains(&row.center())),
-        "the shorter popup must still show the highlighted page before Enter"
+        chosen_row.top() >= menu.top() && chosen_row.bottom() <= menu.bottom(),
+        "the shorter popup must still show the highlighted page before Enter: {chosen_row:?} in {menu:?}"
     );
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
