@@ -81,7 +81,7 @@ Overview 入口回归在 CI 首次失败的原因：等待 `overview-release-ver
 
 首次 Releases 页因摘要未核实而缺失时，列表保留自己的 miss 文案与摘要所有权 Retry，同时记录 `list_miss_from_unverified`：一旦 Code 的切换真的核实了同一仓库，该 miss 会被清除并重新读取首页，不需要用户再点一次。`releases_retry_pending` 由 `retry_repository_summary_from(true, ..)` 只在 Releases 父级回调设置（`RepositoryPage::retry` 等其它入口走 `false`），且重放快照还要求摘要仍在 pending；`stop_work` 与摘要回复都会清掉它，因此被中断或已结束的 Retry 不会让后续切换/刷新继承离线方式。：只有该动作在中断时才免于重启并重放快照；Code 头部 Retry 或普通刷新即使 Releases 曾经加载过，也必须先重启核实，否则会拿旧 ID 在可达网络下报一次缓存 miss。
 
-除了 ref 是否联网，Releases 首页也受同一约束：被中断的 Retry 若不能整体重放快照（例如摘要错误无快照回退、provenance 仍是 Network），就必须先重启核实，不能在被取消后直接在线恢复首页——否则该列表按 owner/name 解析并按旧数字 ID 落缓存。只有能整体快照重放的 Releases Retry 才跳过重启。
+该「整体重放」还要求摘要确实保留了已授权快照（`repository_reads_snapshot_only`）：若错误可重试但没有缓存回退，provenance 仍是 Network，异常分支不成立，必须先重启核实。：被中断的 Retry 若不能整体重放快照（例如摘要错误无快照回退、provenance 仍是 Network），就必须先重启核实，不能在被取消后直接在线恢复首页——否则该列表按 owner/name 解析并按旧数字 ID 落缓存。只有能整体快照重放的 Releases Retry 才跳过重启。
 
 即使错误可重试但没有缓存回退（如响应格式错误），`repository_reads_snapshot_only` 会保持未置位，因此「已 settled 的摘要失败」本身也要求下一次在线分支切换先重新核实，避免连续两次切换在旧 ID 上做在线 ref 查询。
 
@@ -111,7 +111,7 @@ Code 的页面级 Retry 一旦显示的是仓库摘要自身的 settled 失败�
 
 基线已核对：测试、构建均在任务 worktree 内通过 `node scripts/verify.mjs` 执行。
 
-- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 322 passed（`60c94622`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`90c2155e`）。
+- 与真实 main `41df318`（含 #186、#196、#200 与 #201）组合后：`cargo fmt --all`（`fb1d49d7`）、`cargo test --locked --bin githux ui::repository` 322 passed（`1fffd229`，含暖缓存 503、显式父错误、首次进入、真实 NoBranches、冷启动 404/503 与换分支中断 Retry）、`cargo clippy --locked --all-targets -- -D warnings`（`a33da8be`）。
 - 旧线程对照本树逐条收尾；reader 回收、父刷新反馈与 by-ID 详情三条在收尾前都有新增回归。
 - 组合前同一最终树：`cargo test --locked --bin githux ui::repository::releases` 25 passed（`5f0c0545`），`ui::repository` 261 passed（`c2426987`）。
 
