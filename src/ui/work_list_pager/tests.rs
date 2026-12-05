@@ -562,9 +562,20 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
     assert!(popup.contains(&chosen.center()));
     // Shrink the popup: its scroll offset is clamped and the chosen page moves to another row.
     cx.simulate_resize(size(px(1000.0), px(220.0)));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("pager-gap-menu").is_some());
+    // Enter on the frame the reflow is first seen must never open whichever row now carries the
+    // highlight: it is either consumed while the menu scrolls the chosen page back, or it opens
+    // that page once the scroll has landed.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
+    let first = view.read_with(cx, |view, _| view.targets.clone());
+    assert!(
+        first.is_empty() || first == [666],
+        "a reflow must not redirect Enter to another row: {first:?}"
+    );
+    if first.is_empty() {
+        assert!(cx.debug_bounds("pager-gap-menu").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);
+    }
 }

@@ -1,4 +1,4 @@
-use super::{CONTROL_GAP, DrawnMenu, Gap, MENU_INSET, Navigate, PageNumbers, PagerState};
+use super::{CONTROL_GAP, DrawnMenu, Gap, MENU_INSET, Navigate, PageNumbers, PagerState, Reveal};
 use ely_core::{
     forms::surface,
     theme::{ActiveTheme, ControlSize},
@@ -123,16 +123,24 @@ pub(super) fn gap_menu(
             match reveal_pending {
                 // The keyboard asked for a row and the list has not shown it yet. The deferred
                 // scroll lands on the next layout, so allow a couple of frames before giving up.
-                Some((target, _)) if relaid && !(first..=last).contains(&target) => {
+                Some(reveal) if relaid && !(first..=last).contains(&reveal.row) => {
                     // The reflow changed the row a page sits on; keep the page and reveal it again.
                     state.update(cx, |state, _| {
                         if let Some(open) = state.open.as_mut() {
-                            open.reveal = Some((highlighted, 0));
+                            open.reveal = Some(Reveal {
+                                row: highlighted,
+                                waits: 0,
+                                guard_activation: reveal.guard_activation,
+                            });
                         }
                     });
                     scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
                 }
-                Some((target, waits)) if !(first..=last).contains(&target) => {
+                Some(Reveal {
+                    row: target,
+                    waits,
+                    guard_activation,
+                }) if !(first..=last).contains(&target) => {
                     if waits >= 2 {
                         let row = highlighted.clamp(first, last);
                         let page = pages.page(row);
@@ -147,7 +155,11 @@ pub(super) fn gap_menu(
                     } else {
                         state.update(cx, |state, _| {
                             if let Some(open) = state.open.as_mut() {
-                                open.reveal = Some((target, waits + 1));
+                                open.reveal = Some(Reveal {
+                                    row: target,
+                                    waits: waits + 1,
+                                    guard_activation,
+                                });
                             }
                         });
                     }
@@ -177,7 +189,11 @@ pub(super) fn gap_menu(
                         // intervening frame, so treat the reveal as outstanding.
                         state.update(cx, |state, _| {
                             if let Some(open) = state.open.as_mut() {
-                                open.reveal = Some((highlighted, 0));
+                                open.reveal = Some(Reveal {
+                                    row: highlighted,
+                                    waits: 0,
+                                    guard_activation: true,
+                                });
                             }
                         });
                         scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
@@ -280,7 +296,18 @@ pub(super) fn gap_menu(
                     return;
                 }
                 "enter" | "space" if !event.is_held => {
-                    select(highlighted, window, cx);
+                    // A re-layout moved the chosen page off screen and the list is scrolling back
+                    // to it. Pressing Enter now would open whichever row currently carries the
+                    // highlight, so the press is consumed until the page is drawn again.
+                    let guarded = state
+                        .read(cx)
+                        .open
+                        .as_ref()
+                        .and_then(|open| open.reveal)
+                        .is_some_and(|reveal| reveal.guard_activation);
+                    if !guarded {
+                        select(highlighted, window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -294,7 +321,11 @@ pub(super) fn gap_menu(
                 if let Some(open) = state.open.as_mut() {
                     open.page = key_pages.page(row);
                     open.row = row;
-                    open.reveal = Some((row, 0));
+                    open.reveal = Some(Reveal {
+                        row,
+                        waits: 0,
+                        guard_activation: false,
+                    });
                 }
             });
             scroll.scroll_to_item(row, ScrollStrategy::Top);

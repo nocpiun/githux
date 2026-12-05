@@ -328,14 +328,27 @@ struct OpenGap {
     page: usize,
     /// The row last resolved for `page`, used to bring it back into view after a reflow.
     row: usize,
-    /// A row the keyboard just moved to and asked the list to reveal, with how many frames it has
-    /// waited. Until the list shows it, the drawn window must not override that intent.
-    reveal: Option<(usize, u8)>,
+    /// A row the list was asked to reveal. Until it shows that row, the drawn window must not
+    /// override the intent.
+    reveal: Option<Reveal>,
     /// The geometry and offset the menu was last drawn with. A wheel changes only the offset; a
     /// resize changes the geometry. Keeping them apart stops a reflow from being mistaken for the
     /// reader scrolling away from the chosen page.
     drawn: Option<DrawnMenu>,
     scroll: UniformListScrollHandle,
+}
+
+/// A row the list has been asked to reveal but has not drawn yet.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Reveal {
+    /// The row to show.
+    pub(super) row: usize,
+    /// Frames already waited, so a list that cannot reach the row gives up instead of stalling.
+    pub(super) waits: u8,
+    /// Set when a re-layout moved the chosen page off screen: the row the reader meant is not the
+    /// one currently drawn, so keyboard activation waits for the scroll rather than acting on a
+    /// different row.
+    pub(super) guard_activation: bool,
 }
 
 /// What the menu drew on its last frame.
