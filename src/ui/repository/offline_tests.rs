@@ -2755,12 +2755,36 @@ fn an_explicit_branch_switch_after_a_summary_fallback_reads_online(cx: &mut Test
             .count()
     };
     let before = trees(&fixture);
+    let summaries = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+    let summaries_before = summaries(&fixture);
     page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
     settle(&page, cx, |page| {
         page.selected_branch() == Some("feature/docs-polish")
             && page.reader_status() == &ReaderStatus::Showing
     });
-    frames(cx);
+    // The live ref read must be preceded by an identity re-check.
+    let recorded = fixture.transport.recorded();
+    let summary_at = recorded
+        .iter()
+        .rposition(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"));
+    let ref_at = recorded
+        .iter()
+        .rposition(|url| url.contains("/commits/feature%2Fdocs-polish"));
+    assert!(
+        summaries(&fixture) > summaries_before,
+        "the live switch re-verifies the repository identity"
+    );
+    assert!(
+        matches!((summary_at, ref_at), (Some(summary), Some(reference)) if summary < reference),
+        "the identity check happens before the live ref read"
+    );
     assert!(
         trees(&fixture) > before,
         "the verified ref carries its online mode into the tree reads"

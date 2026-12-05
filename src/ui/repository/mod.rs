@@ -1817,10 +1817,8 @@ impl RepositoryPage {
     }
 
     fn begin_branch(&mut self, name: String, cx: &mut Context<Self>) {
-        // A user-initiated switch expects a live resolution; automatic selection after a summary
-        // that only replayed its snapshot must not fetch the ref online.
-        let mode = RepositoryCacheMode::OnlinePreferred;
-        self.begin_branch_with_mode(name, mode, cx);
+        // A user-initiated switch expects a live resolution.
+        self.begin_branch_with_mode(name, RepositoryCacheMode::OnlinePreferred, cx);
     }
 
     fn begin_branch_with_mode(
@@ -1842,9 +1840,15 @@ impl RepositoryPage {
         // fetched from a possibly stale identity; it resumes once the new result settles. With a
         // previously settled failure (the warm 503 path) the interrupted retry's preview is still
         // the retained observation to replay.
-        let interrupted_summary = self.repository_summary_pending
+        // A switch that will read the ref live must verify the repository identity first: the ref
+        // is resolved by owner/name and its result is cached under the retained numeric ID. A
+        // cache-only ref read needs no re-verification, so no extra summary is started for it.
+        let interrupted_summary = (self.repository_summary_pending
             && self.repository_summary_error.is_none()
-            && self.releases.awaiting_parent();
+            && self.releases.awaiting_parent())
+            || (self.repository_reads_snapshot_only
+                && mode != RepositoryCacheMode::OfflineOnly
+                && !self.releases.awaiting_parent());
         self.stop_work();
         self.branches_loading = false;
         self.snapshot_preliminary = false;
