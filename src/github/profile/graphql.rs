@@ -82,6 +82,33 @@ pub(crate) async fn run_query(
     limits: &ProfileLimits,
     cancel: CancellationToken,
 ) -> Result<GraphQlOutcome, ProfileError> {
+    run_query_inner(client, token, query, variables, limits, cancel, false).await
+}
+
+/// [`run_query`] for a repository list read whose cache layer must still see an explicit SSO
+/// refusal that arrived just before the caller cancelled (navigation abandoning a neighbor
+/// prefetch). Only that refusal outranks cancellation; every other outcome, and every caller of
+/// [`run_query`], keeps the ordinary cancellation precedence.
+pub(crate) async fn run_list_query(
+    client: &GitHubClient,
+    token: &Pat,
+    query: &str,
+    variables: &Value,
+    limits: &ProfileLimits,
+    cancel: CancellationToken,
+) -> Result<GraphQlOutcome, ProfileError> {
+    run_query_inner(client, token, query, variables, limits, cancel, true).await
+}
+
+async fn run_query_inner(
+    client: &GitHubClient,
+    token: &Pat,
+    query: &str,
+    variables: &Value,
+    limits: &ProfileLimits,
+    cancel: CancellationToken,
+    preserve_refusal: bool,
+) -> Result<GraphQlOutcome, ProfileError> {
     if cancel.is_cancelled() {
         return Err(GitHubError::Cancelled.into());
     }
@@ -103,11 +130,10 @@ pub(crate) async fn run_query(
             error => classify_transport(error).into(),
         })?;
     if cancel.is_cancelled() {
-        // An explicit SSO refusal that already arrived stays evidence even when the caller
-        // cancelled, so the cache layer can retire the denied rows. Every other outcome keeps
-        // the ordinary cancellation precedence.
-        if let Some(GitHubError::SsoRequired { authorization_url }) = classify_status(&response) {
-            return Err(GitHubError::SsoRequired { authorization_url }.into());
+        if preserve_refusal
+            && let Some(error @ GitHubError::SsoRequired { .. }) = classify_status(&response)
+        {
+            return Err(error.into());
         }
         return Err(GitHubError::Cancelled.into());
     }

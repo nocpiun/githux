@@ -17,7 +17,7 @@ use crate::domain::{
 };
 use crate::github::{
     client::GitHubClient,
-    profile::graphql::{ProfileLimits, run_query},
+    profile::graphql::{ProfileLimits, run_list_query},
     repository::invalid_response,
 };
 use crate::network::cancel::CancellationToken;
@@ -674,7 +674,7 @@ async fn fetch_projection(
         variables["after"] = json!(after);
         forward_projection
     };
-    let outcome = run_query(
+    let outcome = run_list_query(
         client,
         token,
         projection,
@@ -808,7 +808,7 @@ async fn fetch_active(
         variables["after"] = json!(after);
         ACTIVE_QUERY
     };
-    let outcome = run_query(
+    let outcome = run_list_query(
         client,
         token,
         projection.select(include_issue_type),
