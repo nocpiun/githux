@@ -1506,9 +1506,12 @@ async fn no_store_refusal_case(supersede: bool) {
         .entry_revision(cached.scope(), &continuation)
         .unwrap()
         .is_some();
+    // `begin_write` only updates the reservation, so the superseded case checks that the
+    // seeded continuation entry survives a newer reservation instead of being deleted by the
+    // older denial's invalidation.
     assert_eq!(
         superseded, supersede,
-        "the current ticket is invalidated; a superseded ticket keeps the newer slot"
+        "the current ticket invalidates the continuation; a newer reservation preserves it"
     );
 }
 
