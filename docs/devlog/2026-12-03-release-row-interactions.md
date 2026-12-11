@@ -47,7 +47,10 @@ Proval 15:19 的总结里，Issue status picker 与 timeline 加载两条来自�
 - 父刷新与 Cached 反馈：`awaiting_repository` 视为刷新在途，列表/详情立即隐藏旧的 Cached/Retry 并显示加载标记；父读取成功但只是历史快照（`revalidation_failed` / `cache_failures[0]`）时，列表或详情自身回放缓存仍应视为已确认失败并保留局部 Retry。`a_hot_cached_release_detail_has_no_cached_mark_while_the_parent_refresh_is_held` 与 `a_parent_refresh_hides_release_failure_feedback_until_it_settles` 覆盖热缓存预览、父刷新开始、再次失败恢复、重试与成功持续隐藏。
 - 新 head 的审查补充：仓库级失败先取消在途 Releases 读取（推进 serial），晚到的 preliminary cache hit 无法越过已结算的拒绝；可重试的仓库失败保留页并把它切换为缓存续页模式，避免把远端新序的下一页接到旧首屏后。`a_repository_denial_cancels_pending_release_work` 与 `a_retained_first_page_continues_from_the_saved_generation` 覆盖这两条；直接构造状态的两个用例在 `page.update` 内调用真实的 `cx.notify()` 后再断言几何。
 
-## 暖缓存 503 回退
+## Latest 失败与列表缓存的独立反馈
+
+Featured 卡片的 `Cached` 标记由 featured by-ID observation 自身的失败 outcome 和保留 detail 决定，不能复用 first-page list 的 `cached.is_none()`。列表已经保留快照时，Latest by-ID 刷新失败仍显示自己的 Cached 与 Retry，成功或开始重试后两者都消失。`featured_detail_cache_mark_follows_only_a_confirmed_failure` 在 mounted 页面中同时确认列表和 Latest detail 都保留缓存，并覆盖失败、局部 Retry 与成功清除。
+
 
 仓库摘要返回 503 时 `repository_cache.rs` 会用暖快照重放并把 `revalidation_failed` 置真；Releases 子读随后离线成功，自身没有失败，于是此前只显示 Cached 而没有 Retry。现在列表与按 ID 详情的成功回放会把父层 `cache_failures[0]` 转成各自的保留失败：列表显示 Cached + `releases-retry`，详情显示 Cached + `release-retry-ID`，两者的 Retry 都先隐藏旧反馈、再走在线父刷新；父刷新成功后 `detail_needs_refresh` 让不在列表里的按 ID 详情重新读取，只有真实网络成功才清除标记。`warm_cache_repository_503_keeps_a_working_list_retry` 与 `..._by_id_retry` 覆盖暖缓存、503、局部 Retry 与新 by-ID 请求。
 

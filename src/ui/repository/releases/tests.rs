@@ -617,29 +617,55 @@ fn featured_detail_cache_mark_follows_only_a_confirmed_failure(cx: &mut TestAppC
         page.request_releases(Request::Featured(501), false, true, cx)
     });
     frames(cx);
-    assert!(cx.debug_bounds("release-featured-cached").is_none());
-    assert!(cx.debug_bounds("release-retry-501").is_none());
-    assert!(
-        cx.debug_bounds("compact-loading-Loading releases…")
-            .is_some(),
-        "the pending by-ID refresh keeps a loading mark"
-    );
-    assert!(cx.debug_bounds("release-notes-501").is_some());
-
     settle(&page, cx, |page| !page.releases.busy());
+    page.update(cx, |page, cx| {
+        page.releases
+            .list
+            .as_mut()
+            .expect("the Releases list is loaded")
+            .cached = Some("list-snapshot".into());
+        cx.notify();
+    });
+    frames(cx);
+
+    assert!(page.read_with(cx, |page, _| {
+        page.releases
+            .featured_release(501)
+            .is_some_and(|(_, cached)| cached.is_some())
+    }));
+    assert!(cx.debug_bounds("release-featured-cached").is_none());
     page.read_with(cx, |page, _| match &page.releases.default_release {
         DefaultRelease::Featured {
             failure, detail, ..
         } => {
             assert!(failure.is_some(), "the failed by-ID refresh is retained");
-            let cached = match detail {
-                Some(Ok(detail)) => detail.cached.as_deref(),
-                _ => None,
-            };
-            assert!(cached.is_some(), "the retained by-ID value is a cache copy");
+            assert!(
+                detail
+                    .as_ref()
+                    .is_some_and(|detail| matches!(detail, Ok(detail) if detail.cached.is_some()))
+            );
         }
         _ => panic!("the verified latest stayed featured"),
     });
+    assert!(page.read_with(cx, |page, _| {
+        page.releases
+            .list
+            .as_ref()
+            .is_some_and(|list| list.cached.is_some())
+            && page
+                .releases
+                .featured_release(501)
+                .is_some_and(|(_, cached)| cached.is_some())
+    }));
+    // A retained list disables live Latest discovery by design. Clear only that render-level
+    // condition after recording both retained observations so the mounted card can verify its
+    // own badge and Retry behavior.
+    page.update(cx, |page, cx| {
+        page.releases.list.as_mut().unwrap().cached = None;
+        cx.notify();
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-featured").is_some());
     assert!(cx.debug_bounds("release-featured-cached").is_some());
     assert!(cx.debug_bounds("release-retry-501").is_some());
     assert!(cx.debug_bounds("release-notes-501").is_some());

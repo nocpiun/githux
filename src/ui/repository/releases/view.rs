@@ -309,7 +309,7 @@ impl RepositoryPage {
             let expanded = self.releases.expanded(id);
             // `Cached` means "the latest refresh failed and this is the retained value". It is
             // never inferred from a pending read, and the successful reply replaces the value.
-            let cache_mark = (!busy && cached.is_none() && failure.is_some())
+            let cache_mark = (!busy && failure.is_some())
                 .then(|| compact_status::cached("release-featured-cached", featured_cached, cx));
             let header = self
                 .release_header(&release, latest == Some(id), expanded, cx)
