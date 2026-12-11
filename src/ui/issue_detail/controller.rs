@@ -145,6 +145,7 @@ impl StatusMutationRequest {
 #[derive(Clone)]
 pub struct CommentsRequest {
     pub generation: u64,
+    pub reading_generation: u64,
     pub write_generation: u64,
     pub mode: CommentsRequestMode,
     pub locator: IssueLocator,
@@ -158,7 +159,8 @@ pub struct CommentsRequest {
 
 impl CommentsRequest {
     pub async fn execute_online(&self, limits: &IssueDetailLimits) -> Refresh<LiveComments> {
-        self.session
+        let mut refresh = self
+            .session
             .refresh_comments(
                 &self.locator,
                 self.scope.as_ref(),
@@ -168,7 +170,11 @@ impl CommentsRequest {
                 self.cancel.clone(),
                 self.persist,
             )
-            .await
+            .await;
+        if refresh.retired {
+            refresh.retired_generation = Some(self.reading_generation);
+        }
+        refresh
     }
 }
 
@@ -673,6 +679,7 @@ impl Controller {
         self.comments_busy = Some(mode);
         Some(CommentsRequest {
             generation: self.comments_generation,
+            reading_generation: self.reading_generation,
             write_generation: self.status_write_generation,
             mode,
             locator: self.locator.clone(),
