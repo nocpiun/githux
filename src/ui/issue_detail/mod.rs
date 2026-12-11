@@ -1047,6 +1047,7 @@ fn executor_unavailable<T>() -> Refresh<T> {
         no_store: false,
         retired: false,
         retired_binding: None,
+        retired_generation: None,
     }
 }
 

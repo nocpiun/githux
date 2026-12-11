@@ -2152,6 +2152,76 @@ fn a_denial_that_lands_after_a_fast_return_still_retires_the_reading(cx: &mut Te
 }
 
 #[gpui::test]
+fn an_online_only_denial_after_leaving_clears_the_displayed_reading(cx: &mut TestAppContext) {
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        RESUME_BODY,
+        vec![
+            json_response(200, &resume_issue_json("Online-only body").to_string()),
+            json_response(403, "{}"),
+        ],
+    );
+    let repos = harness.service.repo_service();
+    let mut controller = Controller::new(repos.issue_detail_session().unwrap(), locator);
+    let initial = controller.begin_issue().unwrap();
+    let initial_refresh = harness
+        .runtime
+        .block_on(initial.execute_online(&IssueDetailLimits::default()));
+    controller.finish_issue(&initial, initial_refresh);
+    assert!(controller.issue_loaded);
+
+    let denied = controller.begin_issue().unwrap();
+    controller.cancel_all();
+    let refresh = harness
+        .runtime
+        .block_on(denied.execute_online(&IssueDetailLimits::default()));
+    controller.finish_issue(&denied, refresh);
+    assert!(controller.needs_revalidation());
+    assert!(controller.prepare_resume());
+    assert!(controller.issue.is_none());
+    let _ = cx;
+}
+
+#[gpui::test]
+fn an_online_only_newer_reading_survives_a_late_denial(cx: &mut TestAppContext) {
+    let harness = Harness::new(false);
+    let locator = IssueLocator::new("acme", "widgets", 42).unwrap();
+    harness.transport.set(
+        RESUME_BODY,
+        vec![
+            json_response(200, &resume_issue_json("Initial").to_string()),
+            json_response(403, "{}"),
+            json_response(200, &resume_issue_json("Replacement").to_string()),
+        ],
+    );
+    let repos = harness.service.repo_service();
+    let mut controller = Controller::new(repos.issue_detail_session().unwrap(), locator);
+    let initial = controller.begin_issue().unwrap();
+    let refresh = harness
+        .runtime
+        .block_on(initial.execute_online(&IssueDetailLimits::default()));
+    controller.finish_issue(&initial, refresh);
+    let denied = controller.begin_issue().unwrap();
+    controller.cancel_all();
+    let denied_refresh = harness
+        .runtime
+        .block_on(denied.execute_online(&IssueDetailLimits::default()));
+    let replacement = controller.begin_issue().unwrap();
+    let replacement_refresh = harness
+        .runtime
+        .block_on(replacement.execute_online(&IssueDetailLimits::default()));
+    controller.finish_issue(&replacement, replacement_refresh);
+    controller.finish_issue(&denied, denied_refresh);
+    assert_eq!(
+        controller.issue.as_ref().unwrap().body.as_deref(),
+        Some("Replacement")
+    );
+    assert!(!controller.needs_revalidation());
+    let _ = cx;
+}
+
+#[gpui::test]
 fn a_retired_reading_blocked_by_a_write_does_not_repaint_every_frame(cx: &mut TestAppContext) {
     let harness = Harness::new(true);
     let locator = seed_issue_reading(&harness, "Body retired behind a write", "First comment");

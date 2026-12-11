@@ -183,6 +183,7 @@ pub(crate) struct Refresh<T> {
     /// can no longer replay the body it kept.
     pub retired: bool,
     pub retired_binding: Option<[u8; 16]>,
+    pub retired_generation: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -432,6 +433,7 @@ impl IssueDetailSession {
         cancel: CancellationToken,
     ) -> Refresh<LiveIssue> {
         let write = self.prepare(locator, &cancel).await;
+        let no_durable_reading = write.is_none();
         let (client, transport) = self.read_client();
         let response = self
             .repository
@@ -442,9 +444,11 @@ impl IssueDetailSession {
         let no_store = response.as_ref().is_ok_and(|reply| reply.value.no_store)
             || transport.is_some_and(|transport| transport.no_store());
         self.reject_credential(&response).await;
-        let (result, (retired, retired_binding)) = self
+        let (result, (mut retired, retired_binding)) = self
             .finish_issue(locator, write, response, no_store, &cancel)
             .await;
+        let invalidates = no_store || matches!(&result, Err(error) if error.invalidates_reading());
+        retired |= no_durable_reading && invalidates;
         // Only the cleanup that actually ran can report retirement. A denial classified here but
         // whose discard was rejected as stale belongs to a reading a newer read already replaced.
         Refresh {
@@ -452,6 +456,7 @@ impl IssueDetailSession {
             no_store,
             retired,
             retired_binding,
+            retired_generation: None,
         }
     }
 
@@ -469,6 +474,9 @@ impl IssueDetailSession {
         (bool, Option<[u8; 16]>),
     ) {
         let Some((cache, mut write)) = self.cache.clone().zip(write) else {
+            let invalidates = response
+                .as_ref()
+                .is_err_and(|error| error.invalidates_reading());
             return (
                 self.check(cancel).and(response).map(|reply| LiveIssue {
                     issue: reply.value.value,
@@ -476,7 +484,7 @@ impl IssueDetailSession {
                     scope: None,
                     authorization: None,
                 }),
-                (false, None),
+                (invalidates, None),
             );
         };
         let invalidate = no_store || matches!(&response, Err(error) if error.invalidates_reading());
@@ -896,6 +904,7 @@ impl IssueDetailSession {
                     no_store,
                     retired,
                     retired_binding: None,
+                    retired_generation: None,
                 };
             }
             retired = discarded;
@@ -915,6 +924,7 @@ impl IssueDetailSession {
             no_store,
             retired,
             retired_binding,
+            retired_generation: None,
         }
     }
 

@@ -70,6 +70,7 @@ pub enum CommentsRequestMode {
 #[derive(Clone)]
 pub struct IssueRequest {
     pub generation: u64,
+    pub reading_generation: u64,
     pub write_generation: u64,
     pub locator: IssueLocator,
     pub session: IssueDetailSession,
@@ -78,9 +79,14 @@ pub struct IssueRequest {
 
 impl IssueRequest {
     pub async fn execute_online(&self, limits: &IssueDetailLimits) -> Refresh<LiveIssue> {
-        self.session
+        let mut refresh = self
+            .session
             .refresh_issue(&self.locator, limits, self.cancel.clone())
-            .await
+            .await;
+        if refresh.retired {
+            refresh.retired_generation = Some(self.reading_generation);
+        }
+        refresh
     }
 
     pub async fn execute_cache(&self, limits: &IssueDetailLimits) -> Option<CachedReading> {
@@ -191,6 +197,7 @@ pub struct Controller {
     /// read token). Its reply carries `Refresh::retired`; once that is observed the retained
     /// body is no longer known to be the settled result.
     read_retired: bool,
+    reading_generation: u64,
     issue_generation: u64,
     issue_cancel: Option<CancellationTokenSource>,
 
@@ -232,6 +239,7 @@ impl Controller {
             issue_busy: false,
             issue_error: None,
             read_retired: false,
+            reading_generation: 0,
             issue_generation: 0,
             issue_cancel: None,
             status_capabilities: None,
@@ -297,6 +305,7 @@ impl Controller {
     fn clear_reading(&mut self, error: IssueDetailError) {
         self.cancel_all();
         self.issue = None;
+        self.reading_generation = 0;
         self.issue_loaded = false;
         self.issue_origin = IssueOrigin::Network;
         self.issue_error = Some(error);
@@ -326,6 +335,11 @@ impl Controller {
     /// read actually starts, so a reload blocked by a pending write is retried afterwards.
     pub fn needs_revalidation(&self) -> bool {
         self.read_retired
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reading_generation(&self) -> u64 {
+        self.reading_generation
     }
 
     /// Retire the currently displayed reading, returning whether content was dropped.
@@ -431,6 +445,7 @@ impl Controller {
         }
         Some(IssueRequest {
             generation: self.issue_generation,
+            reading_generation: self.reading_generation,
             write_generation: self.status_write_generation,
             locator: self.locator.clone(),
             session: self.session.clone(),
@@ -729,6 +744,7 @@ impl Controller {
                 self.scope = live.scope;
                 self.authorization = live.authorization;
                 self.issue = Some(live.issue);
+                self.reading_generation = request.generation;
                 self.issue_origin = IssueOrigin::Network;
                 self.issue_loaded = true;
                 self.read_retired = false;
@@ -780,6 +796,9 @@ impl Controller {
                     .as_ref()
                     .is_some_and(|scope| scope.binding == binding)
             })
+            || (refresh.retired
+                && refresh.retired_binding.is_none()
+                && refresh.retired_generation == Some(self.reading_generation))
     }
 
     fn note_superseded_retirement(&mut self, refresh: &Refresh<LiveIssue>) {
