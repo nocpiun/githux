@@ -88,6 +88,39 @@ fn reopen_isolates_hosts_accounts_repositories_representations_and_fixed_objects
 }
 
 #[test]
+fn rewrite_entry_preserves_published_identity_and_newer_write_ticket() {
+    let dir = TempDir::new().unwrap();
+    let store = CacheStore::open(config(&dir)).unwrap();
+    let scope = store.saved_account(account(1)).unwrap();
+    let k = key(1, "rewrite");
+    put(&store, &scope, &k, b"old");
+    let entry = hit(&store, &scope, &k).entry_id().to_string();
+    let newer = store.begin_write(&scope, &k).unwrap();
+    let rewrite_metadata = CacheMetadata {
+        representation_version: 1,
+        fetched_at_ms: 300,
+        verified_at_ms: 400,
+        completeness: CacheCompleteness::Partial {
+            reason: "retired".into(),
+        },
+        etag: None,
+        last_modified: None,
+        cache_control: None,
+    };
+    assert!(
+        store
+            .rewrite_entry(&scope, &k, &entry, b"rewritten", rewrite_metadata)
+            .unwrap()
+    );
+    assert_eq!(hit(&store, &scope, &k).entry_id(), entry);
+    assert_eq!(value(&store, &scope, &k), b"rewritten");
+    let newer_metadata = metadata();
+    assert!(matches!(
+        store.put(newer, b"newer", newer_metadata),
+        Ok(WriteOutcome::Stored)
+    ));
+}
+#[test]
 fn replacement_quarantines_across_restart_and_only_repository_revalidation_unhides() {
     let dir = TempDir::new().unwrap();
     let cfg = config(&dir);

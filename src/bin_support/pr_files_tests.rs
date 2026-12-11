@@ -69,6 +69,29 @@ fn files_changed_caps_pagination_and_rejects_a_link_for_a_different_pr() {
     });
 }
 
+#[test]
+fn files_changed_401_records_the_shared_credential_rejection() {
+    runtime().block_on(async {
+        use std::sync::atomic::Ordering;
+
+        let fixture = Fixture::new().await;
+        let session = fixture.session(FIRST);
+        let before = fixture.accounts.rejection_generation_for_test();
+        fixture
+            .transport
+            .first_files_status
+            .store(401, Ordering::Release);
+        assert!(matches!(
+            session.page(1, CancellationToken::default()).await,
+            Err(RepositoryError::GitHub(GitHubError::Unauthorized))
+        ));
+        assert_eq!(
+            fixture.accounts.rejection_generation_for_test(),
+            before + 1,
+            "a Files 401 must record rejection through the shared account path"
+        );
+    });
+}
 #[gpui::test]
 fn files_changed_keeps_page_on_failure_and_rejects_old_pr_and_account_replies(
     cx: &mut TestAppContext,
@@ -736,7 +759,6 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
         .unwrap();
     assert!(view.read_with(cx, |view, _| view.is_current()));
     assert!(!view.read_with(cx, |view, _| view.can_publish_pages()));
-
     // Selecting the warmed page cannot display it; the click recovers by reading
     // page one under the account's fresh authorization, never page two.
     let before = fixture

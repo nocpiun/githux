@@ -63,6 +63,7 @@ pub struct FilesView {
     request: Option<PageRequest>,
     prefetch: PagePrefetch<Page>,
     receiver: Option<Task<()>>,
+    rejection_watch: Option<Task<()>>,
     failure: Option<(u32, RepositoryError)>,
     /// The current failure came from an explicit Refresh rather than page navigation.
     refresh_failed: bool,
@@ -100,6 +101,7 @@ impl FilesView {
             request: None,
             prefetch: PagePrefetch::default(),
             receiver: None,
+            rejection_watch: None,
             failure: None,
             refresh_failed: false,
             diff_scroll,
@@ -151,7 +153,39 @@ impl FilesView {
         cx.notify();
     }
 
+    fn watch_rejection(&mut self, cx: &mut Context<Self>) {
+        if self.rejection_watch.is_some() {
+            return;
+        }
+        self.rejection_watch = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+                let Ok(keep_watching) = view.update(cx, |view, cx| {
+                    if !view.active {
+                        return false;
+                    }
+                    if view.withdraw_rejected_pages(cx) {
+                        cx.notify();
+                    }
+                    true
+                }) else {
+                    break;
+                };
+                if !keep_watching {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active {
+            self.watch_rejection(cx);
+        } else {
+            self.rejection_watch = None;
+        }
         let opened = active && !self.active;
         self.active = active;
         if !active {
@@ -338,6 +372,9 @@ impl FilesView {
         }
         if self.cancel_transition_read(cx) || self.settle_context_denial(cx) {
             return false;
+        }
+        if self.recover_rejected_pages(cx) {
+            return true;
         }
         self.failure = None;
         self.diff.context.cancel();
@@ -634,7 +671,8 @@ impl FilesView {
 
     fn plan_prefetch_window(&mut self, cx: &mut Context<Self>) {
         let current = self.page.as_ref().map_or(0, |page| page.number as usize);
-        self.prefetch.plan(current, None);
+        self.prefetch
+            .plan(current, self.ended.map(|end| end as usize));
         if self.request.as_ref().is_some_and(|request| {
             !request.foreground && !self.prefetch.wants(request.number as usize)
         }) {

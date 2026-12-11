@@ -70,6 +70,7 @@ pub enum CommentsRequestMode {
 #[derive(Clone)]
 pub struct IssueRequest {
     pub generation: u64,
+    pub reading_generation: u64,
     pub write_generation: u64,
     pub locator: IssueLocator,
     pub session: IssueDetailSession,
@@ -78,9 +79,14 @@ pub struct IssueRequest {
 
 impl IssueRequest {
     pub async fn execute_online(&self, limits: &IssueDetailLimits) -> Refresh<LiveIssue> {
-        self.session
+        let mut refresh = self
+            .session
             .refresh_issue(&self.locator, limits, self.cancel.clone())
-            .await
+            .await;
+        if refresh.retired {
+            refresh.retired_generation = Some(self.reading_generation);
+        }
+        refresh
     }
 
     pub async fn execute_cache(&self, limits: &IssueDetailLimits) -> Option<CachedReading> {
@@ -139,6 +145,7 @@ impl StatusMutationRequest {
 #[derive(Clone)]
 pub struct CommentsRequest {
     pub generation: u64,
+    pub reading_generation: u64,
     pub write_generation: u64,
     pub mode: CommentsRequestMode,
     pub locator: IssueLocator,
@@ -152,7 +159,8 @@ pub struct CommentsRequest {
 
 impl CommentsRequest {
     pub async fn execute_online(&self, limits: &IssueDetailLimits) -> Refresh<LiveComments> {
-        self.session
+        let mut refresh = self
+            .session
             .refresh_comments(
                 &self.locator,
                 self.scope.as_ref(),
@@ -162,7 +170,11 @@ impl CommentsRequest {
                 self.cancel.clone(),
                 self.persist,
             )
-            .await
+            .await;
+        if refresh.retired {
+            refresh.retired_generation = Some(self.reading_generation);
+        }
+        refresh
     }
 }
 
@@ -186,6 +198,12 @@ pub struct Controller {
     pub issue_loaded: bool,
     pub issue_busy: bool,
     pub issue_error: Option<IssueDetailError>,
+    /// A read that this view superseded while a reading was displayed can still be classified by
+    /// the data layer (PR #204 persists denials and `no-store` discards independently of the
+    /// read token). Its reply carries `Refresh::retired`; once that is observed the retained
+    /// body is no longer known to be the settled result.
+    read_retired: bool,
+    reading_generation: u64,
     issue_generation: u64,
     issue_cancel: Option<CancellationTokenSource>,
 
@@ -226,6 +244,8 @@ impl Controller {
             issue_loaded: false,
             issue_busy: false,
             issue_error: None,
+            read_retired: false,
+            reading_generation: 0,
             issue_generation: 0,
             issue_cancel: None,
             status_capabilities: None,
@@ -291,6 +311,7 @@ impl Controller {
     fn clear_reading(&mut self, error: IssueDetailError) {
         self.cancel_all();
         self.issue = None;
+        self.reading_generation = 0;
         self.issue_loaded = false;
         self.issue_origin = IssueOrigin::Network;
         self.issue_error = Some(error);
@@ -301,6 +322,7 @@ impl Controller {
         self.status_metadata_loaded = false;
         self.status_mutation_error = None;
         self.clear_comments();
+        self.read_retired = false;
     }
 
     fn clear_comments(&mut self) {
@@ -313,6 +335,41 @@ impl Controller {
         self.comments_origin = IssueOrigin::Network;
         self.cached_comments_partial = None;
         self.collection = None;
+    }
+
+    /// True while a retired reading still needs a read this view owns. It stays set until such a
+    /// read actually starts, so a reload blocked by a pending write is retried afterwards.
+    pub fn needs_revalidation(&self) -> bool {
+        self.read_retired
+    }
+
+    /// Retire the currently displayed reading, returning whether content was dropped.
+    ///
+    /// A settled reading keeps its place. A reading retired by a reply this view could no longer
+    /// apply drops back to the revalidating view: no stale body or activity is shown, and the
+    /// resume shows loading until the current read settles. The retirement itself stays pending
+    /// until [`Self::begin_issue`] accepts a request, so a status write that blocks the reload
+    /// cannot swallow it.
+    pub fn prepare_resume(&mut self) -> bool {
+        if !self.read_retired {
+            return false;
+        }
+        let dropped = self.issue.is_some()
+            || !self.activity.is_empty()
+            || self.issue_error.is_some()
+            || self.comments_error.is_some()
+            || self.status_capabilities.is_some();
+        self.issue = None;
+        self.issue_origin = IssueOrigin::Network;
+        self.issue_error = None;
+        self.issue_loaded = false;
+        self.repository = None;
+        self.scope = None;
+        self.authorization = None;
+        self.status_capabilities = None;
+        self.status_metadata_loaded = false;
+        self.clear_comments();
+        dropped
     }
 
     pub fn cancel_all(&mut self) {
@@ -347,8 +404,14 @@ impl Controller {
         self.status_mutation_busy = false;
     }
 
+    /// Whether [`Self::begin_issue`] would accept a request right now. A reload guarded by this
+    /// does not start a read the controller would reject.
+    pub fn can_begin_issue(&self) -> bool {
+        self.current() && !self.issue_busy && !self.status_mutation_busy
+    }
+
     pub fn begin_issue(&mut self) -> Option<IssueRequest> {
-        if !self.current() || self.issue_busy || self.status_mutation_busy {
+        if !self.can_begin_issue() {
             return None;
         }
         if self.comments_busy.is_some() {
@@ -363,6 +426,8 @@ impl Controller {
         self.issue_busy = true;
         self.issue_error = None;
         self.comments_error = None;
+        // A read this view starts now owns the revalidation of a retired reading.
+        self.read_retired = false;
         self.status_metadata_loaded = false;
         if let IssueOrigin::Cached {
             revalidation_failed,
@@ -381,6 +446,7 @@ impl Controller {
         }
         Some(IssueRequest {
             generation: self.issue_generation,
+            reading_generation: self.reading_generation,
             write_generation: self.status_write_generation,
             locator: self.locator.clone(),
             session: self.session.clone(),
@@ -613,6 +679,7 @@ impl Controller {
         self.comments_busy = Some(mode);
         Some(CommentsRequest {
             generation: self.comments_generation,
+            reading_generation: self.reading_generation,
             write_generation: self.status_write_generation,
             mode,
             locator: self.locator.clone(),
@@ -656,10 +723,12 @@ impl Controller {
 
     pub fn finish_issue(&mut self, request: &IssueRequest, refresh: Refresh<LiveIssue>) -> bool {
         if !self.matches_issue(request) {
+            self.note_superseded_retirement(&refresh);
             return false;
         }
         self.issue_busy = false;
         self.issue_cancel = None;
+        let retired = refresh.retired;
         match refresh.result {
             Ok(live) => {
                 if live
@@ -677,10 +746,19 @@ impl Controller {
                 self.scope = live.scope;
                 self.authorization = live.authorization;
                 self.issue = Some(live.issue);
+                self.reading_generation = request.generation;
                 self.issue_origin = IssueOrigin::Network;
                 self.issue_loaded = true;
+                self.read_retired = false;
             }
-            Err(error) if error.is_cancelled() => {}
+            Err(ref error) if error.is_cancelled() => {
+                // The read was cancelled after the data layer had already retired the reading it
+                // refers to (PR #204 persists the discard), so the retained body is no longer the
+                // settled result even though this reply matched.
+                if retired {
+                    self.read_retired = true;
+                }
+            }
             Err(error)
                 if error.invalidates_reading()
                     || (matches!(self.issue_origin, IssueOrigin::Cached { .. })
@@ -709,15 +787,45 @@ impl Controller {
             && request.locator.same_resource(&self.locator)
     }
 
+    /// A reply this view superseded by leaving the tab cannot be applied, but the data layer may
+    /// still have retired the reading it refers to (PR #204 only lets the account context veto a
+    /// denial or `no-store` discard). Record that so the retained body is not replayed as if it
+    /// were still the settled result.
+    fn retirement_applies(&self, refresh: &Refresh<impl Sized>) -> bool {
+        refresh.retired
+            && refresh.retired_binding.is_some_and(|binding| {
+                self.scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.binding == binding)
+            })
+            || (refresh.retired
+                && refresh.retired_binding.is_none()
+                && refresh.retired_generation == Some(self.reading_generation))
+    }
+
+    fn note_superseded_retirement(&mut self, refresh: &Refresh<LiveIssue>) {
+        if self.retirement_applies(refresh) {
+            self.read_retired = true;
+        }
+    }
+
     pub fn finish_issue_comments(
         &mut self,
         request: &CommentsRequest,
         refresh: Refresh<LiveComments>,
     ) -> bool {
         if !self.matches_comments(request) {
+            if self.retirement_applies(&refresh) {
+                self.read_retired = true;
+            }
             return false;
         }
         match refresh.result {
+            Err(ref error) if error.is_cancelled() => {
+                if self.retirement_applies(&refresh) {
+                    self.read_retired = true;
+                }
+            }
             Err(error) if error.invalidates_reading() => self.clear_reading(error),
             Err(error) => {
                 if request.mode == CommentsRequestMode::Replace && !error.is_cancelled() {
