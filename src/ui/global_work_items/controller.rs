@@ -162,16 +162,23 @@ impl Controller {
 
     /// Recheck stored links against a fresh first page, keeping them for a later reread.
     fn update_continuation_eligibility(&mut self, first: &WorkItemPage) {
-        self.eligible_continuations.clear();
         if first
             .partial
             .iter()
             .any(|reason| *reason != PartialReason::ResultLimit)
         {
-            // A partial reply carries no definitive range. Keep the confirmed page limit and the
-            // previously validated links so excluded visited rows stay unreachable.
+            // Partial evidence cannot change the confirmed range. Retain links that still point
+            // into that range, including the Next used to reopen a visited page.
+            self.eligible_continuations.retain(|page| {
+                self.history.contains(*page)
+                    && self
+                        .continuations
+                        .get(page)
+                        .is_some_and(|next| self.history.allows(next.page() as usize))
+            });
             return;
         }
+        self.eligible_continuations.clear();
         self.history.set_page_limit(None);
         if let Some(last) = &first.last {
             self.eligible_continuations
