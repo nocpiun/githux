@@ -535,14 +535,14 @@ impl IssueDetailSession {
             // checks still apply, but the reader's cancellation must not keep the previous
             // body and activity available offline.
             if !self.verify() {
-                return (Err(GitHubError::StaleContext.into()), (true, None));
+                return (Err(GitHubError::StaleContext.into()), (false, None));
             }
             if write
                 .authorization
                 .as_ref()
                 .is_some_and(|auth| !auth.is_current())
             {
-                return (Err(GitHubError::StaleContext.into()), (true, None));
+                return (Err(GitHubError::StaleContext.into()), (false, None));
             }
             let (retired, binding) = self.discard_reading(write).await;
             let result = self.check(cancel).map(|_| LiveIssue {
