@@ -117,9 +117,9 @@ impl CachedPageReadSession {
                 .repository_pulls(repository, filter, cursor, limits, cancel)
                 .await;
             if result.as_ref().is_err_and(super::list_sso_denied)
-                && let Err(error) = self.forget_denied_list(denied_entries).await
+                && let Err(cleanup) = self.forget_denied_list(denied_entries).await
             {
-                return Err(PageCacheError::Cache(error));
+                eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
             }
             return result
                 .map(|value| PullPageRead {
@@ -152,7 +152,7 @@ impl CachedPageReadSession {
                 if !matches!(error, CacheError::AccessDenied | CacheError::Stale) => {}
             Err(PageCacheError::Read(error)) if super::list_sso_denied(&error) => {
                 if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
-                    return Err(PageCacheError::Cache(cleanup));
+                    eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
                 }
                 return Err(PageCacheError::Read(error));
             }
@@ -160,7 +160,7 @@ impl CachedPageReadSession {
                 // Retire before applying cancellation to the reply: the refusal already
                 // arrived even if navigation cancelled the neighbor prefetch.
                 if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
-                    return Err(PageCacheError::Cache(cleanup));
+                    eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
                 }
                 if cancel.is_cancelled() {
                     return Err(PageCacheError::Context(GitHubError::Cancelled));
@@ -186,9 +186,9 @@ impl CachedPageReadSession {
             .await?;
         }
         if result.as_ref().is_err_and(super::list_sso_denied)
-            && let Err(error) = self.forget_denied_list(denied_entries).await
+            && let Err(cleanup) = self.forget_denied_list(denied_entries).await
         {
-            return Err(PageCacheError::Cache(error));
+            eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
         }
         // A fallback read does not carry the cache policy. It can serve the
         // requesting page immediately, but is ineligible for speculative reuse.

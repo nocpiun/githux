@@ -7,6 +7,7 @@ use crate::domain::repository::RepositoryLocator;
 use crate::network::cancel::CancellationTokenSource;
 use crate::network::transport::{MockTransport, json_response};
 use crate::storage::cache::{CacheKey, CacheScope, CacheStore};
+use rusqlite::Connection;
 use std::sync::Arc;
 
 fn pull(number: u64, title: &str) -> serde_json::Value {
@@ -86,6 +87,18 @@ fn sso_partial_page(
         "partial-results; organizations=acme".into(),
     ));
     response
+}
+
+fn fail_retirement_marker(directory: &tempfile::TempDir) -> Connection {
+    let connection = Connection::open(directory.path().join("cache.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_denied_list_retirement
+             BEFORE UPDATE ON entries
+             BEGIN SELECT RAISE(ABORT, 'injected retirement failure'); END;",
+        )
+        .unwrap();
+    connection
 }
 
 #[tokio::test]
@@ -1513,6 +1526,52 @@ async fn no_store_refusal_case(supersede: bool) {
         superseded, supersede,
         "the current ticket invalidates the continuation; a newer reservation preserves it"
     );
+}
+
+#[tokio::test]
+async fn a_failed_pull_retirement_preserves_the_sso_access_denial() {
+    let fixture = Fixture::new().await;
+    let (directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let limits = PullListLimits::default();
+    let repository = identity("first", 12);
+    let filter = PullFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture
+        .mock
+        .enqueue(Ok(page_response(12, page_rows(40, 1), None)))
+        .await;
+    cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(new_collection_generation()),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let _failure = fail_retirement_marker(&directory);
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+
+    let result = cached
+        .repository_pulls_online(
+            &repository,
+            filter,
+            &limits,
+            None,
+            Some(new_collection_generation()),
+            cancel,
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(PageCacheError::Read(RepositoryError::GitHub(
+            GitHubError::SsoRequired { .. }
+        )))
+    ));
 }
 
 #[tokio::test]

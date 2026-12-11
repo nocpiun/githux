@@ -5,6 +5,7 @@ use crate::data::page_cache::{
 };
 use crate::domain::repository::RepositoryLocator;
 use crate::network::transport::json_response;
+use rusqlite::Connection;
 use serde_json::json;
 
 fn repository(id: u64, name: &str) -> RepositoryIdentity {
@@ -32,6 +33,18 @@ fn sso_denial() -> crate::network::transport::HttpResponse {
         "required; url=https://github.com/orgs/acme/sso".into(),
     ));
     denial
+}
+
+fn fail_retirement_marker(directory: &tempfile::TempDir) -> Connection {
+    let connection = Connection::open(directory.path().join("cache.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_denied_list_retirement
+             BEFORE UPDATE ON entries
+             BEGIN SELECT RAISE(ABORT, 'injected retirement failure'); END;",
+        )
+        .unwrap();
+    connection
 }
 
 #[tokio::test]
@@ -804,4 +817,46 @@ async fn an_issue_continuation_denial_retires_a_legacy_rest_first_page_too() {
             .is_some(),
         "another repository's legacy page is unaffected"
     );
+}
+
+#[tokio::test]
+async fn a_failed_issue_retirement_preserves_the_sso_access_denial() {
+    let fixture = Fixture::new().await;
+    let (directory, store) = temp();
+    let cached = fixture.cached(&store);
+    let repository = repository(12, "first");
+    let filter = IssueFilter::Open;
+    let cancel = CancellationToken::default();
+    fixture.enqueue(&issue_page(12, None)).await;
+    cached
+        .repository_issues_online(
+            &repository,
+            filter,
+            None,
+            new_collection_generation(),
+            None,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let _failure = fail_retirement_marker(&directory);
+    fixture.mock.enqueue(Ok(sso_denial())).await;
+
+    let result = cached
+        .repository_issues_online(
+            &repository,
+            filter,
+            None,
+            new_collection_generation(),
+            None,
+            cancel,
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(PageCacheError::Read(RepositoryError::GitHub(
+            GitHubError::SsoRequired { .. }
+        )))
+    ));
 }

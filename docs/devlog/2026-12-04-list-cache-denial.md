@@ -33,7 +33,7 @@
 - 第二轮审查指出续页拒绝还要处理另一 slot 的旧 fallback：一次 partial 成功后，新的 complete 刷新只写自己的 slot，续页拒绝若只删 complete，离线恢复会退回更旧的 partial。现在 `entry_revision` 一并返回 `fetched_at_ms`；续页拒绝以被服务代次的条目时间为界，捕获同代次及更旧的 variant，保留更晚发布的替换。
 - 第三轮审查再指出两条关键问题，已修正：
   1. 先提交 durable retirement 标记（只标捕获 id；若某个键的 id 无法读取，则以无 revision 形式标该键，宁可多取一次也不留下可回放内容），再尝试物理删除。`read` 直接跳过标记行，所以删除持续失败时新读取仍是干净 miss，不会因重试删除而报存储错误，也不会阻止回退到另一 slot 的合法内容；已发出的 lease 仍由 `load` 的标记检查拦住。
-  2. 删除“关闭仓库门禁”的回退，因为它不改动行内容：随后一次 Branches 刷新即可通过 `permission_confirmed` 重新开门，让被拒绝的列表再次可离线读取。现在标记也提交不了时向调用方返回缓存错误，不假装 SSO 已生效；`recover` 负责最终清理。
+  2. 删除“关闭仓库门禁”的回退，因为它不改动行内容：随后一次 Branches 刷新即可通过 `permission_confirmed` 重新开门，让被拒绝的列表再次可离线读取。现在标记也提交不了时保留原始 `SsoRequired`/`SsoPartial` 访问拒绝分类，同时通过 `eprintln!` 保留退休失败诊断；这避免把明确授权拒绝降级成普通缓存故障，且不改变现有缓存授权门禁行为。`recover` 负责最终清理。
   3. 与 #195 合入后的真实 main（`6621d24`）集成：冲突只在 `src/data/page_cache/repository_pulls.rs` 的两处返回路径与 `docs/repository-pull-requests.md` 的缓存段落。解决后同时保留 #195 的 `PullPageRead { reusable, persisted }` 元数据与 `repository_issues_online` 的 `expected_count` 参数，以及本实现的按条件 SSO 拒绝退休；Issues 侧合并后出现的重复 `issue_first_parameters` 定义已删除。
   4. 本轮反馈（7423618299）指出离线 `replay_legacy_repository_issues` 的旧 REST 首批没有 collection validator，会被当成“更新的替换”而漏清。现在无代次验证器的可读 slot 也纳入退休；新增回归在同一仓库/筛选下先存旧 REST 首批，再由 GraphQL 续页遇明确 SSO，断言重启后无法恢复该旧页、其他仓库不受影响且恢复不发起请求。
   5. 第四次审查指出无法读取 id 的 slot 会被续页的时间过滤丢掉。现在捕获阶段保留查询错误，`select_first_page_entries` 把不可读 slot 与可读 slot 分开处理：不可读 slot 一律以无 revision 形式退休；能识别被服务代次时只退休该代次与更旧 fallback，保留更新的替换；识别不了被服务代次时退休全部已存 slot，因为本次读取期间发布的新首屏不可能晚于一个身份未知的首屏。未存内容的键（干净 miss）仍不参与。
@@ -46,6 +46,8 @@
 
 ## 验证
 
+- 第九轮（确认退休标记写入失败时保留访问拒绝）与真实 main `b25690d`（#209 合入）同步后：Issues 回归 `a_failed_issue_retirement_preserves_the_sso_access_denial` 与 Pull requests 回归 `a_failed_pull_retirement_preserves_the_sso_access_denial` 各 1 passed（runs `80ff9f9c-…`、`fcbe6356-…`）；`repository_issue` 23 passed（run `fc37b6fe-…`）；`repository_pull` 58 passed（run `837a7a86-…`）；`cargo fmt --all --check`（run `24111cb2-…`）与 `cargo clippy --locked --all-targets -- -D warnings`（run `3f578aa9-…`）通过。一次错误的组合过滤命令（run `525ca686-…`）没有执行测试，未作为验证证据采用。
+- 修复前的失败记录：新增回归因测试文件括号错误失败（run `cbe72569-…`），修正后因测试辅助函数被误删失败（run `ca9d42fa-…`）；两次均已在后续修正，不代表产品行为失败。
 - 与真实 main `980ab10`（#208 合入）同步并修正措辞后：`no_store_pull_refusal`（run `127aa1d9-…`）2 passed；`page_cache`（run `5a918cd3-…`）48 passed；`storage::cache`（run `c636597e-…`）27 passed；`repository_pull`（run `49338e4a-…`）57 passed；`repository_issue`（run `3766a0e0-…`）22 passed；`graphql`（run `f584a633-…`）17 passed；`contributions`（run `1acbff98-…`）10 passed；`cargo fmt --all --check`（run `8a7eaeec-…`）与 `cargo clippy --locked --all-targets -- -D warnings`（run `1ab38280-…`）通过。
 - 第八轮（措辞修正）后：`no_store_pull_refusal`（run `33a5fb56-…`）2 passed；`cargo clippy --locked --all-targets -- -D warnings`（run `ad214207-…`）与 `cargo fmt --all --check`（run `7829e218-…`）通过。
 - 第七轮修复后：`no_store_pull_refusal`（run `44991a0e-…`）2 passed；禁用 `no-store` 分支时当前票据用例失败（run `dfd7d184-…`）；`page_cache`（run `2f865fa6-…`）48 passed；`storage::cache`（run `ac2de1ec-…`）27 passed；`repository_pull`（run `ffdbce6f-…`）57 passed；`cargo clippy --locked --all-targets -- -D warnings`（run `04aceb0f-…`）通过。
