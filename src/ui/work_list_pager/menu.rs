@@ -1,4 +1,4 @@
-use super::{CONTROL_GAP, Gap, MENU_INSET, Navigate, PageNumbers, PagerState};
+use super::{CONTROL_GAP, DrawnMenu, Gap, MENU_INSET, Navigate, PageNumbers, PagerState, Reveal};
 use ely_core::{
     forms::surface,
     theme::{ActiveTheme, ControlSize},
@@ -19,9 +19,13 @@ pub(super) struct MenuPages {
 
 impl MenuPages {
     fn page(&self, row: usize) -> usize {
-        let index = self.range.start + row;
         self.pages
-            .page(index + usize::from(self.kind == Gap::Compact && index >= self.current))
+            .gap_page(self.kind, &self.range, self.current, row)
+    }
+
+    fn row(&self, page: usize) -> Option<usize> {
+        self.pages
+            .gap_row(self.kind, &self.range, self.current, page)
     }
 }
 
@@ -33,9 +37,9 @@ pub(super) fn gap_menu(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let viewport = window.viewport_size();
+    let viewport_size = window.viewport_size();
     let top_space = anchor.top() - MENU_INSET;
-    let bottom_space = viewport.height - anchor.bottom() - MENU_INSET;
+    let bottom_space = viewport_size.height - anchor.bottom() - MENU_INSET;
     let available = top_space.max(bottom_space) - CONTROL_GAP;
     let theme = cx.theme();
     let rem = window.rem_size();
@@ -45,12 +49,13 @@ pub(super) fn gap_menu(
     let height = (row_height * count as f32 + border_and_padding)
         .min(theme.list_max_height().to_pixels(rem))
         .min(available);
-    let width = px(124.0).min(viewport.width - MENU_INSET * 2.0);
+    let width = px(124.0).min(viewport_size.width - MENU_INSET * 2.0);
     if height < row_height + border_and_padding || width <= px(0.0) {
         PagerState::dismiss(&state, true, window, cx);
         return;
     }
     let up = height > bottom_space - CONTROL_GAP && top_space > bottom_space;
+    let colors = theme.colors.clone();
     let (corner, at) = if up {
         (
             Anchor::BottomLeft,
@@ -62,12 +67,165 @@ pub(super) fn gap_menu(
             point(anchor.left(), anchor.bottom() + CONTROL_GAP),
         )
     };
-    let model = state.read(cx);
-    let focus = model.menu_focus.clone();
-    let open = model.open.as_ref().expect("the open gap has been measured");
-    let highlighted = open.highlighted.min(count - 1);
-    let scroll = open.scroll.clone();
-    let colors = theme.colors.clone();
+    let (focus, chosen_page, scroll) = {
+        let model = state.read(cx);
+        let open = model.open.as_ref().expect("the open gap has been measured");
+        (model.menu_focus.clone(), open.page, open.scroll.clone())
+    };
+    let mut highlighted = pages
+        .row(chosen_page)
+        .unwrap_or(0)
+        .min(count.saturating_sub(1));
+    // Two different things move the drawn window, and they need opposite responses. The wheel
+    // moves the reader away from the highlight, so the highlight must follow to a row that is
+    // actually drawn. A resize or reflow changes the menu's own layout under the same chosen page,
+    // so the highlight must stay and the list must be scrolled back to it. Layout and offset are
+    // therefore recorded per frame and compared separately: a shrink can clamp the offset as a
+    // side effect, so a changed offset alone does not prove the reader scrolled.
+    // The scrollable list fills the popup inside its border and padding, so the inner extent of
+    // this frame's panel is the authoritative visible height. The scroll handle still reports the
+    // previous, taller layout until the deferred list is laid out again, and using either the
+    // handle or the outer panel would count a row as visible that the shorter popup no longer
+    // draws. The window is derived from the offset and this inner height, keeping partial rows.
+    let viewport = (height - border_and_padding).max(px(0.0));
+    let offset = scroll.0.borrow().base_handle.offset().y;
+    let first_visible = if row_height > px(0.0) {
+        ((-offset / row_height).floor().max(0.0)) as usize
+    } else {
+        0
+    };
+    // A partially drawn row at the bottom is still visible, so the last row comes from where the
+    // inner viewport ends rather than from a rounded-up row count.
+    let last_visible = if row_height > px(0.0) {
+        (((-offset + viewport) / row_height).ceil().max(1.0) as usize).saturating_sub(1)
+    } else {
+        0
+    };
+    let drawn_window = (viewport > px(0.0) && count > 0).then(|| {
+        (
+            first_visible.min(count - 1),
+            last_visible
+                .min(count - 1)
+                .max(first_visible.min(count - 1)),
+        )
+    });
+    let open = state.read(cx).open.as_ref();
+    let reveal_pending = open.and_then(|open| open.reveal);
+    let previous = open.and_then(|open| open.drawn);
+    match drawn_window {
+        Some((first, last)) => {
+            let relaid = previous.is_some_and(|previous| {
+                previous.viewport != viewport
+                    || previous.row_height != row_height
+                    || previous.count != count
+            });
+            // With no recorded frame an offset of zero is still the first layout; any other offset
+            // means the reader wheeled the menu before it was first drawn.
+            let wheeled = previous.map_or(offset != px(0.0), |previous| previous.offset != offset);
+            match reveal_pending {
+                // The keyboard asked for a row and the list has not shown it yet. The deferred
+                // scroll lands on the next layout, so allow a couple of frames before giving up.
+                Some(_) if relaid && !(first..=last).contains(&highlighted) => {
+                    // The reflow changed the row a page sits on; keep the page and reveal it again.
+                    state.update(cx, |state, _| {
+                        if let Some(open) = state.open.as_mut() {
+                            open.reveal = Some(Reveal {
+                                row: highlighted,
+                                waits: 0,
+                            });
+                        }
+                    });
+                    scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
+                }
+                Some(Reveal { row: target, waits }) if !(first..=last).contains(&target) => {
+                    if waits >= 2 {
+                        let row = highlighted.clamp(first, last);
+                        let page = pages.page(row);
+                        state.update(cx, |state, _| {
+                            if let Some(open) = state.open.as_mut() {
+                                open.page = page;
+                                open.row = row;
+                                open.reveal = None;
+                            }
+                        });
+                        highlighted = row;
+                    } else {
+                        state.update(cx, |state, _| {
+                            if let Some(open) = state.open.as_mut() {
+                                open.reveal = Some(Reveal {
+                                    row: target,
+                                    waits: waits + 1,
+                                });
+                            }
+                        });
+                    }
+                }
+                Some(_) => {
+                    state.update(cx, |state, _| {
+                        if let Some(open) = state.open.as_mut() {
+                            open.reveal = None;
+                        }
+                    });
+                }
+                None if !(first..=last).contains(&highlighted) => {
+                    if wheeled && !relaid {
+                        // The reader scrolled away: keep Enter on something they can see.
+                        let row = highlighted.clamp(first, last);
+                        let page = pages.page(row);
+                        state.update(cx, |state, _| {
+                            if let Some(open) = state.open.as_mut() {
+                                open.page = page;
+                                open.row = row;
+                            }
+                        });
+                        highlighted = row;
+                    } else {
+                        // A layout change under the same chosen page: bring that page back into
+                        // view instead of silently moving the choice. Enter must not act on the
+                        // intervening frame, so treat the reveal as outstanding.
+                        state.update(cx, |state, _| {
+                            if let Some(open) = state.open.as_mut() {
+                                open.reveal = Some(Reveal {
+                                    row: highlighted,
+                                    waits: 0,
+                                });
+                            }
+                        });
+                        scroll.scroll_to_item(highlighted, ScrollStrategy::Top);
+                    }
+                }
+                None => {}
+            }
+            state.update(cx, |state, _| {
+                if let Some(open) = state.open.as_mut() {
+                    open.drawn = Some(DrawnMenu {
+                        first,
+                        last,
+                        offset,
+                        count,
+                        row_height,
+                        viewport,
+                    });
+                }
+            });
+        }
+        None => state.update(cx, |state, _| {
+            if let Some(open) = state.open.as_mut() {
+                open.drawn = None;
+            }
+        }),
+    }
+    // A pending reveal is cleared by a later prepaint (when the row is drawn or the fallback
+    // fires). Nothing else schedules that frame once the list has applied its scroll, so ask for
+    // one; otherwise the guarded activation keys would keep doing nothing on an idle window.
+    if state
+        .read(cx)
+        .open
+        .as_ref()
+        .is_some_and(|open| open.reveal.is_some())
+    {
+        window.request_animation_frame();
+    }
     let pages = Rc::new(pages);
     let select = {
         let state = state.clone();
@@ -77,6 +235,7 @@ pub(super) fn gap_menu(
             navigate(pages.page(row), window, cx);
         })
     };
+    let key_pages = pages.clone();
     let rows = uniform_list("pager-gap-list", count, {
         let select = select.clone();
         move |range, _, _| {
@@ -96,7 +255,10 @@ pub(super) fn gap_menu(
                         .rounded_md()
                         .px_2()
                         .cursor_pointer()
-                        .when(row == highlighted, |item| item.bg(colors.hover))
+                        .aria_selected(row == highlighted)
+                        .when(row == highlighted, |item| {
+                            item.aria_active_descendant().bg(colors.hover)
+                        })
                         .hover(|style| style.bg(colors.hover))
                         .child(page.to_string())
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -126,11 +288,20 @@ pub(super) fn gap_menu(
             if event.keystroke.modifiers.modified() {
                 return;
             }
-            let highlighted = state
+            let (chosen_page, highlighted) = state
                 .read(cx)
                 .open
                 .as_ref()
-                .map_or(0, |open| open.highlighted.min(count - 1));
+                .map(|open| {
+                    (
+                        open.page,
+                        key_pages
+                            .row(open.page)
+                            .unwrap_or(0)
+                            .min(count.saturating_sub(1)),
+                    )
+                })
+                .unwrap_or((key_pages.page(0), 0));
             let row = match event.keystroke.key.as_str() {
                 "escape" | "tab" => {
                     PagerState::dismiss(&state, true, window, cx);
@@ -138,7 +309,15 @@ pub(super) fn gap_menu(
                     return;
                 }
                 "enter" | "space" if !event.is_held => {
-                    select(highlighted, window, cx);
+                    // Activate the page the highlight *stands for*, never the row that happens to
+                    // sit under it. A reflow can move the chosen page to another row and leave the
+                    // window showing a neighbour the reader never picked; resolving from the page
+                    // keeps Enter correct even before that scroll has landed.
+                    select(
+                        key_pages.row(chosen_page).unwrap_or(highlighted),
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                     return;
                 }
@@ -150,7 +329,9 @@ pub(super) fn gap_menu(
             };
             state.update(cx, |state, _| {
                 if let Some(open) = state.open.as_mut() {
-                    open.highlighted = row;
+                    open.page = key_pages.page(row);
+                    open.row = row;
+                    open.reveal = Some(Reveal { row, waits: 0 });
                 }
             });
             scroll.scroll_to_item(row, ScrollStrategy::Top);
@@ -171,8 +352,8 @@ pub(super) fn gap_menu(
     .prepaint_as_root(
         point(px(0.0), px(0.0)),
         size(
-            AvailableSpace::Definite(viewport.width),
-            AvailableSpace::Definite(viewport.height),
+            AvailableSpace::Definite(viewport_size.width),
+            AvailableSpace::Definite(viewport_size.height),
         ),
         window,
         cx,

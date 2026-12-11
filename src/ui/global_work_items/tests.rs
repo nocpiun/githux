@@ -2,7 +2,7 @@ use super::*;
 #[path = "../../bin_support/work_items_fixture.rs"]
 mod fixture;
 use fixture::{FixtureRuntime, Scene};
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, size};
 use std::cell::RefCell;
 
 fn complete(controller: &mut Controller, request: &Request, runtime: &tokio::runtime::Runtime) {
@@ -498,8 +498,10 @@ fn unconnected_title_is_not_a_tab_stop(cx: &mut TestAppContext) {
 }
 #[gpui::test]
 fn append_then_keyboard_last_row_and_filter_render_real_identity(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let (fixture, view, cx) = open(cx, Scene::Mixed);
     load(&view, cx, RequestMode::Append);
+    wait_for_neighbors(&view, cx, 2);
     assert_eq!(view.read_with(cx, |view, _| view.controller.rows.len()), 59);
     let requests = fixture.transport.requests().len();
     let previous = cx.debug_bounds("pager-previous").unwrap();
@@ -576,6 +578,7 @@ fn wait_for_work_list_page(
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        cx.executor().advance_clock(Duration::from_millis(16));
         cx.run_until_parked();
         if view.read_with(cx, |view, _| {
             assert!(
@@ -595,13 +598,16 @@ fn wait_for_work_list_page(
 }
 
 #[gpui::test]
-fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut TestAppContext) {
+fn both_global_lists_select_warmed_pages_from_the_responsive_pager(cx: &mut TestAppContext) {
     // The real click dispatches to the Tokio worker, which wakes GPUI through a oneshot.
     cx.executor().allow_parking();
     for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
-        let (fixture, view, window) = open_kind(cx, Scene::Mixed, kind);
+        let fixture = FixtureRuntime::new(Scene::Mixed);
+        let (view, window) = mount_search(cx, &fixture, kind);
+        window.update(|window, _| window.activate_window());
         window.simulate_resize(size(px(360.0), px(620.0)));
-        wait_for_work_list_page(&view, window, 1);
+        wait_for_neighbors(&view, window, 1);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4]);
         assert!(window.debug_bounds("pager-page-3").is_none());
         let gap = window.debug_bounds("pager-gap-after").unwrap();
         window.simulate_click(gap.center(), Modifiers::none());
@@ -623,21 +629,1199 @@ fn both_global_lists_seek_from_page_one_without_requesting_page_two(cx: &mut Tes
             wait_for_work_list_page(&view, window, page);
         }
         let requests = fixture.transport.requests();
-        let pages: Vec<_> = requests
-            .iter()
-            .filter_map(|url| {
-                let url = reqwest::Url::parse(url).ok()?;
-                url.query_pairs()
-                    .find(|(key, _)| key == "page")
-                    .map(|(_, value)| value.into_owned())
-            })
-            .collect();
-        assert_eq!(pages, ["1", "3", "5"]);
+        assert_eq!(
+            search_pages(&fixture)
+                .into_iter()
+                .filter(|&page| page == 3)
+                .count(),
+            1,
+            "selecting the warmed third page must not request it again"
+        );
         assert!(
             requests
                 .iter()
                 .filter(|url| url.contains("/search/issues"))
                 .all(|url| url.contains("assignee%3Atest-user") && url.contains("is%3Aopen"))
+        );
+    }
+}
+
+fn search_pages(fixture: &FixtureRuntime) -> Vec<usize> {
+    fixture
+        .transport
+        .requests()
+        .iter()
+        .filter_map(|url| {
+            let url = reqwest::Url::parse(url).ok()?;
+            url.query_pairs()
+                .find(|(key, _)| key == "page")?
+                .1
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+fn wait_for_neighbors(view: &Entity<WorkItemsView>, cx: &mut VisualTestContext, current: usize) {
+    wait_for_work_list_page(view, cx, current);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view.read_with(cx, |view, _| view.warming.is_some()) {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "neighbors did not settle");
+        std::thread::yield_now();
+    }
+}
+
+fn wait_for_quiet(view: &Entity<WorkItemsView>, cx: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        if view.read_with(cx, |view, _| {
+            view.controller.busy.is_none() && view.warming.is_none()
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the list did not settle");
+        std::thread::yield_now();
+    }
+}
+
+fn mount_search<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &FixtureRuntime,
+    kind: WorkItemKind,
+) -> (Entity<WorkItemsView>, &'a mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            kind,
+            window,
+            cx,
+        )
+        .unwrap()
+    })
+}
+
+#[gpui::test]
+fn both_global_lists_warm_only_the_active_window_and_reuse_ready_pages(cx: &mut TestAppContext) {
+    for kind in [WorkItemKind::Issue, WorkItemKind::PullRequest] {
+        let fixture = FixtureRuntime::new(Scene::Long);
+        let (view, window) = mount_search(cx, &fixture, kind);
+        wait_for_neighbors(&view, window, 1);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4]);
+        view.update(window, |view, cx| {
+            view.go_to_page(3, cx);
+            assert!(!view.is_refreshing());
+            assert_eq!(view.controller.history.current(), 3);
+        });
+        wait_for_neighbors(&view, window, 3);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5]);
+        view.update(window, |view, cx| view.go_to_page(10, cx));
+        wait_for_neighbors(&view, window, 10);
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5, 10, 8, 9, 11, 12]);
+        view.update(window, |view, cx| view.go_to_page(34, cx));
+        wait_for_neighbors(&view, window, 34);
+        assert_eq!(&search_pages(&fixture)[10..], &[34, 33, 32, 31]);
+        view.update(window, |view, cx| {
+            view.go_to_page(33, cx);
+            view.go_to_page(34, cx);
+            assert!(!view.is_refreshing());
+        });
+        wait_for_neighbors(&view, window, 34);
+        assert_eq!(&search_pages(&fixture)[10..], &[34, 33, 32, 31]);
+    }
+}
+
+#[gpui::test]
+fn an_unsolicited_global_failure_is_quiet_and_selection_retries_the_same_page(
+    cx: &mut TestAppContext,
+) {
+    let fixture = FixtureRuntime::new(Scene::AppendFailure);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    assert_eq!(search_pages(&fixture), [1, 2]);
+    assert!(view.read_with(window, |view, _| view.controller.error.is_none()));
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    assert_eq!(search_pages(&fixture), [1, 2, 2, 3, 4]);
+}
+
+#[gpui::test]
+fn a_fresh_search_range_retires_conflicting_ready_neighbors(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(view.prefetch.get(2).is_some());
+        assert_eq!(view.controller.last.as_ref().unwrap().page(), 5);
+    });
+    fixture.transport.set_scene(Scene::Long);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    view.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_none());
+        view.go_to_page(1, cx);
+        view.go_to_page(2, cx);
+    });
+    wait_for_work_list_page(&view, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&page| page == 2)
+            .count(),
+        2
+    );
+    assert_eq!(
+        view.read_with(window, |view, _| view
+            .controller
+            .last
+            .as_ref()
+            .unwrap()
+            .page()),
+        34
+    );
+}
+
+#[gpui::test]
+fn a_complete_next_only_reply_retires_the_older_last_and_its_range(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // The first page is active-only, so returning to it reads again and refreshes the range.
+    fixture.transport.mark_page_no_store(1);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.last.as_ref().unwrap().page(), 5);
+        assert!(view.controller.history.allows(5));
+    });
+
+    // From here GitHub returns a complete page without a Last link. The older Last must not keep
+    // offering pages the fresh page count no longer supports.
+    fixture.transport.omit_last_link();
+    fixture.transport.set_total_count(90);
+    view.update(window, |view, cx| {
+        view.cancel_prefetch();
+        view.prefetch = PagePrefetch::default();
+        view.go_to_page(2, cx);
+    });
+    wait_for_work_list_page(&view, window, 2);
+    let page_two = view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(3));
+        assert!(!view.controller.history.allows(5));
+        assert!(view.controller.page_cursor(5).is_none());
+        view.controller.rows[view.controller.history.range()]
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+
+    // A later reply that confirms the larger range again restores the retained page.
+    fixture.transport.set_total_count(150);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(view.controller.history.allows(5));
+    });
+    view.update(window, |view, cx| {
+        view.go_to_page(2, cx);
+        assert_eq!(view.controller.history.current(), 2);
+        assert_eq!(
+            view.controller.rows[view.controller.history.range()]
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            page_two
+        );
+    });
+}
+
+#[gpui::test]
+fn a_terminal_reread_retires_the_earlier_next_only_limit(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+    });
+
+    // From here GitHub omits Last and the count shrinks; page 2 is read again as the last page.
+    // A complete terminal reply must cap the range at that page instead of keeping the earlier
+    // five-page bound from the old Next/Last metadata.
+    fixture.transport.omit_last_link();
+    fixture.transport.mark_page_no_store(2);
+    fixture.transport.set_total_count(60);
+    view.update(window, |view, cx| {
+        view.cancel_prefetch();
+        view.prefetch = PagePrefetch::default();
+        view.go_to_page(2, cx);
+    });
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert!(view.controller.next.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(2));
+        assert!(!view.controller.history.allows(5));
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    let before = search_pages(&fixture);
+    view.update(window, |view, cx| {
+        view.go_to_page(5, cx);
+        assert_eq!(view.controller.history.current(), 2);
+        assert!(!view.is_refreshing());
+    });
+    assert_eq!(search_pages(&fixture), before);
+}
+
+#[gpui::test]
+fn an_incomplete_reply_keeps_the_confirmed_last_as_a_direct_target(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // Page 2 is active-only, so revisiting it reads again and its IncompleteResults reply carries
+    // no usable end evidence.
+    fixture.transport.mark_page_no_store(2);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert_eq!(
+            view.controller.last.as_ref().map(WorkItemCursor::page),
+            Some(5)
+        );
+    });
+
+    fixture.transport.mark_page_partial(2);
+    fixture.transport.set_total_count(90);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert!(
+            view.controller
+                .partial
+                .contains(&PartialReason::IncompleteResults)
+        );
+        // The confirmed Last and its range survive the incomplete reply.
+        assert_eq!(
+            view.controller.last.as_ref().map(WorkItemCursor::page),
+            Some(5)
+        );
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+    });
+    window.run_until_parked();
+    assert!(
+        window.debug_bounds("pager-page-5").is_some(),
+        "the confirmed page 5 stays a direct target"
+    );
+
+    // The unvisited page 5 opens from the pager.
+    let target = window.debug_bounds("pager-page-5").unwrap();
+    window.simulate_click(target.center(), Modifiers::none());
+    wait_for_work_list_page(&view, window, 5);
+}
+
+#[gpui::test]
+fn a_ready_page_from_a_superseded_range_is_warmed_again(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // Next-only pagination: page 1 confirms four pages, page 2 then reports five.
+    fixture.transport.omit_last_link();
+    fixture.transport.set_total_count(120);
+    fixture.transport.set_page_total(2, 123);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(view.prefetch.get(2).is_some());
+    });
+
+    // Let the speculative window finish before opening page 2, so page 3 is ready under the
+    // four-page range.
+    wait_for_quiet(&view, window);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+    });
+    wait_for_quiet(&view, window);
+
+    let reads = |page: usize| {
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&requested| requested == page)
+            .count()
+    };
+    let before = reads(3);
+    // The superseded ready page 3 is replaced by one warmed under the new range, so opening it
+    // costs exactly one read rather than a rejected slot plus a foreground read.
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_work_list_page(&view, window, 3);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.current(), 3);
+    });
+    assert_eq!(reads(3), before, "the warmed page 3 was reused");
+}
+
+#[gpui::test]
+fn consecutive_warmed_pages_need_no_extra_reads(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(view.prefetch.get(3).is_some());
+        assert!(view.prefetch.get(4).is_some());
+    });
+    let reads = |page: usize| {
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&requested| requested == page)
+            .count()
+    };
+    let (before_three, before_four) = (reads(3), reads(4));
+
+    // Opening two consecutive warmed pages must not invalidate either one.
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_work_list_page(&view, window, 3);
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_work_list_page(&view, window, 4);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.current(), 4);
+        assert!(!view.is_refreshing());
+    });
+    assert_eq!(reads(3), before_three, "warmed page 3 was reread");
+    assert_eq!(reads(4), before_four, "warmed page 4 was reread");
+}
+
+#[gpui::test]
+fn a_shrinking_range_retires_a_ready_page_read_under_the_older_count(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // This fixture never sends Last, so `last` stays unset throughout: only the fresh page count
+    // bounds the range. Page 4 is active-only, so the shrink is confirmed by a real terminal read.
+    fixture.transport.omit_last_link();
+    fixture.transport.mark_page_no_store(4);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+        assert!(view.prefetch.get(2).is_some());
+    });
+
+    // Open the ready page 3 without touching its neighbours, then walk its own Next links to the
+    // tail at the larger count.
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_neighbors(&view, window, 3);
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_neighbors(&view, window, 4);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    assert!(window.debug_bounds("work-item-10121").is_some());
+
+    // Back on the visited page 3 the range is still unbounded, and page 2 is still ready.
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    window.run_until_parked();
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert!(view.prefetch.get(2).is_some());
+    });
+
+    // The count drops, so following page 3's Next reaches the active-only page 4 again and that
+    // reply is terminal: the range now ends at page 4.
+    fixture.transport.set_total_count(120);
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_work_list_page(&view, window, 4);
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert!(view.controller.next.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(!view.controller.history.allows(5));
+        assert!(view.controller.history.contains(5));
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+
+    // Returning through the reusable page 1 and opening the page 2 warmed under the older count
+    // must not restore the five-page range.
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    window.run_until_parked();
+    assert!(view.read_with(window, |view, _| view.controller.history.current() == 1));
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(!view.controller.history.allows(5));
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    let before = search_pages(&fixture);
+    view.update(window, |view, cx| {
+        view.go_to_page(5, cx);
+        assert_eq!(view.controller.history.current(), 2);
+        assert!(!view.is_refreshing());
+    });
+    assert_eq!(search_pages(&fixture), before);
+}
+
+#[gpui::test]
+fn an_incomplete_reread_keeps_pages_warmed_under_the_same_range(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // Last is omitted, so page 2 alone bounds the range at four pages. Page 2 is active-only, so
+    // leaving it expires its rows and returning reads it again.
+    fixture.transport.omit_last_link();
+    fixture.transport.set_total_count(120);
+    fixture.transport.mark_page_no_store(2);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(view.prefetch.get(3).is_some());
+    });
+
+    // The reread of page 2 reports IncompleteResults: not definitive evidence, so the confirmed
+    // range and the revision stay put and pages warmed under them must remain usable.
+    fixture.transport.mark_page_partial(2);
+    fixture.transport.set_total_count(150);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    window.run_until_parked();
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert!(
+            view.controller
+                .partial
+                .contains(&PartialReason::IncompleteResults)
+        );
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+    });
+
+    // The warmed page 3 is reused as-is and keeps its validated Next, even though the fresh count
+    // grew: an incomplete reread must not invalidate pages warmed under the same range.
+    let reads = |page: usize| {
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&requested| requested == page)
+            .count()
+    };
+    let warmed_three = reads(3);
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_work_list_page(&view, window, 3);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.current(), 3);
+        assert!(!view.is_refreshing());
+        assert_eq!(
+            view.controller.next.as_ref().map(WorkItemCursor::page),
+            Some(4),
+            "a page warmed under the same range keeps its validated Next"
+        );
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+    });
+    assert_eq!(reads(3), warmed_three, "the warmed page 3 was not reread");
+}
+
+#[gpui::test]
+fn a_stale_terminal_page_does_not_end_a_wider_confirmed_range(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    // Last is omitted, so page 2 alone bounds the range at four pages, and page 4 there is the
+    // terminal page. Page 2 is active-only so revisiting it after the count changes rereads it.
+    fixture.transport.omit_last_link();
+    fixture.transport.set_total_count(120);
+    fixture.transport.mark_page_no_store(2);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(view.prefetch.get(3).is_some());
+    });
+
+    // The count grows to five pages and a fresh read of page 2 confirms it.
+    fixture.transport.set_total_count(123);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    window.run_until_parked();
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+        assert!(view.controller.history.allows(5));
+    });
+
+    // The page 4 reply warmed under the old count is stale and is treated as a cache miss, so it
+    // is read again; the terminal claim must not end the confirmed five-page range.
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_work_list_page(&view, window, 4);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+        assert!(view.controller.history.allows(5));
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_some());
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_work_list_page(&view, window, 5);
+}
+
+#[gpui::test]
+fn a_reaffirmed_range_survives_opening_a_page_warmed_under_a_smaller_count(
+    cx: &mut TestAppContext,
+) {
+    // Last is never sent, so only the fresh page count bounds the range, and page 4 is active-only
+    // so the tail is confirmed by a real reply rather than a ready one.
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.omit_last_link();
+    fixture.transport.mark_page_no_store(4);
+    fixture.transport.set_total_count(120);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    // Page 2 is warmed while GitHub reports only 120 results (four pages).
+    view.read_with(window, |view, _| {
+        assert!(view.controller.last.is_none());
+        assert_eq!(view.controller.history.page_limit(), Some(4));
+        assert!(view.prefetch.get(2).is_some());
+    });
+
+    // The count grows back to five pages and a real terminal-ish read confirms that range.
+    fixture.transport.set_total_count(123);
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_neighbors(&view, window, 3);
+    view.update(window, |view, cx| view.go_to_page(4, cx));
+    wait_for_neighbors(&view, window, 4);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+        assert!(view.controller.history.allows(5));
+    });
+
+    // Opening the stale ready page 2 must not shrink the reaffirmed range and hide page 5.
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    window.run_until_parked();
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.page_limit(), Some(5));
+        assert!(view.controller.history.allows(5));
+        assert!(!view.controller.history.is_expired(5));
+    });
+
+    // The visit that confirmed the wider range is still reachable, and the reopened page 2 did
+    // not itself have to be reread.
+    let page_two_reads = search_pages(&fixture)
+        .into_iter()
+        .filter(|page| *page == 2)
+        .count();
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    window.run_until_parked();
+    view.read_with(window, |view, _| {
+        assert_eq!(view.controller.history.current(), 5);
+        assert!(!view.is_refreshing());
+    });
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        page_two_reads
+    );
+}
+
+#[gpui::test]
+fn rereading_the_active_only_first_search_page_keeps_visited_rows_and_offsets(
+    cx: &mut TestAppContext,
+) {
+    check_next_only_search_reread(cx, &[(123, Some(4))]);
+}
+
+#[gpui::test]
+fn next_only_search_reuses_its_continuation_after_shrinking_and_regrowing(cx: &mut TestAppContext) {
+    check_next_only_search_reread(
+        cx,
+        &[(90, None), (123, Some(4)), (90, None), (123, Some(4))],
+    );
+}
+
+fn check_next_only_search_reread(cx: &mut TestAppContext, cases: &[(u32, Option<u32>)]) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    fixture.transport.omit_last_link();
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_neighbors(&view, window, 2);
+    let row_ids = |view: &WorkItemsView| {
+        view.controller.rows[view.controller.history.range()]
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    let second_page = view.read_with(window, |view, _| row_ids(view));
+    view.update(window, |view, cx| {
+        view.list.scroll_to(gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: px(2.0),
+        });
+        cx.notify();
+    });
+    window.run_until_parked();
+    let saved = view.read_with(window, |view, _| view.list.logical_scroll_top());
+    assert!(saved.item_ix > 0 || saved.offset_in_item > px(0.0));
+    view.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_neighbors(&view, window, 3);
+    let third_page = view.read_with(window, |view, _| row_ids(view));
+    assert_eq!(view.read_with(window, |view, _| view.offsets[&2]), saved);
+    for &(total, expected_next) in cases {
+        fixture.transport.set_total_count(total);
+        view.update(window, |view, cx| view.go_to_page(1, cx));
+        wait_for_neighbors(&view, window, 1);
+        view.read_with(window, |view, _| {
+            assert_eq!(view.controller.total_count, Some(u64::from(total)));
+            assert_eq!(view.controller.next.as_ref().unwrap().per_page, 30);
+        });
+        let before = search_pages(&fixture);
+        view.update(window, |view, cx| view.go_to_page(2, cx));
+        window.run_until_parked();
+        view.read_with(window, |view, _| {
+            assert_eq!(view.list.logical_scroll_top(), saved);
+            assert_eq!(row_ids(view), second_page);
+        });
+        view.update(window, |view, cx| {
+            view.go_to_page(3, cx);
+            assert_eq!(view.controller.history.current(), 3);
+            assert_eq!(row_ids(view), third_page);
+            assert!(!view.is_refreshing());
+        });
+        let after = search_pages(&fixture);
+        for number in [2, 3] {
+            let count = |pages: &[usize]| pages.iter().filter(|&&page| page == number).count();
+            assert_eq!(count(&before), count(&after));
+        }
+        view.read_with(window, |view, _| {
+            assert!(view.controller.last.is_none());
+            assert_eq!(
+                view.controller.next.as_ref().map(WorkItemCursor::page),
+                expected_next
+            );
+        });
+        if expected_next.is_some() {
+            view.update(window, |view, cx| view.go_to_page(4, cx));
+            wait_for_work_list_page(&view, window, 4);
+        } else {
+            window.run_until_parked();
+            assert!(window.debug_bounds("pager-page-4").is_none());
+            view.update(window, |view, cx| {
+                view.go_to_page(4, cx);
+                assert_eq!(view.controller.history.current(), 3);
+                assert!(!view.is_refreshing());
+            });
+            assert_eq!(search_pages(&fixture), after);
+        }
+    }
+}
+
+#[gpui::test]
+fn accepted_search_last_controls_numbered_buttons_and_the_retained_picker(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    window.update(|window, _| window.activate_window());
+    window.simulate_resize(size(px(900.0), px(620.0)));
+    let click = |window: &mut VisualTestContext, selector: &'static str| {
+        let target = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(target.center(), Modifiers::none());
+    };
+    wait_for_neighbors(&view, window, 1);
+    click(window, "pager-page-5");
+    wait_for_neighbors(&view, window, 5);
+    assert!(window.debug_bounds("work-item-10121").is_some());
+
+    fixture.transport.set_total_count(90);
+    fixture.transport.set_page_total(2, 120);
+    click(window, "pager-page-1");
+    wait_for_work_list_page(&view, window, 1);
+    assert!(window.debug_bounds("pager-page-3").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    click(window, "pager-page-2");
+    wait_for_neighbors(&view, window, 2);
+    assert!(window.debug_bounds("pager-page-4").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    assert!(window.debug_bounds("pager-gap-after").is_none());
+    view.read_with(window, |view, _| {
+        assert!(view.controller.history.contains(5));
+        assert!(!view.controller.history.allows(5));
+    });
+    fixture.transport.set_total_count(120);
+    click(window, "pager-page-4");
+    wait_for_work_list_page(&view, window, 4);
+    assert!(window.debug_bounds("work-item-10091").is_some());
+
+    fixture.transport.set_total_count(180);
+    click(window, "pager-page-1");
+    wait_for_neighbors(&view, window, 1);
+    assert!(window.debug_bounds("pager-page-6").is_some());
+    assert!(window.debug_bounds("pager-page-5").is_some());
+    window.simulate_resize(size(px(360.0), px(620.0)));
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+    let page_five_reads = || {
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|&page| page == 5)
+            .count()
+    };
+    let before = page_five_reads();
+    view.read_with(window, |view, _| assert!(view.controller.history.allows(5)));
+    click(window, "pager-gap-after");
+    window.run_until_parked();
+    let menu = window.debug_bounds("pager-gap-menu").unwrap();
+    let fifth = window.debug_bounds("pager-menu-page-5").unwrap();
+    assert!(menu.contains(&fifth.center()));
+    click(window, "pager-menu-page-5");
+    wait_for_work_list_page(&view, window, 5);
+    assert!(window.debug_bounds("pager-gap-menu").is_none());
+    assert!(window.debug_bounds("work-item-10121").is_some());
+    assert_eq!(page_five_reads(), before);
+}
+
+#[gpui::test]
+fn search_reloads_active_only_rows_after_page_and_tab_navigation(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(2);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    assert_eq!(search_pages(&fixture), [1, 2]);
+    view.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_none());
+        view.go_to_page(2, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_neighbors(&view, window, 2);
+    view.update(window, |view, cx| {
+        assert!(!view.controller.history.range().is_empty());
+        view.set_active(false, cx);
+        assert!(view.controller.history.range().is_empty());
+        view.set_active(true, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_neighbors(&view, window, 2);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    let requests = search_pages(&fixture)
+        .into_iter()
+        .filter(|page| *page == 2)
+        .count();
+    view.update(window, |view, cx| {
+        assert!(view.controller.history.is_expired(2));
+        view.go_to_page(2, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_work_list_page(&view, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        requests + 1
+    );
+}
+
+#[gpui::test]
+fn a_current_sso_observation_discards_unseen_warmed_search_pages(cx: &mut TestAppContext) {
+    for promoted in [false, true] {
+        let fixture = FixtureRuntime::new(Scene::Mixed);
+        let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+        wait_for_neighbors(&view, window, 1);
+        let release = fixture.transport.hold_next_page(5);
+        fixture.transport.set_scene(Scene::Partial);
+        view.update(window, |view, cx| {
+            assert!(view.prefetch.get(4).is_some());
+            view.go_to_page(3, cx);
+            assert_eq!(view.warming.as_ref().unwrap().page(), 5);
+            if promoted {
+                view.go_to_page(5, cx);
+            }
+        });
+        release.send(()).unwrap();
+        let current = if promoted { 5 } else { 3 };
+        wait_for_neighbors(&view, window, current);
+        assert!(view.read_with(window, |view, _| view.prefetch.get(4).is_none()));
+        assert_eq!(search_pages(&fixture), [1, 2, 3, 4, 5]);
+    }
+}
+
+#[gpui::test]
+fn a_confirmed_search_401_withdraws_rows_and_warmed_pages_from_every_global_list(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (issues, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&issues, window, 1);
+    assert!(window.debug_bounds("work-item-10000").is_some());
+    let pulls = window.update(|window, cx| {
+        cx.new(|cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::PullRequest,
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+    });
+    wait_for_neighbors(&pulls, window, 1);
+
+    // A background page request in one list is rejected by the credential.
+    fixture.transport.fail_page(5, 401);
+    pulls.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_quiet(&pulls, window);
+    pulls.read_with(window, |view, _| {
+        assert!(!view.controller.can_publish());
+        assert!(view.controller.rows.is_empty());
+        assert!(matches!(
+            view.controller.error,
+            Some(WorkItemError::GitHub(
+                crate::domain::error::GitHubError::Unauthorized
+            ))
+        ));
+        assert!(view.prefetch.get(4).is_none());
+    });
+    // The rejection is recorded in the data layer, so the other list stops publishing rows
+    // before any reply of its own arrives.
+    issues.read_with(window, |view, _| assert!(!view.controller.can_publish()));
+
+    // Only the list's own in-memory tick may retire the rows: no resize, click or key event is
+    // sent before this assertion, so it cannot be satisfied by an incidental repaint.
+    for _ in 0..20 {
+        if issues.read_with(window, |view, _| view.controller.rows.is_empty()) {
+            break;
+        }
+        window.executor().advance_clock(Duration::from_millis(250));
+        window.run_until_parked();
+    }
+    issues.read_with(window, |view, _| {
+        assert!(view.controller.rows.is_empty());
+        assert!(view.controller.history.range().is_empty());
+        assert!(view.controller.error.is_some());
+    });
+    assert!(window.debug_bounds("work-item-10000").is_none());
+    assert!(window.debug_bounds("work-list-pager").is_none());
+
+    // Reentry withdraws the retained rows instead of displaying or opening them again.
+    let before = search_pages(&fixture);
+    issues.update(window, |view, cx| {
+        view.set_active(true, cx);
+        assert!(view.controller.rows.is_empty());
+        assert!(view.controller.history.range().is_empty());
+        view.go_to_page(1, cx);
+        assert_eq!(view.controller.history.current(), 0);
+        assert!(!view.is_refreshing());
+    });
+    assert_eq!(search_pages(&fixture), before);
+    window.simulate_resize(size(px(900.0), px(720.0)));
+    window.run_until_parked();
+    assert!(window.debug_bounds("work-item-10000").is_none());
+}
+
+#[gpui::test]
+fn a_resumed_global_list_restarts_its_credential_watcher(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (issues, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&issues, window, 1);
+    // Leave the foreground long enough for the watcher to observe the inactive state and exit.
+    issues.update(window, |view, cx| view.set_active(false, cx));
+    window.executor().advance_clock(Duration::from_millis(500));
+    window.run_until_parked();
+
+    // Returning must leave a live watcher, not the finished task stored before the switch.
+    issues.update(window, |view, cx| view.set_active(true, cx));
+    window.run_until_parked();
+    assert!(issues.read_with(window, |view, _| view.access_watching));
+
+    // Another reader records the rejection while this list stays idle in the foreground. Only the
+    // Pull requests window warms page 5, so this list never observes the 401 itself.
+    fixture.transport.fail_page(5, 401);
+    let pulls = window.update(|window, cx| {
+        cx.new(|cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::PullRequest,
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+    });
+    wait_for_work_list_page(&pulls, window, 1);
+    pulls.update(window, |view, cx| view.go_to_page(3, cx));
+    wait_for_quiet(&pulls, window);
+    assert!(pulls.read_with(window, |view, _| !view.controller.can_publish()));
+
+    for _ in 0..20 {
+        if issues.read_with(window, |view, _| view.controller.rows.is_empty()) {
+            break;
+        }
+        window.executor().advance_clock(Duration::from_millis(250));
+        window.run_until_parked();
+    }
+    issues.read_with(window, |view, _| {
+        assert!(view.controller.rows.is_empty());
+        assert!(view.controller.history.range().is_empty());
+        assert!(view.controller.error.is_some());
+    });
+    assert!(window.debug_bounds("work-item-10000").is_none());
+    assert!(window.debug_bounds("work-list-pager").is_none());
+}
+
+#[gpui::test]
+fn a_partial_search_reply_keeps_the_confirmed_range_and_its_excluded_pages(
+    cx: &mut TestAppContext,
+) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+    view.update(window, |view, cx| view.go_to_page(5, cx));
+    wait_for_neighbors(&view, window, 5);
+    assert!(window.debug_bounds("work-item-10121").is_some());
+
+    // The expired first page is reread and now confirms a smaller range.
+    fixture.transport.set_total_count(90);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert_eq!(
+            view.controller.last.as_ref().map(WorkItemCursor::page),
+            Some(3)
+        );
+        assert!(!view.controller.history.allows(5));
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+
+    // A later page read returns no rows, so the adapter reports invalid pagination without a
+    // definitive range. The confirmed exclusion must survive that partial reply.
+    fixture.transport.set_total_count(60);
+    view.update(window, |view, cx| {
+        // Drop the page warmed under the previous count so this read reaches the adapter.
+        view.cancel_prefetch();
+        view.prefetch = PagePrefetch::default();
+        view.go_to_page(3, cx);
+        assert!(view.is_refreshing());
+    });
+    wait_for_work_list_page(&view, window, 3);
+    view.read_with(window, |view, _| {
+        assert!(
+            view.controller
+                .partial
+                .contains(&PartialReason::InvalidPagination)
+        );
+    });
+    view.update(window, |view, cx| {
+        // The incomplete reply carries no usable end evidence, so the Last confirmed earlier is
+        // kept while the confirmed exclusion still hides the retained page.
+        assert_eq!(
+            view.controller.last.as_ref().map(WorkItemCursor::page),
+            Some(3)
+        );
+        assert!(!view.controller.history.allows(5));
+        assert!(view.controller.history.contains(5));
+        view.go_to_page(5, cx);
+        assert_eq!(view.controller.history.current(), 3);
+        assert!(!view.is_refreshing());
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("pager-page-5").is_none());
+
+    // When a complete reread confirms the larger range again, the retained rows reopen without
+    // another request.
+    fixture.transport.set_total_count(150);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_neighbors(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert_eq!(
+            view.controller.last.as_ref().map(WorkItemCursor::page),
+            Some(5)
+        );
+        assert!(view.controller.history.allows(5));
+    });
+    let page_five_reads = search_pages(&fixture)
+        .into_iter()
+        .filter(|page| *page == 5)
+        .count();
+    view.update(window, |view, cx| {
+        view.go_to_page(5, cx);
+        assert_eq!(view.controller.history.current(), 5);
+        assert!(!view.is_refreshing());
+    });
+    window.run_until_parked();
+    assert!(window.debug_bounds("work-item-10121").is_some());
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 5)
+            .count(),
+        page_five_reads
+    );
+}
+
+#[gpui::test]
+fn an_sso_observation_stays_inside_the_list_that_observed_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    let (issues, window) = cx.add_window_view(|window, cx| {
+        WorkItemsView::new(
+            fixture.accounts.repo_service(),
+            fixture.executor.clone(),
+            WorkItemKind::Issue,
+            window,
+            cx,
+        )
+        .unwrap()
+    });
+    wait_for_neighbors(&issues, window, 1);
+    issues.update(window, |view, cx| {
+        assert!(view.prefetch.get(2).is_some());
+        view.set_active(false, cx);
+    });
+    fixture.transport.set_scene(Scene::Partial);
+    let pulls = window.update(|window, cx| {
+        cx.new(|cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::PullRequest,
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+    });
+    wait_for_work_list_page(&pulls, window, 1);
+    pulls.update(window, |view, _| {
+        // The partial SSO reply stops this list's own speculative work only.
+        assert!(
+            view.controller
+                .partial
+                .iter()
+                .any(|reason| matches!(reason, PartialReason::SsoPartial { .. }))
+        );
+        assert!(view.warming.is_none());
+    });
+    pulls.update(window, |view, cx| view.set_active(false, cx));
+    fixture.transport.set_scene(Scene::Mixed);
+    issues.update(window, |view, cx| {
+        view.set_active(true, cx);
+        assert!(view.controller.can_publish());
+        view.go_to_page(2, cx);
+        assert_eq!(view.controller.history.current(), 2);
+        assert!(!view.is_refreshing());
+    });
+    window.run_until_parked();
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        1
+    );
+}
+
+#[gpui::test]
+fn an_sso_change_in_another_list_cannot_cancel_a_promoted_search(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(ely_core::init_for_tests);
+    for filter in [false, true] {
+        let fixture = FixtureRuntime::new(Scene::Mixed);
+        let release = fixture.transport.hold_next_page(2);
+        let (issues, window) = cx.add_window_view(|window, cx| {
+            WorkItemsView::new(
+                fixture.accounts.repo_service(),
+                fixture.executor.clone(),
+                WorkItemKind::Issue,
+                window,
+                cx,
+            )
+            .unwrap()
+        });
+        wait_for_work_list_page(&issues, window, 1);
+        issues.update(window, |view, cx| {
+            assert_eq!(view.warming.as_ref().unwrap().page(), 2);
+            view.go_to_page(2, cx);
+            assert!(view.promoted.is_some());
+        });
+        fixture.transport.set_scene(Scene::Partial);
+        let pulls = window.update(|window, cx| {
+            cx.new(|cx| {
+                WorkItemsView::new(
+                    fixture.accounts.repo_service(),
+                    fixture.executor.clone(),
+                    WorkItemKind::PullRequest,
+                    window,
+                    cx,
+                )
+                .unwrap()
+            })
+        });
+        wait_for_work_list_page(&pulls, window, 1);
+        fixture.transport.set_scene(Scene::Mixed);
+        issues.update(window, |view, cx| {
+            // A repository-scoped SSO partial is not a credential rejection: the promoted
+            // replacement must keep running.
+            assert!(view.controller.can_publish());
+            assert!(view.promoted.is_some());
+            if filter {
+                view.filter(
+                    WorkItemKind::Issue,
+                    Relation::Created,
+                    StateFilter::Open,
+                    cx,
+                );
+            } else {
+                view.request(RequestMode::Replace, cx);
+            }
+            assert!(view.is_refreshing());
+            assert!(view.promoted.is_none());
+        });
+        let _ = release.send(());
+        wait_for_work_list_page(&issues, window, 1);
+        assert!(
+            issues.read_with(window, |view, _| !view.controller.rows.is_empty()
+                && view.controller.query.relation
+                    == if filter {
+                        Relation::Created
+                    } else {
+                        Relation::Assigned
+                    })
         );
     }
 }
@@ -661,7 +1845,7 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
             .any(|url| url.contains("author%3A"))
     );
     cx.simulate_click(button.center(), Modifiers::none());
-    wait_for_work_list_page(&view, cx, 1);
+    wait_for_neighbors(&view, cx, 1);
     assert_eq!(
         view.read_with(cx, |view, _| (
             view.controller.query.relation,
@@ -685,9 +1869,13 @@ fn empty_assigned_pull_requests_offer_an_explicit_created_choice(cx: &mut TestAp
         queries,
         [
             "is:pr assignee:test-user is:open",
-            "is:pr author:test-user is:open"
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
+            "is:pr author:test-user is:open",
         ]
     );
+    assert_eq!(search_pages(&fixture), [1, 1, 2, 3, 4]);
     assert!(cx.debug_bounds("work-item-25000").is_some());
 }
 
@@ -933,6 +2121,8 @@ fn elapsed_clock_stops_for_inactive_hidden_and_released_views(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
+            view.controller.next = None;
+            view.controller.last = None;
             view.set_now(None, cx);
             view.sync_time_task(window, cx);
             assert!(view.time_task.is_some());
