@@ -44,12 +44,19 @@ async fn fetch(
 async fn search_propagates_cooldown_and_no_store_policy() {
     use crate::domain::error::RateLimitKind;
     let query = query(WorkItemKind::Issue);
-    let secondary = json_response(
-        403,
+    let mut secondary = json_response(
+        429,
         r#"{"message":"You have exceeded a secondary rate limit."}"#,
     );
+    secondary.headers.extend([
+        ("x-ratelimit-remaining".into(), "0".into()),
+        (
+            "x-ratelimit-reset".into(),
+            (std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 180).to_string(),
+        ),
+    ]);
     assert!(
-        matches!(fetch(secondary, &query).await, Err(WorkItemError::GitHub(GitHubError::RateLimited { retry })) if retry.kind == RateLimitKind::Secondary)
+        matches!(fetch(secondary, &query).await, Err(WorkItemError::GitHub(GitHubError::RateLimited { retry })) if retry.kind == RateLimitKind::Secondary && retry.seconds.is_none())
     );
     let mut primary = json_response(403, "{}");
     primary

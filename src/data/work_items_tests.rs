@@ -159,8 +159,12 @@ async fn global_search_prefetch_shares_an_account_budget_and_honors_server_capac
 fn search_cooldown_survives_new_windows_until_the_longest_deadline() {
     let now = Instant::now();
     let mut budget = SearchPrefetchBudget::default();
-    budget.defer(now, Duration::from_secs(120));
-    budget.defer(now + Duration::from_secs(1), Duration::from_secs(2));
+    budget.defer(now, Duration::from_secs(120), RateLimitKind::Primary);
+    budget.defer(
+        now + Duration::from_secs(1),
+        Duration::from_secs(2),
+        RateLimitKind::Secondary,
+    );
     assert!(!budget.reserve(now + Duration::from_secs(60)));
     assert!(budget.reserve(now + Duration::from_secs(120)));
 }
@@ -409,7 +413,7 @@ async fn a_queued_search_rechecks_the_account_cooldown_before_sending() {
         "an already queued read must not send inside the server's wait window"
     );
     // The blocked read reports the remaining wait without extending the recorded deadline.
-    let deadline = cooldown_for(
+    let (deadline, kind) = cooldown_for(
         &budget_session.prefetch_budgets,
         &budget_account,
         Instant::now(),
@@ -419,6 +423,45 @@ async fn a_queued_search_rechecks_the_account_cooldown_before_sending() {
         deadline <= Duration::from_secs(90),
         "a locally blocked read must not extend the server's cooldown, got {deadline:?}"
     );
+    assert_eq!(kind, RateLimitKind::Secondary);
+}
+
+#[tokio::test]
+async fn a_secondary_limit_does_not_borrow_the_primary_reset_for_foreground_reads() {
+    let transport = Arc::new(Delayed::default());
+    let service = AccountService::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(GitHubClient::new(Default::default(), transport.clone())),
+        Arc::new(BackgroundExecutor::new(2)),
+    );
+    service.login(Pat::from_str("account-a")).await.unwrap();
+    let session = service.repo_service().work_item_session().unwrap();
+    let query = session.query(WorkItemKind::Issue, Relation::Assigned, StateFilter::Open);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    *transport.search_status.lock().unwrap() = 429;
+    *transport.search_remaining.lock().unwrap() = Some(0);
+    *transport.search_reset.lock().unwrap() = Some(now + 600);
+
+    assert!(matches!(
+        session
+            .page(&query, None, &Default::default(), Default::default())
+            .await,
+        Err(WorkItemError::GitHub(GitHubError::RateLimited { retry }))
+            if retry.kind == RateLimitKind::Secondary && retry.seconds.is_none()
+    ));
+    let requests = *transport.search_requests.lock().unwrap();
+    assert!(matches!(
+        session
+            .page(&query, None, &Default::default(), Default::default())
+            .await,
+        Err(WorkItemError::GitHub(GitHubError::RateLimited { retry }))
+            if retry.kind == RateLimitKind::Secondary
+                && retry.seconds.is_some_and(|seconds| seconds <= 60)
+    ));
+    assert_eq!(*transport.search_requests.lock().unwrap(), requests);
 }
 
 #[tokio::test]
@@ -437,7 +480,7 @@ async fn an_exhausted_quota_without_retry_after_uses_the_actual_reset() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    *transport.search_status.lock().unwrap() = 429;
+    *transport.search_status.lock().unwrap() = 403;
     *transport.search_remaining.lock().unwrap() = Some(0);
     *transport.search_reset.lock().unwrap() = Some(now + 170);
     assert!(matches!(
@@ -445,7 +488,8 @@ async fn an_exhausted_quota_without_retry_after_uses_the_actual_reset() {
             .page(&query, None, &Default::default(), Default::default())
             .await,
         Err(WorkItemError::GitHub(GitHubError::RateLimited { retry }))
-            if retry.seconds.is_some_and(|seconds| (160..=170).contains(&seconds))
+            if retry.kind == RateLimitKind::Primary
+                && retry.seconds.is_some_and(|seconds| (160..=170).contains(&seconds))
     ));
     let before = *transport.search_requests.lock().unwrap();
     assert!(matches!(
@@ -453,7 +497,8 @@ async fn an_exhausted_quota_without_retry_after_uses_the_actual_reset() {
             .page(&query, None, &Default::default(), Default::default())
             .await,
         Err(WorkItemError::GitHub(GitHubError::RateLimited { retry }))
-            if retry.seconds.is_some_and(|seconds| seconds <= 170)
+            if retry.kind == RateLimitKind::Primary
+                && retry.seconds.is_some_and(|seconds| seconds <= 170)
     ));
     assert_eq!(*transport.search_requests.lock().unwrap(), before);
 }

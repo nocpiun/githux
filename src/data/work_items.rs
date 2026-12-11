@@ -30,11 +30,17 @@ const SEARCH_MINUTE: Duration = Duration::from_secs(60);
 #[derive(Clone, Default)]
 pub(super) struct SearchPrefetchBudgets(Arc<Mutex<HashMap<AccountKey, SearchPrefetchBudget>>>);
 
+#[derive(Clone, Copy)]
+struct ServerCooldown {
+    until: Instant,
+    kind: RateLimitKind,
+}
+
 #[derive(Default)]
 struct SearchPrefetchBudget {
     recent: VecDeque<Instant>,
-    /// A server-imposed `Retry-After`. Foreground and speculative reads both wait it out.
-    retry_after: Option<Instant>,
+    /// A server-imposed wait. Foreground and speculative reads both wait it out.
+    retry_after: Option<ServerCooldown>,
     /// A low-quota reserve derived from the rate-limit headers. It stops only speculative reads:
     /// the user's own refresh or page selection stays available.
     reserve: Option<Instant>,
@@ -44,7 +50,9 @@ impl SearchPrefetchBudget {
     fn reserve(&mut self, now: Instant) -> bool {
         self.recent
             .retain(|request| now.duration_since(*request) < SEARCH_MINUTE);
-        if self.retry_after.is_some_and(|until| now < until)
+        if self
+            .retry_after
+            .is_some_and(|cooldown| now < cooldown.until)
             || self.reserve.is_some_and(|until| now < until)
             || self.recent.len() >= SPECULATIVE_SEARCHES_PER_MINUTE
         {
@@ -54,18 +62,26 @@ impl SearchPrefetchBudget {
         true
     }
 
-    fn cooldown(&self, now: Instant) -> Option<Duration> {
-        self.retry_after
-            .and_then(|until| until.checked_duration_since(now))
-            .filter(|remaining| !remaining.is_zero())
+    fn cooldown(&self, now: Instant) -> Option<(Duration, RateLimitKind)> {
+        self.retry_after.and_then(|cooldown| {
+            cooldown
+                .until
+                .checked_duration_since(now)
+                .filter(|remaining| !remaining.is_zero())
+                .map(|remaining| (remaining, cooldown.kind))
+        })
     }
 
-    fn defer(&mut self, now: Instant, duration: Duration) {
+    fn defer(&mut self, now: Instant, duration: Duration, kind: RateLimitKind) {
         let deadline = now.checked_add(duration).unwrap_or(now + SEARCH_MINUTE);
-        self.retry_after = Some(
-            self.retry_after
-                .map_or(deadline, |previous| previous.max(deadline)),
-        );
+        let cooldown = ServerCooldown {
+            until: deadline,
+            kind,
+        };
+        self.retry_after = Some(match self.retry_after {
+            Some(previous) if previous.until >= deadline => previous,
+            _ => cooldown,
+        });
     }
 
     fn hold_speculative(&mut self, now: Instant, duration: Duration) {
@@ -148,7 +164,7 @@ impl WorkItemSession {
     }
 
     /// A server-imposed wait that also stops the user's own refresh and page selection.
-    fn cooldown(&self) -> Option<Duration> {
+    fn cooldown(&self) -> Option<(Duration, RateLimitKind)> {
         cooldown_for(
             &self.prefetch_budgets,
             &self.context().auth().account,
@@ -163,8 +179,8 @@ impl WorkItemSession {
         limits: &WorkItemLimits,
         cancel: CancellationToken,
     ) -> Result<Scoped<WorkItemPage>, WorkItemError> {
-        if let Some(remaining) = self.cooldown() {
-            return Err(waiting_error(remaining));
+        if let Some((remaining, kind)) = self.cooldown() {
+            return Err(waiting_error(remaining, kind));
         }
         // The transport records a completed 401 before a cancelled body can lose it, and the
         // shared read keeps the network permit until that rejection is published exactly once.
@@ -186,8 +202,10 @@ impl WorkItemSession {
                     }
                     // A queued request can reach the wire after another read recorded a server
                     // `Retry-After`; the permit alone does not make it current.
-                    if let Some(remaining) = cooldown_for(&budgets, &account, Instant::now()) {
-                        return Err(waiting_error(remaining));
+                    if let Some((remaining, kind)) =
+                        cooldown_for(&budgets, &account, Instant::now())
+                    {
+                        return Err(waiting_error(remaining, kind));
                     }
                     let result = work_items::fetch_page_with_rate_limit(
                         &client, &pat, query, cursor, limits, cancel,
@@ -201,10 +219,11 @@ impl WorkItemSession {
                             Duration::from_secs(u64::from(seconds))
                         });
                         if let Ok(mut budgets) = budgets.0.lock() {
-                            budgets
-                                .entry(account.clone())
-                                .or_default()
-                                .defer(Instant::now(), cooldown);
+                            budgets.entry(account.clone()).or_default().defer(
+                                Instant::now(),
+                                cooldown,
+                                retry.kind,
+                            );
                         }
                     }
                     result
@@ -245,7 +264,7 @@ fn cooldown_for(
     budgets: &SearchPrefetchBudgets,
     account: &AccountKey,
     now: Instant,
-) -> Option<Duration> {
+) -> Option<(Duration, RateLimitKind)> {
     budgets
         .0
         .lock()
@@ -254,10 +273,10 @@ fn cooldown_for(
         .and_then(|budget| budget.cooldown(now))
 }
 
-fn waiting_error(remaining: Duration) -> WorkItemError {
+fn waiting_error(remaining: Duration, kind: RateLimitKind) -> WorkItemError {
     GitHubError::RateLimited {
         retry: RetryAfter {
-            kind: RateLimitKind::Secondary,
+            kind,
             seconds: Some(
                 u32::try_from(remaining.as_secs())
                     .unwrap_or(u32::MAX)
