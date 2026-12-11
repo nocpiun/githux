@@ -652,6 +652,11 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
         chose_row.top() >= menu.top() + inset && chose_row.bottom() <= menu.bottom() - inset,
         "the shorter popup must draw the highlighted page inside its list: {chose_row:?} in {menu:?}"
     );
+    // Let the deferred reveal pass its bounded wait before activation. The page identity must
+    // remain page 666 even if the list never reports the requested row as visible.
+    for _ in 0..4 {
+        cx.run_until_parked();
+    }
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);

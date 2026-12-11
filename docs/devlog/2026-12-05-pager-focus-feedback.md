@@ -11,7 +11,7 @@
 
 - `OpenGap` 改存**页号** `page` 与最近一次解析出的行 `row`。`PageNumbers::gap_page` 与新增的 `gap_row` 用二分把行与页互相换算，紧凑选择器的行号偏移也集中在这里，`menu.rs` 不再各自推导。缩放后按新区间重新解析页号；仍在某个省略号区间内时菜单保持打开并重新定位高亮行，该页变成可见按钮时关闭菜单并把键盘焦点交给那个按钮，否则仍按原规则回到触发按钮。每个可见页码按钮持有稳定的 `FocusHandle`（`PagerState::page_focus`），键为零基页索引，与 `Slot::Page` 的值一致；交接时用 `Slot::Page(index)` 的值解析，不用槽位序号，也不调用会 panic 的 `PageNumbers::index`。
 - 菜单面板仍持有键盘焦点，高亮行通过 GPUI 已有的 `aria_selected` 与 `aria_active_descendant` 报告选中项，虚拟列表滚动后仍指向当前行。未新增自绘的无障碍结构。
-- 仓库拉取归属：`refresh_repository` 用 `start_refresh_pass_list_reads` 启动它自己的列表读取，这两次读取标记 `started_by_toolbar`。`RepositoryPage::list_progress` 汇总当前列表的前台读取与它是否来自工具栏；`toolbar_is_refreshing` / `list_owns_progress` / `list_progress_is_in_toolbar` 三处投影保证同一读取只由一处绘制：工具栏发起的刷新只在工具栏显示，列表自己的读取只在列表头或页码栏显示，工具栏在被列表占用的期间保持禁用（与全局列表相同的“等所选页加载”状态）。后台预取本来就不属于 `busy()`，不显示进度。日期范围、页码目的地与请求策略未改。
+- 仓库拉取归属：`refresh_repository` 用 `start_refresh_pass_list_reads` 启动它自己的列表读取，这两次读取标记 `started_by_toolbar`。`RepositoryPage::list_reads` 汇总当前两个列表的前台读取；`toolbar_is_refreshing` 检查所有 toolbar-originated 列表读取，`list_owns_progress` 检查所有普通列表读取，`list_progress_is_in_toolbar` 只投影当前列表的绘制归属。工具栏发起的刷新只在工具栏显示，列表自己的读取只在列表头或页码栏显示，工具栏在被任一列表占用的期间保持禁用。后台预取本来就不属于 `busy()`，不显示进度。日期范围、页码目的地与请求策略未改。
 - Shell 回归新增 `repository_lists_use_one_loading_indicator_for_page_reads_and_refreshes`：真实 Shell 挂载仓库页，两种列表各自挂起首载与显式刷新，断言同一时刻只有一个进度标记、工具栏在列表占用时禁用，且刷新期间已显示的行保留。
 
 ## 验证
@@ -40,6 +40,8 @@ Proval 首轮给出三条阻塞项与两条附注，现已修正：
 
 ## Follow-up verification
 
-The reverse interaction is now covered in `open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes`. After the selected page becomes a visible button, shrinking the pane reopens the corresponding gap and returns keyboard focus to the menu before Enter. The focused pager tests passed in run `c9370aa9-fac2-4a34-9a39-b2d125615ca0`. The toolbar ownership implementation already checks all foreground list reads, including hidden tabs, and the repository regression passed in run `01ad40e1-207f-45b6-a898-0618600f325f`.
+The reverse interaction is now covered in `open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes`. After the selected page becomes a visible button, shrinking the pane reopens the corresponding gap and returns keyboard focus to the menu before Enter. The focused pager tests passed in run `c9370aa9-fac2-4a34-9a39-b2d125615ca0`. Toolbar progress now checks every toolbar-originated foreground list read, including a request hidden by switching to Code. The repository regression passed in run `01ad40e1-207f-45b6-a898-0618600f325f`.
 
-The standalone `global_work_items` test assembly now exposes only bundled fonts through `src/bin_support/work_items_platform.rs`. Including the full Windows platform module pulled caption code into the example and failed on missing application-shell imports. The focused example pager tests passed in run `fdc4cbbb-cd2e-4289-9f78-483823f92598`. The all-target clippy run before narrowing the shim failed only because the full platform module loaded caption code and because the shared font module was duplicated. After narrowing, formatting remains clean and clippy is rerun for the final head.
+A deferred reveal gives up requesting animation frames after its bounded wait while retaining the original page identity. Enter therefore continues to resolve the selected page even when a constrained list does not apply the scroll. Wheel movement still updates the highlighted visible row through the existing path.
+
+The standalone `global_work_items` test assembly exposes only bundled fonts through `src/bin_support/work_items_platform.rs`, avoiding the full Windows platform module and its caption dependencies. The focused example pager tests passed in run `f5daa92b-b32d-4922-8bd9-d6c0189d0e6d`.
