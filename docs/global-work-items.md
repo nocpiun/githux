@@ -16,7 +16,9 @@
 | Closed | `is:closed`，PR 同时包括 merged 和未合并关闭 |
 | All | 不加状态限定符 |
 
-请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载；筛选、刷新或首次进入一个可达页时读取。Previous 与已读页码复用当前筛选下已加载的页。可信 `rel="last"` 提供可直达范围，页 3 和末页可从首屏直接打开，略去的页码用省略号表示。render 不发请求，没有周期轮询、数据库缓存或远程写操作。
+请求统一使用 `sort=updated&order=desc`，默认每页 30，单调用恰好请求一页。首次创建视图自动加载，筛选和刷新重读第一页。当前页就绪后预取邻页：第一页预取后续 3 页，`rel="last"` 已确认的末页预取前 3 页，中间页两侧至多各 2 页。显式翻页后重新规划窗口；就绪或在途的相同 cursor 直接复用，只有当前页尚无可复用结果时才显示加载。Previous 与页码可复用当前筛选下已读和已预取的页，滚动位置按页保存。可信 `rel="last"` 提供可直达范围，页 3 和末页可从首屏直接打开。绘制阶段没有网络请求。预取窗口与失败处理见[邻页预取](repository-browser.md#邻页预取)。
+
+范围以最新一次完整回复为准，并用 `total_count`、cursor 页大小和 `rel="last"` 校验可达页。较新回复缩小范围时，被排除的已读页不再出现在页码和已读页选择器中，也不能打开；范围重新变大后，保留的行与滚动位置可再次打开而不重新请求。没有完整分页信息的 partial 回复（含 `ResultLimit` 之外的原因）只更新本页内容，不撤销已确认的范围，也不让被排除的旧页重新可选。完整但没有 `rel="last"` 的回复会撤掉过时的 Last，并按自身的 `total_count`/`per_page` 重设可直达范围；重读第一页后，只有仍有真实 cursor（已验证的 Next 链或活动的单页 cursor）或可复用行的页留在页码中。
 
 Assigned 不包含仅 author、mention、commenter 或 review-requested 的条目。Created 使用 author；两者均不使用 Home 的 involves 语义。PR state 以 `pull_request.merged_at` 区分 Merged/Closed。非空时间表示 Merged，明确 null 表示 Closed，字段缺失或未知 state 单独表示 Unknown。Search 同页提供作者 `user.login`、标签名称与颜色、普通评论数 `comments`、草稿 `draft` 和 Issue `state_reason`。这些字段缺失时保持未知。
 
@@ -25,6 +27,10 @@ Assigned 不包含仅 author、mention、commenter 或 review-requested 的条�
 ## 账户隔离与状态
 
 新 facade 直接调用 `RepositorySession::read`，复用唯一凭据 blocking load、auth epoch、selection generation、共享后台执行器/semaphore、取消及 await 后检查。没有复制凭据读取。`verify()` 与 context 仍须在 UI 发布成功和错误之前复查。
+
+Search 的 401 是已确认的凭据拒绝：传输层在 body 被取消前记录 401，共享读取路径在把回复交给 UI 之前经既有 `credential_rejected` 记录并推进账户的 rejection generation，因此即使调用方丢弃或取消该回复，已读页与已预取页也不再发布。每行、每页在显示、打开和进入已读页前复查该代次；一次来自本列表或其他账户内读取的拒绝都会让两个全局列表撤下已读行、预取页和页码地址，而不是只清除预取。空闲列表也会自行复查（内存 tick），因此不需要等下一次点击或窗口重绘。`403`/SSO partial 属资源级拒绝：只停止本列表的投机预取并保留账户凭据，重新验证或更换 PAT 后由新 session 恢复。
+
+后台 Search 速率预算按账户共享。服务器返回的 `Retry-After`（含 `429` 与限流 `403`）同时约束可见刷新/翻页和投机预取；只由限额头得出的低配额保留区只暂停投机预取，用户自己的刷新与翻页仍可请求。
 
 `Controller` 将查询、cursor、请求 generation、模式（Replace/Append）及 session 保存在同一个 Request 中。切筛选/账户、取消、刷新抢占追加会推进 generation；旧成功与旧错误均拒绝。相同在途动作不会重复提交。筛选清空旧行；刷新保留旧快照直到成功；刷新或追加失败保留旧行及 typed error，重试恢复原失败模式。稳定 item id 用于跨页去重，number 只作为仓库内编号。
 
@@ -88,7 +94,7 @@ page.update(cx, |view, _| view.on_repository(callback));
 
 场景包括 Mixed（多页且跨页重复 id）、Initial failure（一次 503 后重试成功）、Append failure（第二页一次失败）、Empty、Partial（incomplete + SSO）、Long（超过 1,000）、Delayed（Assigned 延迟，Created 快速；快速切筛选验证旧响应丢弃）。PR Closed/All 展示 merged 和 unmerged。预览回调只显示仓库目标，不需要另一页面实现。
 
-测试放在适配器/data 模块及 example 编译的视图模块中，没有新增复制整套应用的 tests target。视图测试需要显式执行 `node scripts/verify.mjs -- cargo test --locked --example global_work_items ui::global_work_items`；普通 cargo test 不执行 example 内测试。原生输入、真人手感和正式 Shell 接线不能由 GPUI 测试或 fixture 推导。最终命令、原生证据和验收边界见本任务开发日志。
+测试源码在适配器/data 模块和共享的 `src/ui/global_work_items/tests.rs` 中。正式 Shell 已挂载该视图，因此无需新增复制整套应用的 tests target，视图测试直接随主应用 `cargo test --locked --bins --tests` 运行：`node scripts/verify.mjs -- cargo test --locked --bins --tests global_work_items` 即执行挂载列表的行为用例，`work_items` 过滤同时覆盖 `data::work_items` 的预算/拒绝用例。`cargo test --locked --example global_work_items` 只是同一模块的独立预览入口，单独立前不改变上述主应用路径；当前预览编译需要 `crate::platform` 模块，并非本任务引入。原生输入、真人手感和正式 Shell 接线仍不能由 GPUI 测试或 fixture 推导。最终命令、原生证据和验收边界见本任务开发日志。
 
 ## 官方来源与公开响应核验
 
