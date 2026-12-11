@@ -855,7 +855,9 @@ fn files_changed_reentry_after_sibling_denial_recovers_once(cx: &mut TestAppCont
     wait_for_file_pages(&view, cx, |view| {
         view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
     });
-    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+    assert!(view.read_with(cx, |view, _| {
+        view.can_publish_pages() && view.failure.is_none()
+    }));
 }
 
 #[gpui::test]

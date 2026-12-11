@@ -302,6 +302,7 @@ impl FilesView {
             return true;
         };
         self.session = session;
+        self.failure = None;
         self.start_page_read(1, true, true, cx);
         cx.notify();
         true
