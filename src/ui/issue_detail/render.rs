@@ -81,6 +81,23 @@ impl IssueDetailView {
                             .into_any_element()
                     } else if let Some(error) = &self.controller.issue_error {
                         self.render_issue_error(error, cx)
+                    } else if self.controller.needs_revalidation() {
+                        // A retired reading whose reload is blocked by a pending write: keep the
+                        // reading state rather than claiming the issue could not be loaded.
+                        div()
+                            .debug_selector(|| "issue-detail-loading".into())
+                            .w_full()
+                            .py_12()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .child(Spinner::new("issue-detail-spinner").size(IconSize::Md))
+                            .child(div().text_size(text_sm).text_color(colors.fg_muted).child(
+                                format!("Loading {}…", self.controller.locator.display_slug()),
+                            ))
+                            .into_any_element()
                     } else {
                         div()
                             .debug_selector(|| "issue-detail-unavailable".into())

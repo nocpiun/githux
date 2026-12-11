@@ -5,8 +5,9 @@ use crate::domain::{
     repository::{ObjectSha, RepositoryError},
 };
 use crate::github::pr_files::{self, Page, Target, context::Source, patch::Row};
+use crate::github::{GitHubClient, home::cache::PageTransport};
 use crate::network::cancel::CancellationToken;
-
+use std::sync::Arc;
 pub(crate) enum ContextError {
     Unavailable(RepositoryError),
     AccessDenied(RepositoryError),
@@ -70,11 +71,17 @@ impl FilesSession {
         rows: &[Row],
         cancel: CancellationToken,
     ) -> Result<Scoped<Source>, ContextError> {
+        let transport = Arc::new(PageTransport::recording(
+            self.repository.client().transport().clone(),
+        ));
+        let client = Arc::new(GitHubClient::new(
+            self.repository.client().config().clone(),
+            transport.clone(),
+        ));
         self.repository
-            .read(cancel, async move |pat, cancel| {
-                let client = self.repository.client();
+            .read_recording_rejection(cancel, &transport, async move |pat, cancel| {
                 let error = match pr_files::fetch_context(
-                    client,
+                    &client,
                     &pat,
                     &self.target,
                     sha,
@@ -90,11 +97,8 @@ impl FilesSession {
                     error,
                     RepositoryError::GitHub(GitHubError::Forbidden | GitHubError::NotFound)
                 ) {
-                    // A missing blob and a token without Contents permission both
-                    // look like repo denial here. Ask the Files endpoint before
-                    // removing patch content the token may still be allowed to see.
                     if let Err(denial) =
-                        pr_files::fetch_page(client, &pat, &self.target, page, cancel).await
+                        pr_files::fetch_page(&client, &pat, &self.target, page, cancel).await
                         && denial.denies_read()
                     {
                         return Err(ContextError::AccessDenied(denial));
@@ -105,6 +109,10 @@ impl FilesSession {
                 Err(ContextError::Unavailable(error))
             })
             .await
+            .map(|source| Scoped {
+                context: self.repository.context().clone(),
+                value: source,
+            })
     }
 
     pub async fn page(
@@ -112,11 +120,21 @@ impl FilesSession {
         number: u32,
         cancel: CancellationToken,
     ) -> Result<Scoped<Page>, RepositoryError> {
+        let transport = Arc::new(PageTransport::recording(
+            self.repository.client().transport().clone(),
+        ));
+        let client = Arc::new(GitHubClient::new(
+            self.repository.client().config().clone(),
+            transport.clone(),
+        ));
         self.repository
-            .read(cancel, async move |pat, cancel| {
-                pr_files::fetch_page(self.repository.client(), &pat, &self.target, number, cancel)
-                    .await
+            .read_recording_rejection(cancel, &transport, async move |pat, cancel| {
+                pr_files::fetch_page(&client, &pat, &self.target, number, cancel).await
             })
             .await
+            .map(|page| Scoped {
+                context: self.repository.context().clone(),
+                value: page,
+            })
     }
 }
