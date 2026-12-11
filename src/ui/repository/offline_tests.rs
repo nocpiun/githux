@@ -25,7 +25,8 @@ use gpui::{
 };
 
 use super::{
-    ReaderStatus, RepositoryNavigation, RepositoryPage, RepositoryPageServices, Selection,
+    ReaderStatus, RepositoryNavigation, RepositoryPage, RepositoryPageServices, RepositoryTab,
+    Selection,
 };
 use super::{frames, locator, setup};
 use crate::auth::InMemoryCredentialStore;
@@ -96,6 +97,11 @@ pub(super) struct OfflineTransport {
     /// Test-only: answer the release-summary query with HTTP 200 and a GraphQL
     /// FORBIDDEN error, the shape a server-level refusal takes after transport.
     forbidden_summary: std::sync::atomic::AtomicBool,
+    /// Test-only: answer only the repository details read with this status so the 503 hits the
+    /// parent revalidation without touching the Releases child reads.
+    failed_details: std::sync::atomic::AtomicU16,
+    /// Test-only: hold exactly the repository details request (no other read) until released.
+    held_details: std::sync::atomic::AtomicBool,
     remove_main: std::sync::atomic::AtomicBool,
     moved_readme: std::sync::atomic::AtomicBool,
 }
@@ -119,6 +125,8 @@ impl OfflineTransport {
             commit_page_two_has_successor: std::sync::atomic::AtomicBool::new(false),
             commit_page_two_exceeds_limit: std::sync::atomic::AtomicBool::new(false),
             forbidden_summary: std::sync::atomic::AtomicBool::new(false),
+            failed_details: std::sync::atomic::AtomicU16::new(0),
+            held_details: std::sync::atomic::AtomicBool::new(false),
             remove_main: std::sync::atomic::AtomicBool::new(false),
             moved_readme: std::sync::atomic::AtomicBool::new(false),
         }
@@ -154,12 +162,39 @@ impl OfflineTransport {
             .store(forbidden, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Fails only the repository details read with `status` (0 disables it), so the parent
+    /// revalidation fails while its saved snapshot is still readable.
+    pub(super) fn fail_repository_details(&self, status: u16) {
+        self.failed_details
+            .store(status, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Holds only the repository details read, so children, overview and the preview cache stay
+    /// live while the parent summary is pending.
+    pub(super) fn hold_repository_details(&self, held: bool) {
+        self.held_details
+            .store(held, std::sync::atomic::Ordering::SeqCst);
+        if held {
+            self.tree_release.send_replace(false);
+        }
+    }
+
     pub(super) fn set_readme_image(&self, enabled: bool) {
         *self.readme_image.lock().unwrap() = enabled;
     }
 
     pub(super) fn set_identity(&self, id: u64, login: &str) {
         self.inner.set_identity(id, login);
+    }
+
+    /// Answers later repository details reads with another numeric ID (delete and re-create).
+    pub(super) fn set_repository_id(&self, id: Option<u64>) {
+        self.inner.set_repository_id(id);
+    }
+
+    /// Answers later details reads with an unparsable body (retryable, no cache fallback).
+    pub(super) fn set_malformed_summary(&self, malformed: bool) {
+        self.inner.set_malformed_summary(malformed);
     }
 
     pub(super) fn recorded(&self) -> Vec<String> {
@@ -171,6 +206,15 @@ impl OfflineTransport {
     }
 
     fn custom_answer(&self, request: &HttpRequest) -> Option<HttpResponse> {
+        let details_status = self
+            .failed_details
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if details_status != 0
+            && request.method == crate::network::transport::HttpMethod::Get
+            && request.url.ends_with(&format!("/repos/{OWNER}/{NAME}"))
+        {
+            return Some(json_response(details_status, "{}"));
+        }
         if self
             .forbidden_summary
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -335,15 +379,19 @@ impl Transport for OfflineTransport {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|path| request.url.contains(path));
+            let details_held = self.held_details.load(std::sync::atomic::Ordering::SeqCst)
+                && request.method == crate::network::transport::HttpMethod::Get
+                && request.url.ends_with(&format!("/repos/{OWNER}/{NAME}"));
             if tree_held
+                || details_held
                 || (self.held.load(std::sync::atomic::Ordering::SeqCst)
                     && !request.url.ends_with("/user"))
             {
-                if tree_held {
+                if tree_held || details_held {
                     self.held_requests
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-                let mut released = if tree_held {
+                let mut released = if tree_held || details_held {
                     self.tree_release.subscribe()
                 } else {
                     self.release.subscribe()
@@ -1800,6 +1848,61 @@ fn cached_extras_report_a_historical_snapshot(cx: &mut TestAppContext) {
 /// revalidation is held, and not after it finishes. This is the reported defect — the group used
 /// to appear with `Cached`/spinner/warning chrome and then pop out of the layout once the refresh
 /// completed.
+
+#[gpui::test]
+fn a_hot_cached_release_detail_has_no_cached_mark_while_the_parent_refresh_is_held(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    // Warm the parent repository through the real online chain, then seed Releases separately so
+    // the cache-first paint has both while the following online refresh is held.
+    warm_up(cx, &fixture);
+    seed_legacy_release_snapshots(&fixture);
+
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(
+        page.read_with(cx, |page, _| page.is_refreshing()),
+        "the repository online refresh is still held"
+    );
+
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    for _ in 0..600 {
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        if cx.debug_bounds("release-row-501").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    // The cached preview is not a confirmed failed refresh.
+    assert!(cx.debug_bounds("releases-cached").is_none());
+
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+
+    // Let the parent finish online and observe that success keeps both marks absent.
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.details().is_some() && !page.is_refreshing()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+}
+
 #[gpui::test]
 fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut TestAppContext) {
     use crate::data::page_cache::{CachedPageReadSession, PageReadMode, PageValue};
@@ -1859,10 +1962,17 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     // after observing the hold, even if the worker arrived between frames.
     page.update_in(cx, |page, window, cx| page.drain(window, cx));
     frames(cx);
-    assert!(cx.debug_bounds("releases-cached").is_some());
+    // The online first page is still held: a cache preview is not a confirmed failed refresh,
+    // so it must not claim Cached. It shows the current request's loading mark instead.
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the held current request keeps a loading mark"
+    );
     assert!(cx.debug_bounds("release-row-501").is_some());
     assert!(cx.debug_bounds("release-latest").is_none());
-    assert!(cx.debug_bounds("release-notes").is_none());
+    assert!(cx.debug_bounds("release-notes-501").is_none());
     fixture.transport.tree_release.send_replace(true);
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("release-row-501").is_some());
@@ -1891,7 +2001,7 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     assert!(cx.debug_bounds("release-row-501").is_some());
     assert!(cx.debug_bounds("releases-empty").is_none());
     *fixture.transport.failed_path.lock().unwrap() = None;
-    let retry = cx.debug_bounds("releases-retry").unwrap();
+    let retry = cx.debug_bounds("releases-retry-page-2").unwrap();
     cx.simulate_click(retry.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("release-row-602").is_some());
@@ -1904,6 +2014,36 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
             .count(),
         first_reads
     );
+
+    // A confirmed first-page failure keeps the saved first page and its continuation identity,
+    // so the already saved next page remains reachable.
+    let position = cx.debug_bounds("release-list-viewport").unwrap().center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(10_000.0))),
+        source: gpui::ScrollSource::Touch,
+        ..Default::default()
+    });
+    frames(cx);
+    *fixture.transport.failed_path.lock().unwrap() = Some("/repos/octo/ledger/releases?".into());
+    fixture
+        .transport
+        .failed_status
+        .store(503, std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases.busy()
+    });
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+    assert!(cx.debug_bounds("release-row-602").is_none());
+    scroll_to_end(cx);
+    settle(&page, cx, |page| !page.releases.busy());
+    assert!(
+        cx.debug_bounds("release-row-602").is_some(),
+        "a failed first page must not block the saved next page"
+    );
+    *fixture.transport.failed_path.lock().unwrap() = None;
 
     fixture.transport.set_offline(true);
     page.update(cx, |page, cx| page.activate(cx));
@@ -1923,11 +2063,11 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
         ..Default::default()
     });
     frames(cx);
-    let latest = cx.debug_bounds("release-row-501").unwrap();
+    let latest = cx.debug_bounds("release-title-501").unwrap();
     cx.simulate_click(latest.center(), gpui::Modifiers::none());
     frames(cx);
     assert!(cx.debug_bounds("release-detail-cached").is_some());
-    assert!(cx.debug_bounds("release-notes").is_some());
+    assert!(cx.debug_bounds("release-notes-501").is_some());
     assert!(cx.debug_bounds("release-asset-803").is_some());
     assert!(cx.debug_bounds("release-asset-meta-803").is_none());
 
@@ -1940,7 +2080,7 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     page.update(cx, |page, cx| page.refresh_repository(cx));
     settle(&page, cx, |page| !page.is_refreshing());
     assert!(cx.debug_bounds("releases-access-denied").is_some());
-    assert!(cx.debug_bounds("release-notes").is_none());
+    assert!(cx.debug_bounds("release-notes-501").is_none());
     assert!(cx.debug_bounds("releases-empty").is_none());
     assert!(matches!(
         exact_release(PageReadMode::Offline),
@@ -1954,6 +2094,1959 @@ fn release_browser_replays_authorized_history_and_distinguishes_denial(cx: &mut 
     });
     assert!(cx.debug_bounds("releases-offline-miss").is_some());
     assert!(cx.debug_bounds("release-row-501").is_none());
+}
+
+/// A warm cache plus a 503 repository summary must still show `Cached` *with* a working local
+/// Retry for both the list and a standalone by-ID detail. The saved releases replay offline, so
+/// the only evidence that the refresh failed is the parent's own `revalidation_failed`.
+/// A warm cache plus a 503 repository details read must still show `Cached` *with* a working
+/// local Retry for the list and for a standalone by-ID detail. The saved observations replay
+/// offline, so the only failure evidence is the parent's own `revalidation_failed`.
+/// A warm cache plus a 503 repository details read must still show `Cached` *with* a working
+/// local Retry for the list and for a standalone by-ID detail. The saved observations replay
+/// offline, so the only failure evidence is the parent's own `revalidation_failed`.
+/// A warm cache plus a 503 repository details read must still show `Cached` *with* a working
+/// local Retry. The saved observation replays offline, so the only failure evidence is the
+/// parent's own `revalidation_failed`.
+#[gpui::test]
+fn warm_cache_repository_503_keeps_a_working_list_retry(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        // Wait for the rendered rows so the browser list page is really persisted.
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional
+        });
+        for _ in 0..600 {
+            page.update_in(cx, |page, window, cx| page.drain(window, cx));
+            frames(cx);
+            if cx.debug_bounds("release-row-501").is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+
+    // First paint may already show retained rows; settle on the consumed responses (repository
+    // fallback plus the final Releases list reply), never on the badge we are about to check.
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.cache_failures[0]
+    });
+    let (cached, confirmed, _, _) = page.read_with(cx, |page, _| page.releases.feedback());
+    assert!(
+        cached.is_some() && confirmed,
+        "retained list provenance: cached={cached:?} confirmed={confirmed}"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+
+    // The local Retry clears the feedback and recovers through the online parent path.
+    fixture.transport.fail_repository_details(0);
+    let retry = cx.debug_bounds("releases-retry").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "old feedback is cleared while retrying"
+    );
+    settle(&page, cx, |page| {
+        let (_, _, _, pending) = page.releases.feedback();
+        !pending && !page.is_refreshing()
+    });
+    assert!(!page.read_with(cx, |page, _| page.cache_failures[0]));
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+/// The same warm-cache 503 with a by-ID detail whose ID is not in the first list page.
+/// The same warm-cache 503 for a by-ID detail whose ID is not in the loaded page.
+#[gpui::test]
+fn warm_cache_repository_503_keeps_a_working_by_id_retry(cx: &mut TestAppContext) {
+    use crate::data::page_cache::{CachedPageReadSession, PageReadMode, PageValue};
+    use crate::domain::repository::RepositoryIdentity;
+    use crate::github::RepositoryExtrasLimits;
+
+    let mut fixture = CachedFixture::new(Scene::OverviewPartial);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let exact_release = |mode| {
+        fixture.runtime.block_on(async {
+            let repository = RepositoryIdentity {
+                id: 42,
+                locator: locator(),
+            };
+            let store = fixture.store.clone().expect("open cache store");
+            let session = fixture.accounts().page_session().expect("page session");
+            let scope = store
+                .saved_account(session.context().auth().account.clone())
+                .expect("saved account scope");
+            CachedPageReadSession::new(session, store, scope)
+                .expect("cached session")
+                .release(
+                    mode,
+                    &repository,
+                    501,
+                    &RepositoryExtrasLimits::default(),
+                    CancellationToken::default(),
+                )
+                .await
+                .expect("exact release read")
+                .value
+        })
+    };
+    // Warm the standalone by-ID observation without depending on an incidental first open.
+    assert!(matches!(
+        exact_release(PageReadMode::Online),
+        PageValue::Value { .. }
+    ));
+    assert!(
+        matches!(
+            exact_release(PageReadMode::Offline),
+            PageValue::Value { .. }
+        ),
+        "the exact page must be replayable offline"
+    );
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    // Wait for the repository fallback and the Overview's own release reply before clicking.
+    settle(&page, cx, |page| {
+        page.cache_failures[0] && page.overview().is_some()
+    });
+    for _ in 0..600 {
+        if cx.debug_bounds("overview-release-version").is_some() {
+            break;
+        }
+        frames(cx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let version = cx.debug_bounds("overview-release-version").unwrap();
+    cx.simulate_click(version.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        let (_, _, pending) = page.releases.detail_feedback();
+        !pending && page.releases.has_selection()
+    });
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_some());
+    assert!(cx.debug_bounds("release-retry-501").is_some());
+
+    // The local Retry hides old feedback, revalidates the parent online and re-reads the by-ID
+    // observation even though its ID never appears in the loaded list.
+    fixture.transport.fail_repository_details(0);
+    let by_id_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases/501"))
+            .count()
+    };
+    let before = by_id_reads(&fixture);
+    let retry = cx.debug_bounds("release-retry-501").unwrap();
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("release-detail-cached").is_none(),
+        "old feedback is cleared while retrying"
+    );
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+    settle(&page, cx, |page| {
+        let (_, _, pending) = page.releases.detail_feedback();
+        !pending && !page.is_refreshing() && !page.releases.busy()
+    });
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.selection_is_in_list()),
+        Some(false),
+        "the detail stays a by-ID observation"
+    );
+    assert!(
+        by_id_reads(&fixture) > before,
+        "the retry issued a fresh by-ID read"
+    );
+    assert!(!page.read_with(cx, |page, _| page.cache_failures[0]));
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+}
+
+/// A first visit with no saved page, cancelled by a branch switch, must resume the settled child
+/// read rather than leave the tab on the provisional loader forever.
+#[gpui::test]
+fn a_branch_switch_during_a_held_first_visit_resumes_the_releases_read(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let mut fixture = fixture;
+    fixture.restart();
+
+    // Hold only the summary endpoint: the cached snapshot still paints, while any child read
+    // that wrongly starts early stays observable on the wire.
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+
+    // The branch switch cancels the held summary; Releases must wait for the repository to
+    // settle (identity included) before it re-reads, and then resume an online child read.
+    let list_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    let revision_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
+    let before_switch = list_reads(&fixture);
+    let before_revision = revision_reads(&fixture);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    // Wait until the restarted summary actually reaches the hold.
+    for _ in 0..600 {
+        frames(cx);
+        if fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before,
+        "the restarted summary is the held request"
+    );
+    assert_eq!(
+        list_reads(&fixture),
+        before_switch,
+        "no Releases page is fetched before the repository summary settles"
+    );
+    assert_eq!(
+        revision_reads(&fixture),
+        before_revision,
+        "the deferred branch revision is not fetched before the summary settles"
+    );
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    // Re-entry can legitimately launch a featured/continuation read; let it finish before
+    // asserting there is no spinner left.
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(false),
+        "the resumed first page is an online observation, not another cache replay"
+    );
+    assert!(!page.read_with(cx, |page, _| page.releases_parent_pending()));
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none(),
+        "no request is alive, so no spinner"
+    );
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+/// The same interrupted first visit, but the restarted summary only falls back to its saved
+/// snapshot: Releases and the deferred branch then replay authorized snapshots and keep the
+/// parent Retry instead of writing anything under an unverified numeric identity.
+#[gpui::test]
+fn an_unverified_restarted_summary_replays_snapshots_instead_of_fetching_live(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.list_is_retained() == Some(false) && !page.is_refreshing()
+        });
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+    let list_before = count(&fixture, "/releases?");
+    let revision_before = count(&fixture, "/commits/");
+
+    // The restarted identity check can only fall back to the saved snapshot.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    assert_eq!(
+        count(&fixture, "/releases?"),
+        list_before,
+        "an unverified identity never fetches Releases live"
+    );
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        revision_before,
+        "the deferred branch replays its snapshot instead of a live revision"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the authorized snapshot is what renders"
+    );
+    // The child replay is a request of its own: while it runs, nothing claims Cached.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while page.read_with(cx, |page, _| page.releases.busy()) {
+        assert!(
+            cx.debug_bounds("releases-cached").is_none(),
+            "Cached waits for its own page read to settle"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the snapshot replay never settled"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+}
+
+/// A Code page whose summary refresh fails keeps its readable tree, and the page-level Retry —
+/// the same handler the online-only `repository-error` panel's own `repository-retry` button calls
+/// (`view.rs`, `scoped_retry == false`) — revalidates the summary before resolving the retained
+/// branch. A stale repeat activation cannot start a second parent job.
+#[gpui::test]
+fn a_code_retry_under_a_failed_summary_verifies_the_repository_first(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    let summary_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+
+    // The refresh fails only on the summary; the Code page it already shows stays on screen.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+
+    // The page-level Retry is the one that must not resolve the branch first.
+    let commits_before = count(&fixture, "/commits/");
+    let summary_before = summary_reads(&fixture);
+    fixture.transport.fail_repository_details(0);
+    fixture.transport.hold_repository_details(true);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| page.retry(cx));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == held_before
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Code Retry never revalidated the summary"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "exactly one parent read"
+    );
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        commits_before,
+        "no branch resolution starts before the summary settles"
+    );
+    // A stale repeat activation cannot start a second parent job.
+    page.update(cx, |page, cx| page.retry(cx));
+    frames(cx);
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "a repeat activation is refused while the summary read runs"
+    );
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(
+        summary_reads(&fixture) > summary_before,
+        "the single parent read recovered the page"
+    );
+    assert_eq!(
+        count(&fixture, "/commits/"),
+        commits_before + 1,
+        "the settled identity resolves the retained branch exactly once"
+    );
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("repository-error").is_none());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// The same Code Retry without a saved branch intent leaves selection to the refreshed branch
+/// list, so a repository that gained its first usable branch still leaves the loading panel.
+#[gpui::test]
+fn a_code_retry_without_a_saved_intent_uses_the_refreshed_branch_list(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, _| page.intent.branch = None);
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| page.retry(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the refreshed branch list supplied the branch"
+    );
+}
+
+/// With no displayed branch/commit at all, the automatic branch choice follows the summary result:
+/// a snapshot-only summary never fetches the ref, and once a summary is verified online the same
+/// path actually selects the first usable branch and shows its content.
+#[gpui::test]
+fn an_automatic_branch_choice_follows_the_summary_result(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let commits = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // No saved intent, no branch and no commit are displayed, so the branch-list reply alone
+    // must choose.
+    page.update(cx, |page, cx| {
+        page.intent.branch = None;
+        page.branch = None;
+        page.reader = None;
+        page.readme_path = None;
+        page.reader_status = ReaderStatus::Loading;
+        page.snapshot_preliminary = true;
+        page.retry_branches(cx);
+    });
+    let before = commits(&fixture);
+    settle(&page, cx, |page| !page.is_refreshing());
+    frames(cx);
+    assert_eq!(
+        commits(&fixture),
+        before,
+        "automatic selection never resolves the ref while the summary is snapshot-only"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.is_showing_cached_snapshot()),
+        "the snapshot-only summary replays the authorized snapshot"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the chosen branch comes from the authorized snapshot"
+    );
+    assert!(
+        cx.debug_bounds("reader-markdown").is_some(),
+        "the snapshot's README is displayed"
+    );
+
+    // A verified summary lets the same automatic path select and show a branch.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    page.update(cx, |page, cx| {
+        page.branch = None;
+        page.reader = None;
+        page.readme_path = None;
+        page.reader_status = ReaderStatus::Loading;
+        page.retry_branches(cx);
+    });
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("main".to_string()),
+        "the verified summary selects the first usable branch"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// An explicit branch switch is a user action: after a snapshot-only summary the ref may resolve
+/// online and its tree/README must then read online too.
+#[gpui::test]
+fn an_explicit_branch_switch_after_a_summary_fallback_reads_online(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    fixture.transport.fail_repository_details(0);
+
+    // The user picks a branch that is not on the current page of history.
+    let trees = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/git/trees"))
+            .count()
+    };
+    let before = trees(&fixture);
+    let summaries = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+    let summaries_before = summaries(&fixture);
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    // The live ref read must be preceded by an identity re-check.
+    let recorded = fixture.transport.recorded();
+    let summary_at = recorded
+        .iter()
+        .rposition(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"));
+    let ref_at = recorded
+        .iter()
+        .rposition(|url| url.contains("/commits/feature%2Fdocs-polish"));
+    assert!(
+        summaries(&fixture) > summaries_before,
+        "the live switch re-verifies the repository identity"
+    );
+    assert!(
+        matches!((summary_at, ref_at), (Some(summary), Some(reference)) if summary < reference),
+        "the identity check happens before the live ref read"
+    );
+    assert!(
+        trees(&fixture) > before,
+        "the verified ref carries its online mode into the tree reads"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.selected_branch().map(str::to_string)),
+        Some("feature/docs-polish".to_string())
+    );
+}
+
+/// A partial cache where only the ref endpoint fails: the summary is verified online, so an
+/// uncached directory still reads live instead of reporting a cache miss.
+#[gpui::test]
+fn a_verified_summary_reads_an_uncached_directory_when_the_ref_falls_back(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    // Only the ref endpoint fails; everything else may reach the network.
+    *fixture.transport.failed_path.lock().unwrap() = Some("/commits/".into());
+    fixture
+        .transport
+        .failed_status
+        .store(503, std::sync::atomic::Ordering::SeqCst);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(!page.read_with(cx, |page, _| page.cache_failures[0]));
+
+    // `docs` was never persisted by the warm-up.
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
+    settle(&page, cx, |page| page.tree("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree_failure("docs").is_none()));
+    *fixture.transport.failed_path.lock().unwrap() = None;
+}
+
+/// An explicit Files Retry is a user action: once connectivity returns it may revalidate online
+/// instead of replaying the same cache miss.
+#[gpui::test]
+fn an_explicit_directory_retry_goes_online_again(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+    fixture.transport.set_offline(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    // `docs` was never persisted, so the offline expansion is a miss.
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
+    settle(&page, cx, |page| page.tree_failure("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree("docs").is_none()));
+
+    // Back online, the user's own Retry revalidates that directory.
+    fixture.transport.set_offline(false);
+    page.update(cx, |page, cx| page.retry_directory("docs", cx));
+    settle(&page, cx, |page| page.tree("docs").is_some());
+    assert!(page.read_with(cx, |page, _| page.tree_failure("docs").is_none()));
+}
+
+/// A second failed summary during that Code Retry keeps every branch and ref read offline: the
+/// deferred mode comes from this summary's own verification result, not an earlier session read.
+#[gpui::test]
+fn a_second_failed_summary_keeps_the_code_retry_offline(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    // Every dependent read a snapshot-only summary must not fetch online: ref, expanded
+    // directories, file/README content and the branch picker.
+    let live_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| {
+                url.contains("/commits/")
+                    || url.contains("/branches?")
+                    || url.contains("/git/trees")
+                    || url.contains("/contents/")
+                    || url.contains("/readme")
+            })
+            .count()
+    };
+
+    // One directory expansion is already open before the refresh, so the retained snapshot owns
+    // both a loaded expansion and the missing README discovery.
+    page.update(cx, |page, cx| page.toggle_directory("src", cx));
+    settle(&page, cx, |page| page.tree("src").is_some());
+
+    fixture.transport.fail_repository_details(503);
+    // Drive the visible refresh control, not the internal method.
+    let refresh = cx.debug_bounds("repository-refresh-all").unwrap();
+    cx.simulate_click(refresh.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+
+    // Baseline after the first settled failure, before the Retry can add anything of its own.
+    let before = live_reads(&fixture);
+
+    // The Retry itself falls back to the saved summary again. The injected 503 answers before the
+    // recording transport, so count the held parent request to prove this click really ran.
+    let retry = cx.debug_bounds("repository-refresh").unwrap();
+    fixture.transport.hold_repository_details(true);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |_| {
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+    });
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "the visible Retry issued exactly one parent read"
+    );
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+
+    page.update(cx, |page, cx| page.toggle_directory("docs", cx));
+    frames(cx);
+    assert_eq!(
+        live_reads(&fixture),
+        before,
+        "an unverified summary never continues online"
+    );
+    assert!(cx.debug_bounds("repository-tree-viewport").is_some());
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// A failed restart can set the snapshot-only flag while the displayed summary provenance is still
+/// online. An interrupted Releases Retry must then restart verification instead of resuming page
+/// one from the wire under the retained identity.
+#[gpui::test]
+fn an_interrupted_retry_after_an_unsnapshot_error_restarts_verification(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Code, cx));
+    frames(cx);
+
+    // A malformed summary is retryable, yet it has no snapshot fallback to replay.
+    fixture.transport.set_malformed_summary(true);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // A branch switch restarts that verification; the restart fails the same way, which sets the
+    // snapshot-only flag while the displayed summary provenance stays online.
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    // The page-level flag is set, yet the displayed Releases list would still read online --
+    // exactly the case the guard must not treat as a replay.
+    assert!(
+        !page.read_with(cx, |page, _| page.release_read_is_snapshot_only()),
+        "the displayed list would still read online"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.details_provenance().map(|p| p.origin)),
+        Some(RepositoryCacheOrigin::Network),
+        "the displayed summary is still an online observation"
+    );
+
+    // The Releases Retry now owns a pending read; interrupt it with another switch.
+    fixture.transport.set_malformed_summary(false);
+    fixture.transport.hold_repository_details(true);
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    page.update(cx, |page, cx| page.retry_repository_summary_from(true, cx));
+    settle(&page, cx, |_| {
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+    });
+    let lists = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    let lists_before = lists(&fixture);
+    page.update(cx, |page, cx| page.select_branch("main", cx));
+    frames(cx);
+    assert_eq!(
+        lists(&fixture),
+        lists_before,
+        "page one stays off the wire until the identity is verified again"
+    );
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.reader_status() == &ReaderStatus::Showing
+    });
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// A Code-only branch switch while the summary is still pending must not resolve the ref under the
+/// retained identity: the summary is re-verified first, then one ref read follows.
+#[gpui::test]
+fn a_code_only_branch_switch_waits_for_the_summary_identity(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
+    });
+    assert!(page.read_with(cx, |page, _| page.repository_summary_pending()));
+    let refs = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/feature%2Fdocs-polish"))
+            .count()
+    };
+    let before = refs(&fixture);
+
+    page.update(cx, |page, cx| page.select_branch("feature/docs-polish", cx));
+    frames(cx);
+    assert_eq!(
+        refs(&fixture),
+        before,
+        "the ref waits for the restarted summary instead of using the retained identity"
+    );
+    assert!(page.read_with(cx, |page, _| page.repository_summary_pending()));
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    assert_eq!(
+        refs(&fixture),
+        before + 1,
+        "the settled identity resolves that branch exactly once"
+    );
+    assert!(cx.debug_bounds("reader-markdown").is_some());
+}
+
+/// A first Releases page missing because of the unverified summary is reloaded once Code verifies
+/// the same repository, without a manual Retry.
+#[gpui::test]
+fn a_verified_code_switch_reloads_a_releases_cache_miss(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+
+    // The summary only replays its snapshot, and no Releases page was ever saved.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-offline-miss").is_some());
+
+    // Code verifies the same repository again.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.releases.has_list()
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-offline-miss").is_none(),
+        "the verified identity reloaded the missing first page"
+    );
+    assert!(cx.debug_bounds("release-row-501").is_some());
+}
+
+/// After Code verifies the same repository, retained Releases feedback that blamed the summary is
+/// revalidated instead of leaving the obsolete error, Cached badge and Retry.
+#[gpui::test]
+fn verified_code_reads_refresh_retained_releases_feedback(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::Normal);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.has_list() && !page.is_refreshing()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.releases.has_list() && page.cache_failures[0]
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-cached").is_some());
+
+    // A branch switch on Code verifies the same repository again.
+    fixture.transport.fail_repository_details(0);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    settle(&page, cx, |page| {
+        page.selected_branch() == Some("feature/docs-polish")
+            && page.reader_status() == &ReaderStatus::Showing
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| !page.is_refreshing());
+    frames(cx);
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_error().is_none()),
+        "the verified identity cleared the summary failure"
+    );
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "obsolete Cached feedback is gone"
+    );
+    assert!(cx.debug_bounds("release-row-501").is_some());
+}
+
+/// A miss under an unverified summary keeps the child's own message but hands its one Retry to the
+/// summary, so a click revalidates the identity before any live Releases request.
+#[gpui::test]
+fn a_release_cache_miss_under_an_unverified_summary_retries_the_repository(
+    cx: &mut TestAppContext,
+) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let mut fixture = fixture;
+    fixture.restart();
+
+    let count = |fixture: &CachedFixture, needle: &str| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains(needle))
+            .count()
+    };
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+
+    // The restarted identity check only had its snapshot, and no page was ever saved.
+    fixture.transport.fail_repository_details(503);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_some()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-offline-miss").is_some(),
+        "the child miss keeps its truthful message"
+    );
+    assert!(
+        cx.debug_bounds("releases-retry").is_none(),
+        "the child's own live Retry is not offered under an unverified identity"
+    );
+    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+
+    let releases_before = count(&fixture, "/releases?");
+    let summary_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.trim_end_matches('"').ends_with("/repos/octo/ledger"))
+            .count()
+    };
+    let summary_before = summary_reads(&fixture);
+    fixture.transport.fail_repository_details(0);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.releases.has_list()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(
+        summary_reads(&fixture) > summary_before,
+        "the Retry revalidates the repository summary first"
+    );
+    assert!(
+        count(&fixture, "/releases?") > releases_before,
+        "Releases is only fetched after that verification"
+    );
+}
+
+/// A deleted and re-created repository (new numeric ID) resets the page and lets the normal path
+/// initialize the fresh Overview and the active Releases list.
+#[gpui::test]
+fn a_replaced_repository_identity_reinitializes_releases(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            page.releases.list_is_retained() == Some(false) && !page.is_refreshing()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| page.releases_parent_pending());
+    let old_overview = page.read_with(cx, |page, _| page.overview().map(|view| view.entity_id()));
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    // The restarted summary discovers a different repository at the same route while Releases
+    // is already the active tab.
+    fixture.transport.set_repository_id(Some(99));
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases_parent_pending()
+    });
+    assert_ne!(
+        page.read_with(cx, |page, _| page.overview().map(|view| view.entity_id())),
+        old_overview,
+        "the replaced identity owns a fresh Overview binding"
+    );
+    frames(cx);
+    assert!(
+        cx.debug_bounds("release-row-501").is_some(),
+        "the fresh identity initializes its own Releases list"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none(),
+        "no wait flag survives the identity change"
+    );
+}
+
+/// Opening the Overview version while the summary is held previews its saved by-ID notes without
+/// claiming Cached or a Retry, and the settled parent keeps the notes without a manual retry.
+#[gpui::test]
+fn a_held_summary_previews_an_overview_release_with_saved_notes(cx: &mut TestAppContext) {
+    use crate::data::page_cache::{CachedPageReadSession, PageReadMode, PageValue};
+    use crate::domain::repository::RepositoryIdentity;
+    use crate::github::RepositoryExtrasLimits;
+
+    let fixture = CachedFixture::new(Scene::OverviewPartial);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let exact_release = |mode| {
+        fixture.runtime.block_on(async {
+            let repository = RepositoryIdentity {
+                id: 42,
+                locator: locator(),
+            };
+            let store = fixture.store.clone().expect("open cache store");
+            let session = fixture.accounts().page_session().expect("page session");
+            let scope = store
+                .saved_account(session.context().auth().account.clone())
+                .expect("saved account scope");
+            CachedPageReadSession::new(session, store, scope)
+                .expect("cached session")
+                .release(
+                    mode,
+                    &repository,
+                    501,
+                    &RepositoryExtrasLimits::default(),
+                    CancellationToken::default(),
+                )
+                .await
+                .expect("exact release read")
+                .value
+        })
+    };
+    // Keep a live Code overview and save only the standalone by-ID observation: the first list
+    // page stays unsaved, so the Releases preview has no list but a readable detail.
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while cx.debug_bounds("overview-release-version").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live Overview never showed its release version"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        exact_release(PageReadMode::Online),
+        PageValue::Value { .. }
+    ));
+
+    // Reread the parent under a held transport, keeping the rendered Overview link.
+    fixture.transport.hold_repository_details(true);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| page.repository_summary_pending());
+    let by_id_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases/501"))
+            .count()
+    };
+    let before = by_id_reads(&fixture);
+    let version = cx.debug_bounds("overview-release-version").unwrap();
+    cx.simulate_click(version.center(), Modifiers::none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while cx.debug_bounds("release-notes-501").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the saved by-ID notes never previewed while the parent was pending"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The preview is a cache replay: its own provenance is the saved observation and nothing was
+    // requested from the network while the parent is held.
+    assert!(
+        page.read_with(cx, |page, _| page.releases.detail_feedback().0)
+            .is_some(),
+        "the preview is the saved observation"
+    );
+    assert_eq!(
+        by_id_reads(&fixture),
+        before,
+        "the preview issues no by-ID request while the parent is held"
+    );
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("release-detail-unavailable").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the opened detail keeps the active loader"
+    );
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none()
+    );
+    // The settled parent revalidated the by-ID observation online.
+    assert!(
+        by_id_reads(&fixture) > before,
+        "settling the parent issues the live by-ID read"
+    );
+}
+
+/// The same Overview entry without any saved by-ID observation: while held the detail shows only
+/// the active loader, and the settled parent fetches the release itself (no manual Retry).
+#[gpui::test]
+fn a_held_summary_loads_an_unsaved_overview_release_after_settling(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewPartial);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing && page.overview().is_some()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while cx.debug_bounds("overview-release-version").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live Overview never showed its release version"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cx.debug_bounds("overview-release-version").is_some());
+
+    // No list and no standalone notes were ever saved for this release.
+    fixture.transport.hold_repository_details(true);
+    page.update(cx, |page, cx| page.refresh_repository(cx));
+    settle(&page, cx, |page| page.repository_summary_pending());
+    let version = cx.debug_bounds("overview-release-version").unwrap();
+    cx.simulate_click(version.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.has_selection() && !page.releases.busy()
+    });
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_pending()),
+        "the parent is still pending when the preview state is asserted"
+    );
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_none());
+    assert!(cx.debug_bounds("release-detail-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "an unsaved preview shows the loader, not a cache error"
+    );
+
+    // A branch switch before the summary settles: the summary is restarted, and the off-page
+    // by-ID detail must then be revalidated online under the settled result.
+    let by_id_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases/501"))
+            .count()
+    };
+    let before = by_id_reads(&fixture);
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    // The revalidation is a wire fact, independent of which tab is drawn right now.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while by_id_reads(&fixture) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restarted summary never issued the by-ID read for the off-page release"
+        );
+        page.update_in(cx, |page, window, cx| page.drain(window, cx));
+        frames(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && !page.releases.detail_feedback().2
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    assert!(
+        cx.debug_bounds("release-notes-501").is_some(),
+        "the settled parent's live by-ID read supplies the off-page release"
+    );
+    assert!(cx.debug_bounds("release-retry-501").is_none());
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(
+        by_id_reads(&fixture) > before,
+        "the by-ID read is a live request, not another cache replay"
+    );
+}
+
+/// Scrolling to the end of the saved preview while the summary is held must not claim that the
+/// next page is unavailable offline: the continuation waits for the parent lifecycle.
+#[gpui::test]
+fn a_held_summary_keeps_the_release_continuation_quiet(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional && page.releases.list_is_retained() == Some(false)
+        });
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.hold_repository_details(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.list_is_retained() == Some(true)
+    });
+    let list_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    let before = list_reads(&fixture);
+    let position = cx.debug_bounds("release-list-viewport").unwrap().center();
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-10_000.0))),
+        source: gpui::ScrollSource::Touch,
+        ..Default::default()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("releases-continuation-error").is_none());
+    assert_eq!(
+        list_reads(&fixture),
+        before,
+        "no continuation page is requested while the summary is pending"
+    );
+
+    fixture.transport.hold_repository_details(false);
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    assert!(cx.debug_bounds("releases-continuation-error").is_none());
+}
+
+/// First Releases visit while the summary read is still held: the saved page paints immediately,
+/// but no cache miss/empty/error/Retry/Cached is claimed before the parent settles.
+#[gpui::test]
+fn a_held_summary_previews_the_saved_releases_page(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional && page.releases.list_is_retained() == Some(false)
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.releases.list_is_retained()),
+            Some(false),
+            "the seed must be a live page, not an early observation"
+        );
+        assert!(cx.debug_bounds("release-row-501").is_some());
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    let releases_reads = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/releases?"))
+            .count()
+    };
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let before = releases_reads(&fixture);
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.list_is_retained() == Some(true)
+    });
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the preview rows come from the saved observation"
+    );
+    assert!(
+        cx.debug_bounds("releases-cached").is_none(),
+        "a preview is not a confirmed failed refresh"
+    );
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-empty").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the held summary read still owns the loading state"
+    );
+    assert_eq!(
+        releases_reads(&fixture),
+        before,
+        "the preview must not issue the real child read"
+    );
+
+    // A release opened from the preview shows its saved notes, still without feedback.
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        page.releases.has_selection() && !page.releases.detail_feedback().2
+    });
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
+    // The opened detail owns the visible loading state while its parent is still pending; the
+    // list is not drawn here, so this selector can only come from the detail.
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the opened detail shows loading while the summary read is pending"
+    );
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        !page.is_refreshing()
+            && page.repository_summary_error().is_none()
+            && page.releases.list_is_retained() == Some(false)
+    });
+    assert!(
+        releases_reads(&fixture) > before,
+        "the settled parent still issues the real child revalidation"
+    );
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    let back = cx.debug_bounds("release-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+}
+
+/// The same first visit without a saved release page: the held summary keeps a miss unconfirmed
+/// instead of showing an offline release error or an empty result, and the settled read recovers.
+#[gpui::test]
+fn a_held_summary_does_not_confirm_a_missing_release_cache(cx: &mut TestAppContext) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    fixture.restart();
+
+    fixture.transport.hold(true);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        None,
+        "nothing was saved for Releases"
+    );
+    for selector in [
+        "releases-offline-miss",
+        "releases-error",
+        "releases-empty",
+        "releases-retry",
+        "releases-repository-retry",
+        "releases-cached",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is not settled while the summary read is pending"
+        );
+    }
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some()
+    );
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(false)
+    );
+    assert!(cx.debug_bounds("releases-offline-miss").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-empty").is_none());
+}
+
+/// Interrupting the Releases parent Retry must not lose the only Retry: the last settled summary
+/// failure survives a cancelled replacement read, so after a branch switch the list can succeed
+/// while Releases still shows exactly one working parent Retry.
+#[gpui::test]
+fn a_branch_switch_during_the_repository_retry_keeps_one_working_releases_retry(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    warm_up(cx, &fixture);
+    {
+        let (host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+        settle(&page, cx, |page| {
+            page.reader_status() == &ReaderStatus::Showing
+        });
+        let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+        cx.simulate_click(tab.center(), Modifiers::none());
+        settle(&page, cx, |page| {
+            let (_, _, provisional, pending) = page.releases.feedback();
+            !pending && !provisional && page.releases.has_list()
+        });
+        release_page(&host, cx);
+    }
+    fixture.restart();
+
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| {
+        page.details().is_some() && page.reader_status() == &ReaderStatus::Showing
+    });
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        let (_, _, provisional, pending) = page.releases.feedback();
+        !pending && !provisional && page.cache_failures[0]
+    });
+    // A retained list plus a confirmed parent failure: one parent-owning Retry.
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-error").is_some());
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    let retry = cx.debug_bounds("releases-retry").unwrap();
+
+    // Start the real parent Retry against a held transport, then interrupt it by switching Code.
+    // The cancelled read never verified the identity, so the ref may not go live either.
+    fixture.transport.fail_repository_details(0);
+    fixture.transport.hold(true);
+    let refs = |fixture: &CachedFixture| {
+        fixture
+            .transport
+            .recorded()
+            .iter()
+            .filter(|url| url.contains("/commits/"))
+            .count()
+    };
+    let refs_before = refs(&fixture);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-error").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some()
+    );
+    let failure = page.read_with(cx, |page, _| page.repository_summary_error());
+    assert!(
+        failure.is_none(),
+        "the pending replacement hides the previous failure"
+    );
+    // The callback rendered before this click is still live in the tree; activating its old
+    // position must not cancel and restart the request it already started.
+    let generation = page.read_with(cx, |page, _| page.generation);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.generation),
+        generation,
+        "a stale parent Retry cannot restart the pending refresh"
+    );
+
+    page.update(cx, |page, cx| {
+        page.select_tab(RepositoryTab::Code, cx);
+        page.select_branch("feature/docs-polish", cx);
+    });
+    frames(cx);
+    assert_eq!(
+        refs(&fixture),
+        refs_before,
+        "an unverified interrupted retry keeps the ref cache-only"
+    );
+    // Cancelling the replacement read makes the last settled failure current again.
+    assert!(page.read_with(cx, |page, _| {
+        page.repository_summary_error()
+            .is_some_and(|failure| failure.retryable)
+    }));
+
+    fixture.transport.hold(false);
+    fixture.transport.release_all();
+    settle(&page, cx, |page| {
+        page.releases.has_list() && !page.is_refreshing()
+    });
+    page.update(cx, |page, cx| page.select_tab(RepositoryTab::Releases, cx));
+    frames(cx);
+    assert!(cx.debug_bounds("release-row-501").is_some());
+    // The resumed read replays the saved observation: that is proven by its own provenance, not
+    // by reading the badge back.
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(true),
+        "the resumed list must be the saved snapshot"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_some());
+    assert!(cx.debug_bounds("releases-error").is_some());
+    assert!(
+        cx.debug_bounds("releases-repository-unavailable").is_none(),
+        "the list owns the single parent Retry"
+    );
+    let retry = cx.debug_bounds("releases-retry").unwrap();
+
+    // A release opened from that retained list keeps the same Cached/Retry feedback.
+    let title = cx.debug_bounds("release-title-501").unwrap();
+    cx.simulate_click(title.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("release-notes-501").is_some());
+    assert!(cx.debug_bounds("release-detail-cached").is_some());
+    assert!(cx.debug_bounds("releases-retry").is_some());
+    let back = cx.debug_bounds("release-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::none());
+    frames(cx);
+
+    // And the one Retry still recovers the page.
+    cx.simulate_click(retry.center(), Modifiers::none());
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.releases.list_is_retained()),
+        Some(false),
+        "the recovered list is a live observation"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-retry").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
+    assert!(cx.debug_bounds("release-row-501").is_some());
+}
+
+/// Cold start with an empty cache: a terminal repository 404 must stay visible in Releases instead
+/// of an endless spinner, and must not offer a Retry that cannot succeed.
+#[gpui::test]
+fn a_terminal_repository_failure_stays_visible_on_a_cold_releases_visit(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    fixture.transport.fail_repository_details(404);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| !page.is_refreshing());
+    assert!(page.read_with(cx, |page, _| {
+        page.repository_summary_error()
+            .is_some_and(|failure| !failure.retryable)
+    }));
+
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
+    assert!(
+        cx.debug_bounds("releases-repository-retry").is_none(),
+        "a terminal refusal must not offer a Retry"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none(),
+        "no request is alive, so no spinner"
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+}
+
+/// Cold start: after a retryable repository failure, the Retry hides itself while the next summary
+/// request is pending so a second activation cannot cancel and restart it.
+#[gpui::test]
+fn a_repository_retry_hides_itself_while_its_summary_request_is_pending(cx: &mut TestAppContext) {
+    let fixture = CachedFixture::new(Scene::OverviewLong);
+    fixture.login(1);
+    fixture.transport.fail_repository_details(503);
+    let (_host, page, cx) = open_cached(cx, &fixture, RepositoryNavigation::default());
+    settle(&page, cx, |page| !page.is_refreshing());
+    let tab = cx.debug_bounds("repository-tab-releases").unwrap();
+    cx.simulate_click(tab.center(), Modifiers::none());
+    frames(cx);
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_some());
+    let retry = cx.debug_bounds("releases-repository-retry").unwrap();
+
+    fixture.transport.fail_repository_details(0);
+    // `held_requests` is only counted for a `held_path` match; use the real parent URL.
+    *fixture.transport.held_path.lock().unwrap() = Some("/repos/octo/ledger".into());
+    let held_before = fixture
+        .transport
+        .held_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert!(
+        cx.debug_bounds("releases-repository-retry").is_none(),
+        "the Retry is hidden while the next summary request is pending"
+    );
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_some(),
+        "the active parent read keeps a spinner"
+    );
+    for _ in 0..600 {
+        frames(cx);
+        if fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > held_before
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1,
+        "the Retry issued exactly one parent request"
+    );
+
+    // Whether the worker is starting or already held, a second activation would bump the page
+    // generation. Clicking the former Retry position must not.
+    let generation = page.read_with(cx, |page, _| page.generation);
+    cx.simulate_click(retry.center(), Modifiers::none());
+    frames(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.generation),
+        generation,
+        "a click during the pending parent read must not restart it"
+    );
+    assert_eq!(
+        fixture
+            .transport
+            .held_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        held_before + 1
+    );
+
+    *fixture.transport.held_path.lock().unwrap() = None;
+    fixture.transport.tree_release.send_replace(true);
+    settle(&page, cx, |page| {
+        !page.is_refreshing() && page.repository_summary_error().is_none()
+    });
+    frames(cx);
+    assert!(
+        page.read_with(cx, |page, _| page.repository_summary_error().is_none()),
+        "the single held parent request recovered the repository"
+    );
+    assert!(
+        cx.debug_bounds("compact-loading-Loading releases…")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("releases-cached").is_none());
+    assert!(cx.debug_bounds("releases-repository-unavailable").is_none());
+    assert!(cx.debug_bounds("releases-repository-retry").is_none());
 }
 
 #[gpui::test]
