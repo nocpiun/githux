@@ -1046,6 +1046,7 @@ fn executor_unavailable<T>() -> Refresh<T> {
         .into()),
         no_store: false,
         retired: false,
+        retired_binding: None,
     }
 }
 

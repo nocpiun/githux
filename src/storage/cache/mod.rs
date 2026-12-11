@@ -814,6 +814,63 @@ impl CacheStore {
         }
         Ok(Ok(CacheSnapshot { bytes, metadata }))
     }
+    /// Rewrite one published entry without reserving its write slot. The entry identity and any
+    /// newer writer's slot revision remain unchanged, and the rewrite is conditional on `entry`.
+    pub(crate) fn rewrite_entry(
+        &self,
+        scope: &CacheScope,
+        key: &CacheKey,
+        entry: &str,
+        bytes: &[u8],
+        metadata: CacheMetadata,
+    ) -> Result<bool> {
+        metadata_valid(&metadata)?;
+        if metadata.representation_version != key.version()
+            || bytes.len() as u64 > self.inner.config.max_entry_bytes
+        {
+            return Err(CacheError::InvalidInput);
+        }
+        let mut state = self.lock()?;
+        check_local_access(&state, scope)?;
+        let tx = state.db.transaction()?;
+        validate_scope(&tx, scope)?;
+        check_access(&tx, scope, key)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT id FROM entries WHERE partition=?1 AND key=?2",
+                params![scope.partition, key.encoded()?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(entry) {
+            return Ok(false);
+        }
+        let object = if bytes.len() as u64 > self.inner.config.inline_bytes {
+            let object = nonce();
+            objects::publish(&self.inner.config.root, &object, bytes)?;
+            Some(object)
+        } else {
+            None
+        };
+        let inline = object.is_none().then_some(bytes);
+        let changed = tx.execute(
+            "UPDATE entries SET metadata=?1,inline=?2,object=?3,bytes=?4,checksum=?5,used=?6 WHERE partition=?7 AND key=?8 AND id=?9",
+            params![
+                serde_json::to_string(&metadata).map_err(|_| CacheError::InvalidInput)?,
+                inline,
+                object,
+                bytes.len() as i64,
+                objects::checksum(bytes),
+                now(),
+                scope.partition,
+                key.encoded()?,
+                entry,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Forget one representation after a successful mutation/explicit invalidation.
     /// Older network writers cannot repopulate it; the authorization gate remains.
     /// Discard the saved representation only while it is still the one identified by `entry`.

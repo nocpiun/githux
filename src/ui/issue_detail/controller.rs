@@ -733,7 +733,7 @@ impl Controller {
                 self.issue_loaded = true;
                 self.read_retired = false;
             }
-            Err(error) if error.is_cancelled() => {
+            Err(ref error) if error.is_cancelled() => {
                 // The read was cancelled after the data layer had already retired the reading it
                 // refers to (PR #204 persists the discard), so the retained body is no longer the
                 // settled result even though this reply matched.
@@ -773,8 +773,17 @@ impl Controller {
     /// still have retired the reading it refers to (PR #204 only lets the account context veto a
     /// denial or `no-store` discard). Record that so the retained body is not replayed as if it
     /// were still the settled result.
+    fn retirement_applies(&self, refresh: &Refresh<impl Sized>) -> bool {
+        refresh.retired
+            && refresh.retired_binding.is_some_and(|binding| {
+                self.scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.binding == binding)
+            })
+    }
+
     fn note_superseded_retirement(&mut self, refresh: &Refresh<LiveIssue>) {
-        if refresh.retired {
+        if self.retirement_applies(refresh) {
             self.read_retired = true;
         }
     }
@@ -785,14 +794,14 @@ impl Controller {
         refresh: Refresh<LiveComments>,
     ) -> bool {
         if !self.matches_comments(request) {
-            if refresh.retired {
+            if self.retirement_applies(&refresh) {
                 self.read_retired = true;
             }
             return false;
         }
         match refresh.result {
-            Err(error) if error.is_cancelled() => {
-                if refresh.retired {
+            Err(ref error) if error.is_cancelled() => {
+                if self.retirement_applies(&refresh) {
                     self.read_retired = true;
                 }
             }

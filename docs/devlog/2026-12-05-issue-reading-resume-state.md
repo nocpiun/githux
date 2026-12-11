@@ -124,6 +124,23 @@ PR #211 的首轮自动审查提出一条成立意见：返回过快时，收件
 | 第六轮修正后全目标 Clippy | `6b15cba2-f40a-4a12-a26f-f547d77990d5` | 通过 |
 | 第六轮修正后全量应用测试 | `54254910-8697-4e94-a27f-912622ab283d` | 2,017 项通过、9 项忽略、0 项失败 |
 
+
+## 仲裁后第七轮修正（2026-12-05）
+
+协调者确认三条 Issue 正文/活动退役竞态仍属于本任务范围。修正了三处交接：
+
+- `Refresh` 携带被退役阅读的 `ReadingScope.binding`。控制器只有在当前挂载仍显示该 binding 时才把旧回复转成重验，替换仓库身份的阅读不会被旧回复标记。
+- Issue denial 的 entry fallback 会在旧写票据已经被取代、但旧快照仍存在时删除观察到的 entry。新正文已发布时 entry ID 已变化，因此保留新正文。
+- 增加 `CacheStore::rewrite_entry`。活动 `no-store` 通过 `(key, entry_id)` 条件改写已发布 entry，保留 entry ID 和当前 slot revision，不会使正在进行的新正文写入变成 stale。缓存测试 `rewrite_entry_preserves_published_identity_and_newer_write_ticket` 覆盖该小型原语。
+
+| 内容 | 运行 | 结果 |
+| --- | --- | --- |
+| 初始编译检查 | `84571b60-b4e7-4ab9-4b84bf8302ab` | 通过 |
+| Issue 数据夹具 | `cff69dc5-4f07-4546-8cdf-5ffdf611c8e2` | 15 项通过 |
+| 缓存 rewrite 原语夹具 | `ea4fc8dd-b43e-44b7-948b-5c9194c10c04` | 1 项通过 |
+| 全目标 Clippy | `552c93a2-037a-4e27-a7d2-bad0ee41f8bb` | 通过 |
+| 全量应用测试 | `9b44332f-3d18-404e-84df-a51d71b3887b` | 2,017 项通过、9 项忽略、0 项失败 |
+
 ## 后续
 
 - `Refresh::retired` 目前只服务 Issue 详情视图；PR Conversation 有自己的会话状态，未在本任务范围内改动。
