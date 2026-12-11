@@ -354,15 +354,16 @@ impl RepositorySession {
     }
 
     /// Network-only read whose transport records completed credential refusals.
-    pub(in crate::data) async fn read_recording_rejection<T, F, Fut>(
+    pub(in crate::data) async fn read_recording_rejection<T, E, F, Fut>(
         &self,
         cancel: CancellationToken,
         observed: &PageTransport,
         read: F,
-    ) -> Result<T, RepositoryError>
+    ) -> Result<T, E>
     where
+        E: From<GitHubError>,
         F: FnOnce(Pat, CancellationToken) -> Fut,
-        Fut: Future<Output = Result<T, RepositoryError>>,
+        Fut: Future<Output = Result<T, E>>,
     {
         self.read_recording_rejection_with(cancel, observed, read)
             .await
