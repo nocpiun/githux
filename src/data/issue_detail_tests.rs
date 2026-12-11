@@ -948,6 +948,106 @@ async fn identity_no_store_clears_the_reading_after_the_reader_leaves() {
 }
 
 #[tokio::test]
+async fn identity_no_store_with_stale_account_does_not_report_retirement() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    read_issue(&session, &target).await.unwrap();
+
+    transport.push(
+        "/repos/acme/widgets",
+        response_with_headers(
+            200,
+            &json!({
+                "id": 30, "name": "widgets", "owner": {"id": 1, "login": "acme"},
+                "private": true, "fork": false, "archived": false
+            })
+            .to_string(),
+            &[("cache-control", "no-store")],
+        ),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+        }
+    });
+    entered.await.unwrap();
+    service
+        .replace(
+            AccountKey::new(1, HostId::github()),
+            Pat::from_str("synthetic-account-replacement"),
+        )
+        .await
+        .unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    let refresh = pending.await.unwrap();
+    assert!(matches!(
+        refresh.result,
+        Err(IssueDetailError::GitHub(GitHubError::StaleContext))
+    ));
+    assert!(!refresh.retired);
+}
+
+#[tokio::test]
+async fn identity_no_store_with_stale_authorization_does_not_report_retirement() {
+    let temp = tempfile::tempdir().unwrap();
+    let transport = ScriptedTransport::new();
+    let service = open_with_cache(&temp, transport.clone()).await;
+    let repos = service.repo_service();
+    let session = repos.issue_detail_session().unwrap();
+    let target = IssueLocator::new("acme", "widgets", 42).unwrap();
+    read_issue(&session, &target).await.unwrap();
+
+    transport.push(
+        "/repos/acme/widgets",
+        response_with_headers(
+            200,
+            &json!({
+                "id": 30, "name": "widgets", "owner": {"id": 1, "login": "acme"},
+                "private": true, "fork": false, "archived": false
+            })
+            .to_string(),
+            &[("cache-control", "no-store")],
+        ),
+    );
+    let (entered, release) = repos.pause_reading_cleanup();
+    let (cancel, source) = CancellationToken::new();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        let target = target.clone();
+        async move {
+            session
+                .refresh_issue(&target, &IssueDetailLimits::default(), cancel)
+                .await
+        }
+    });
+    entered.await.unwrap();
+    let cache = repos.cache(session.context()).unwrap();
+    cache
+        .store()
+        .revoke_repository(cache.scope(), Some(30))
+        .unwrap();
+    source.cancel();
+    release.send(()).unwrap();
+    let refresh = pending.await.unwrap();
+    assert!(matches!(
+        refresh.result,
+        Err(IssueDetailError::GitHub(GitHubError::StaleContext))
+    ));
+    assert!(!refresh.retired);
+}
+
+#[tokio::test]
 async fn in_flight_issue_cannot_restore_a_snapshot_after_concurrent_denial() {
     let temp = tempfile::tempdir().unwrap();
     let transport = ScriptedTransport::new();
