@@ -2172,10 +2172,10 @@ fn an_online_only_denial_after_leaving_clears_the_displayed_reading(cx: &mut Tes
     assert!(controller.issue_loaded);
 
     let denied = controller.begin_issue().unwrap();
-    controller.cancel_all();
     let refresh = harness
         .runtime
         .block_on(denied.execute_online(&IssueDetailLimits::default()));
+    controller.cancel_all();
     controller.finish_issue(&denied, refresh);
     assert!(controller.needs_revalidation());
     assert!(controller.prepare_resume());
@@ -2203,10 +2203,10 @@ fn an_online_only_newer_reading_survives_a_late_denial(cx: &mut TestAppContext) 
         .block_on(initial.execute_online(&IssueDetailLimits::default()));
     controller.finish_issue(&initial, refresh);
     let denied = controller.begin_issue().unwrap();
-    controller.cancel_all();
     let denied_refresh = harness
         .runtime
         .block_on(denied.execute_online(&IssueDetailLimits::default()));
+    controller.cancel_all();
     let replacement = controller.begin_issue().unwrap();
     let replacement_refresh = harness
         .runtime
