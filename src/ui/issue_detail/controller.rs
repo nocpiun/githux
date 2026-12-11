@@ -337,11 +337,6 @@ impl Controller {
         self.read_retired
     }
 
-    #[cfg(test)]
-    pub(crate) fn reading_generation(&self) -> u64 {
-        self.reading_generation
-    }
-
     /// Retire the currently displayed reading, returning whether content was dropped.
     ///
     /// A settled reading keeps its place. A reading retired by a reply this view could no longer
