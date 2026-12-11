@@ -544,6 +544,35 @@ impl Pager {
         if state.read(cx).open.is_some() && !state.read(cx).menu_focus.is_focused(window) {
             state.update(cx, |state, _| state.open = None);
         }
+        let focused_page =
+            state.read(cx).page_focus.iter().find_map(|(index, focus)| {
+                focus.is_focused(window).then(|| self.pages.page(*index))
+            });
+        // A focused page button can become hidden again when the pane shrinks. Reopen the gap
+        // for that same page before dropping its handle, so keyboard activation remains reachable.
+        if let Some(page) = focused_page
+            && let Some((kind, row)) = slots.iter().find_map(|slot| match slot {
+                Slot::Gap(kind, range) => self
+                    .pages
+                    .gap_row(*kind, range, self.current, page)
+                    .map(|row| (*kind, row)),
+                Slot::Page(_) => None,
+            })
+        {
+            let menu_focus = state.update(cx, |state, _| {
+                state.open = Some(OpenGap {
+                    gap: kind,
+                    page,
+                    row,
+                    reveal: None,
+                    drawn: None,
+                    scroll: UniformListScrollHandle::new(),
+                });
+                state.menu_focus.clone()
+            });
+            window.focus(&menu_focus, cx);
+            window.refresh();
+        }
         // Keep a stable handle for every visible page button, so focus can move to one whose page
         // was highlighted in the menu before a reflow made it visible. Handles of pages that left
         // the rail are dropped, so focus can never stay on a control this render no longer draws.

@@ -10,12 +10,13 @@ mod data;
 mod diagnostics;
 #[path = "../src/domain/mod.rs"]
 mod domain;
-#[path = "../src/platform/fonts.rs"]
-mod fonts;
+use platform::fonts;
 #[path = "../src/github/mod.rs"]
 mod github;
 #[path = "../src/network/mod.rs"]
 mod network;
+#[path = "../src/bin_support/work_items_platform.rs"]
+mod platform;
 #[path = "../src/storage/mod.rs"]
 mod storage;
 #[path = "../src/bin_support/work_items_modules.rs"]

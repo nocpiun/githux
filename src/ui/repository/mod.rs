@@ -1147,10 +1147,7 @@ impl RepositoryPage {
         if !self.shell_refresh {
             return self.is_refreshing();
         }
-        self.page_work_in_flight()
-            || self
-                .list_progress()
-                .is_some_and(|progress| progress.from_toolbar)
+        self.page_work_in_flight() || self.list_reads().any(|(_, progress)| progress.from_toolbar)
     }
 
     /// A foreground list read the toolbar did not start is in flight. The list draws it, and

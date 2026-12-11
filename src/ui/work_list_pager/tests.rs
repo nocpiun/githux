@@ -1,4 +1,7 @@
 use super::*;
+use gpui::actions;
+
+actions!(pager_tests, [CancelEscape]);
 use gpui::{Context, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext, VisualTestContext};
 
 struct Pane {
@@ -187,9 +190,9 @@ fn numbered_pager_fits_a_resizing_clipped_pane_and_opens_exact_gap_targets(
 ) {
     cx.update(|cx| {
         ely_core::init_for_tests(cx);
-        // The real application binds the shell's Escape chord. Keep it installed here so the
-        // menu's own Escape handling is proven against the real key path, not an unbound window.
-        super::super::Shell::bind_keys(cx);
+        // The real application binds Escape to tab-drag cancellation. Use a local action here so
+        // this shared pager test also compiles in standalone example targets.
+        cx.bind_keys([gpui::KeyBinding::new("escape", CancelEscape, None)]);
     });
     let (view, cx) = cx.add_window_view(|_, _| Pane {
         current: 320,
@@ -412,7 +415,36 @@ fn open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes(cx: &mut TestAppCon
     cx.run_until_parked();
     assert!(cx.debug_bounds("pager-gap-menu").is_none());
     assert!(cx.debug_bounds("pager-page-10").is_some());
+
+    // Reverse the resize before activation. The selected page is hidden again, so focus must return
+    // to a menu that still represents page 10 rather than an unmounted page button.
+    cx.simulate_resize(size(px(1200.0), px(420.0)));
+    view.update(cx, |view, cx| {
+        view.pane_width = px(360.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
+
     // A page button activates on the Enter key-up while focused, like any other pager control.
+    view.update(cx, |view, cx| {
+        view.current = 1;
+        view.targets.clear();
+        view.pane_width = px(360.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    choose_page_ten(cx);
+    view.update(cx, |view, cx| {
+        view.pane_width = px(1050.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pager-gap-menu").is_none());
+    assert!(cx.debug_bounds("pager-page-10").is_some());
     activate_focused_button(cx);
     assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [10]);
     // Activating a page makes it the current page, which is drawn by the stable current-page
@@ -620,6 +652,11 @@ fn gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset(
         chose_row.top() >= menu.top() + inset && chose_row.bottom() <= menu.bottom() - inset,
         "the shorter popup must draw the highlighted page inside its list: {chose_row:?} in {menu:?}"
     );
+    // Let the deferred reveal pass its bounded wait before activation. The page identity must
+    // remain page 666 even if the list never reports the requested row as visible.
+    for _ in 0..4 {
+        cx.run_until_parked();
+    }
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |view, _| view.targets.clone()), [666]);

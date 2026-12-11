@@ -11,7 +11,7 @@
 
 - `OpenGap` 改存**页号** `page` 与最近一次解析出的行 `row`。`PageNumbers::gap_page` 与新增的 `gap_row` 用二分把行与页互相换算，紧凑选择器的行号偏移也集中在这里，`menu.rs` 不再各自推导。缩放后按新区间重新解析页号；仍在某个省略号区间内时菜单保持打开并重新定位高亮行，该页变成可见按钮时关闭菜单并把键盘焦点交给那个按钮，否则仍按原规则回到触发按钮。每个可见页码按钮持有稳定的 `FocusHandle`（`PagerState::page_focus`），键为零基页索引，与 `Slot::Page` 的值一致；交接时用 `Slot::Page(index)` 的值解析，不用槽位序号，也不调用会 panic 的 `PageNumbers::index`。
 - 菜单面板仍持有键盘焦点，高亮行通过 GPUI 已有的 `aria_selected` 与 `aria_active_descendant` 报告选中项，虚拟列表滚动后仍指向当前行。未新增自绘的无障碍结构。
-- 仓库拉取归属：`refresh_repository` 用 `start_refresh_pass_list_reads` 启动它自己的列表读取，这两次读取标记 `started_by_toolbar`。`RepositoryPage::list_progress` 汇总当前列表的前台读取与它是否来自工具栏；`toolbar_is_refreshing` / `list_owns_progress` / `list_progress_is_in_toolbar` 三处投影保证同一读取只由一处绘制：工具栏发起的刷新只在工具栏显示，列表自己的读取只在列表头或页码栏显示，工具栏在被列表占用的期间保持禁用（与全局列表相同的“等所选页加载”状态）。后台预取本来就不属于 `busy()`，不显示进度。日期范围、页码目的地与请求策略未改。
+- 仓库拉取归属：`refresh_repository` 用 `start_refresh_pass_list_reads` 启动它自己的列表读取，这两次读取标记 `started_by_toolbar`。`RepositoryPage::list_reads` 汇总当前两个列表的前台读取；`toolbar_is_refreshing` 检查所有 toolbar-originated 列表读取，`list_owns_progress` 检查所有普通列表读取，`list_progress_is_in_toolbar` 只投影当前列表的绘制归属。工具栏发起的刷新只在工具栏显示，列表自己的读取只在列表头或页码栏显示，工具栏在被任一列表占用的期间保持禁用。后台预取本来就不属于 `busy()`，不显示进度。日期范围、页码目的地与请求策略未改。
 - Shell 回归新增 `repository_lists_use_one_loading_indicator_for_page_reads_and_refreshes`：真实 Shell 挂载仓库页，两种列表各自挂起首载与显式刷新，断言同一时刻只有一个进度标记、工具栏在列表占用时禁用，且刷新期间已显示的行保留。
 
 ## 验证
@@ -37,3 +37,11 @@ Proval 首轮给出三条阻塞项与两条附注，现已修正：
 - **第三次修正（滚轮后再缩放、以及缩短弹窗）**：上一轮只按偏移变化区分“滚轮”和“重排”，但缩短弹窗会顺带把偏移钳小，看起来就像读者滚过；窄化还会让一帧沿用上一布局的高度。现在每帧分别记录**布局输入（数量、行高、高度）与偏移**：布局变化一律视为重排（保留高亮页并把它滚回可见，待揭示意图重新计帧），只有“偏移变化且布局不变”才按滚轮处理（高亮跟随可见行）。键盘移动的待揭示意图带帧数上限，滚动不到就跟随视图，Enter 在中间帧也不会落空。Enter/Space 一律按高亮**所代表的页号**解析（`gap_page` 的逆运算 `gap_row`），而不是按当时恰好带高亮的那一行；因此重排后即使滚动尚未落地，激活的仍是读者选中的页。待揭示的存在会请求后续帧，使高亮尽快落回该页的可见行。新增 `gap_menu_keeps_the_chosen_page_when_a_scrolled_menu_is_resized`（after-gap，加宽后起点移动）与 `gap_menu_keeps_the_chosen_page_when_a_shortening_popup_clamps_its_offset`（缩短弹窗钳小偏移）两条回归。
 
 验证：`ui::work_list_pager::tests` 8 项通过（run `0f20e425`，含滚轮跟随、滚轮后加宽、缩短弹窗钳偏移、选中后焦点仍可用），仓库 Issues/Pulls 定向用例 46 项通过（run `243f2d21`），Shell 列表进度用例通过（run `b4f365e5`），全量 `cargo test --bin githux` 通过（run `a81918e1`，1990 passed；一次失败是既有的网络线程与测试调度器竞态，串行/重跑即过），`cargo clippy --all-targets --bin githux -- -D warnings`（run `9f7b91e8`）与 `cargo fmt --all -- --check`（run `65f50e4a`）通过。缩短弹窗用例同时缩窄面板，并以“尾页之前的最后一个页码按钮前移”断言 after-gap 起点确实提前后才按 Enter。
+
+## Follow-up verification
+
+The reverse interaction is now covered in `open_gap_menu_keeps_the_chosen_page_when_the_pane_resizes`. After the selected page becomes a visible button, shrinking the pane reopens the corresponding gap and returns keyboard focus to the menu before Enter. The focused pager tests passed in run `c9370aa9-fac2-4a34-9a39-b2d125615ca0`. Toolbar progress now checks every toolbar-originated foreground list read, including a request hidden by switching to Code. The repository regression passed in run `01ad40e1-207f-45b6-a898-0618600f325f`.
+
+A deferred reveal gives up requesting animation frames after its bounded wait while retaining the original page identity. Enter therefore continues to resolve the selected page even when a constrained list does not apply the scroll. Wheel movement still updates the highlighted visible row through the existing path.
+
+The standalone `global_work_items` test assembly exposes only bundled fonts through `src/bin_support/work_items_platform.rs`, avoiding the full Windows platform module and its caption dependencies. The focused example pager tests passed in run `f5daa92b-b32d-4922-8bd9-d6c0189d0e6d`.

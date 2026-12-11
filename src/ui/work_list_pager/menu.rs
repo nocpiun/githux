@@ -139,16 +139,13 @@ pub(super) fn gap_menu(
                 }
                 Some(Reveal { row: target, waits }) if !(first..=last).contains(&target) => {
                     if waits >= 2 {
-                        let row = highlighted.clamp(first, last);
-                        let page = pages.page(row);
+                        // A constrained list may never apply the deferred scroll. Stop asking for
+                        // frames, but keep the page identity so Enter still activates the choice.
                         state.update(cx, |state, _| {
                             if let Some(open) = state.open.as_mut() {
-                                open.page = page;
-                                open.row = row;
                                 open.reveal = None;
                             }
                         });
-                        highlighted = row;
                     } else {
                         state.update(cx, |state, _| {
                             if let Some(open) = state.open.as_mut() {

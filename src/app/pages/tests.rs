@@ -2907,18 +2907,38 @@ fn repository_lists_use_one_loading_indicator_for_page_reads_and_refreshes(
             cx.debug_bounds(first_row).is_some(),
             "{tab}: a refresh keeps the displayed rows until the reply arrives"
         );
-        // Switching section tabs while that refresh is still pending must not re-enable the
-        // toolbar: the hidden list read still blocks the same refresh pass it would start.
+        // Switching section tabs while that refresh is still pending must keep the toolbar spinner
+        // visible for the hidden list request itself, rather than merely leaving the control
+        // non-ready because unrelated repository work is still active.
         let code_tab = cx.debug_bounds("repository-tab-code").expect("code tab");
         cx.simulate_click(code_tab.center(), gpui::Modifiers::none());
-        pump_repo(cx);
+        wait_repo_bounds("tab-refresh-spinner", cx);
+        // Give the summary, branches and overview follow-ups time to settle while the list reply
+        // remains held. The spinner assertion below must be attributable to this hidden list read.
+        for _ in 0..100 {
+            pump_repo(cx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(
-            shell.read_with(cx, |shell, cx| !shell.active_refresh_state(cx).is_ready()),
-            "{tab}: a hidden list read still keeps the toolbar unavailable"
+            shell.read_with(cx, |shell, cx| shell
+                .active_refresh_state(cx)
+                .is_refreshing()),
+            "{tab}: a hidden toolbar-owned list read keeps the toolbar refreshing"
         );
         refresh_hold.add_permits(8);
         wait_repo_gone("tab-refresh-spinner", cx);
         *transport.repository_list_hold.lock().unwrap() = None;
+        for _ in 0..400 {
+            pump_repo(cx);
+            if shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_ready()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.active_refresh_state(cx).is_ready()),
+            "{tab}: releasing the hidden toolbar-owned read returns the toolbar to Ready"
+        );
         // Return to the list to finish the loop's assertions on its own controls.
         let list_tab = cx.debug_bounds(tab).expect(tab);
         cx.simulate_click(list_tab.center(), gpui::Modifiers::none());
