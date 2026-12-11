@@ -818,6 +818,47 @@ fn files_changed_never_shows_a_warmed_page_after_a_credential_rejection(cx: &mut
 }
 
 #[gpui::test]
+fn files_changed_reentry_after_sibling_denial_recovers_once(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let runtime = runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let session = fixture.session(FIRST);
+    cx.update(ely_core::init_for_tests);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut view = FilesView::new(session.clone(), fixture.executor.clone());
+        view.set_active(true, cx);
+        view
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(780.)));
+    wait_for_file_pages(&view, cx, |view| {
+        view.page.is_some() && view.request.is_none()
+    });
+    view.update(cx, |view, cx| {
+        view.set_active(false, cx);
+        assert!(view.page.as_ref().is_some_and(|page| page.reusable));
+    });
+    // The sibling denial arrives while this reusable page is hidden.
+    runtime
+        .block_on(
+            fixture
+                .accounts
+                .repo_service()
+                .credential_rejected(session.context()),
+        )
+        .unwrap();
+    view.update(cx, |view, cx| {
+        assert!(!view.can_publish_pages());
+        view.set_active(true, cx);
+        assert_eq!(view.request.as_ref().map(|request| request.number), Some(1));
+    });
+
+    wait_for_file_pages(&view, cx, |view| {
+        view.request.is_none() && view.page.as_ref().is_some_and(|page| page.number == 1)
+    });
+    assert!(view.read_with(cx, |view, _| view.can_publish_pages()));
+}
+
+#[gpui::test]
 fn files_changed_drops_the_retired_patch_before_a_refresh_recovers(cx: &mut TestAppContext) {
     use std::sync::atomic::Ordering;
     cx.executor().allow_parking();

@@ -203,6 +203,10 @@ impl FilesView {
                 }
                 self.reset_selection(cx);
             }
+        } else if !self.can_publish_pages() {
+            // Reentry must retire a reusable page denied by a sibling and recapture
+            // the account authorization before any prefetch planning can run.
+            self.recover_rejected_pages(cx);
         } else if self.page.is_none() && self.failure.is_none() {
             self.load(self.reopen_page, cx);
         } else if opened {
@@ -245,7 +249,6 @@ impl FilesView {
             return false;
         }
         let retired = self.page.is_some()
-            || self.failure.is_some()
             || self.request.is_some()
             || self.prefetch.values().next().is_some();
         if !retired {
