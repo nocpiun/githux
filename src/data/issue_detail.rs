@@ -1189,6 +1189,7 @@ fn retire_saved_activity(cache: &AccountCache, key: &CacheKey, collection: [u8; 
     let Some(bytes) = encode(&snapshot) else {
         return false;
     };
+    let now = now_ms();
     cache
         .store()
         .rewrite_entry(
@@ -1198,8 +1199,8 @@ fn retire_saved_activity(cache: &AccountCache, key: &CacheKey, collection: [u8; 
             &bytes,
             CacheMetadata {
                 representation_version: SNAPSHOT_VERSION,
-                fetched_at_ms: now_ms(),
-                verified_at_ms: now_ms(),
+                fetched_at_ms: now,
+                verified_at_ms: now,
                 completeness: CacheCompleteness::Partial {
                     reason: "comments are not saved".into(),
                 },
