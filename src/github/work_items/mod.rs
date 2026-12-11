@@ -131,11 +131,11 @@ fn classify_search_response(
     let GitHubError::RateLimited { retry } = &error else {
         return Some(error);
     };
-    if retry.seconds.is_some() {
+    if retry.seconds.is_some() || retry.kind != crate::domain::error::RateLimitKind::Primary {
         return Some(error);
     }
-    // Only an exhausted bucket owns the reset timestamp. A secondary throttle can arrive while
-    // the primary bucket still has quota, and its reset must not shorten the server's wait.
+    // Only an exhausted primary bucket owns the reset timestamp. A secondary throttle can arrive
+    // while the primary bucket still has quota, and its reset must not shorten the server's wait.
     let rate = response.rate_limit();
     if rate.remaining != Some(0) {
         return Some(error);

@@ -926,6 +926,50 @@ fn an_incomplete_reply_keeps_the_confirmed_last_as_a_direct_target(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_partial_first_page_reread_keeps_visited_next_for_navigation(cx: &mut TestAppContext) {
+    let fixture = FixtureRuntime::new(Scene::Mixed);
+    fixture.transport.mark_page_no_store(1);
+    fixture.transport.omit_last_link();
+    fixture.transport.set_total_count(90);
+    let (view, window) = mount_search(cx, &fixture, WorkItemKind::Issue);
+    wait_for_neighbors(&view, window, 1);
+
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    let page_two_reads = search_pages(&fixture)
+        .into_iter()
+        .filter(|page| *page == 2)
+        .count();
+
+    fixture.transport.mark_page_partial(1);
+    view.update(window, |view, cx| view.go_to_page(1, cx));
+    wait_for_work_list_page(&view, window, 1);
+    view.read_with(window, |view, _| {
+        assert!(
+            view.controller
+                .partial
+                .contains(&PartialReason::IncompleteResults)
+        );
+        assert_eq!(
+            view.controller.next.as_ref().map(WorkItemCursor::page),
+            Some(2),
+            "the reread must keep the saved Next cursor"
+        );
+        assert_eq!(view.controller.history.page_limit(), Some(3));
+    });
+
+    view.update(window, |view, cx| view.go_to_page(2, cx));
+    wait_for_work_list_page(&view, window, 2);
+    assert_eq!(
+        search_pages(&fixture)
+            .into_iter()
+            .filter(|page| *page == 2)
+            .count(),
+        page_two_reads,
+        "the retained Next should promote the visited reusable page"
+    );
+}
+#[gpui::test]
 fn a_ready_page_from_a_superseded_range_is_warmed_again(cx: &mut TestAppContext) {
     let fixture = FixtureRuntime::new(Scene::Mixed);
     // Next-only pagination: page 1 confirms four pages, page 2 then reports five.
