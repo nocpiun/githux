@@ -135,6 +135,25 @@ impl PageTransport {
     pub fn exchanges(&self) -> Vec<Exchange> {
         self.exchanges.lock().unwrap().clone()
     }
+    /// An exchange already observed an explicit SSO refusal (403 with a usable SSO header),
+    /// independent of the typed error the adapter derived from it. A `partial-results` 200 is
+    /// incomplete data, not a refusal, and does not count here.
+    pub fn sso_refused(&self) -> bool {
+        use crate::domain::error::GitHubError;
+        self.exchanges.lock().unwrap().iter().any(|exchange| {
+            exchange.response.as_ref().is_some_and(|response| {
+                matches!(
+                    crate::github::error::classify_status(&HttpResponse {
+                        status: response.status,
+                        headers: response.headers.clone(),
+                        body: String::new(),
+                    }),
+                    Some(GitHubError::SsoRequired { .. })
+                )
+            })
+        })
+    }
+
     pub fn no_store(&self) -> bool {
         self.no_store.load(std::sync::atomic::Ordering::Acquire)
     }

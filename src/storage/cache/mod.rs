@@ -26,6 +26,23 @@ use std::{
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, CacheError>;
+
+// A durable logical retirement while physical deletion is pending. Reads treat it as a
+// miss; normal recovery removes the row. This lets a denial block replay even when the
+// deleting transaction cannot commit.
+const RETIRED_METADATA: &str = "\"githux-retired\"";
+
+/// Opaque identity of one stored representation. It is captured before a denial so cleanup
+/// can retire or delete exactly the bytes that were observed, never a newer replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryRevision(String);
+
+#[cfg(test)]
+impl EntryRevision {
+    pub(crate) fn from_id(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
     #[error("invalid cache input or configuration")]
@@ -740,8 +757,8 @@ impl CacheStore {
         let id: Option<String> = state
             .db
             .query_row(
-                "SELECT id FROM entries WHERE partition=?1 AND key=?2",
-                params![scope.partition, key.encoded()?],
+                "SELECT id FROM entries WHERE partition=?1 AND key=?2 AND metadata<>?3",
+                params![scope.partition, key.encoded()?, RETIRED_METADATA],
                 |r| r.get(0),
             )
             .optional()?;
@@ -788,6 +805,9 @@ impl CacheStore {
         let Some((metadata, inline, object, size, checksum)) = row else {
             return Ok(Err(CacheMiss::NotCached));
         };
+        if metadata == RETIRED_METADATA {
+            return Ok(Err(CacheMiss::NotCached));
+        }
         if size > self.inner.config.max_entry_bytes {
             return Ok(Err(CacheMiss::Corrupt));
         }
@@ -814,6 +834,94 @@ impl CacheStore {
         }
         Ok(Ok(CacheSnapshot { bytes, metadata }))
     }
+    /// Capture the identity of a stored representation independently of its write slot.
+    ///
+    /// A denial retires only the bytes it observed; a newer replacement keeps its own
+    /// id and therefore survives a delayed cleanup.
+    pub(crate) fn entry_revision(
+        &self,
+        scope: &CacheScope,
+        key: &CacheKey,
+    ) -> Result<Option<(EntryRevision, Option<String>, i64)>> {
+        let state = self.lock()?;
+        check_local_access(&state, scope)?;
+        check_access(&state.db, scope, key)?;
+        Ok(state
+            .db
+            .query_row(
+                "SELECT id, CASE WHEN json_valid(metadata) THEN
+                CASE WHEN json_type(metadata,'$.etag')='text' THEN json_extract(metadata,'$.etag') END
+             END, CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.fetched_at_ms') END
+             FROM entries WHERE partition=?1 AND key=?2 AND metadata<>?3",
+                params![scope.partition, key.encoded()?, RETIRED_METADATA],
+                |row| {
+                    Ok((
+                        EntryRevision(row.get(0)?),
+                        row.get(1)?,
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    /// Durably mark representations retired before physical cleanup. An `EntryRevision` retires
+    /// only that stored row, so a newer replacement stays live; `None` retires whatever is
+    /// stored under the key when the exact rows could not be observed. Reads skip the marker,
+    /// existing leases miss it, and `recover` removes the row later. Write slots are never
+    /// touched, so a replacement read can still publish normally.
+    pub(crate) fn retire_entries(
+        &self,
+        scope: &CacheScope,
+        entries: &[(CacheKey, Option<EntryRevision>)],
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        check_local_access(&state, scope)?;
+        let tx = state.db.transaction()?;
+        validate_scope(&tx, scope)?;
+        for (key, revision) in entries {
+            let key = key.encoded()?;
+            match revision {
+                Some(revision) => {
+                    tx.execute(
+                        "UPDATE entries SET metadata=?4 WHERE partition=?1 AND key=?2 AND id=?3",
+                        params![scope.partition, key, &revision.0, RETIRED_METADATA],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE entries SET metadata=?3 WHERE partition=?1 AND key=?2",
+                        params![scope.partition, key, RETIRED_METADATA],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically delete only the representations observed before a denial. Newer entries
+    /// and write slots are left untouched, so a replacement read that started in between
+    /// can still publish and is not reported as stale.
+    pub(crate) fn invalidate_entries(
+        &self,
+        scope: &CacheScope,
+        entries: &[(CacheKey, EntryRevision)],
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        check_local_access(&state, scope)?;
+        let tx = state.db.transaction()?;
+        validate_scope(&tx, scope)?;
+        for (key, revision) in entries {
+            tx.execute(
+                "DELETE FROM entries WHERE partition=?1 AND key=?2 AND id=?3",
+                params![scope.partition, key.encoded()?, revision.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Rewrite one published entry without reserving its write slot. The entry identity and any
     /// newer writer's slot revision remain unchanged, and the rewrite is conditional on `entry`.
     pub(crate) fn rewrite_entry(
@@ -970,6 +1078,7 @@ impl CacheStore {
         let mut state = self.lock()?;
         let State { db, pins, .. } = &mut *state;
         let tx = db.transaction()?;
+        tx.execute("DELETE FROM entries WHERE metadata=?1", [RETIRED_METADATA])?;
         tx.execute("DELETE FROM entries WHERE partition IN (SELECT partition FROM scopes WHERE state='retired')", [])?;
         tx.execute("DELETE FROM slots WHERE partition IN (SELECT partition FROM scopes WHERE state='retired')", [])?;
         // Malformed sizes must not count against capacity and evict healthy peers.

@@ -78,6 +78,15 @@ impl CachedPageReadSession {
         } else {
             collection
         };
+        let collection_filter = if first { None } else { generation };
+        let denied_entries = self
+            .list_first_page_entries(
+                repository.id(),
+                "repository-pulls",
+                pull_first_parameters(repository, filter, limits),
+                collection_filter,
+            )
+            .await;
         let cached = if first {
             self.repository_pulls(
                 PageReadMode::Online,
@@ -107,6 +116,11 @@ impl CachedPageReadSession {
                 .session
                 .repository_pulls(repository, filter, cursor, limits, cancel)
                 .await;
+            if result.as_ref().is_err_and(super::list_sso_denied)
+                && let Err(cleanup) = self.forget_denied_list(denied_entries).await
+            {
+                eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
+            }
             return result
                 .map(|value| PullPageRead {
                     page: value.value,
@@ -136,6 +150,25 @@ impl CachedPageReadSession {
             }) => {}
             Err(PageCacheError::Cache(error))
                 if !matches!(error, CacheError::AccessDenied | CacheError::Stale) => {}
+            Err(PageCacheError::Read(error)) if super::list_sso_denied(&error) => {
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
+                }
+                return Err(PageCacheError::Read(error));
+            }
+            Err(PageCacheError::Context(GitHubError::SsoRequired { authorization_url })) => {
+                // Retire before applying cancellation to the reply: the refusal already
+                // arrived even if navigation cancelled the neighbor prefetch.
+                if let Err(cleanup) = self.forget_denied_list(denied_entries).await {
+                    eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
+                }
+                if cancel.is_cancelled() {
+                    return Err(PageCacheError::Context(GitHubError::Cancelled));
+                }
+                return Err(PageCacheError::Read(RepositoryError::GitHub(
+                    GitHubError::SsoRequired { authorization_url },
+                )));
+            }
             Err(error) => return Err(error),
         }
         self.guard(&cancel)?;
@@ -151,6 +184,11 @@ impl CachedPageReadSession {
                 store.access_event(&scope, AccessEvent::CredentialRejected)
             })
             .await?;
+        }
+        if result.as_ref().is_err_and(super::list_sso_denied)
+            && let Err(cleanup) = self.forget_denied_list(denied_entries).await
+        {
+            eprintln!("Could not retire the denied Pull requests list cache: {cleanup}");
         }
         // A fallback read does not carry the cache policy. It can serve the
         // requesting page immediately, but is ineligible for speculative reuse.
@@ -376,7 +414,7 @@ impl CachedPageReadSession {
     ) -> Result<Scoped<PageValue<PullListPage>>, PageCacheError<RepositoryError>> {
         let parameters = pull_first_parameters(repository, filter, limits);
         let request_cancel = cancel.clone();
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             "repository-pulls",
@@ -389,6 +427,7 @@ impl CachedPageReadSession {
             },
             completeness,
             collection,
+            list_refusal,
         )
         .await
     }
@@ -405,17 +444,9 @@ impl CachedPageReadSession {
         collection: CollectionGeneration,
         cancel: CancellationToken,
     ) -> Result<Scoped<PageValue<PullListPage>>, PageCacheError<RepositoryError>> {
-        let parameters = serde_json::json!([
-            repository.locator().owner(),
-            repository.locator().name(),
-            filter.api_state(),
-            limits.per_page,
-            limits.response_bytes,
-            cursor.page(),
-            collection.suffix()
-        ]);
+        let parameters = pull_page_parameters(repository, filter, limits, cursor, collection);
         let request_cancel = cancel.clone();
-        self.read(
+        self.read_list(
             mode,
             Some(repository.id()),
             "repository-pulls-page",
@@ -428,8 +459,20 @@ impl CachedPageReadSession {
             },
             completeness,
             Some(collection),
+            list_refusal,
         )
         .await
+    }
+}
+
+/// An explicit SSO refusal of this list request itself. The REST list read is the only
+/// contributor: the optional comment-count enrichment failure never reaches this type.
+fn list_refusal(error: &RepositoryError) -> Option<Option<String>> {
+    match error {
+        RepositoryError::GitHub(GitHubError::SsoRequired { authorization_url }) => {
+            Some(authorization_url.clone())
+        }
+        _ => None,
     }
 }
 
@@ -444,6 +487,26 @@ fn pull_first_parameters(
         filter.api_state(),
         limits.per_page,
         limits.response_bytes
+    ])
+}
+
+/// The single key shape of one stored continuation page, shared with the tests that reserve
+/// the same slot.
+fn pull_page_parameters(
+    repository: &RepositoryIdentity,
+    filter: PullFilter,
+    limits: &PullListLimits,
+    cursor: &PullPageCursor,
+    collection: CollectionGeneration,
+) -> serde_json::Value {
+    serde_json::json!([
+        repository.locator().owner(),
+        repository.locator().name(),
+        filter.api_state(),
+        limits.per_page,
+        limits.response_bytes,
+        cursor.page(),
+        collection.suffix()
     ])
 }
 
