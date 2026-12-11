@@ -18,10 +18,10 @@ mod time;
 use crate::ui::scroll::{self, Bars, Motion};
 use crate::ui::work_list_pager::{self, PagerOptions};
 use crate::{
-    data::{RepoService, RepositoryReadContext},
+    data::{RepoService, RepositoryReadContext, work_items::work_items_access_limited},
     domain::work_item::*,
     github::work_items::WorkItemLimits,
-    network::executor::BackgroundExecutor,
+    network::{executor::BackgroundExecutor, page_prefetch::PagePrefetch},
 };
 use controller::{Controller, Request, RequestMode};
 use ely_core::{
@@ -35,8 +35,10 @@ use gpui::{
     Render, Subscription, Task, Window, div, prelude::*, px,
 };
 use std::{
+    pin::Pin,
     rc::Rc,
     sync::Arc,
+    task::{Context as PollContext, Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -67,6 +69,12 @@ pub struct WorkItemsView {
     executor: Arc<BackgroundExecutor>,
     limits: WorkItemLimits,
     receiver: Option<Task<()>>,
+    /// Ready pages are stored with the range revision they were read under, so a reply that
+    /// predates a newer confirmed range can only supply rows.
+    prefetch: PagePrefetch<(WorkItemCursor, WorkItemPage, u64)>,
+    warming: Option<Request>,
+    prefetch_receiver: Option<Task<()>>,
+    promoted: Option<Request>,
     offsets: std::collections::HashMap<usize, gpui::ListOffset>,
     content_insets: scroll::ListInsets,
     focus: FocusHandle,
@@ -81,6 +89,11 @@ pub struct WorkItemsView {
     now: SystemTime,
     fixed_now: bool,
     time_task: Option<Task<()>>,
+    /// Cheap in-memory generation check so an idle list retires its rows when another reader
+    /// records a credential rejection.
+    access_task: Option<Task<()>>,
+    /// Whether the watcher loop is still running. A finished loop must be startable again.
+    access_watching: bool,
     on_repository: Option<OnRepository>,
     on_author: Option<OnAuthor>,
     on_open: Option<OnOpen>,
@@ -114,6 +127,10 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
+            prefetch: PagePrefetch::default(),
+            warming: None,
+            prefetch_receiver: None,
+            promoted: None,
             offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
@@ -128,6 +145,8 @@ impl WorkItemsView {
             now: SystemTime::now(),
             fixed_now: false,
             time_task: None,
+            access_task: None,
+            access_watching: false,
             on_repository: None,
             on_author: None,
             on_open: None,
@@ -137,6 +156,7 @@ impl WorkItemsView {
         view.request(RequestMode::Replace, cx);
         Ok(view)
     }
+
     /// Deterministic test/preview assembly with an already-owned controller.
     /// It deliberately performs no request until the caller applies one.
     #[cfg(test)]
@@ -167,6 +187,10 @@ impl WorkItemsView {
             executor,
             limits: WorkItemLimits::default(),
             receiver: None,
+            prefetch: PagePrefetch::default(),
+            warming: None,
+            prefetch_receiver: None,
+            promoted: None,
             offsets: Default::default(),
             content_insets: content_insets.clone(),
             focus: cx.focus_handle().tab_stop(true),
@@ -180,6 +204,8 @@ impl WorkItemsView {
             now: SystemTime::now(),
             fixed_now: false,
             time_task: None,
+            access_task: None,
+            access_watching: false,
             on_repository: None,
             on_author: None,
             on_open: None,
@@ -206,7 +232,7 @@ impl WorkItemsView {
     }
 
     pub fn controller_is_current(&self) -> bool {
-        self.controller.current()
+        self.controller.current() && self.controller.can_publish()
     }
 
     pub fn is_refreshing(&self) -> bool {
@@ -220,7 +246,7 @@ impl WorkItemsView {
     /// Triggers a replacement refresh if the page is active, current and idle, preserving
     /// displayed rows until the new page settles. Duplicate triggers while busy are ignored.
     pub fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.active || !self.controller.current() || self.controller.busy.is_some() {
+        if !self.active || self.controller.busy.is_some() || !self.verify_access(cx) {
             return false;
         }
         self.request(RequestMode::Replace, cx);
@@ -233,23 +259,46 @@ impl WorkItemsView {
     }
 
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        let opened = active && !self.active;
         self.active = active;
         if !active {
             self.shutdown_activity();
+        } else if !self.verify_access(cx) {
+            // A rejected credential must not reopen retained rows on reentry.
         } else if !self.controller.loaded {
             self.request(RequestMode::Replace, cx);
+        } else if opened {
+            let current = self.controller.history.current();
+            if self.controller.history.is_expired(current) {
+                self.go_to_page(current, cx);
+            } else {
+                self.plan_prefetch(cx);
+            }
         }
         cx.notify();
     }
     fn shutdown_activity(&mut self) {
         self.controller.cancel();
+        if self.controller.expire_transient() {
+            self.offsets.insert(
+                self.controller.history.current(),
+                self.list.logical_scroll_top(),
+            );
+        }
+        self.cancel_prefetch();
         self.receiver = None;
         self.time_task = None;
+        // The watcher exits on the next inactive tick, so a stored handle would be a finished
+        // task after resume and would never restart. Drop it with the activity it watched.
+        self.access_task = None;
+        self.access_watching = false;
         scroll::cancel_region(&mut self.bars, &self.motion);
     }
 
     fn cancel_activity(&mut self) {
         self.time_task = None;
+        self.access_task = None;
+        self.access_watching = false;
         scroll::cancel_region(&mut self.bars, &self.motion);
     }
 
@@ -268,9 +317,7 @@ impl WorkItemsView {
         }
         if self.fixed_now || self.controller.rows.is_empty() {
             self.time_task = None;
-            return;
-        }
-        if self.time_task.is_none() {
+        } else if self.time_task.is_none() {
             self.now = SystemTime::now();
             self.time_task = Some(cx.spawn(async |this, cx| {
                 loop {
@@ -291,10 +338,57 @@ impl WorkItemsView {
         }
     }
 
+    /// A sibling reader can record a credential rejection while this list is idle. The
+    /// account-wide generation is an in-memory value, so a cheap tick retires the rows and pager
+    /// without waiting for the user to trigger another render.
+    fn sync_access_task(&mut self, cx: &mut Context<Self>) {
+        let content = self.controller.loaded
+            || !self.controller.rows.is_empty()
+            || self.controller.busy.is_some();
+        if !self.active || !content {
+            self.access_task = None;
+            self.access_watching = false;
+            return;
+        }
+        if self.access_watching {
+            return;
+        }
+        self.access_watching = true;
+        self.access_task = Some(cx.spawn(async |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if !view.active {
+                            return false;
+                        }
+                        if !view.controller.can_publish() {
+                            view.verify_access(cx);
+                        }
+                        let content = view.controller.loaded
+                            || !view.controller.rows.is_empty()
+                            || view.controller.busy.is_some();
+                        if !content {
+                            view.access_watching = false;
+                        }
+                        content
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// Use on account/auth changes, including A -> B -> A. No old rows survive.
     pub fn rebind(&mut self, cx: &mut Context<Self>) -> Result<(), WorkItemError> {
         let session = self.repos.work_item_session();
         self.controller.cancel();
+        self.cancel_prefetch();
+        self.prefetch = PagePrefetch::default();
         self.receiver = None;
         self.controller.rows.clear();
         self.controller.clear_pages();
@@ -321,7 +415,7 @@ impl WorkItemsView {
         state: StateFilter,
         cx: &mut Context<Self>,
     ) {
-        if !self.active {
+        if !self.active || !self.verify_access(cx) {
             return;
         }
         if let Some(request) = self.controller.filter(kind, relation, state) {
@@ -342,7 +436,7 @@ impl WorkItemsView {
         ));
     }
     fn request(&mut self, mode: RequestMode, cx: &mut Context<Self>) {
-        if !self.active {
+        if !self.active || !self.verify_access(cx) {
             return;
         }
         if let Some(request) = self.controller.begin(mode) {
@@ -350,7 +444,36 @@ impl WorkItemsView {
         }
     }
     fn dispatch(&mut self, request: Request, cx: &mut Context<Self>) {
+        if !self.verify_access(cx) {
+            return;
+        }
         self.receiver = None;
+        if request.page() == 1 {
+            self.cancel_prefetch();
+            self.prefetch = PagePrefetch::default();
+        } else if self.warming.as_ref().is_some_and(|warm| {
+            warm.cursor == request.cursor
+                && !warm.complete_no_store()
+                && warm.range_revision == self.controller.range_revision()
+        }) {
+            self.promoted = Some(request);
+            cx.notify();
+            return;
+        } else if let Some((_, page, revision)) = self
+            .prefetch
+            .get(request.page())
+            .filter(|(cursor, ..)| Some(cursor) == request.cursor.as_ref())
+            .filter(|(.., revision)| *revision == self.controller.range_revision())
+            .cloned()
+        {
+            self.prefetch.take(request.page());
+            let mut request = request;
+            request.range_revision = revision;
+            self.apply_result(&request, Ok(page), cx);
+            return;
+        } else {
+            self.cancel_prefetch();
+        }
         let worker_request = request.clone();
         let limits = self.limits.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -388,22 +511,223 @@ impl WorkItemsView {
         result: Result<WorkItemPage, WorkItemError>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let complete = result.as_ref().is_ok_and(|page| {
+            page.partial
+                .iter()
+                .all(|reason| *reason == PartialReason::ResultLimit)
+        });
+        let restricted = work_items_access_limited(result.as_ref());
         let previous = self.controller.history.current();
+        let previous_last = self.controller.last.clone();
+        let target = request.page();
+        let offset = self
+            .controller
+            .history
+            .is_expired(target)
+            .then(|| self.offsets.get(&target).copied())
+            .flatten();
         if !self.controller.finish(request, result) {
             return false;
         }
+        if !self.controller.can_publish() {
+            // The 401 may have arrived from this view or from another reader sharing the account.
+            self.verify_access(cx);
+            cx.notify();
+            return true;
+        }
+        if restricted || self.controller.last != previous_last {
+            self.cancel_prefetch();
+            self.prefetch = PagePrefetch::default();
+        }
         if self.controller.error.is_none() {
+            if complete {
+                self.prefetch
+                    .observe(request.page(), self.controller.next.is_some());
+            }
             if request.mode == RequestMode::Replace {
                 self.offsets.clear();
-            } else {
+            } else if previous != target {
                 self.offsets
                     .insert(previous, self.list.logical_scroll_top());
             }
-            self.show_page(None);
+            self.show_page(offset);
+            self.plan_prefetch(cx);
         }
         cx.notify();
         true
     }
+
+    fn cancel_prefetch(&mut self) {
+        self.prefetch_receiver = None;
+        if let Some(request) = self.warming.take() {
+            request.abort();
+        }
+        self.promoted = None;
+        self.prefetch.stop();
+    }
+
+    /// Drop every visited row and warmed page once the captured credential generation has been
+    /// rejected, whether that rejection was observed here or by another reader. Returns whether
+    /// the current access may still be shown and extended.
+    fn verify_access(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.controller.can_publish() {
+            return true;
+        }
+        self.controller.cancel();
+        self.cancel_prefetch();
+        self.prefetch = PagePrefetch::default();
+        self.receiver = None;
+        self.offsets.clear();
+        self.controller.withdraw();
+        self.reset_list();
+        if self.controller.error.is_none() {
+            self.controller.error = Some(crate::domain::error::GitHubError::Unauthorized.into());
+        }
+        cx.notify();
+        false
+    }
+
+    fn plan_prefetch(&mut self, cx: &mut Context<Self>) {
+        if !self.controller.can_publish() {
+            self.cancel_prefetch();
+            self.prefetch = PagePrefetch::default();
+            return;
+        }
+        // Ready pages from a superseded range must not occupy window slots: the planner would skip
+        // them and a click would reject them.
+        let revision = self.controller.range_revision();
+        let stale: Vec<usize> = self
+            .prefetch
+            .values()
+            .filter(|(.., ready_revision)| *ready_revision != revision)
+            .map(|(_, page, _)| page.page as usize)
+            .collect();
+        for page in stale {
+            self.prefetch.take(page);
+        }
+        let last = self.controller.prefetch_end();
+        self.prefetch.plan(self.controller.history.current(), last);
+        if self.warming.as_ref().is_some_and(|warm| {
+            !self.prefetch.wants(warm.page())
+                || warm.range_revision != self.controller.range_revision()
+        }) {
+            // A request planned under a superseded range, or one the new window no longer needs,
+            // must not keep occupying the single speculative slot.
+            self.prefetch_receiver = None;
+            self.warming.take().unwrap().abort();
+        }
+        self.prefetch_next(cx);
+    }
+
+    fn prefetch_next(&mut self, cx: &mut Context<Self>) {
+        if !self.active
+            || !self.controller.current()
+            || !self.controller.can_publish()
+            || self.controller.busy.is_some()
+            || self.controller.error.is_some()
+            || self
+                .controller
+                .partial
+                .iter()
+                .any(|reason| matches!(reason, PartialReason::SsoPartial { .. }))
+            || self.warming.is_some()
+        {
+            return;
+        }
+        let Some((_, cursor)) = self.prefetch.next(|prefetch, page| {
+            if self.controller.history.contains(page) {
+                return None;
+            }
+            self.controller.page_cursor(page).or_else(|| {
+                prefetch
+                    .get(page - 1)
+                    .and_then(|(_, previous, _)| previous.next.clone())
+            })
+        }) else {
+            return;
+        };
+        let Some(request) = self.controller.prefetch(cursor) else {
+            self.prefetch.stop();
+            return;
+        };
+        let worker_request = request.clone();
+        let limits = self.limits.clone();
+        let Ok(mut worker) = self
+            .executor
+            .handle()
+            .spawn(async move { worker_request.execute(&limits).await })
+        else {
+            self.prefetch.stop();
+            return;
+        };
+        self.warming = Some(request.clone());
+        let timer = cx.background_executor().clone();
+        self.prefetch_receiver = Some(cx.spawn(async move |view, cx| {
+            // Tokio completion must not wake a GPUI local task from the network thread.
+            let result = loop {
+                match Pin::new(&mut worker).poll(&mut PollContext::from_waker(Waker::noop())) {
+                    Poll::Ready(result) => {
+                        break result.unwrap_or_else(|_| {
+                            Err(crate::domain::error::GitHubError::Network {
+                                message: "request worker closed".into(),
+                            }
+                            .into())
+                        });
+                    }
+                    Poll::Pending => timer.timer(Duration::from_millis(15)).await,
+                }
+            };
+            let _ = view.update(cx, |view, cx| {
+                if request.cancel.is_cancelled() || !view.active || !view.controller.current() {
+                    return;
+                }
+                let restricted = work_items_access_limited(result.as_ref());
+                if !view.controller.can_publish() {
+                    // The credential was rejected while the speculative reply was in flight.
+                    view.verify_access(cx);
+                    return;
+                }
+                view.warming = None;
+                view.prefetch_receiver = None;
+                if request.range_revision != view.controller.range_revision() {
+                    // The speculative reply belongs to a superseded range: discard the reply but
+                    // keep the window planned under the current range and continue warming it.
+                    view.promoted = None;
+                    view.plan_prefetch(cx);
+                    return;
+                }
+                if let Some(mut promoted) = view.promoted.take() {
+                    // The promoted read is the warmed one and keeps its own range revision.
+                    promoted.range_revision = request.range_revision;
+                    view.apply_result(&promoted, result, cx);
+                } else if restricted {
+                    view.prefetch = PagePrefetch::default();
+                } else {
+                    match result {
+                        Ok(page)
+                            if page.reusable
+                                && page.query == request.query
+                                && page.page as usize == request.page()
+                                && !page.items.is_empty()
+                                && page
+                                    .partial
+                                    .iter()
+                                    .all(|reason| *reason == PartialReason::ResultLimit) =>
+                        {
+                            view.prefetch.observe(request.page(), page.next.is_some());
+                            view.prefetch.insert(
+                                request.page(),
+                                (request.cursor.unwrap(), page, request.range_revision),
+                            );
+                            view.prefetch_next(cx);
+                        }
+                        _ => view.prefetch.stop(),
+                    }
+                }
+            });
+        }));
+    }
+
     fn show_page(&mut self, offset: Option<gpui::ListOffset>) {
         self.reset_list();
         self.list
@@ -413,7 +737,10 @@ impl WorkItemsView {
         }
     }
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        if !self.active || !self.controller.current() || self.controller.busy.is_some() {
+        if !self.active || self.controller.busy.is_some() || !self.verify_access(cx) {
+            return;
+        }
+        if !self.controller.history.allows(page) {
             return;
         }
         let previous = self.controller.history.current();
@@ -421,14 +748,29 @@ impl WorkItemsView {
             self.offsets
                 .insert(previous, self.list.logical_scroll_top());
             self.show_page(self.offsets.get(&page).copied());
+            self.plan_prefetch(cx);
             cx.notify();
         } else if let Some(request) = self.controller.begin_page(page) {
+            self.dispatch(request, cx);
+        } else if let Some(cursor) = self
+            .prefetch
+            .get(page)
+            .map(|(cursor, ..)| cursor.clone())
+            .or_else(|| {
+                self.warming
+                    .as_ref()
+                    .filter(|warm| warm.page() == page)
+                    .and_then(|warm| warm.cursor.clone())
+            })
+            && let Some(request) = self.controller.begin_cursor(cursor)
+        {
             self.dispatch(request, cx);
         }
     }
     fn navigate(&self, navigation: RepositoryNavigation, window: &mut Window, cx: &mut App) {
         if self.active
             && self.repos.is_current(&navigation.context)
+            && self.controller.can_publish()
             && let Some(callback) = &self.on_repository
         {
             callback(navigation, window, cx);
@@ -443,6 +785,7 @@ impl WorkItemsView {
     ) {
         if self.active
             && self.repos.is_current(context)
+            && self.controller.can_publish()
             && let Some(callback) = &self.on_author
         {
             callback(context.clone(), login.to_string(), window, cx);
@@ -452,6 +795,7 @@ impl WorkItemsView {
     fn navigate_open(&self, navigation: WorkItemNavigation, window: &mut Window, cx: &mut App) {
         if self.active
             && self.repos.is_current(&navigation.context)
+            && self.controller.can_publish()
             && let Some(callback) = &self.on_open
         {
             callback(navigation, window, cx);
@@ -459,6 +803,10 @@ impl WorkItemsView {
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) || !self.controller.current() {
+            return;
+        }
+        if !self.controller.can_publish() {
+            self.verify_access(cx);
             return;
         }
         let visible = &self.controller.rows[self.controller.history.range()];
@@ -566,10 +914,17 @@ impl Focusable for WorkItemsView {
         self.focus.clone()
     }
 }
+impl Drop for WorkItemsView {
+    fn drop(&mut self) {
+        self.cancel_prefetch();
+    }
+}
+
 impl Render for WorkItemsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_time_task(window, cx);
-        let current = self.controller.current();
+        self.sync_access_task(cx);
+        let current = self.controller.current() && self.controller.can_publish();
         if !current {
             scroll::cancel_region(&mut self.bars, &self.motion);
         }
@@ -712,6 +1067,12 @@ impl Render for WorkItemsView {
                 .pb(insets.bottom)
                 .child("Account changed")
                 .into_any_element()
+        } else if self
+            .controller
+            .history
+            .is_expired(self.controller.history.current())
+        {
+            div().flex_1().into_any_element()
         } else if self.controller.is_empty() {
             let query = &self.controller.query;
             let assigned_prs =
