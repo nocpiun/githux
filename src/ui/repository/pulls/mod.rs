@@ -50,6 +50,8 @@ type RestoreReply = Option<(Vec<PullListPage>, Option<CollectionGeneration>)>;
 /// read ends and may settle after it failed.
 struct PullsRequest {
     request: PullListRequest,
+    /// Started by the Shell's explicit refresh pass, which reports this read in its toolbar.
+    from_toolbar: bool,
     read_order: u64,
     results: Option<Receiver<PullReadReply>>,
     delivered: Option<PullReadReply>,
@@ -154,6 +156,14 @@ impl Pulls {
                 .model
                 .as_ref()
                 .is_some_and(|model| model.busy().is_some())
+    }
+
+    /// Whether the in-flight read was started by the Shell's explicit refresh, so the toolbar
+    /// reports it instead of this list.
+    pub(super) fn started_by_toolbar(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.from_toolbar)
     }
 
     pub(super) fn cancel_scroll(&mut self) {
@@ -457,6 +467,7 @@ impl RepositoryPage {
         });
         self.pulls.request = Some(PullsRequest {
             request,
+            from_toolbar: self.pull_read_from_toolbar(),
             read_order,
             results: Some(results),
             delivered: None,
@@ -538,6 +549,7 @@ impl RepositoryPage {
             return;
         };
         self.pulls.warming = Some(PullsRequest {
+            from_toolbar: false,
             results: Some(results),
             read_order,
             delivered: None,
