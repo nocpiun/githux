@@ -1138,7 +1138,7 @@ impl RepositoryPage {
             last,
             visited_beyond_end,
             self.history.busy(),
-            self.history.is_appending() && !self.list_progress_is_in_toolbar(),
+            self.history.is_appending() && !self.toolbar_reports_page_work(),
             cx,
             move |page, _, cx| {
                 let _ = weak.update(cx, |page_view, cx| {
@@ -1827,6 +1827,12 @@ impl RepositoryPage {
     pub(super) fn show_commit(&mut self, sha: &str, cx: &mut Context<Self>) {
         self.check_authorization(cx);
         if self.history.open && self.history.entry_by_sha(sha).is_some() {
+            // A pending page switch must not displace a detail opened from the visible page.
+            if self.history.pending.as_ref().is_some_and(|pending| {
+                pending.query.page() > 1 && pending.query.page() != self.history.current_page
+            }) {
+                self.history.pending = None;
+            }
             self.history.detail = Some(sha.to_string());
             self.history.focus_detail = true;
             self.history.detail_motion.cancel();

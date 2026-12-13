@@ -63,6 +63,22 @@ fn sparse_history_pages_switch_by_query_page_and_restore_page_one() {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
     assert!(history.page(5).is_some());
+
+    history.show_page(5);
+    let mut first = history.page(1).unwrap().page.clone();
+    first.entries[0].sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    history.apply_page(LoadedPage {
+        query: CommitQuery::First(None),
+        page: first,
+        cached_at: None,
+        revalidation_error: None,
+    });
+    assert_eq!(history.current_page, 1);
+    assert!(history.page(5).is_none());
+    assert_eq!(
+        history.entries[0].sha,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
 }
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -142,6 +158,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             .into())),
             cx,
         );
+        assert_eq!(page.history.current_page, 3);
         assert_eq!(page.history.page(1).unwrap().page.entries.len(), first_len);
         let (query, _, error) = page
             .history
@@ -695,6 +712,18 @@ fn leaving_history_cancels_in_flight_continuation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("end");
     frames(cx);
     assert!(!page.read_with(cx, |page, _| page.history.busy()));
+    click(cx, "pager-page-2");
+    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
+
+    // Choosing a visible commit supersedes navigation to another page.
+    page.update(cx, |page, cx| {
+        let sha = page.history.entries[0].sha.clone();
+        page.open_commit_detail(&sha, cx);
+        assert!(!page.history.busy());
+        assert_eq!(page.history.detail.as_ref(), Some(&sha));
+    });
+    frames(cx);
+    click(cx, "commit-history-back");
     click(cx, "pager-page-2");
     assert!(page.read_with(cx, |page, _| page.history.is_appending()));
 
