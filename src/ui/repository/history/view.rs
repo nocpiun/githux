@@ -22,6 +22,7 @@ use crate::ui::{
     script_runs, scroll,
     tooltip::ui_tooltip,
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
+    work_list_pager,
 };
 
 const KEYBOARD_PAGE_STEP: usize = 8;
@@ -529,10 +530,7 @@ impl RepositoryPage {
             window.request_animation_frame();
         }
 
-        // Check end-of-scroll continuation during render as well as after layout below.
-        self.maybe_load_more_history(cx);
-
-        let footer = self.render_continuation_footer(cx);
+        let footer = self.render_page_footer(cx);
         let count = self.history.items.len();
         let insets =
             scroll::ContentInsets::new(px(12.0), if footer.is_some() { px(8.0) } else { px(16.0) });
@@ -584,7 +582,6 @@ impl RepositoryPage {
         }
         .render(cx);
 
-        let owner_canvas = cx.weak_entity();
         let viewport = div()
             .id("commit-history-viewport")
             .debug_selector(|| "commit-history-viewport".into())
@@ -619,21 +616,6 @@ impl RepositoryPage {
                     .overflow_hidden()
                     .child(list),
             )
-            .child(
-                gpui::canvas(
-                    move |_, window, cx| {
-                        let owner = owner_canvas.clone();
-                        window.defer(cx, move |_, cx| {
-                            let _ = owner.update(cx, |page, cx| {
-                                page.maybe_load_more_history(cx);
-                            });
-                        });
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_0(),
-            )
             .child(scroll::wheel_overlay_with(
                 "commit-history-list",
                 scroll::WheelAxes::Vertical,
@@ -650,6 +632,7 @@ impl RepositoryPage {
             .w_full()
             .min_w_0()
             .child(viewport)
+            .children(self.render_page_error(cx))
             .children(footer)
             .into_any_element()
     }
@@ -1137,42 +1120,41 @@ impl RepositoryPage {
             .into_any_element()
     }
 
-    fn render_continuation_footer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_page_footer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let current = self.history.current_page as usize;
+        let last = self
+            .history_page_total()
+            .unwrap_or(current + usize::from(self.history.has_next));
+        let visited_beyond_end = self
+            .history
+            .pages
+            .iter()
+            .map(|page| page.query.page() as usize)
+            .filter(|&number| number > last)
+            .collect();
+        let weak = cx.weak_entity();
+        work_list_pager::range_pager(
+            current,
+            last,
+            visited_beyond_end,
+            self.history.busy(),
+            self.history.is_appending() && !self.toolbar_reports_page_work(),
+            cx,
+            move |page, _, cx| {
+                let _ = weak.update(cx, |page_view, cx| {
+                    page_view.go_to_history_page(page, cx);
+                });
+            },
+        )
+    }
+
+    fn render_page_error(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let colors = cx.theme().colors.clone();
         let text_xs = cx.theme().text_size(TextSize::Xs);
 
-        if self.history.is_appending() {
-            return Some(
-                div()
-                    .id("commit-history-append-loading")
-                    .debug_selector(|| "commit-history-append-loading".into())
-                    .flex_none()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
-                            .mx_auto()
-                            .px(px(page_layout::PAGE_GUTTER))
-                            .py_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(text_xs)
-                            .text_color(colors.fg_muted)
-                            .child(compact_status::loading(
-                                "commit-history-append-spinner",
-                                "Loading more commits…",
-                                cx,
-                            ))
-                            .into_any_element(),
-                    )
-                    .into_any_element(),
-            );
+        if self.history.busy() {
+            return None;
         }
-
         if let Some(append_error) = &self.history.append_error {
             let weak = cx.weak_entity();
             let selector = if append_error.offline_missing {
@@ -1181,7 +1163,7 @@ impl RepositoryPage {
                 "commit-history-append-error"
             };
             let message = if append_error.offline_missing {
-                "Next page is unavailable offline.".to_string()
+                format!("Page {} is unavailable offline.", append_error.query.page())
             } else if append_error.error.retryable {
                 append_error.error.title.clone()
             } else {
@@ -1237,7 +1219,7 @@ impl RepositoryPage {
                                     "commit-history-append-retry",
                                     "commit-history-append-retry",
                                     "Retry",
-                                    "Retry loading more commits",
+                                    "Retry loading this page",
                                     colors.link,
                                     colors.link,
                                     FontWeight::MEDIUM,
@@ -1839,13 +1821,18 @@ impl RepositoryPage {
                 }
             }
         }
-        self.maybe_load_more_history(cx);
         cx.notify();
     }
 
     pub(super) fn show_commit(&mut self, sha: &str, cx: &mut Context<Self>) {
         self.check_authorization(cx);
         if self.history.open && self.history.entry_by_sha(sha).is_some() {
+            // A pending page switch must not displace a detail opened from the visible page.
+            if self.history.pending.as_ref().is_some_and(|pending| {
+                pending.query.page() > 1 && pending.query.page() != self.history.current_page
+            }) {
+                self.history.pending = None;
+            }
             self.history.detail = Some(sha.to_string());
             self.history.focus_detail = true;
             self.history.detail_motion.cancel();

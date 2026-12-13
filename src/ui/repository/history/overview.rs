@@ -54,6 +54,18 @@ impl RepositoryPage {
         ))
     }
 
+    pub(super) fn history_page_total(&self) -> Option<usize> {
+        let (summary, first) = (self.commit_overview.value.as_ref()?, self.history.page(1)?);
+        let summary_tip = summary.0.entries.first()?.sha.as_str();
+        let history_tip = first.page.entries.first()?.sha.as_str();
+        if summary_tip != history_tip {
+            return None;
+        }
+        self.commit_summary().verified_count().map(|count| {
+            (count as usize).div_ceil(crate::domain::repository_commits::COMMITS_PER_PAGE)
+        })
+    }
+
     pub(in super::super) fn commit_summary(&self) -> CommitSummary {
         if self.commit_overview.scope == self.commit_summary_scope() {
             self.commit_overview.summary()
