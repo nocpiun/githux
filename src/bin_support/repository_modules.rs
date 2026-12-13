@@ -19,6 +19,8 @@ pub mod badge;
 pub mod compact_status;
 #[path = "../ui/content_tabs.rs"]
 pub mod content_tabs;
+#[path = "../ui/detail_timeline/rail.rs"]
+pub mod detail_timeline_rail;
 #[path = "repository_fixture.rs"]
 pub mod fixture;
 #[path = "../ui/geometry.rs"]

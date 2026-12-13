@@ -633,6 +633,32 @@ fn wide_and_narrow_geometry_keeps_bounded_columns_and_unclipped_actions(cx: &mut
         row0_wide.size.width <= px(DETAIL_COLUMN_MAX_WIDTH),
         "wide commit card must stay bounded to reading width: {row0_wide:?}"
     );
+    let day_node = cx
+        .debug_bounds("commit-history-day-node-2026-11-25")
+        .unwrap();
+    let commit_node = cx.debug_bounds("commit-history-node-0").unwrap();
+    let day_rail = cx
+        .debug_bounds("commit-history-day-rail-2026-11-25")
+        .unwrap();
+    let commit_rail = cx.debug_bounds("commit-history-rail-0").unwrap();
+    assert!((day_node.center().x - commit_node.center().x).abs() <= px(1.0));
+    assert!((day_rail.center().x - commit_rail.center().x).abs() <= px(1.0));
+    assert!((day_node.center().x - day_rail.center().x).abs() <= px(1.0));
+    assert!(day_rail.top() <= day_node.center().y);
+    assert!(
+        (day_rail.bottom() - commit_rail.top()).abs() <= px(1.0),
+        "day rail must meet the first commit rail: day={day_rail:?}, commit={commit_rail:?}"
+    );
+    let next_commit_rail = cx.debug_bounds("commit-history-rail-1").unwrap();
+    assert!(
+        (commit_rail.bottom() - next_commit_rail.top()).abs() <= px(1.0),
+        "adjacent commit rails must meet: first={commit_rail:?}, next={next_commit_rail:?}"
+    );
+    let body_hint = cx.debug_bounds("commit-history-body-hint-0").unwrap();
+    assert!(
+        body_hint.size.width <= px(16.0),
+        "body hint should stay a compact icon-sized affordance"
+    );
     let subject1_wide = cx.debug_bounds("commit-history-subject-1").unwrap();
     let copy1_wide = cx.debug_bounds("commit-history-copy-1").unwrap();
     assert!(subject1_wide.right() <= copy1_wide.left());
