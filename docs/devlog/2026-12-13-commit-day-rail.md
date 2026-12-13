@@ -13,13 +13,16 @@
 
 ## 验证
 
-- `node scripts/verify.mjs -- cargo fmt --all` 通过。
-- `node scripts/verify.mjs -- cargo check --locked --all-targets` 通过，验证了主应用和精简 repository example 装配。
-- 专用历史测试曾在新增断言中发现日期节点相对轨道偏移 4px，修正节点居中后该几何问题消失。当前目标测试仍需在移除不稳定的虚拟化正文提示 debug 断言后重跑。
-- 已覆盖的布局断言包括宽窗口 reading column 边界、日期节点与提交节点中心、日期轨道与提交轨道中心、轨道经过节点中心、长标题窄窗截断和 SHA 控件不溢出。
-- 未完成真实 Windows Ely 窗口截图和 PR CI/Proval 审查验证。它们应绑定最终提交 head 执行。
+- `node scripts/verify.mjs -- cargo fmt --all -- --check` 通过。
+- `node scripts/verify.mjs -- cargo check --locked --all-targets` 通过。
+- `node scripts/verify.mjs -- cargo clippy --locked --all-targets -- -D warnings` 通过。
+- `node scripts/verify.mjs -- cargo test --locked --bins --tests -- repository::history` 通过。
+- `node scripts/verify.mjs -- cargo build --locked --example repository` 通过，验证独立 repository example 装配共享 rail、保留 `pub mod repository`、页头和分页器。
+- GPUI 几何测试保留并通过真实正文提示断言 `commit-history-body-hint-0`，同时覆盖宽窄窗口、日期节点与提交节点中心、日期 rail 到首条 commit rail、相邻 commit rail 端点 1px 接缝、长标题截断和 SHA 控件边界。
+- 在合并 `origin/main` `29d6b61` 后，协调者基于提交 `5150f57` 实测 repository 离线原生窗口。760px 深色和 480px 浅色均通过，日期与提交轨道连续，三点紧凑居中，窄窗长标题截断且 SHA 操作无重叠。
+- `git diff --check` 通过。PR CI 与 Proval 审查仍需绑定首次推送后的最终提交 head。
 
 ## 后续
 
-- 运行 `repository::history` 目标测试和最终 fmt/check/clippy/test。
+- 运行 `repository::history` 目标测试和最终 fmt/check/clippy/test 已完成。
 - 创建 PR 时在 description 写明 Scope、Out of scope 与验收/验证，关联 First Release milestone #1。
