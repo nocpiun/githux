@@ -28,7 +28,10 @@ use ely_core::{
 /// Horizontal page insert, the same 16 logical px Home already uses (`px_4`).
 pub(crate) const PAGE_GUTTER: f32 = 16.0;
 
-use crate::ui::tooltip::ui_tooltip;
+use crate::ui::{scroll, tooltip::ui_tooltip};
+
+/// Shared reading column width used by detail pages.
+pub(crate) const DETAIL_COLUMN_MAX_WIDTH: f32 = 920.0;
 
 /// Callback used by reusable page-level navigation controls.
 pub(crate) type PageAction = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -64,7 +67,7 @@ pub(crate) fn subpage_header(
         .children(title);
     let content = div()
         .w_full()
-        .max_w(px(920.0))
+        .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
         .mx_auto()
         .px(px(PAGE_GUTTER))
         .py_2p5()
@@ -81,7 +84,7 @@ pub(crate) fn subpage_header(
         .flex_none()
         .w_full()
         .min_w_0()
-        .pr(px(8.0))
+        .pr(px(scroll::LIST_BAR_LANE))
         .border_b_1()
         .border_color(colors.border)
         .child(content)

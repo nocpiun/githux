@@ -13,10 +13,10 @@
 
 - `node scripts/verify.mjs -- cargo fmt --all` 通过，run `b8df53cd-7a44-4987-8ff1-d5ab44df205c`。
 - `node scripts/verify.mjs -- cargo check --locked` 通过，run `695a690c-5af9-4537-b330-e5fb34e8c9c1`。
-- `node scripts/verify.mjs -- cargo clippy --locked --all-targets -- -D warnings` 通过，run `3c773bac-ed90-4fa1-b22a-93f7a25c3ad5`。
-- `node scripts/verify.mjs -- cargo test --locked --bins --tests` 通过，run `cad97c94-8042-45db-a272-f87d6a226c9d`。
+- `node scripts/verify.mjs -- cargo clippy --locked --all-targets -- -D warnings` 通过，run `6b321770-b854-4170-93c0-db7641885825`。
+- `node scripts/verify.mjs -- cargo test --locked --bins --tests` 通过，run `531e802e-134e-45c3-b8bb-de8ad4272155`。
 - `git diff --check` 通过。
-- GPUI 测试平台验证尚未执行。真实 Windows 窄窗视觉验收仍需在 main 组合后完成。
+- GPUI 测试平台验证已核实通过，历史测试组 8 项、Releases 测试组 27 项通过。真实 Windows 窄窗视觉验收待 main 组合后直接统一验收。
 
 ## 范围
 
