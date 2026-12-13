@@ -27,13 +27,13 @@
 页内提交历史采用与仓库阅读页一致的有界阅读列宽（`DETAIL_COLUMN_MAX_WIDTH`）与共享纵向滚动条（`scroll::Bar` / `scroll::Motion`，尾侧预留 `LIST_BAR_LANE` 通道），按自然日（UTC 日历日）将连续提交组织为分组卡片：
 
 - **紧凑顶栏与分支上下文**：单行页头依次放置紧凑返回按钮（`Repository` / 详情页 `Commits`）、标题、已确认总数胶囊、带分支图标的截断分支标签（悬停显示完整分支名）以及缓存/刷新状态；窄窗下分支名自动省略，不挤坏返回与刷新动作。
-- **自然日分组与跨页同日合组**：同一日期的提交共用一个日期标题（`Commits on <date>`）与圆角边框卡片，行间采用卡片内细分隔线；无日期提交归入 `Date unavailable`。后续页追加时若首条提交与前页末条同日，直接并入已有日期分组，不产生重复日期标题。
+- **页内自然日分组**：同一日期的提交共用一个日期标题（`Commits on <date>`）与圆角边框卡片，行间采用卡片内细分隔线；无日期提交归入 `Date unavailable`。翻页后重新按日期分组，即使两页交界的日期相同，新页也显示自己的日期标题。
 - **作者、次要信息与短 SHA 复制**：每行展示截断标题（长标题与混排中英文悬停显示完整主题）、多行正文提示 `···`、`Verified` 签名徽章、作者头像（正式 Shell 复用 `sync_repository_avatars` 解码，机器人账号使用圆角方形，未关联 GitHub 账号或未就绪时显示着色首字母）、作者名、相对时间（悬停显示完整 UTC 时间）与合并提交标记。右侧等宽短 SHA 按钮支持鼠标点击、键盘聚焦 Enter/Space，以及列表选中态 `c` / `Ctrl+C` 复制完整 40 位 SHA，并提供临时成功反馈（图标切换为绿色对勾，不引起行宽抖动）且不误打开详情。
-- **滚底自动续读与原位追加**：首次打开历史读取所选 ref（仓库数字 ID、每页最多 30 条），后续页固定以首屏首条提交 SHA 作为 `CommitQuery::Anchored` 起点，避免上游新推送导致行漂移。滚动（真实滚轮、滚动条拖动或键盘 `Down`/`PageDown`/`End`）接近尾部时自动续读下一页，并通过 `ListState::splice` 原位追加，保持当前阅读位置不跳回页首；在途单请求门控防止重复触底或连按重入。无 Previous / Next 翻页条或额外的 Load more 按钮。续页失败或离线缺页时保留已加载内容、停止自动重试，并在底部提供单次可操作的 `Retry` 或离线提示。只有完整的空首屏或明确报告空仓库的 409 显示 `No commits`。 [GitHub List commits](https://docs.github.com/en/rest/commits/commits#list-commits)
+- **页码分页与固定锚点**：历史列表每次只展示当前页，使用首屏首条 SHA 固定同一 ref 的后续请求。已确认总数时使用共享页码控件，未知总数时仅提供已核实的前后页入口。翻页失败保留当前页并提供原页重试，缓存或离线页可直接返回，详情返回保留页码和位置。触底、End 和滚轮不会追加下一页。
 - **提交详情与返回定位**：点击行或在键盘选中态按 Enter/Space 打开页内详情，分卡片展示完整提交主题、作者头像与时间、等宽混排正文（CJK 走内置 `Githux UI`、`script_runs::styled_code`）、完整 40 位 SHA 与复制按钮、可跳转到已加载父提交（或复制未加载父提交 SHA）的父提交标签，以及 `Open on GitHub`。`Back to commits` 恢复列表原滚动位置与键盘焦点，`Back to repository` 恢复原仓库 Tab 和 Code 阅读位置。
 - **摘要、刷新、缓存与授权隔离**：摘要仍通过独立 `per_page=1` 读取最新提交与经验证的精确总数；缓存与历史分页各用独立键并兼容旧版快照反序列化。Shell 的 Refresh 在保留当前内容的同时重读首屏，首屏未变化时保留已加载续页与滚动位置，变化时更新列表；离开历史、切换 ref 或授权变化会取消在途请求。401 按账户凭据拒绝处理，明确拒绝清空历史，失败缓存失效限制在该请求表示。
 
-开发预览通过联合 `repository` example：Normal 在 `main` 上提供跨 5 个自然日、含多作者/机器人/验证徽章/长中英混排标题与跨页同日合组的 33 条提交（两页），`Commits · page retry` 的第二页只失败一次，`Empty repository` 返回确认空仓库。 [首版接入记录](devlog/2026-12-01-repository-history.md) · [重设计交付记录](devlog/2026-12-02-commit-history-redesign.md)
+开发预览通过联合 `repository` example：Normal 在 `main` 上提供跨 5 个自然日、含多作者/机器人/验证徽章/长中英混排标题与跨页同日提交的 33 条提交（两页），`Commits · page retry` 的第二页只失败一次，`Empty repository` 返回确认空仓库。 [首版接入记录](devlog/2026-12-01-repository-history.md) · [重设计交付记录](devlog/2026-12-02-commit-history-redesign.md)
 
 ## 仓库 Issues
 

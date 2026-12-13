@@ -184,8 +184,8 @@ PR #189 已实现权威 Latest 默认展开、附件单位和本地附件折叠�
 
 | 模式 | 适用用途与特征 | 页面归属 |
 | --- | --- | --- |
-| **模式 A：触底续读（Continuous Append）** | 连续阅读、时间流或流式发现，用户无需记住“第几页” | **已合入 `main`**：Home Feed（`src/ui/home/mod.rs`）、Notifications（`src/ui/notifications/mod.rs`，#190）、Profile Repositories（`src/ui/profile/owned_repositories.rs`，#190）、Command Palette 远端六类搜索（`src/ui/palette.rs`、`src/ui/palette/search.rs`，#190）、Commit History（`src/ui/repository/history/`，#191，跨页同日无缝合并）。另有 Issue 详情与 PR Conversation 评论活动流（`src/ui/issue_detail/`、`src/ui/pr_conversation/`，#187）、Releases 列表（`src/ui/repository/releases/`，#189）。 |
-| **模式 B：页码分页（Numbered Pagination）** | 需要跨页定位、返回某页、总量庞大或受接口/性能边界约束 | **明确保留页码**：<br>1. **仓库与全局 Issues / PRs 列表**（`src/ui/work_list_pager.rs`，由 `src/ui/global_work_items/`、`src/ui/repository/issues/`、`src/ui/repository/pulls/` 消费）；<br>2. **PR Files changed**（`src/ui/pr_files/`，页作用域工具栏翻页，共享页码控件待集成）。 |
+| **模式 A：触底续读（Continuous Append）** | 连续阅读、时间流或流式发现，用户无需记住“第几页” | **已合入 `main`**：Home Feed（`src/ui/home/mod.rs`）、Notifications（`src/ui/notifications/mod.rs`，#190）、Profile Repositories（`src/ui/profile/owned_repositories.rs`，#190）、Command Palette 远端六类搜索（`src/ui/palette.rs`、`src/ui/palette/search.rs`，#190）。另有 Issue 详情与 PR Conversation 评论活动流（`src/ui/issue_detail/`、`src/ui/pr_conversation/`，#187）、Releases 列表（`src/ui/repository/releases/`，#189）。 |
+| **模式 B：页码分页（Numbered Pagination）** | 需要跨页定位、返回某页、总量庞大或受接口/性能边界约束 | **明确保留页码**：<br>1. **仓库与全局 Issues / PRs 列表**（`src/ui/work_list_pager.rs`，由 `src/ui/global_work_items/`、`src/ui/repository/issues/`、`src/ui/repository/pulls/` 消费）；<br>2. **PR Files changed**（`src/ui/pr_files/`，页作用域工具栏翻页，共享页码控件待集成）；<br>3. **Commit History**（`src/ui/repository/history/`，按页分组，固定首页提交 SHA）。 |
 
 > **关键语义澄清**：**触底续读绝不是“重载已读内容”**！滚底触发的是向尾部追加下一页，已读条目、选中态、滚动位置与焦点保持不动；主动重载整页仍由顶栏固定工具栏 `tab-refresh`（`src/ui/shell_refresh.rs`）显式触发。
 

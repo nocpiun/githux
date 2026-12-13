@@ -1,10 +1,8 @@
 //! Commit history is an in-page section of the mounted repository. Leaving it keeps Code and
 //! the other tabs mounted, and cancels any unfinished history request.
 //!
-//! History owns its own chronological continuous pagination: page 1 reads the selected ref, and
-//! subsequent pages anchor to page 1's tip SHA so upstream pushes cannot shift rows while reading.
-//! New pages append in place, merging commits from the same calendar day across page boundaries
-//! without jumping the scroll position.
+//! Page 1 reads the selected ref. Numbered pages use its tip SHA so upstream pushes
+//! cannot shift rows between requests. Only the visible page contributes list rows.
 
 mod overview;
 #[cfg(test)]
@@ -27,10 +25,6 @@ use crate::domain::error::GitHubError;
 use crate::domain::repository_commits::{CommitEntry, CommitPage, CommitQuery};
 use crate::ui::scroll;
 
-/// Number of trailing list rows within which scrolling triggers automatic continuation.
-const PREFETCH_TRAILING_ITEMS: usize = 4;
-/// Extra vertical lookahead (logical px) below the viewport bottom for prefetching.
-const PREFETCH_LOOKAHEAD_PX: f32 = 80.0;
 /// Duration of the temporary "Copied" confirmation on a SHA control.
 const COPY_FEEDBACK_MS: u64 = 1_600;
 
@@ -150,6 +144,7 @@ pub(super) struct History {
     authorization: Option<CacheAuthorization>,
     pending: Option<Pending>,
     pages: Vec<LoadedPage>,
+    current_page: u32,
     pub(in super::super) entries: Vec<CommitEntry>,
     items: Vec<ListItem>,
     loaded: bool,
@@ -191,6 +186,7 @@ impl Default for History {
             authorization: None,
             pending: None,
             pages: Vec::new(),
+            current_page: 1,
             entries: Vec::new(),
             items: Vec::new(),
             loaded: false,
@@ -261,6 +257,28 @@ impl History {
                 .is_some_and(|pending| pending.query.page() == 1)
     }
 
+    fn page_index(&self, page: u32) -> Option<usize> {
+        self.pages
+            .iter()
+            .position(|loaded| loaded.query.page() == page)
+    }
+
+    fn page(&self, page: u32) -> Option<&LoadedPage> {
+        self.page_index(page)
+            .and_then(|index| self.pages.get(index))
+    }
+
+    fn page_mut(&mut self, page: u32) -> Option<&mut LoadedPage> {
+        let index = self.page_index(page)?;
+        self.pages.get_mut(index)
+    }
+
+    fn page_query(&self, page: u32) -> Option<CommitQuery> {
+        self.page(page)
+            .map(|loaded| loaded.query.clone())
+            .or_else(|| self.continuation(page))
+    }
+
     fn has_cached_pages(&self) -> bool {
         self.pages.iter().any(|page| page.cached_at.is_some())
     }
@@ -302,131 +320,70 @@ impl History {
     }
 
     pub(super) fn continuation(&self, page: u32) -> Option<CommitQuery> {
-        let first = self.pages.first()?.page.entries.first()?;
+        let first = self.page(1)?.page.entries.first()?;
         Some(CommitQuery::Anchored {
             tip: ObjectSha::new(first.sha.as_str()).ok()?,
             page,
         })
     }
 
-    pub(super) fn next_continuation(&self) -> Option<CommitQuery> {
-        if !self.has_next || self.pages.is_empty() {
-            return None;
-        }
-        let next_page = (self.pages.len() as u32).checked_add(1)?;
-        self.continuation(next_page)
-    }
-
-    /// Rebuilds the flat deduplicated `entries` and calendar-day grouped `items` from `pages`.
-    /// When `preserve_anchor` is true and only tail items were appended or trimmed, uses
-    /// `ListState::splice` so the visible scroll position and earlier measured heights stay intact.
-    fn sync_items(&mut self, preserve_anchor: bool) {
-        let old_items = std::mem::take(&mut self.items);
-        let old_len = old_items.len();
-
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        for loaded in &self.pages {
-            for entry in &loaded.page.entries {
-                if seen.insert(entry.sha.clone()) {
-                    entries.push(entry.clone());
-                }
-            }
-        }
-
-        let items = build_grouped_items(&entries);
-        let new_len = items.len();
+    fn show_page(&mut self, page: u32) {
+        let Some(loaded) = self.page(page) else {
+            return;
+        };
+        let (entries, has_next) = (loaded.page.entries.clone(), loaded.page.has_next);
+        self.current_page = page;
         self.entries = entries;
-        self.items = items;
-
-        if let Some(selected) = self.selected
-            && selected >= self.entries.len()
-        {
-            self.selected = self.entries.len().checked_sub(1);
-        }
-        if let Some(detail_sha) = &self.detail
-            && !self.entries.iter().any(|entry| &entry.sha == detail_sha)
+        self.items = build_grouped_items(&self.entries);
+        self.has_next = has_next;
+        self.selected = None;
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|sha| self.entry_by_sha(sha).is_none())
         {
             self.detail = None;
         }
-
-        if preserve_anchor && prefix_compatible(&old_items, &self.items) {
-            if new_len > old_len {
-                self.list_state.splice(old_len..old_len, new_len - old_len);
-                self.list_insets.invalidate_hint();
-            } else if new_len < old_len {
-                self.list_state.splice(new_len..old_len, 0);
-                self.list_insets.invalidate_hint();
-            }
-        } else {
-            self.list_motion.cancel();
-            self.list_state.reset(new_len);
-            self.list_insets.invalidate_hint();
-        }
+        self.list_motion.cancel();
+        self.list_state.reset(self.items.len());
+        self.list_insets.invalidate_hint();
     }
 
     fn apply_page(&mut self, loaded: LoadedPage) {
         let page_num = loaded.query.page();
-        let has_next = loaded.page.has_next;
-        let target_index = (page_num - 1) as usize;
-        if let Some(previous) = self.pages.get_mut(target_index)
-            && previous.query == loaded.query
-            && previous.page.has_next == has_next
-            && previous
-                .page
-                .entries
-                .iter()
-                .map(|entry| &entry.sha)
-                .eq(loaded.page.entries.iter().map(|entry| &entry.sha))
-        {
-            let changed = previous.page != loaded.page;
-            *previous = loaded;
-            if changed {
-                self.sync_items(true);
-            }
-            return;
-        }
-
-        if page_num == 1 {
+        // An empty first page also invalidates the previous anchor.
+        let new_tip = page_num == 1
+            && self.page(1).is_some_and(|old| {
+                old.page.entries.first().map(|e| &e.sha)
+                    != loaded.page.entries.first().map(|e| &e.sha)
+            });
+        if new_tip {
             self.pages.clear();
-            self.pages.push(loaded);
-            self.loaded = true;
-            self.has_next = has_next;
             self.append_error = None;
-            self.sync_items(false);
-            return;
         }
-
-        if target_index < self.pages.len() {
-            self.pages.truncate(target_index);
-            self.pages.push(loaded);
-            self.has_next = has_next;
-            if self
-                .append_error
-                .as_ref()
-                .is_some_and(|failure| failure.query.page() > page_num)
-            {
-                self.append_error = None;
+        let display = match self.page_mut(page_num) {
+            Some(previous) => {
+                let changed = previous.page != loaded.page;
+                *previous = loaded;
+                changed && self.current_page == page_num
             }
-            self.sync_items(true);
-            return;
+            None => {
+                self.pages.push(loaded);
+                self.pages.sort_by_key(|page| page.query.page());
+                true
+            }
+        };
+        self.loaded = true;
+        if display {
+            self.show_page(page_num);
         }
-
-        if target_index != self.pages.len() {
-            return;
-        }
-
-        let prev_entry_count = self.entries.len();
-        self.pages.push(loaded);
-        self.sync_items(true);
-        // Guard against a malformed server repeating only duplicate SHAs with `has_next: true`.
-        self.has_next = has_next && self.entries.len() > prev_entry_count;
     }
 
     fn discard_tail_page(&mut self, query: &CommitQuery) {
-        let page_num = query.page();
-        if page_num <= 1 {
+        if query.page() == 1 {
             self.pages.clear();
+            self.current_page = 1;
+            self.append_error = None;
             self.entries.clear();
             self.items.clear();
             self.loaded = false;
@@ -438,17 +395,15 @@ impl History {
             self.list_insets.invalidate_hint();
             return;
         }
-        let target_index = (page_num - 1) as usize;
-        if target_index < self.pages.len() && &self.pages[target_index].query == query {
-            self.pages.truncate(target_index);
-            self.has_next = self.pages.last().is_some_and(|loaded| loaded.page.has_next);
-            self.sync_items(true);
+        self.pages.retain(|page| page.query != *query);
+        if query.page() == self.current_page {
+            self.show_page(1);
         }
     }
 }
 
 /// Build the flat virtualized item list: consecutive commits on the same UTC calendar day share
-/// one `DayHeader` and one contiguous bordered card group, including across page boundaries.
+/// one `DayHeader` and one contiguous bordered card group, within this page.
 fn build_grouped_items(entries: &[CommitEntry]) -> Vec<ListItem> {
     let mut items = Vec::with_capacity(entries.len() + 8);
     let mut current_day: Option<CommitDay> = None;
@@ -477,45 +432,6 @@ fn build_grouped_items(entries: &[CommitEntry]) -> Vec<ListItem> {
         });
     }
     items
-}
-
-/// True when the overlapping prefix of `old` and `new` represents the exact same day headers and
-/// commit indices (only the previous tail row's `is_last_in_group` flag may flip when same-day
-/// commits append or trim).
-fn prefix_compatible(old: &[ListItem], new: &[ListItem]) -> bool {
-    let common = old.len().min(new.len());
-    if common == 0 {
-        return false;
-    }
-    old[..common]
-        .iter()
-        .zip(&new[..common])
-        .enumerate()
-        .all(|(idx, (a, b))| match (a, b) {
-            (
-                ListItem::DayHeader {
-                    day: d1,
-                    first_group: f1,
-                },
-                ListItem::DayHeader {
-                    day: d2,
-                    first_group: f2,
-                },
-            ) => d1 == d2 && f1 == f2,
-            (
-                ListItem::Commit {
-                    entry_index: e1,
-                    is_first_in_group: first1,
-                    is_last_in_group: last1,
-                },
-                ListItem::Commit {
-                    entry_index: e2,
-                    is_first_in_group: first2,
-                    is_last_in_group: last2,
-                },
-            ) => e1 == e2 && first1 == first2 && (idx + 1 == common || last1 == last2),
-            _ => false,
-        })
 }
 
 impl RepositoryPage {
@@ -610,46 +526,32 @@ impl RepositoryPage {
             .or_else(|| self.details.as_ref()?.default_branch.clone())
     }
 
-    pub(super) fn can_auto_append_history(&self) -> bool {
-        self.history.open
-            && self.history.detail.is_none()
-            && self.history.loaded
-            && self.history.has_next
-            && !self.history.busy()
-            && self.history.append_error.is_none()
-            && self.can_refresh()
-            && self.cache_allowed()
-            && self.history.next_continuation().is_some()
-    }
-
-    /// True when the commit list viewport has been laid out and one of the last few items is
-    /// visible or within the lookahead band below the viewport bottom. Uses measured item bounds
-    /// and logical index rather than scrollbar max offset so unmeasured virtual rows cannot be
-    /// mistaken for a short list.
-    pub(super) fn history_needs_more(&self) -> bool {
-        let count = self.history.items.len();
-        if count == 0 {
-            return false;
-        }
-        let scroll = &self.history.list_state;
-        let viewport = scroll.viewport_bounds();
-        if viewport.size.height <= px(0.0) {
-            return false;
-        }
-        let trigger_ix = count.saturating_sub(PREFETCH_TRAILING_ITEMS);
-        scroll.logical_scroll_top().item_ix >= trigger_ix
-            || scroll
-                .bounds_for_item(trigger_ix)
-                .is_some_and(|row| row.top() <= viewport.bottom() + px(PREFETCH_LOOKAHEAD_PX))
-    }
-
-    pub(super) fn maybe_load_more_history(&mut self, cx: &mut Context<Self>) {
-        if !self.can_auto_append_history() || !self.history_needs_more() {
+    pub(super) fn go_to_history_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.check_authorization(cx);
+        if !self.history.open
+            || self.history.detail.is_some()
+            || !self.can_refresh()
+            || !self.cache_allowed()
+        {
             return;
         }
-        if let Some(query) = self.history.next_continuation() {
-            self.request_history(query, cx);
+        let Ok(page) = u32::try_from(page) else {
+            return;
+        };
+        if page == 0 || page == self.history.current_page || self.history.busy() {
+            return;
         }
+        let Some(query) = self.history.page_query(page) else {
+            return;
+        };
+        if self.history.page(page).is_some() {
+            self.history.append_error = None;
+            self.history.show_page(page);
+            cx.notify();
+            return;
+        }
+        self.history.append_error = None;
+        self.request_history(query, cx);
     }
 
     pub(super) fn retry_history_append(&mut self, cx: &mut Context<Self>) {
@@ -708,13 +610,25 @@ impl RepositoryPage {
                 if *page <= 1 {
                     return;
                 }
-                let is_next = *page as usize == self.history.pages.len() + 1;
+                let reachable = *page
+                    <= self
+                        .history
+                        .current_page
+                        .saturating_add(u32::from(self.history.has_next))
+                    || self
+                        .history_page_total()
+                        .is_some_and(|last| *page as usize <= last);
                 let is_retained = self
                     .history
-                    .pages
-                    .get((*page - 1) as usize)
+                    .page(*page)
                     .is_some_and(|loaded| loaded.query == query);
-                (is_next || is_retained)
+                (reachable
+                    || is_retained
+                    || self
+                        .history
+                        .append_error
+                        .as_ref()
+                        .is_some_and(|err| err.query == query))
                     && self.history.continuation(*page).as_ref() == Some(&query)
             }
         };
@@ -738,8 +652,7 @@ impl RepositoryPage {
         if query.page() == 1 {
             self.history.error = None;
         }
-        let display_cached =
-            !self.history.loaded || query.page() as usize > self.history.pages.len();
+        let display_cached = !self.history.loaded || self.history.page(query.page()).is_none();
         let kind = if retrying_append {
             CommitReadKind::RetryAppend
         } else if query.page() > 1 && !display_cached {

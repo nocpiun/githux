@@ -11,6 +11,60 @@ use crate::ui::repository::tests::{frames, normal, settle};
 use crate::ui::repository_overview::CommitSummary;
 use crate::ui::work_item_chips::DETAIL_COLUMN_MAX_WIDTH;
 
+#[test]
+fn sparse_history_pages_switch_by_query_page_and_restore_page_one() {
+    let mut history = History::default();
+    let entry = |sha: &str| CommitEntry {
+        sha: sha.into(),
+        message: format!("Commit {sha}"),
+        author: "Octo".into(),
+        author_login: None,
+        author_id: None,
+        author_avatar_url: None,
+        author_is_bot: false,
+        date: Some("2026-11-25T12:00:00Z".into()),
+        verified: false,
+        parents: Vec::new(),
+    };
+    let query = |page| CommitQuery::Anchored {
+        tip: ObjectSha::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+        page,
+    };
+    history.apply_page(LoadedPage {
+        query: CommitQuery::First(None),
+        page: CommitPage {
+            entries: vec![entry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+            has_next: true,
+            total_count: None,
+        },
+        cached_at: None,
+        revalidation_error: None,
+    });
+    history.apply_page(LoadedPage {
+        query: query(5),
+        page: CommitPage {
+            entries: vec![entry("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")],
+            has_next: false,
+            total_count: None,
+        },
+        cached_at: None,
+        revalidation_error: None,
+    });
+    assert_eq!(history.current_page, 5);
+    assert_eq!(
+        history.entries[0].sha,
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    );
+
+    history.show_page(1);
+    assert_eq!(history.current_page, 1);
+    assert_eq!(
+        history.entries[0].sha,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert!(history.page(5).is_some());
+}
+
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let target = cx.debug_bounds(selector).expect(selector);
     cx.simulate_click(target.center(), Modifiers::none());
@@ -88,7 +142,7 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             .into())),
             cx,
         );
-        assert_eq!(page.history.entries.len(), first_len + 2);
+        assert_eq!(page.history.page(1).unwrap().page.entries.len(), first_len);
         let (query, _, error) = page
             .history
             .cached_fallbacks()
@@ -121,9 +175,9 @@ fn commit_history_retries_cached_metadata_without_discarding_later_pages_or_erro
             cached_at: None,
             revalidation_error: None,
         });
-        assert_eq!(page.history.entries.len(), first_len + 2);
+        assert_eq!(page.history.page(1).unwrap().page.entries.len(), first_len);
         assert_eq!(
-            page.history.entries[first_len].author,
+            page.history.page(2).unwrap().page.entries[0].author,
             "Updated author details"
         );
         assert_eq!(
@@ -195,9 +249,7 @@ fn cached_history_group_renders_permanent_failures_as_readable_page_details(
 }
 
 #[gpui::test]
-fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repository(
-    cx: &mut TestAppContext,
-) {
+fn commit_history_scrolls_within_page_retries_and_returns_from_detail(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
     settle(&page, cx, |page| {
         matches!(
@@ -302,17 +354,12 @@ fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repo
     assert!(cx.debug_bounds("commit-history-day-2026-11-25").is_some());
     assert!(cx.debug_bounds("commit-history-branch").is_some());
 
-    // Drive real mouse wheel events until reaching the tail; page 2 triggers automatically and
-    // hits the armed 503 failure while preserving all 30 page-1 entries.
+    // Reaching the end leaves navigation to the pager.
     for _ in 0..16 {
         wheel_down(cx, "commit-history-viewport", 320.0);
-        let triggered = page.read_with(cx, |page, _| {
-            page.history.busy() || page.history.append_error.is_some()
-        });
-        if triggered {
-            break;
-        }
     }
+    assert_eq!(fixture.transport.count("page=2"), 0);
+    click(cx, "pager-page-2");
     settle(&page, cx, |page| {
         page.history.append_error.is_some() && !page.history.busy()
     });
@@ -323,7 +370,7 @@ fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repo
         let top = page.history.list_state.logical_scroll_top();
         assert!(
             top.item_ix > 0,
-            "real wheel must have scrolled down before append triggered, got {top:?}"
+            "real wheel must have scrolled down before page navigation, got {top:?}"
         );
     });
 
@@ -331,89 +378,36 @@ fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repo
     wheel_down(cx, "commit-history-viewport", 320.0);
     wheel_down(cx, "commit-history-viewport", 320.0);
     assert_eq!(fixture.transport.count("page=2"), 1);
-    let scroll_before_retry =
-        page.read_with(cx, |page, _| page.history.list_state.logical_scroll_top());
-
-    // One explicit Retry recovers and appends page 2 in place without jumping back to top.
     click(cx, "commit-history-append-retry");
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.current_page == 2 && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-append-error").is_none());
     page.read_with(cx, |page, _| {
         assert!(!page.history.has_next);
-        let top_after = page.history.list_state.logical_scroll_top();
-        assert_eq!(
-            top_after.item_ix, scroll_before_retry.item_ix,
-            "appending page 2 must preserve scroll anchor instead of jumping to top"
-        );
-        // Page 2 starts with two Nov 22 commits (merged into page 1's Nov 22 group -> still ONE
-        // Nov 22 header) and ends with Nov 21 ("Initialize ledger").
-        let day_headers: Vec<_> = page
-            .history
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ListItem::DayHeader { day, .. } => Some(day.selector_suffix()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            day_headers,
-            vec![
-                "2026-11-25",
-                "2026-11-24",
-                "2026-11-23",
-                "2026-11-22",
-                "2026-11-21",
-            ]
-        );
-        // Entry 29 (last of page 1, Nov 22) is now joined seamlessly to entry 30 (first of page 2).
-        let row29 = page.history.items.iter().find(|item| {
-            matches!(
-                item,
-                ListItem::Commit {
-                    entry_index: 29,
-                    ..
-                }
-            )
-        });
+        assert_eq!(page.history.entries.len(), 3);
+        assert_eq!(page.history.list_state.logical_scroll_top().item_ix, 0);
         assert!(matches!(
-            row29,
-            Some(ListItem::Commit {
-                is_first_in_group: false,
-                is_last_in_group: false,
+            page.history.items.first(),
+            Some(ListItem::DayHeader {
+                first_group: true,
                 ..
             })
         ));
-        let row31 = page.history.items.iter().find(|item| {
-            matches!(
-                item,
-                ListItem::Commit {
-                    entry_index: 31,
-                    ..
-                }
-            )
-        });
         assert!(matches!(
-            row31,
-            Some(ListItem::Commit {
-                is_first_in_group: false,
-                is_last_in_group: true,
+            page.history.items[1],
+            ListItem::Commit {
+                entry_index: 0,
+                is_first_in_group: true,
                 ..
-            })
+            }
         ));
-        assert_eq!(page.history.entries[32].message, "Initialize ledger");
+        assert_eq!(page.history.entries[2].message, "Initialize ledger");
     });
-
-    // Scroll to the very bottom so entry 32 ("Initialize ledger") is visible and click it.
-    for _ in 0..6 {
-        wheel_down(cx, "commit-history-viewport", 320.0);
-    }
     let scroll_before_detail =
         page.read_with(cx, |page, _| page.history.list_state.logical_scroll_top());
-    let root_sha = page.read_with(cx, |page, _| page.history.entries[32].sha.clone());
-    click(cx, "commit-history-row-32");
+    let root_sha = page.read_with(cx, |page, _| page.history.entries[2].sha.clone());
+    click(cx, "commit-history-row-2");
     assert!(cx.debug_bounds("commit-history-detail").is_some());
     assert!(cx.debug_bounds("commit-history-sha").is_some());
     click(cx, "commit-history-open-github");
@@ -431,6 +425,10 @@ fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repo
             "returning from commit detail must preserve list scroll position"
         );
     });
+
+    assert_eq!(page.read_with(cx, |page, _| page.history.current_page), 2);
+    click(cx, "pager-page-1");
+    assert_eq!(page.read_with(cx, |page, _| page.history.entries.len()), 30);
 
     // Back to repository restores the underlying Repository tab and branch.
     click(cx, "commit-history-back");
@@ -491,9 +489,7 @@ fn commit_history_card_opens_scrolls_merges_same_day_details_and_returns_to_repo
 }
 
 #[gpui::test]
-fn keyboard_navigation_end_triggers_single_append_and_copies_sha_with_feedback(
-    cx: &mut TestAppContext,
-) {
+fn keyboard_end_stays_on_page_and_copy_preserves_feedback(cx: &mut TestAppContext) {
     let (fixture, page, cx) = normal(cx);
     settle(&page, cx, |page| page.details().is_some());
 
@@ -554,34 +550,17 @@ fn keyboard_navigation_end_triggers_single_append_and_copies_sha_with_feedback(
     click(cx, "commit-history-back");
     assert!(cx.debug_bounds("commit-history-list").is_some());
 
-    // Pressing End under Delayed scene triggers page 2 once; repeated End presses while in flight
-    // must NOT duplicate the request.
-    fixture.switch_scene(Scene::Delayed);
     page.update_in(cx, |page, window, cx| {
-        let focus = page.history.list_focus.clone().expect("list focus handle");
-        window.focus(&focus, cx);
+        window.focus(page.history.list_focus.as_ref().unwrap(), cx)
     });
-    frames(cx);
     cx.simulate_keystrokes("end");
     frames(cx);
-    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
-    cx.simulate_keystrokes("end end pagedown");
-    frames(cx);
-    assert!(page.read_with(cx, |page, _| page.history.is_appending()));
-
+    assert_eq!(fixture.transport.count("page=2"), 0);
+    click(cx, "pager-page-2");
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.current_page == 2 && page.history.entries.len() == 3 && !page.history.busy()
     });
     assert_eq!(fixture.transport.count("page=2"), 1);
-    assert!(
-        page.read_with(cx, |page, _| page
-            .history
-            .list_state
-            .logical_scroll_top()
-            .item_ix)
-            > 0,
-        "keyboard-triggered continuation must keep scroll near the bottom"
-    );
 }
 
 #[gpui::test]
@@ -715,6 +694,8 @@ fn leaving_history_cancels_in_flight_continuation(cx: &mut TestAppContext) {
     frames(cx);
     cx.simulate_keystrokes("end");
     frames(cx);
+    assert!(!page.read_with(cx, |page, _| page.history.busy()));
+    click(cx, "pager-page-2");
     assert!(page.read_with(cx, |page, _| page.history.is_appending()));
 
     // Leaving history drops Pending, cancelling the in-flight page-2 request.
@@ -736,9 +717,7 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
     // Simulate a cached page-2 preview followed by a non-discarding online storage error:
     // page 2 is already retained in `history.pages` while `append_error` offers Retry.
     let page2_query = page.read_with(cx, |page, _| {
-        page.history
-            .next_continuation()
-            .expect("page 2 continuation")
+        page.history.continuation(2).expect("page 2 continuation")
     });
     let cached_page2 = CommitPage {
         entries: vec![CommitEntry {
@@ -794,7 +773,7 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
 
     click(cx, "commit-history-append-retry");
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.entries.len() == 3 && !page.history.busy()
     });
     assert_eq!(
         fixture.transport.count("page=2"),
@@ -803,7 +782,7 @@ fn retrying_a_retained_cached_tail_page_starts_a_fresh_request(cx: &mut TestAppC
     );
     assert!(cx.debug_bounds("commit-history-append-error").is_none());
     assert_eq!(
-        page.read_with(cx, |page, _| page.history.entries[32].message.clone()),
+        page.read_with(cx, |page, _| page.history.entries[2].message.clone()),
         "Initialize ledger"
     );
 }

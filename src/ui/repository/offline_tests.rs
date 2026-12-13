@@ -4923,7 +4923,7 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
     });
     assert!(cx.debug_bounds("commit-history-cached").is_some());
 
-    // Scroll to end via keyboard: page 2 is not cached offline -> honest offline notice,
+    // End stays on page 1. Select the second page: page 2 is not cached offline -> honest offline notice,
     // page 1 remains readable, and repeated End presses do not loop.
     page.update_in(cx, |page, window, cx| {
         let focus = page.history.list_focus.clone().expect("list focus handle");
@@ -4931,18 +4931,23 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
     });
     frames(cx);
     cx.simulate_keystrokes("end");
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| !page.history.busy()
+        && page.history.append_error.is_none()));
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    cx.simulate_click(second.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| {
         page.history.append_error.is_some() && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-append-offline").is_some());
     assert_eq!(page.read_with(cx, |page, _| page.history.entries.len()), 30);
 
-    // Return online and retry once: page 2 appends in place cleanly.
+    // Return online and retry once: page 2 replaces page 1.
     fixture.transport.set_offline(false);
     let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
     cx.simulate_click(retry.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.entries.len() == 3 && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-append-offline").is_none());
     release_page(&host, cx);
@@ -4965,8 +4970,13 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
     });
     frames(cx);
     cx.simulate_keystrokes("end");
+    frames(cx);
+    assert!(page.read_with(cx, |page, _| !page.history.busy()
+        && page.history.append_error.is_none()));
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    cx.simulate_click(second.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.entries.len() == 3 && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-cached").is_some());
     assert!(cx.debug_bounds("commit-history-append-loading").is_none());
@@ -4981,14 +4991,14 @@ fn commit_history_replays_cached_pages_and_retries_unavailable_or_stale_pages(
     cx.simulate_click(retry.center(), Modifiers::none());
     frames(cx);
     let pending = page.read_with(cx, |page, _| {
-        page.history.busy() && page.history.entries.len() == 33
+        page.history.busy() && page.history.entries.len() == 3
     });
     let cached_while_pending = cx.debug_bounds("commit-history-cached").is_some();
     fixture.transport.tree_release.send_replace(true);
     assert!(pending);
     assert!(!cached_while_pending);
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.entries.len() == 3 && !page.history.busy()
     });
     assert_eq!(fixture.transport.inner.count("page=2"), page_two_reads + 1);
     assert!(cx.debug_bounds("commit-history-cached").is_none());
@@ -5023,7 +5033,7 @@ fn commit_history_retries_a_persisted_continuation_without_advancing_on_fallback
         (
             page.cached_session.clone().unwrap(),
             page.details().unwrap().identity.clone(),
-            page.history.next_continuation().unwrap(),
+            page.history.continuation(2).unwrap(),
         )
     });
     let focus_tail = |cx: &mut VisualTestContext| {
@@ -5041,7 +5051,8 @@ fn commit_history_retries_a_persisted_continuation_without_advancing_on_fallback
             .store(503, std::sync::atomic::Ordering::SeqCst);
     };
     fail_page_two(true);
-    focus_tail(cx);
+    let second = cx.debug_bounds("pager-page-2").unwrap();
+    cx.simulate_click(second.center(), gpui::Modifiers::none());
     settle(&page, cx, |page| {
         page.history.append_error.is_some() && !page.history.busy()
     });
@@ -5072,7 +5083,7 @@ fn commit_history_retries_a_persisted_continuation_without_advancing_on_fallback
     let retry = cx.debug_bounds("commit-history-append-retry").unwrap();
     cx.simulate_click(retry.center(), Modifiers::none());
     settle(&page, cx, |page| {
-        page.history.entries.len() == 33 && !page.history.busy()
+        page.history.entries.len() == 3 && !page.history.busy()
     });
     assert!(cx.debug_bounds("commit-history-cached").is_some());
     assert!(cx.debug_bounds("commit-history-append-retry").is_some());
