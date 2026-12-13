@@ -11,6 +11,8 @@ metadata:
 
 先读 [配置、命令、状态和恢复](references/operations.md)。脚本入口为本 skill 的 `scripts/dispatch.mjs`，需要 Node.js 20+；实际执行工具可能要求更高版本。可见启动仅支持 Windows，必须通过 PATH 中的 `kero` 使用本机 Kero；status 不调用 Kero、不联网。
 
+派发 PR 任务时，把目标行为、最容易混入的排除项和可验证场景写进规格，要求执行者在每个 PR 描述中明确 Scope、Out of scope 和 Acceptance。恢复或转交时沿用原授权边界。审查中遇到独立问题，记录证据交协调者另行处理，严禁顺带扩大 PR。已越界时依[PR 范围](../../../docs/agent-workflow.md#pr-范围)优先按原范围重建。
+
 1. 检查协调仓库分支、worktree 和已有改动；明确任务范围、验收、相关文档及交付模式。首次试跑人数由主 Agent 管理，脚本不设置全局上限。
 2. 在忽略的 `.agents/dispatch.local.json` 配置执行工具；凭据只由执行工具既有配置管理。可用 `--config` 指定另一份本地 JSON，不改用户全局配置。
 3. 写 UTF-8 任务规格文件，至少包含 `# Goal`、`# Scope`、`# Acceptance`、`# Relevant docs`（也接受目标、范围、验收、相关文档）。写清依赖、共享接口、不做内容和检查。只传必要任务上下文，不复制私人记忆。
