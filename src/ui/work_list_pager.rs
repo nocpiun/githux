@@ -517,10 +517,17 @@ impl Pager {
         let rem = window.rem_size();
         // Tabular digits fit with a full em per digit, even with a replacement UI font.
         let side = theme.control_height(CONTROL_SIZE).to_pixels(rem);
-        let digits = self.pages.page(self.pages.len() - 1).ilog10() + 1;
-        let label = theme.text_size(TextSize::Sm).to_pixels(rem) * digits as f32;
-        let natural_width =
-            side.max(label + theme.control_padding(CONTROL_SIZE).to_pixels(rem) * 2.0 + px(2.0));
+        // A one-digit page uses the control's square hit target. Extra digits add only their
+        // measured label width, so the control's built-in horizontal padding is not counted twice.
+        let digit_width = theme.text_size(TextSize::Sm).to_pixels(rem);
+        let max_digits = self.pages.page(self.pages.len() - 1).ilog10() + 1;
+        // Keep the visibility budget conservative for multi-digit ranges. The budget must not
+        // change merely because the individual controls now reclaim excess one-digit padding.
+        let natural_width = side.max(
+            digit_width * max_digits as f32
+                + theme.control_padding(CONTROL_SIZE).to_pixels(rem) * 2.0
+                + px(2.0),
+        );
         let width = visible.size.width;
         let summary_width = self.summary.as_ref().map_or(px(0.0), |_| {
             (width / 4.0)
@@ -541,6 +548,24 @@ impl Pager {
             self.current,
             budget.saturating_sub(if arrows { 2 } else { 0 }),
         );
+        let control_width = |page: usize| {
+            let digits = page.ilog10() + 1;
+            side + digit_width * (digits.saturating_sub(1) as f32)
+        };
+        let control_count = slots.len() + usize::from(arrows) * 2;
+        let control_widths: Vec<Pixels> = slots
+            .iter()
+            .map(|slot| match slot {
+                Slot::Page(index) => control_width(self.pages.page(*index)),
+                Slot::Gap(..) => side,
+            })
+            .collect();
+        let controls_total = control_widths.iter().copied().sum::<Pixels>()
+            + side * (usize::from(arrows) * 2) as f32
+            + CONTROL_GAP * (control_count.saturating_sub(1) as f32);
+        let centered_left = (width - controls_total).max(px(0.0)) / 2.0;
+        let rightmost_left = (width - summary_space - controls_total).max(px(0.0));
+        let controls_left = centered_left.min(rightmost_left);
         if state.read(cx).open.is_some() && !state.read(cx).menu_focus.is_focused(window) {
             state.update(cx, |state, _| state.open = None);
         }
@@ -648,19 +673,20 @@ impl Pager {
                 None => PagerState::dismiss(&state, false, window, cx),
             }
         }
-        let mut row = div()
-            .w_full()
+        let mut row = div().w_full().h_full().relative();
+        let mut controls = div()
+            .absolute()
+            .left(controls_left)
+            .top_0()
+            .w(controls_total)
             .h_full()
-            .pr(summary_space)
-            .relative()
             .flex()
             .items_center()
-            .justify_center()
             .gap(CONTROL_GAP);
         if arrows {
-            row = row.child(self.arrow(self.neighbors[0], false, slot_width));
+            controls = controls.child(self.arrow(self.neighbors[0], false, side));
         }
-        for slot in slots {
+        for (slot, slot_width) in slots.into_iter().zip(control_widths) {
             let control = match slot {
                 Slot::Page(index) => {
                     let focus = if index == self.current {
@@ -675,17 +701,17 @@ impl Pager {
                     self.gap_button(kind, range, &state, cx).into_any_element()
                 }
             };
-            row = row.child(div().flex_none().w(slot_width).child(control));
+            controls = controls.child(div().flex_none().w(slot_width).child(control));
         }
         if arrows {
-            row = row.child(self.arrow(self.neighbors[1], true, slot_width));
+            controls = controls.child(self.arrow(self.neighbors[1], true, side));
         }
         if let Some((index, kind, range, _)) = opened {
             let pages = self.pages.clone();
             let navigate = self.navigate.clone();
             let state = state.clone();
             let current = self.current;
-            row = row.on_children_prepainted(move |children, window, cx| {
+            controls = controls.on_children_prepainted(move |children, window, cx| {
                 let anchor = children[index].intersect(&window.content_mask().bounds);
                 if anchor.is_empty() {
                     PagerState::dismiss(&state, false, window, cx);
@@ -706,6 +732,7 @@ impl Pager {
                 }
             });
         }
+        row = row.child(controls);
         if let Some(summary) = self.summary {
             let status = div()
                 .id("pager-status")
@@ -714,8 +741,13 @@ impl Pager {
                 .aria_label(summary.clone())
                 .tooltip(super::tooltip::ui_tooltip(summary.clone()))
                 .absolute()
+                .top_0()
+                .bottom_0()
                 .right_0()
                 .w(summary_width)
+                .flex()
+                .items_center()
+                .justify_end()
                 .overflow_hidden()
                 .text_color(cx.theme().colors.fg_subtle)
                 .text_size(cx.theme().text_size(TextSize::Xs));
