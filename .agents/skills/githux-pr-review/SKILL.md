@@ -9,6 +9,10 @@ metadata:
 
 在任务 worktree 使用 Node.js 20+ 和已登录的 `gh`。先读 [共享工作流](../../../docs/agent-workflow.md) 和 [PR 审查与等待流程](../../../docs/pr-review-flow.md)。旧 worktree 使用 start/resume 上下文给出的当前 skill 和脚本绝对路径，保留任务 worktree 为当前目录。
 
+## 先核对范围
+
+创建每个 PR 时按[PR 范围](../../../docs/agent-workflow.md#pr-范围)在描述写明 Scope、Out of scope 和 Acceptance。恢复时先核对原始任务与描述，缺项按已授权范围补齐。每轮修复前及合并前核对整份 PR 差异，逐条判断意见与验收场景的关系。只在本 PR 修复范围内的问题及引入的回归。独立发现记录证据交协调者另行处理，禁止借 review 扩大范围。若已经越界，停止追加，优先按原范围重建并继承裁决记录，按工作流处理原分支。
+
 ## 开始与等待
 
 1. 核对 repo、PR、远端完整 head 和实时标签。`blocked` 由负责人管理，`pending` 对应负责人验收。恢复 PR 描述、分页评论/review 及本地任务的全程裁决历史。已知 `true/coordinator` 永不重置，历史不全时核实来源。
