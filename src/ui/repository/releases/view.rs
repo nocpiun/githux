@@ -7,7 +7,7 @@ use crate::content::PreparedBody;
 use crate::domain::repository_extras::{ExtrasCompleteness, ExtrasIncompleteReason, Release};
 use crate::ui::{
     badge::Badge,
-    compact_status,
+    compact_status, page_layout,
     reader::{DocumentKind, LinkTarget, MarkdownLayout, ReaderAction, ReaderView, ResourceContext},
     repository::{PageAction, RepositoryTab},
     scroll,
@@ -525,13 +525,17 @@ impl RepositoryPage {
                 }
             });
         }
-        column()
-            .debug_selector(|| "release-back-row".into())
-            .flex_none()
-            .justify_center()
-            .py_2()
-            .child(back_button(focus, cx))
-            .into_any_element()
+        let owner = cx.weak_entity();
+        let back = page_layout::subpage_back_button(
+            "release-back",
+            "Back to Releases",
+            focus,
+            Rc::new(move |window, cx| {
+                let _ = owner.update(cx, |page, cx| page.back_to_releases(window, cx));
+            }),
+            cx,
+        );
+        page_layout::subpage_header("release-back-row", back, None, None, cx)
     }
 
     fn render_release_detail(
@@ -908,59 +912,6 @@ fn activation_key(event: &KeyDownEvent) -> bool {
     !event.is_held
         && event.keystroke.modifiers == Modifiers::none()
         && matches!(event.keystroke.key.as_str(), "enter" | "space")
-}
-
-fn back_button(focus: FocusHandle, cx: &mut Context<RepositoryPage>) -> AnyElement {
-    let colors = cx.theme().colors.clone();
-    div()
-        .id("release-back")
-        .debug_selector(|| "release-back".into())
-        .role(gpui::Role::Button)
-        .aria_label("Back to Releases")
-        .tab_index(0)
-        .track_focus(&focus)
-        .self_start()
-        .flex()
-        .items_center()
-        .gap_2()
-        .h(px(28.0))
-        .px_1()
-        .cursor_pointer()
-        .text_color(colors.link)
-        .rounded(cx.theme().radius(Radius::Sm))
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .focus_visible(move |style| style.border_color(colors.focus))
-        .hover(|style| style.underline())
-        .child(
-            div()
-                .debug_selector(|| "release-back-arrow".into())
-                .flex_none()
-                .size(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new(IconName::ArrowLeft)
-                        .size(IconSize::Sm)
-                        .color(colors.link),
-                ),
-        )
-        .child(
-            div()
-                .debug_selector(|| "release-back-label".into())
-                .line_height(px(20.0))
-                .whitespace_nowrap()
-                .child("Back to Releases"),
-        )
-        .on_click(cx.listener(|page, _, window, cx| page.back_to_releases(window, cx)))
-        .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
-            if activation_key(event) {
-                cx.stop_propagation();
-                page.back_to_releases(window, cx);
-            }
-        }))
-        .into_any_element()
 }
 
 fn status_text(

@@ -83,7 +83,7 @@ impl Render for ResultRange {
                 additional_pages: Vec::new(),
                 busy: false,
                 loading: false,
-                summary: Some("150 matches".into()),
+                summary: Some("167 matches".into()),
             },
             cx,
             move |page, _, cx| {
@@ -113,6 +113,29 @@ fn numbered_pager_keeps_the_new_direct_range_and_the_visited_page_above_it(
     assert!(cx.debug_bounds("pager-page-6").is_some());
     assert!(cx.debug_bounds("pager-page-7").is_none());
     assert!(cx.debug_bounds("pager-gap").is_none());
+    for selector in [
+        "pager-page-1",
+        "pager-page-2",
+        "pager-page-3",
+        "pager-page-4",
+        "pager-page-5",
+        "pager-page-6",
+    ] {
+        let page = bounds(cx, selector);
+        assert!(
+            (page.size.width - page.size.height).abs() <= px(1.0),
+            "single-digit page is not square: {selector} {page:?}"
+        );
+    }
+    let summary = bounds(cx, "pager-status");
+    assert!(bounds(cx, "pager-page-6").right() <= summary.left());
+    let first = bounds(cx, "pager-page-1");
+    let last = bounds(cx, "pager-page-10");
+    let controls_center = (first.left() + last.right()) / 2.0;
+    assert!((controls_center - px(500.0)).abs() <= px(1.0));
+    let one_digit = bounds(cx, "pager-page-1");
+    let two_digit = bounds(cx, "pager-page-10");
+    assert!(two_digit.size.width > one_digit.size.width);
     click(cx, "pager-page-3");
     assert_eq!(view.read_with(cx, |view, _| view.selected), Some(3));
 

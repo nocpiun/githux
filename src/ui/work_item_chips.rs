@@ -50,8 +50,7 @@ pub(crate) fn render_label_row(
     })
 }
 
-/// Shared reading column width used by Issue detail and PR Conversation.
-pub(crate) const DETAIL_COLUMN_MAX_WIDTH: f32 = 920.0;
+pub(crate) use super::page_layout::DETAIL_COLUMN_MAX_WIDTH;
 
 /// Vertical padding inside bordered comment bodies for Issue and PR timelines.
 pub(crate) const COMMENT_BODY_VERTICAL_PADDING: f32 = 16.0;

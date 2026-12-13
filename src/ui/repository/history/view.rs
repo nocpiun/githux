@@ -76,7 +76,6 @@ impl RepositoryPage {
         let colors = theme.colors.clone();
         let radius = theme.radius(Radius::Sm);
         let text_xs = theme.text_size(TextSize::Xs);
-        let text_sm = theme.text_size(TextSize::Sm);
         let text_base = theme.text_size(TextSize::Base);
         let mono = theme.mono_family.clone();
         let busy = self.history.busy();
@@ -122,52 +121,22 @@ impl RepositoryPage {
             });
         }
 
-        let back_label = if in_detail { "Commits" } else { "Repository" };
-        let back_tooltip = if in_detail {
-            "Back to commits"
-        } else {
-            "Back to repository"
-        };
-        let back_button = div()
-            .id("commit-history-back")
-            .debug_selector(|| "commit-history-back".into())
-            .role(gpui::Role::Button)
-            .aria_label(back_tooltip)
-            .tooltip(ui_tooltip(back_tooltip))
-            .tab_index(0)
-            .track_focus(&back_focus)
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1()
-            .pl_1()
-            .pr_2()
-            .py_1()
-            .ml(px(-4.0))
-            .rounded(radius)
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .cursor_pointer()
-            .text_size(text_sm)
-            .text_color(colors.fg_muted)
-            .hover({
-                let fg = colors.fg;
-                let hover_bg = colors.hover;
-                move |style| style.bg(hover_bg).text_color(fg)
-            })
-            .focus_visible({
-                let focus = colors.focus;
-                move |style| style.border_color(focus)
-            })
-            .on_click(cx.listener(|page, _, _, cx| page.history_back(cx)))
-            .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
-                if activation_key(event) {
-                    cx.stop_propagation();
-                    page.history_back(cx);
-                }
-            }))
-            .child(Icon::new(IconName::ChevronLeft).size(IconSize::Xs))
-            .child(back_label);
+        let back_button = page_layout::subpage_back_button(
+            "commit-history-back",
+            if in_detail {
+                "Back to commits"
+            } else {
+                "Back to repository"
+            },
+            back_focus,
+            {
+                let owner = cx.weak_entity();
+                Rc::new(move |_, cx| {
+                    let _ = owner.update(cx, |page, cx| page.history_back(cx));
+                })
+            },
+            cx,
+        );
 
         let mut left = div()
             .min_w_0()
@@ -176,8 +145,6 @@ impl RepositoryPage {
             .items_center()
             .gap_2()
             .overflow_hidden()
-            .child(back_button)
-            .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(colors.border))
             .child(
                 div()
                     .flex_none()
@@ -380,31 +347,13 @@ impl RepositoryPage {
             }
         }
 
-        div()
-            .id("commit-history-header")
-            .debug_selector(|| "commit-history-header".into())
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .pr(px(scroll::LIST_BAR_LANE))
-            .border_b_1()
-            .border_color(colors.border)
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
-                    .mx_auto()
-                    .px(px(page_layout::PAGE_GUTTER))
-                    .py_2p5()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_w_0()
-                    .child(left)
-                    .child(right),
-            )
-            .into_any_element()
+        page_layout::subpage_header(
+            "commit-history-header",
+            back_button,
+            Some(left.into_any_element()),
+            Some(right.into_any_element()),
+            cx,
+        )
     }
 
     fn render_history_status(&self, in_detail: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
