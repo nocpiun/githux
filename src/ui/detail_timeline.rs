@@ -2,10 +2,11 @@
 
 mod commit;
 mod object;
-mod rail;
 mod reference;
 
 use std::time::SystemTime;
+
+use super::detail_timeline_rail as rail;
 
 use ely_core::{
     primitives::{Icon, IconName},
@@ -39,10 +40,8 @@ pub(super) enum TimelineNavigation {
     External(String),
 }
 
-const NODE_LANE_WIDTH: f32 = 32.;
-const EVENT_NODE_SIZE: f32 = 24.;
+pub(crate) use rail::{EVENT_NODE_SIZE, NODE_LANE_WIDTH};
 const COMMENT_NODE_SIZE: f32 = 32.;
-const RAIL_WIDTH: f32 = 2.;
 const TIMELINE_TOP_LEAD: f32 = 16.;
 const COMMENT_OUTER_PADDING: f32 = 16.;
 pub(crate) const EVENT_RAIL_GAP: f32 = 2.;

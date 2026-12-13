@@ -79,6 +79,8 @@ pub(crate) mod tooltip;
 // lists. It is a UI module (no service, controller or account state) so every caller keeps its
 // own data model and typed navigation.
 pub(crate) mod detail_timeline;
+#[path = "detail_timeline/rail.rs"]
+pub(crate) mod detail_timeline_rail;
 mod reaction_chips;
 mod right_sidebar;
 pub(crate) mod work_item_chips;

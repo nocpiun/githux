@@ -3,12 +3,14 @@ use gpui::{
     px, relative,
 };
 
-use super::{NODE_LANE_WIDTH, RAIL_WIDTH};
+pub(crate) const NODE_LANE_WIDTH: f32 = 32.;
+pub(crate) const EVENT_NODE_SIZE: f32 = 24.;
+pub(crate) const RAIL_WIDTH: f32 = 2.;
 
 const FADE_LENGTH: f32 = 12.;
 const TINT_OPACITY: f32 = 0.75;
 
-pub(super) fn segment(
+pub(crate) fn segment(
     selector: String,
     neutral: Hsla,
     top_tint: Option<Hsla>,

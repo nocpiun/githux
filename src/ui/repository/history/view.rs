@@ -18,7 +18,8 @@ use crate::domain::repository_commits::CommitEntry;
 use crate::ui::{
     avatar::{AvatarShape, AvatarSlot, AvatarView, avatar},
     badge::Badge,
-    compact_status, interaction, page_layout, relative_time, script_runs, scroll,
+    compact_status, detail_timeline_rail as rail, interaction, page_layout, relative_time,
+    script_runs, scroll,
     tooltip::ui_tooltip,
     work_item_chips::{DETAIL_COLUMN_MAX_WIDTH, render_text_link},
 };
@@ -752,31 +753,71 @@ impl RepositoryPage {
         div()
             .w_full()
             .min_w_0()
+            .relative()
             .child(
                 div()
                     .w_full()
                     .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
                     .mx_auto()
                     .px(px(page_layout::PAGE_GUTTER))
-                    .when(!first_group, |el| el.pt_4())
-                    .pb_2()
+                    .flex()
+                    .items_start()
+                    .child(self.render_day_rail(day, first_group, cx))
                     .child(
                         div()
-                            .debug_selector(move || selector.clone())
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.fg_muted)
+                            .min_w_0()
+                            .flex_1()
+                            .when(!first_group, |el| el.pt_4())
+                            .pb_2()
                             .child(
-                                Icon::new(IconName::GitCommitHorizontal)
-                                    .size(IconSize::Xs)
-                                    .color(colors.fg_subtle),
-                            )
-                            .child(heading),
+                                div()
+                                    .debug_selector(move || selector.clone())
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.fg_muted)
+                                    .child(heading),
+                            ),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_day_rail(&self, day: CommitDay, first_group: bool, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let node = div()
+            .debug_selector(move || format!("commit-history-day-node-{}", day.selector_suffix()))
+            .size(px(rail::EVENT_NODE_SIZE))
+            .mt(if first_group { px(0.) } else { px(16.) })
+            .mx_auto()
+            .rounded_full()
+            .bg(colors.surface)
+            .border_1()
+            .border_color(colors.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(IconName::GitCommitHorizontal)
+                    .size(IconSize::Xs)
+                    .color(colors.fg_muted),
+            );
+        let rail = rail::segment(
+            format!("commit-history-day-rail-{}", day.selector_suffix()),
+            colors.border,
+            None,
+            None,
+        )
+        .top_0()
+        .bottom_0();
+        div()
+            .relative()
+            .w(px(rail::NODE_LANE_WIDTH))
+            .pb(px(2.0))
+            .child(rail)
+            .child(node)
             .into_any_element()
     }
 
@@ -856,17 +897,16 @@ impl RepositoryPage {
                     .id(SharedString::from(format!(
                         "commit-history-body-hint-{entry_index}"
                     )))
+                    .debug_selector(move || format!("commit-history-body-hint-{entry_index}"))
                     .flex_none()
-                    .px_1()
-                    .rounded(radius_sm)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.bg)
-                    .text_size(text_xs)
-                    .line_height(rems(text_xs.0 * 1.15))
+                    .w(px(14.0))
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_color(colors.fg_muted)
                     .tooltip(ui_tooltip("Has extended commit description"))
-                    .child("···"),
+                    .child(Icon::new(IconName::Ellipsis).size(IconSize::Xs)),
             );
         }
 
@@ -1092,8 +1132,59 @@ impl RepositoryPage {
                     .max_w(px(DETAIL_COLUMN_MAX_WIDTH))
                     .mx_auto()
                     .px(px(page_layout::PAGE_GUTTER))
+                    .flex()
+                    .items_stretch()
+                    .child(self.render_commit_rail(
+                        entry_index,
+                        is_first_in_group,
+                        is_last_in_group,
+                        cx,
+                    ))
                     .child(row),
             )
+            .into_any_element()
+    }
+
+    fn render_commit_rail(
+        &self,
+        entry_index: usize,
+        is_first_in_group: bool,
+        is_last_in_group: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let node = div()
+            .debug_selector(move || format!("commit-history-node-{entry_index}"))
+            .size(px(rail::EVENT_NODE_SIZE))
+            .mt(px(9.))
+            .mx_auto()
+            .rounded_full()
+            .bg(colors.surface)
+            .border_1()
+            .border_color(colors.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(IconName::GitCommitHorizontal)
+                    .size(IconSize::Xs)
+                    .color(colors.fg_muted),
+            );
+        let rail = rail::segment(
+            format!("commit-history-rail-{entry_index}"),
+            colors.border,
+            None,
+            None,
+        )
+        .top_0()
+        .bottom_0();
+        div()
+            .relative()
+            .w(px(rail::NODE_LANE_WIDTH))
+            .when(is_first_in_group, |el| el.pt_0())
+            .when(is_last_in_group, |el| el.pb_0())
+            .child(rail)
+            .child(node)
             .into_any_element()
     }
 
